@@ -23,7 +23,9 @@ fn test_point_get_for_temporary_table() {
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists t");
-    tk.must_exec("create global temporary table t1 (id int primary key, val int) on commit delete rows");
+    tk.must_exec(
+        "create global temporary table t1 (id int primary key, val int) on commit delete rows",
+    );
     tk.must_exec("begin");
     tk.must_exec("insert into t1 values (1,1)");
     tk.must_query("explain format = 'brief' select * from t1 where id in (1, 2, 3)")
@@ -35,21 +37,29 @@ fn test_point_get_for_temporary_table() {
         return;
     }
 
-    tidb_failpoint::enable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcServerBusy", "return(true)")
-        .unwrap();
+    tidb_failpoint::enable(
+        "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcServerBusy",
+        "return(true)",
+    )
+    .unwrap();
     struct Disable;
     impl Drop for Disable {
         fn drop(&mut self) {
-            tidb_failpoint::disable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcServerBusy");
+            tidb_failpoint::disable(
+                "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcServerBusy",
+            );
         }
     }
     let _disable = Disable;
 
     // Batch point get.
-    tk.must_query("select * from t1 where id in (1, 2, 3)").check(["1 1"]);
-    tk.must_query("select * from t1 where id in (2, 3)").check_empty();
+    tk.must_query("select * from t1 where id in (1, 2, 3)")
+        .check(["1 1"]);
+    tk.must_query("select * from t1 where id in (2, 3)")
+        .check_empty();
 
     // Point get.
-    tk.must_query("select * from t1 where id = 1").check(["1 1"]);
+    tk.must_query("select * from t1 where id = 1")
+        .check(["1 1"]);
     tk.must_query("select * from t1 where id = 2").check_empty();
 }

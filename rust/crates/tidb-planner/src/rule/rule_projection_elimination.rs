@@ -23,9 +23,9 @@ use tidb_expr::expr_util::substitute::SubstituteOptions;
 use tidb_expr::expression::{Expression, ScalarFunction};
 use tidb_expr::schema::{merge_schema, Schema};
 
-use tidb_planner_core_operator_logicalop::base_arms;
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::base_arms;
 
 use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewrite};
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
@@ -78,7 +78,9 @@ fn resolve_expression(origin: &Expression, replace: &ColumnReplacements) -> (Exp
             (Expression::ScalarFunction(function), changed)
         }
         Expression::Constant(constant) => (Expression::Constant(constant.clone()), false),
-        Expression::ScalarSubQuery(subquery) => (Expression::ScalarSubQuery(subquery.clone()), false),
+        Expression::ScalarSubQuery(subquery) => {
+            (Expression::ScalarSubQuery(subquery.clone()), false)
+        }
     }
 }
 
@@ -185,7 +187,10 @@ fn replace_operator_expressions(plan: &mut LogicalPlan, replace: &ColumnReplacem
     }
 }
 
-fn replace_join_expressions(join: &mut tidb_planner_core_operator_logicalop::LogicalJoin, replace: &ColumnReplacements) {
+fn replace_join_expressions(
+    join: &mut tidb_planner_core_operator_logicalop::LogicalJoin,
+    replace: &ColumnReplacements,
+) {
     for condition in &mut join.equal_conditions {
         *condition = resolve_scalar_function(condition.clone(), replace);
     }
@@ -313,8 +318,11 @@ fn merge_adjacent_projections(
     let child_schema = child.base.base.schema().cloned().unwrap_or_default();
     let options = SubstituteOptions::new(builder);
     for expression in &mut projection.exprs {
-        let replaced =
-            tidb_planner_core_rule_util::replace_column_of_expr(expression, &child.exprs, &child_schema);
+        let replaced = tidb_planner_core_rule_util::replace_column_of_expr(
+            expression,
+            &child.exprs,
+            &child_schema,
+        );
         // go folds the merged expression with the LIVE statement context
         // (`FoldConstant` over `BuildContext`); the diagnostics belong to the
         // statement. The planner boundary resets the live list between
@@ -570,7 +578,6 @@ mod tests {
 
 #[cfg(test)]
 mod apply_schema_tests {
-    
 
     use tidb_planner_core_base::LogicalJoinType;
     use tidb_planner_core_operator_logicalop::join::LogicalJoin;

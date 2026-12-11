@@ -41,7 +41,10 @@ fn eval_named(name: &str, args: Vec<Datum>) -> Result<Datum, crate::EvalError> {
         name,
         FieldType::new(C::VarString),
         args.into_iter().map(const_arg).collect(),
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     let cols = tidb_exprctx::context::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
     let empty = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[], 1);
     function.eval(&cols, empty.get_row(0))

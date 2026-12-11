@@ -27,17 +27,17 @@
 //! its own reader perfectly and still hands a Go reader -- an index-only
 //! scan, `ADMIN CHECK INDEX`, a DDL backfill -- corrupted data.
 
-use tidb_executor::KvTableReader;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use tidb_executor::KvTableReader;
 
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
+use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
+use tidb_kv::Key;
 use tidb_ranger::types::Range;
 use tidb_table::tables::Index;
 use tidb_table::tables::TableCommon;
-use tidb_kv::Key;
 
 const FIXTURE: &str =
     include_str!("../../../difftests/transaction-tests/fixtures/index_entries.hex");
@@ -131,7 +131,10 @@ fn table(columns: Vec<tidb_table::column::Column>) -> (TableCommon, Written, Mir
     table_with_collation(columns, true)
 }
 
-fn table_with_collation(columns: Vec<tidb_table::column::Column>, use_new_collation: bool) -> (TableCommon, Written, Mirror) {
+fn table_with_collation(
+    columns: Vec<tidb_table::column::Column>,
+    use_new_collation: bool,
+) -> (TableCommon, Written, Mirror) {
     let written: Written = Arc::new(Mutex::new(BTreeMap::new()));
     let store = Mirror {
         inner: tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0,
@@ -177,7 +180,10 @@ fn index(id: i64, unique: bool, offsets: Vec<usize>) -> Index {
                 .iter()
                 .enumerate()
                 .map(|(position, _)| tidb_model::IndexColumn {
-                    length: (prefix_lengths).get(position).copied().unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
+                    length: (prefix_lengths)
+                        .get(position)
+                        .copied()
+                        .unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
                     ..tidb_model::IndexColumn::default()
                 })
                 .collect::<Vec<_>>()
@@ -222,9 +228,12 @@ fn assert_entry(name: &str, written: &Written) {
 /// in the entry value's restored data.
 #[test]
 fn a_unique_case_insensitive_entry_carries_gos_restored_data() {
-    let (mut t, written, mut store) = table(vec![column(2, "s", varchar(Collation::Utf8Mb4GeneralCi))]);
+    let (mut t, written, mut store) =
+        table(vec![column(2, "s", varchar(Collation::Utf8Mb4GeneralCi))]);
     t.add_index(index(1, true, vec![0]), false);
-    t.insert_row(&mut store, &[Datum::new_collation_string_datum(
+    t.insert_row(
+        &mut store,
+        &[Datum::new_collation_string_datum(
             b"A".to_vec(),
             Collation::Utf8Mb4GeneralCi,
         )],
@@ -240,7 +249,8 @@ fn a_unique_case_insensitive_entry_carries_gos_restored_data() {
 #[test]
 fn one_captured_mode_drives_both_kv_index_key_and_value() {
     let columns = vec![column(2, "s", varchar(Collation::Utf8Mb4GeneralCi))];
-    let (mut legacy, legacy_written, mut legacy_store) = table_with_collation(columns.clone(), false);
+    let (mut legacy, legacy_written, mut legacy_store) =
+        table_with_collation(columns.clone(), false);
     let (mut modern, modern_written, mut modern_store) = table_with_collation(columns, true);
     legacy.add_index(index(1, true, vec![0]), false);
     modern.add_index(index(1, true, vec![0]), false);
@@ -249,8 +259,12 @@ fn one_captured_mode_drives_both_kv_index_key_and_value() {
         Collation::Utf8Mb4GeneralCi,
     )];
 
-    let legacy_handle = legacy.insert_row(&mut legacy_store, &row, &tidb_exprctx::NoColumns).unwrap();
-    let modern_handle = modern.insert_row(&mut modern_store, &row, &tidb_exprctx::NoColumns).unwrap();
+    let legacy_handle = legacy
+        .insert_row(&mut legacy_store, &row, &tidb_exprctx::NoColumns)
+        .unwrap();
+    let modern_handle = modern
+        .insert_row(&mut modern_store, &row, &tidb_exprctx::NoColumns)
+        .unwrap();
     let (legacy_key, legacy_value) = only_index_entry(&legacy_written);
     let (modern_key, modern_value) = only_index_entry(&modern_written);
 
@@ -274,12 +288,16 @@ fn one_captured_mode_drives_both_kv_index_key_and_value() {
     assert_eq!(legacy_handle, modern_handle);
     let zone = tidb_datatype::SessionTimeZone::utc();
     assert_eq!(
-        legacy.scan_index_range(&mut legacy_store, 1, &point, &zone).unwrap(),
+        legacy
+            .scan_index_range(&mut legacy_store, 1, &point, &zone)
+            .unwrap(),
         vec![legacy_handle],
         "legacy range bounds use the legacy entry's key format"
     );
     assert_eq!(
-        modern.scan_index_range(&mut modern_store, 1, &point, &zone).unwrap(),
+        modern
+            .scan_index_range(&mut modern_store, 1, &point, &zone)
+            .unwrap(),
         vec![modern_handle],
         "new-collation range bounds use the new entry's key format"
     );
@@ -290,9 +308,12 @@ fn one_captured_mode_drives_both_kv_index_key_and_value() {
 /// `'0'` byte a restore-free index stores.
 #[test]
 fn a_non_unique_case_insensitive_entry_is_not_the_bare_marker_byte() {
-    let (mut t, written, mut store) = table(vec![column(2, "s", varchar(Collation::Utf8Mb4GeneralCi))]);
+    let (mut t, written, mut store) =
+        table(vec![column(2, "s", varchar(Collation::Utf8Mb4GeneralCi))]);
     t.add_index(index(1, false, vec![0]), false);
-    t.insert_row(&mut store, &[Datum::new_collation_string_datum(
+    t.insert_row(
+        &mut store,
+        &[Datum::new_collation_string_datum(
             b"A".to_vec(),
             Collation::Utf8Mb4GeneralCi,
         )],
@@ -309,7 +330,9 @@ fn a_non_unique_case_insensitive_entry_is_not_the_bare_marker_byte() {
 fn a_bin_collation_entry_restores_the_trailing_space_its_key_trimmed() {
     let (mut t, written, mut store) = table(vec![column(2, "s", varchar(Collation::Utf8Mb4Bin))]);
     t.add_index(index(1, true, vec![0]), false);
-    t.insert_row(&mut store, &[Datum::new_collation_string_datum(
+    t.insert_row(
+        &mut store,
+        &[Datum::new_collation_string_datum(
             b"a ".to_vec(),
             Collation::Utf8Mb4Bin,
         )],
@@ -334,7 +357,9 @@ fn a_short_common_handle_entry_matches_gos_padded_key_and_v1_value() {
     ]);
     t.set_common_handle_offsets(vec![0]);
     t.add_index(index(2, false, vec![1]), false);
-    t.insert_row(&mut store, &[
+    t.insert_row(
+        &mut store,
+        &[
             Datum::Decimal(tidb_datatype::Decimal::from_int(5)),
             Datum::Int(42),
         ],
@@ -357,7 +382,9 @@ fn a_clustered_varchar_handle_restores_itself_into_every_secondary_entry() {
     ]);
     t.set_common_handle_offsets(vec![0]);
     t.add_index(index(2, false, vec![1]), false);
-    t.insert_row(&mut store, &[
+    t.insert_row(
+        &mut store,
+        &[
             Datum::new_collation_string_datum(b"Key".to_vec(), Collation::Utf8Mb4GeneralCi),
             Datum::new_collation_string_datum(b"Val".to_vec(), Collation::Utf8Mb4GeneralCi),
         ],

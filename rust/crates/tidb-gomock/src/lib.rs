@@ -58,7 +58,11 @@ pub struct Controller {
 }
 
 fn matches(pattern: &[String], key: &[&str]) -> bool {
-    pattern.len() == key.len() && pattern.iter().zip(key).all(|(want, got)| want == "*" || want == got)
+    pattern.len() == key.len()
+        && pattern
+            .iter()
+            .zip(key)
+            .all(|(want, got)| want == "*" || want == got)
 }
 
 impl Controller {
@@ -75,14 +79,17 @@ impl Controller {
         times: Times,
         answer: impl Fn(&dyn Any) -> T + Send + Sync + 'static,
     ) {
-        self.expected.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Expectation {
-            pattern: key.as_ref().split('|').map(str::to_owned).collect(),
-            remaining: match times {
-                Times::N(n) => Some(n),
-                Times::Any => None,
-            },
-            answer: Arc::new(move |input| Box::new(answer(input))),
-        });
+        self.expected
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Expectation {
+                pattern: key.as_ref().split('|').map(str::to_owned).collect(),
+                remaining: match times {
+                    Times::N(n) => Some(n),
+                    Times::Any => None,
+                },
+                answer: Arc::new(move |input| Box::new(answer(input))),
+            });
     }
 
     /// `EXPECT().Method(args).Return(value)`, once.
@@ -91,7 +98,12 @@ impl Controller {
     }
 
     /// `EXPECT().Method(args).Return(value).Times(times)`.
-    pub fn ret_times<T: Clone + Send + Sync + 'static>(&self, key: impl AsRef<str>, times: Times, value: T) {
+    pub fn ret_times<T: Clone + Send + Sync + 'static>(
+        &self,
+        key: impl AsRef<str>,
+        times: Times,
+        value: T,
+    ) {
         self.expect(key, times, move |_| value.clone());
     }
 
@@ -103,10 +115,15 @@ impl Controller {
     pub fn call<T: 'static>(&self, key: &str, input: &dyn Any) -> T {
         let parts: Vec<&str> = key.split('|').collect();
         let answer = {
-            let mut expected = self.expected.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut expected = self
+                .expected
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             expected
                 .iter_mut()
-                .find(|expectation| expectation.remaining != Some(0) && matches(&expectation.pattern, &parts))
+                .find(|expectation| {
+                    expectation.remaining != Some(0) && matches(&expectation.pattern, &parts)
+                })
                 .map(|expectation| {
                     if let Some(remaining) = expectation.remaining.as_mut() {
                         *remaining -= 1;
@@ -115,10 +132,15 @@ impl Controller {
                 })
         };
         let Some(answer) = answer else {
-            self.failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(format!("unexpected call {key}"));
+            self.failures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(format!("unexpected call {key}"));
             panic!("unexpected call {key}");
         };
-        *answer(input).downcast::<T>().unwrap_or_else(|_| panic!("{key} answered with the wrong type"))
+        *answer(input)
+            .downcast::<T>()
+            .unwrap_or_else(|_| panic!("{key} answered with the wrong type"))
     }
 
     /// gomock `Satisfied`: every expected call was made.
@@ -136,7 +158,11 @@ impl Controller {
     /// # Panics
     /// A call was unexpected or is missing.
     pub fn finish(&self) {
-        let failures = self.failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let failures = self
+            .failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         assert!(failures.is_empty(), "{failures:?}");
         let missing: Vec<String> = self
             .expected
@@ -164,7 +190,10 @@ impl Receiver {
     #[must_use]
     pub fn new(ctrl: &Arc<Controller>) -> Self {
         let id = NEXT_RECEIVER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self { ctrl: Arc::clone(ctrl), prefix: format!("mock{id}.") }
+        Self {
+            ctrl: Arc::clone(ctrl),
+            prefix: format!("mock{id}."),
+        }
     }
 
     fn key(&self, key: &str) -> String {
@@ -187,7 +216,12 @@ impl Receiver {
     }
 
     /// `EXPECT().Method(args).Return(value).Times(times)` on this mock.
-    pub fn ret_times<T: Clone + Send + Sync + 'static>(&self, key: impl AsRef<str>, times: Times, value: T) {
+    pub fn ret_times<T: Clone + Send + Sync + 'static>(
+        &self,
+        key: impl AsRef<str>,
+        times: Times,
+        value: T,
+    ) {
         self.ctrl.ret_times(self.key(key.as_ref()), times, value);
     }
 
@@ -227,7 +261,8 @@ mod tests {
     #[test]
     fn unexpected_calls_fail_finish() {
         let ctrl = Controller::new();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctrl.call::<()>("Run", &())));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctrl.call::<()>("Run", &())));
         assert!(result.is_err());
         let finish = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ctrl.finish()));
         assert!(finish.is_err());

@@ -2,8 +2,8 @@
 //! contracts.
 
 use tidb_datatype::{Datum, FieldTypeCode};
-use tidb_session::Session;
 use tidb_executor::StmtOutput;
+use tidb_session::Session;
 
 fn text(value: &Datum) -> String {
     value

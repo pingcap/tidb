@@ -52,7 +52,10 @@ pub struct SendTask {
 
 /// Go `config.GetGlobalConfig().TopSQL.ReceiverAddress`.
 fn receiver_address() -> String {
-    tidb_config::config_tree::config::get_global_config().top_sql.receiver_address.clone()
+    tidb_config::config_tree::config::get_global_config()
+        .top_sql
+        .receiver_address
+        .clone()
 }
 
 /// Go `SingleTargetDataSink` reports data to grpc servers.
@@ -93,13 +96,22 @@ impl SingleTargetDataSink {
         let addr = receiver_address();
         if !addr.is_empty() {
             *self.lock_cur_rpc_addr() = addr;
-            match self.registerer.register(Arc::clone(self) as Arc<dyn DataSink>) {
+            match self
+                .registerer
+                .register(Arc::clone(self) as Arc<dyn DataSink>)
+            {
                 Ok(()) => self.registered.store(true, Ordering::SeqCst),
-                Err(error) => tidb_logutil::bg_logger()
-                    .warn("failed to register single target datasink", &[tidb_logutil::zap_error(error)]),
+                Err(error) => tidb_logutil::bg_logger().warn(
+                    "failed to register single target datasink",
+                    &[tidb_logutil::zap_error(error)],
+                ),
             }
         }
-        let Some(send_task_rx) = self.send_task_rx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+        let Some(send_task_rx) = self
+            .send_task_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
         else {
             return;
         };
@@ -110,16 +122,23 @@ impl SingleTargetDataSink {
     }
 
     fn lock_cur_rpc_addr(&self) -> std::sync::MutexGuard<'_, String> {
-        self.cur_rpc_addr.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.cur_rpc_addr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn lock_conn(&self) -> std::sync::MutexGuard<'_, Option<Channel>> {
-        self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Go `recoverRun` will run until SingleTargetDataSink is closed.
     fn recover_run(self: Arc<Self>, send_task_rx: mpsc::Receiver<SendTask>) {
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
             return;
         };
         let send_task_rx = Arc::new(tokio::sync::Mutex::new(send_task_rx));
@@ -208,7 +227,8 @@ impl SingleTargetDataSink {
         }
         let start = Instant::now();
         let deadline = tokio::time::Instant::from_std(task.deadline);
-        let result = match tokio::time::timeout_at(deadline, self.send_all(addr, &task.data)).await {
+        let result = match tokio::time::timeout_at(deadline, self.send_all(addr, &task.data)).await
+        {
             Ok(result) => result,
             Err(_) => Err("context deadline exceeded".to_owned()),
         };
@@ -234,21 +254,30 @@ impl SingleTargetDataSink {
                 client.clone(),
                 data.sql_metas.clone(),
                 &TOPSQL_REPORT_SQL_COUNT_HISTOGRAM,
-                (&REPORT_SQL_DURATION_SUCC_HISTOGRAM, &REPORT_SQL_DURATION_FAILED_HISTOGRAM),
+                (
+                    &REPORT_SQL_DURATION_SUCC_HISTOGRAM,
+                    &REPORT_SQL_DURATION_FAILED_HISTOGRAM
+                ),
                 |mut client, stream| async move { client.report_sql_meta(stream).await },
             )),
             recover_send(send_batch(
                 client.clone(),
                 data.plan_metas.clone(),
                 &TOPSQL_REPORT_PLAN_COUNT_HISTOGRAM,
-                (&REPORT_PLAN_DURATION_SUCC_HISTOGRAM, &REPORT_PLAN_DURATION_FAILED_HISTOGRAM),
+                (
+                    &REPORT_PLAN_DURATION_SUCC_HISTOGRAM,
+                    &REPORT_PLAN_DURATION_FAILED_HISTOGRAM
+                ),
                 |mut client, stream| async move { client.report_plan_meta(stream).await },
             )),
             recover_send(send_batch(
                 client.clone(),
                 data.data_records.clone(),
                 &TOPSQL_REPORT_RECORD_COUNTER_HISTOGRAM,
-                (&REPORT_RECORD_DURATION_SUCC_HISTOGRAM, &REPORT_RECORD_DURATION_FAILED_HISTOGRAM),
+                (
+                    &REPORT_RECORD_DURATION_SUCC_HISTOGRAM,
+                    &REPORT_RECORD_DURATION_FAILED_HISTOGRAM
+                ),
                 |mut client, stream| async move { client.report_top_sql_records(stream).await },
             )),
             recover_send(send_batch_top_ru_record(&data.ru_records)),
@@ -305,7 +334,9 @@ async fn send_batch<T, F, Fut>(
 where
     T: Send + 'static,
     F: FnOnce(TopSqlAgentClient<Channel>, tokio_stream::Iter<std::vec::IntoIter<T>>) -> Fut,
-    Fut: std::future::Future<Output = Result<tonic::Response<tidb_proto::tipb::EmptyResponse>, tonic::Status>>,
+    Fut: std::future::Future<
+        Output = Result<tonic::Response<tidb_proto::tipb::EmptyResponse>, tonic::Status>,
+    >,
 {
     if items.is_empty() {
         return Ok(());
@@ -334,10 +365,14 @@ where
 /// Go `util.WithRecovery` around each of `doSend`'s four sends: a panic is
 /// that send's error (Go `util.GetRecoverError`), accounted as a failed
 /// report instead of unwinding through the sender.
-async fn recover_send(send: impl std::future::Future<Output = Result<(), String>>) -> Result<(), String> {
+async fn recover_send(
+    send: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
     use futures::FutureExt as _;
     std::panic::AssertUnwindSafe(async move {
-        let _ = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/topsql/reporter/mockSingleTargetSendPanic");
+        let _ = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/util/topsql/reporter/mockSingleTargetSendPanic",
+        );
         send.await
     })
     .catch_unwind()
@@ -415,21 +450,30 @@ mod tests {
             &self,
             request: tonic::Request<tonic::Streaming<TopSqlRecord>>,
         ) -> Result<tonic::Response<EmptyResponse>, tonic::Status> {
-            drain(&self.received, "record", request.into_inner(), |r| r.sql_digest.clone()).await
+            drain(&self.received, "record", request.into_inner(), |r| {
+                r.sql_digest.clone()
+            })
+            .await
         }
 
         async fn report_sql_meta(
             &self,
             request: tonic::Request<tonic::Streaming<SqlMeta>>,
         ) -> Result<tonic::Response<EmptyResponse>, tonic::Status> {
-            drain(&self.received, "sql", request.into_inner(), |m| m.sql_digest.clone()).await
+            drain(&self.received, "sql", request.into_inner(), |m| {
+                m.sql_digest.clone()
+            })
+            .await
         }
 
         async fn report_plan_meta(
             &self,
             request: tonic::Request<tonic::Streaming<PlanMeta>>,
         ) -> Result<tonic::Response<EmptyResponse>, tonic::Status> {
-            drain(&self.received, "plan", request.into_inner(), |m| m.plan_digest.clone()).await
+            drain(&self.received, "plan", request.into_inner(), |m| {
+                m.plan_digest.clone()
+            })
+            .await
         }
     }
 
@@ -443,15 +487,21 @@ mod tests {
         let received = Arc::clone(&agent.received);
         let (ready, address) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                ready.send(listener.local_addr().unwrap()).unwrap();
-                tonic::transport::Server::builder()
-                    .add_service(TopSqlAgentServer::new(agent))
-                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-                    .await
-                    .unwrap();
-            });
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    ready.send(listener.local_addr().unwrap()).unwrap();
+                    tonic::transport::Server::builder()
+                        .add_service(TopSqlAgentServer::new(agent))
+                        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                            listener,
+                        ))
+                        .await
+                        .unwrap();
+                });
         });
         let address = address.recv().unwrap();
         tidb_config::config_tree::config::update_global(|config| {
@@ -463,12 +513,22 @@ mod tests {
         ds.start();
         assert!(tidb_topsql_state::top_sql_enabled());
         let data = Arc::new(ReportData {
-            data_records: vec![TopSqlRecord { sql_digest: b"S1".to_vec(), ..Default::default() }],
-            sql_metas: vec![SqlMeta { sql_digest: b"S1".to_vec(), ..Default::default() }],
-            plan_metas: vec![PlanMeta { plan_digest: b"P1".to_vec(), ..Default::default() }],
+            data_records: vec![TopSqlRecord {
+                sql_digest: b"S1".to_vec(),
+                ..Default::default()
+            }],
+            sql_metas: vec![SqlMeta {
+                sql_digest: b"S1".to_vec(),
+                ..Default::default()
+            }],
+            plan_metas: vec![PlanMeta {
+                plan_digest: b"P1".to_vec(),
+                ..Default::default()
+            }],
             ..ReportData::default()
         });
-        ds.try_send(data, Instant::now() + Duration::from_secs(10)).unwrap();
+        ds.try_send(data, Instant::now() + Duration::from_secs(10))
+            .unwrap();
         let mut got = Vec::new();
         for _ in 0..250 {
             got = received.lock().unwrap().clone();
@@ -480,7 +540,9 @@ mod tests {
         got.sort();
         assert_eq!(got, ["plan:P1", "record:S1", "sql:S1"]);
 
-        tidb_config::config_tree::config::update_global(|config| config.top_sql.receiver_address.clear());
+        tidb_config::config_tree::config::update_global(|config| {
+            config.top_sql.receiver_address.clear()
+        });
         for _ in 0..150 {
             if !tidb_topsql_state::top_sql_enabled() {
                 break;
@@ -500,20 +562,29 @@ mod tests {
         let agent = MockAgent::default();
         let (ready, address) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                ready.send(listener.local_addr().unwrap()).unwrap();
-                tonic::transport::Server::builder()
-                    .add_service(TopSqlAgentServer::new(agent))
-                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
-                    .await
-                    .unwrap();
-            });
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    ready.send(listener.local_addr().unwrap()).unwrap();
+                    tonic::transport::Server::builder()
+                        .add_service(TopSqlAgentServer::new(agent))
+                        .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(
+                            listener,
+                        ))
+                        .await
+                        .unwrap();
+                });
         });
         let address = address.recv().unwrap().to_string();
         let reporter = new_reporter();
         let ds = SingleTargetDataSink::new(Arc::clone(&reporter).data_sink_registerer().unwrap());
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let run_do_send = || {
             let task = SendTask {
                 data: Arc::new(ReportData::default()),
@@ -521,17 +592,30 @@ mod tests {
             };
             runtime.block_on(ds.do_send(&address, task));
         };
-        let panic_path = "github.com/pingcap/tidb/pkg/util/topsql/reporter/mockSingleTargetSendPanic";
+        let panic_path =
+            "github.com/pingcap/tidb/pkg/util/topsql/reporter/mockSingleTargetSendPanic";
         let failed_before = REPORT_ALL_DURATION_FAILED_HISTOGRAM.get_sample_count();
         let succeeded_before = REPORT_ALL_DURATION_SUCC_HISTOGRAM.get_sample_count();
         tidb_failpoint::enable(panic_path, "panic").unwrap();
         run_do_send();
-        assert_eq!(REPORT_ALL_DURATION_FAILED_HISTOGRAM.get_sample_count(), failed_before + 1);
-        assert_eq!(REPORT_ALL_DURATION_SUCC_HISTOGRAM.get_sample_count(), succeeded_before);
+        assert_eq!(
+            REPORT_ALL_DURATION_FAILED_HISTOGRAM.get_sample_count(),
+            failed_before + 1
+        );
+        assert_eq!(
+            REPORT_ALL_DURATION_SUCC_HISTOGRAM.get_sample_count(),
+            succeeded_before
+        );
         tidb_failpoint::disable(panic_path);
         run_do_send();
-        assert_eq!(REPORT_ALL_DURATION_FAILED_HISTOGRAM.get_sample_count(), failed_before + 1);
-        assert_eq!(REPORT_ALL_DURATION_SUCC_HISTOGRAM.get_sample_count(), succeeded_before + 1);
+        assert_eq!(
+            REPORT_ALL_DURATION_FAILED_HISTOGRAM.get_sample_count(),
+            failed_before + 1
+        );
+        assert_eq!(
+            REPORT_ALL_DURATION_SUCC_HISTOGRAM.get_sample_count(),
+            succeeded_before + 1
+        );
         ds.close();
         reporter.close();
     }

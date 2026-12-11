@@ -19,14 +19,14 @@
 //! This module deliberately contains no second executor-local access planner.
 //! The table statistics type itself is `tidb_planner::table_statistics`.
 
-
 use crate::StatsStmtCtx as _;
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 use tidb_stats::Table;
 
-pub use tidb_planner::stats::stats_table::{get_stats_table, load_table_stats, realtime_row_count, table_statistics};
 pub use tidb_planner::plan_cache_utils::get_latest_version_from_stats_table;
-
+pub use tidb_planner::stats::stats_table::{
+    get_stats_table, load_table_stats, realtime_row_count, table_statistics,
+};
 
 /// The estimate one committed access path carries into `EXPLAIN`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,14 +39,12 @@ pub struct ScanEstimate {
     pub pseudo: bool,
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
-    use tidb_planner_cardinality::ndv::estimate_column_ndv;
     use tidb_datatype::Datum;
-
+    use tidb_planner_cardinality::ndv::estimate_column_ndv;
 
     fn histogram_with_count(id: i64, ndv: i64, count: i64, version: u64) -> tidb_stats::Histogram {
         tidb_stats::Histogram {
@@ -72,13 +70,8 @@ mod tests {
         let synthetic = tidb_stats::pseudo_table(&Default::default(), false, true);
         assert_eq!(synthetic.stats_healthy(), (0, false));
 
-        let mut analyzed_empty = Table::from_analyzed_items(
-            1,
-            0,
-            0,
-            [],
-            [(1, tidb_stats::index::Index::default())],
-        );
+        let mut analyzed_empty =
+            Table::from_analyzed_items(1, 0, 0, [], [(1, tidb_stats::index::Index::default())]);
         assert_eq!(analyzed_empty.stats_healthy(), (0, true));
         analyzed_empty.last_analyze_version = 42;
         assert_eq!(analyzed_empty.stats_healthy(), (100, true));
@@ -207,7 +200,8 @@ mod tests {
         );
         let full_columns = [predicate_id].into_iter().collect();
         let full_indexes = [index_id].into_iter().collect();
-        let ndv = estimate_column_ndv(&statistics, target_id, &full_columns, &full_indexes).unwrap();
+        let ndv =
+            estimate_column_ndv(&statistics, target_id, &full_columns, &full_indexes).unwrap();
         assert!((ndv - 3000.0500008333474).abs() < 1e-12, "{ndv:.17}");
 
         let target_full = [target_id].into_iter().collect();
@@ -216,5 +210,4 @@ mod tests {
             Some(3000.0)
         );
     }
-
 }

@@ -248,7 +248,9 @@ pub trait OptionalEvalPropProvider {
 /// Go stores the bare interface and recovers the concrete provider with a type
 /// assertion; Rust needs an explicit route to [`Any`] for the same move, so
 /// every provider gets one through this blanket-implemented extension trait.
-pub trait DynOptionalEvalPropProvider: OptionalEvalPropProvider + std::any::Any + Send + Sync {
+pub trait DynOptionalEvalPropProvider:
+    OptionalEvalPropProvider + std::any::Any + Send + Sync
+{
     /// Erases the provider to [`Any`] so `tidb_expropt::get_prop_provider` can recover the
     /// concrete type, which is Go's `val.(T)`. `Send + Sync` is required
     /// because that is what `Arc::downcast` needs, and because an

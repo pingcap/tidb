@@ -19,12 +19,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
-use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
-use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_kv::storage::StorageError;
 use tidb_kv::Key;
+use tidb_store_driver_txn::cluster_storage::MutationBuffer;
+use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
+use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 use tidb_domain_core::cluster_transactions::*;
 
@@ -201,4 +201,3 @@ fn session_activation_retains_options_after_timestamp_future_failure() {
         assert_eq!(error.code, 8141, "{error:?}");
     }
 }
-

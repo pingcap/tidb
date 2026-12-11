@@ -36,4 +36,3 @@ pub fn index_backfill_error(error: tidb_table::tables::KvTableError) -> DriverEr
         other => crate::driver::kv_write_error(other),
     }
 }
-

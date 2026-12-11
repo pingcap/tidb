@@ -29,9 +29,7 @@
 //! corpus. Those Go tests therefore carry per-test gap rows below.
 
 use tidb_goruntime::GoString;
-use tidb_password_validation::{
-    validate_password, GlobalVarAccessor, PasswordUser, PwdError,
-};
+use tidb_password_validation::{validate_password, GlobalVarAccessor, PasswordUser, PwdError};
 
 const VALIDATE_PASSWORD_ENABLE: &str = "validate_password.enable";
 const VALIDATE_PASSWORD_POLICY: &str = "validate_password.policy";

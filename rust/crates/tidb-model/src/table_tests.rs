@@ -228,7 +228,10 @@ fn overwrite_ttl_job_interval_replaces_the_job_interval() {
         "github.com/pingcap/tidb/pkg/meta/model/overwrite-ttl-job-interval",
         "return(1000000000)",
     );
-    let ttl = TTLInfo { job_interval: "200h".to_owned(), ..Default::default() };
+    let ttl = TTLInfo {
+        job_interval: "200h".to_owned(),
+        ..Default::default()
+    };
     assert_eq!(ttl.get_job_interval().unwrap(), 1_000_000_000);
 }
 
@@ -930,18 +933,38 @@ fn tiflash_partition_available() {
 #[test]
 fn materialized_view_metadata_round_trips_go_bytes() {
     // Lines 1-2: the tables; lines 3-4: Go `TableInfo.Clone` of each.
-    let lines: Vec<&str> = include_str!("testdata/mview_table_info_go.txt").lines().collect();
+    let lines: Vec<&str> = include_str!("testdata/mview_table_info_go.txt")
+        .lines()
+        .collect();
     for (line, cloned) in lines[..2].iter().zip(&lines[2..]) {
         let decoded: crate::TableInfo = serde_json::from_str(line).unwrap();
         assert_eq!(go_json(&decoded), *line);
         assert_eq!(go_json(&decoded.clone_like_go()), *cloned);
     }
-    let full: crate::TableInfo =
-        serde_json::from_str(include_str!("testdata/mview_table_info_go.txt").lines().next().unwrap()).unwrap();
+    let full: crate::TableInfo = serde_json::from_str(
+        include_str!("testdata/mview_table_info_go.txt")
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
     let mv = full.materialized_view.as_ref().unwrap().read().clone();
-    assert_eq!(mv.init_build_state, crate::table::MViewInitBuildState::BUILDING);
-    assert_eq!(mv.init_build_state.access_error_message("v"), "materialized view v initial build is in progress");
-    assert_eq!(full.materialized_view_log.as_ref().unwrap().read().log_accumulation_alert_rows, Some(1000));
+    assert_eq!(
+        mv.init_build_state,
+        crate::table::MViewInitBuildState::BUILDING
+    );
+    assert_eq!(
+        mv.init_build_state.access_error_message("v"),
+        "materialized view v initial build is in progress"
+    );
+    assert_eq!(
+        full.materialized_view_log
+            .as_ref()
+            .unwrap()
+            .read()
+            .log_accumulation_alert_rows,
+        Some(1000)
+    );
     // Go `MaterializedViewLogTableName`: the prefix, then the name cut to fit.
     assert_eq!(
         crate::table::materialized_view_log_table_name(&tidb_ast::CiString::new(

@@ -38,10 +38,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tidb_ddl_systable::MinJobIdRefresher;
 use tidb_infoschema_issyncer::catalog_watch::{
     CatalogReloadStats, CatalogReloadStatsSource, CatalogReloadWaker, InfoCache,
 };
-use tidb_ddl_systable::MinJobIdRefresher;
 use tidb_infoschema_issyncer::mdl_info_load::{refresh_mdl_check_table_info, MdlJob};
 use tidb_infoschema_isvalidator::{SchemaValidator, Validator as _};
 use tidb_pd_client::EtcdClient;
@@ -142,7 +142,13 @@ impl SchemaPinRegistry {
         let pins = self.pins.lock().expect("schema pin registry poisoned");
         let mut skipped: Vec<(i64, bool)> = pins
             .get(&connection_id)
-            .map(|entry| entry.skipped.iter().map(|(id, read_only)| (*id, *read_only)).collect())
+            .map(|entry| {
+                entry
+                    .skipped
+                    .iter()
+                    .map(|(id, read_only)| (*id, *read_only))
+                    .collect()
+            })
             .unwrap_or_default();
         skipped.sort_unstable();
         skipped
@@ -268,8 +274,14 @@ impl SchemaSyncAck {
         tick: Duration,
     ) -> Result<Self, String> {
         Self::initialize(etcd, ddl_id, server_info)?.start(
-            catalog, sessions, pins, min_job_id_refresher, schema_validator,
-            reload_waker, reload_stats, tick,
+            catalog,
+            sessions,
+            pins,
+            min_job_id_refresher,
+            schema_validator,
+            reload_waker,
+            reload_stats,
+            tick,
         )
     }
 
@@ -293,14 +305,20 @@ impl SchemaSyncAck {
                 .get_all_server_info()
                 .map(|servers| servers.into_values().collect())
         }));
-        let (syncer_context, syncer_cancel) = SchemaVersionContext::with_cancel(&SchemaVersionContext::background());
+        let (syncer_context, syncer_cancel) =
+            SchemaVersionContext::with_cancel(&SchemaVersionContext::background());
         if let Err(error) = syncer.init(&syncer_context) {
             syncer.close();
             return Err(error);
         }
         Ok(Self {
-            stop: Arc::new(AtomicBool::new(false)), thread: None,
-            global_watch_thread: None, syncer_context, syncer_cancel, syncer_thread: None, syncer,
+            stop: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            global_watch_thread: None,
+            syncer_context,
+            syncer_cancel,
+            syncer_thread: None,
+            syncer,
         })
     }
 
@@ -319,18 +337,17 @@ impl SchemaSyncAck {
         let syncer = self.syncer.clone();
         let syncer_context = self.syncer_context.clone();
         let syncer_cancel = self.syncer_cancel.clone();
-        let syncer_thread =
-            match crate::worker::sql_worker_thread("schema-version-mirror").spawn({
-                let syncer = Arc::clone(&syncer);
-                let context = syncer_context.clone();
-                move || syncer.sync_job_schema_ver_loop(&context)
-            }) {
-                Ok(thread) => thread,
-                Err(error) => {
-                    syncer_cancel.cancel();
-                    return Err(error.to_string());
-                }
-            };
+        let syncer_thread = match crate::worker::sql_worker_thread("schema-version-mirror").spawn({
+            let syncer = Arc::clone(&syncer);
+            let context = syncer_context.clone();
+            move || syncer.sync_job_schema_ver_loop(&context)
+        }) {
+            Ok(thread) => thread,
+            Err(error) => {
+                syncer_cancel.cancel();
+                return Err(error.to_string());
+            }
+        };
 
         // Go's SyncLoop reloads immediately on GlobalVersionCh. Keep the
         // lease/2 reloader as the correctness backstop, but consume the
@@ -340,25 +357,23 @@ impl SchemaSyncAck {
         let global_watch_syncer = Arc::clone(&syncer);
         let global_watch_context = syncer_context.clone();
         let global_watch_waker = reload_waker.clone();
-        let global_watch_thread = match crate::worker::sql_worker_thread(
-            "schema-global-reload-watch",
-        )
-        .spawn(move || {
-            run_global_version_watch_loop(
-                global_watch_syncer.as_ref(),
-                &global_watch_context,
-                &global_watch_waker,
-                &global_watch_stop,
-            );
-        }) {
-            Ok(thread) => thread,
-            Err(error) => {
-                stop.store(true, Ordering::SeqCst);
-                syncer_cancel.cancel();
-                let _ = syncer_thread.join();
-                return Err(error.to_string());
-            }
-        };
+        let global_watch_thread =
+            match crate::worker::sql_worker_thread("schema-global-reload-watch").spawn(move || {
+                run_global_version_watch_loop(
+                    global_watch_syncer.as_ref(),
+                    &global_watch_context,
+                    &global_watch_waker,
+                    &global_watch_stop,
+                );
+            }) {
+                Ok(thread) => thread,
+                Err(error) => {
+                    stop.store(true, Ordering::SeqCst);
+                    syncer_cancel.cancel();
+                    let _ = syncer_thread.join();
+                    return Err(error.to_string());
+                }
+            };
 
         let stop_seen = Arc::clone(&stop);
         let tick = tick.max(MDL_CHECK_LOOK_DURATION);
@@ -476,7 +491,9 @@ fn refresh_mdl_check_table_info_on(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     min_job_id: i64,
 ) -> Result<Vec<MdlJob>, String> {
-    let session = sessions.open_sql_session().map_err(|error| error.to_string())?;
+    let session = sessions
+        .open_sql_session()
+        .map_err(|error| error.to_string())?;
     let ctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
         tidb_kv::INTERNAL_TXN_META,
@@ -783,21 +800,19 @@ fn sleep_sliced(total: Duration, stop: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_infoschema_issyncer::catalog_watch::{CatalogReloadPass, Syncer};
     use tidb_infoschema::SessionExtendedInfoSchema;
+    use tidb_infoschema_issyncer::catalog_watch::{CatalogReloadPass, Syncer};
     use tidb_schemaver::mem_syncer::MemSyncer;
 
     #[test]
     fn global_version_event_nudges_catalog_reloader() {
         let syncer = Arc::new(MemSyncer::new());
-        let (context, cancel) = SchemaVersionContext::with_cancel(&SchemaVersionContext::background());
+        let (context, cancel) =
+            SchemaVersionContext::with_cancel(&SchemaVersionContext::background());
         syncer.init(&context).unwrap();
-        let catalog = Arc::new(InfoCache::new(SessionExtendedInfoSchema::init_with_db_infos(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            7,
-        )));
+        let catalog = Arc::new(InfoCache::new(
+            SessionExtendedInfoSchema::init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 7),
+        ));
         let reloader = Syncer::spawn(
             catalog,
             Duration::from_secs(3600),
@@ -837,12 +852,9 @@ mod tests {
         let syncer = Arc::new(MemSyncer::new());
         let context = SchemaVersionContext::background();
         syncer.init(&context).unwrap();
-        let catalog = Arc::new(InfoCache::new(SessionExtendedInfoSchema::init_with_db_infos(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            7,
-        )));
+        let catalog = Arc::new(InfoCache::new(
+            SessionExtendedInfoSchema::init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 7),
+        ));
         let reloader = Syncer::spawn(
             catalog,
             Duration::from_secs(3600),
@@ -875,12 +887,9 @@ mod tests {
     /// succeeds -- here the pass fails twice before it answers.
     #[test]
     fn must_reload_waits_out_failed_passes_until_one_succeeds() {
-        let catalog = Arc::new(InfoCache::new(SessionExtendedInfoSchema::init_with_db_infos(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            7,
-        )));
+        let catalog = Arc::new(InfoCache::new(
+            SessionExtendedInfoSchema::init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 7),
+        ));
         let mut failures_left = 2;
         let reloader = Syncer::spawn(
             catalog,
@@ -909,12 +918,9 @@ mod tests {
     /// A node that is stopping gives up instead of waiting forever.
     #[test]
     fn must_reload_gives_up_when_the_node_stops() {
-        let catalog = Arc::new(InfoCache::new(SessionExtendedInfoSchema::init_with_db_infos(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            7,
-        )));
+        let catalog = Arc::new(InfoCache::new(
+            SessionExtendedInfoSchema::init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 7),
+        ));
         let reloader = Syncer::spawn(
             catalog,
             Duration::from_secs(3600),
@@ -1076,8 +1082,10 @@ mod tests {
         let timeout = Duration::from_secs(5);
         tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).unwrap();
         tidb_vardef::set_enable_mdl(false);
-        let mut loaded =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout).unwrap();
+        let mut loaded = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(
+            &opener, timeout,
+        )
+        .unwrap();
         // Go's syncer reads `mysql.tidb_mdl_info` on a system session.
         let sessions = tidb_session::ddl_session_pool::NodeDdlSessionPool::for_store(
             opener.clone(),
@@ -1147,7 +1155,12 @@ mod tests {
             fn init(&self, ctx: &Context) -> Result<(), String> {
                 self.inner.init(ctx)
             }
-            fn update_self_version(&self, _: &Context, job: i64, version: i64) -> Result<(), String> {
+            fn update_self_version(
+                &self,
+                _: &Context,
+                job: i64,
+                version: i64,
+            ) -> Result<(), String> {
                 self.reports.lock().unwrap().push((job, version));
                 Ok(())
             }
@@ -1166,7 +1179,13 @@ mod tests {
             fn restart(&self, _: &Context) -> Result<(), String> {
                 unreachable!()
             }
-            fn wait_version_synced(&self, _: &Context, _: i64, _: i64, _: bool) -> Result<SyncSummary, String> {
+            fn wait_version_synced(
+                &self,
+                _: &Context,
+                _: i64,
+                _: i64,
+                _: bool,
+            ) -> Result<SyncSummary, String> {
                 unreachable!()
             }
             fn sync_job_schema_ver_loop(&self, _: &Context) {
@@ -1181,8 +1200,10 @@ mod tests {
         let timeout = Duration::from_secs(5);
         tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).unwrap();
         tidb_vardef::set_enable_mdl(false);
-        let mut loaded =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout).unwrap();
+        let mut loaded = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(
+            &opener, timeout,
+        )
+        .unwrap();
         let sessions = tidb_session::ddl_session_pool::NodeDdlSessionPool::for_store(
             opener.clone(),
             timeout,
@@ -1201,12 +1222,16 @@ mod tests {
             Box::new(|_| Ok(CatalogReloadPass::Unchanged)),
         )
         .unwrap();
-        let reporter = Arc::new(Reporter { inner: Default::default(), reports: Mutex::new(Vec::new()) });
+        let reporter = Arc::new(Reporter {
+            inner: Default::default(),
+            reports: Mutex::new(Vec::new()),
+        });
         let context = Context::background();
         reporter.init(&context).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let ack = {
-            let (catalog, reporter, stop) = (catalog.clone(), Arc::clone(&reporter), Arc::clone(&stop));
+            let (catalog, reporter, stop) =
+                (catalog.clone(), Arc::clone(&reporter), Arc::clone(&stop));
             let (waker, stats) = (reloader.waker(), reloader.stats_source());
             std::thread::spawn(move || {
                 run_ack_loop(
@@ -1240,7 +1265,11 @@ mod tests {
         let acknowledged = reported(6);
         stop.store(true, Ordering::SeqCst);
         ack.join().unwrap();
-        assert!(acknowledged, "the reload pass did not wake the ack loop: {:?}", reporter.reports.lock().unwrap());
+        assert!(
+            acknowledged,
+            "the reload pass did not wake the ack loop: {:?}",
+            reporter.reports.lock().unwrap()
+        );
     }
 
     fn job(job_id: i64, version: i64, table_ids: &[i64]) -> MdlJob {

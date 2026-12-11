@@ -11,7 +11,9 @@ use crate::support::byte_rows_joined as rows;
 fn set_names_updates_collation_connection() {
     let mut session = Session::new();
 
-    session.run("set names utf8mb4 collate utf8mb4_general_ci").unwrap();
+    session
+        .run("set names utf8mb4 collate utf8mb4_general_ci")
+        .unwrap();
 
     let value = rows(&mut session, "show variables like 'collation_connection'");
     // "collation_connection|utf8mb4_general_ci"
@@ -64,8 +66,7 @@ fn an_unsupported_collation_is_refused_by_set_names_and_every_collation_variable
         let error = session.run(sql).unwrap_err().to_mysql_error();
         assert_eq!(error.code, 1273, "{sql}");
         assert_eq!(
-            error.message,
-            "Unsupported collation when new collation is enabled: 'utf8_roman_ci'",
+            error.message, "Unsupported collation when new collation is enabled: 'utf8_roman_ci'",
             "{sql}"
         );
     }

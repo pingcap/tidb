@@ -16,12 +16,14 @@
 
 use tidb_ast::CiString;
 use tidb_datatype::{Datum, DatumKind, FieldType, FieldTypeCode, FieldTypeFlags};
-use tidb_exprctx::{PlanColumnIdAllocator, SimplePlanColumnIdAllocator};
-use tidb_expr::expression::Expression;
 use tidb_expr::column_resolver::NoResolver;
-use tidb_expr::simple_expr::{build_simple_expr, parse_simple_expr, BuildOptions, ColumnInfoSource};
+use tidb_expr::expression::Expression;
 use tidb_expr::fold_constant_in_mode;
+use tidb_expr::simple_expr::{
+    build_simple_expr, parse_simple_expr, BuildOptions, ColumnInfoSource,
+};
 use tidb_exprctx::NoColumns;
+use tidb_exprctx::{PlanColumnIdAllocator, SimplePlanColumnIdAllocator};
 
 /// A no-column resolver that folds built nodes like a session context would
 /// (Go's rewriter folds while it builds; [`NoResolver`]'s default only derives
@@ -51,7 +53,8 @@ impl tidb_expr::column_resolver::ColumnResolver for FoldResolver {
 fn build_and_eval_expr_str(expr_str: &str) -> Result<Datum, String> {
     let expr = parse_simple_expr(&FoldResolver, expr_str, &BuildOptions::new())
         .map_err(|error| format!("{expr_str}: {error:?}"))?;
-    tidb_expr::eval_expression_once(&expr, &NoColumns).map_err(|error| format!("{expr_str}: {error:?}"))
+    tidb_expr::eval_expression_once(&expr, &NoColumns)
+        .map_err(|error| format!("{expr_str}: {error:?}"))
 }
 
 /// Go's `fmt.Sprintf("%v", val.GetValue())` for the datum kinds these tables
@@ -64,7 +67,10 @@ fn go_display(value: &Datum) -> String {
         Datum::String(s) => String::from_utf8_lossy(s.bytes()).into_owned(),
         Datum::Bytes(b) => format!(
             "[{}]",
-            b.iter().map(|byte| byte.to_string()).collect::<Vec<_>>().join(" ")
+            b.iter()
+                .map(|byte| byte.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
         ),
         other => panic!("unexpected datum kind in a %v assertion: {other:?}"),
     }
@@ -413,8 +419,8 @@ fn build_expression_paths_agree_and_bind_names_in_order() {
 
     let built_once = parse_simple_expr(&FoldResolver, "(1+1)*(3+2)", &options.clone())
         .expect("arithmetic builds");
-    let built_twice = parse_simple_expr(&FoldResolver, "(1+1)*(3+2)", &options)
-        .expect("arithmetic builds again");
+    let built_twice =
+        parse_simple_expr(&FoldResolver, "(1+1)*(3+2)", &options).expect("arithmetic builds again");
     assert!(built_once.equal(&built_twice));
 
     // Unknown-column contract, empty scope: `1+a` reports unknown `a`.
@@ -429,10 +435,7 @@ fn build_expression_paths_agree_and_bind_names_in_order() {
     // Value arithmetic legs (:473-485): (1+a)*(3+b) with (a=1,b=2)=10,
     // (a=3,b=4)=28, evaluated through the constant-substitution seam and the
     // production plus/mul signatures.
-    for (expr_text, expected) in [
-        ("(1+1)*(3+2)", 10_i64),
-        ("(1+3)*(3+4)", 28_i64),
-    ] {
+    for (expr_text, expected) in [("(1+1)*(3+2)", 10_i64), ("(1+3)*(3+4)", 28_i64)] {
         assert_folds_to(expr_text, &expected.to_string());
     }
 }

@@ -13,17 +13,31 @@ fn schema_version(stack: &UnistoreClusterStack) -> i64 {
 
 /// The cop-backed stack with `test.t (id, v)` and `test.g (id, grp)`, and a
 /// root session using `test`.
-fn stack_with_tables(connection_id: u64) -> (UnistoreClusterStack, Arc<ConfiguredUserStore>, Session) {
+fn stack_with_tables(
+    connection_id: u64,
+) -> (UnistoreClusterStack, Arc<ConfiguredUserStore>, Session) {
     let (stack, users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(connection_id)).unwrap();
+    let mut session = stack
+        .factory
+        .open_session(session_context(connection_id))
+        .unwrap();
     rows(&mut session, "use test");
-    rows(&mut session, "create table t (id bigint primary key, v bigint)");
-    rows(&mut session, "create table g (id bigint primary key, grp bigint)");
+    rows(
+        &mut session,
+        "create table t (id bigint primary key, v bigint)",
+    );
+    rows(
+        &mut session,
+        "create table g (id bigint primary key, grp bigint)",
+    );
     (stack, users, session)
 }
 
 fn root_session(stack: &UnistoreClusterStack, connection_id: u64) -> Session {
-    let mut session = stack.factory.open_session(session_context(connection_id)).unwrap();
+    let mut session = stack
+        .factory
+        .open_session(session_context(connection_id))
+        .unwrap();
     rows(&mut session, "use test");
     session
 }
@@ -42,7 +56,10 @@ fn create_table_runs_and_the_same_connection_uses_the_new_table() {
         .expect("a DDL answers with an OK packet");
     assert_eq!(outcome.affected_rows, 0);
     assert_eq!(schema_version(&stack), before + 1);
-    rows(&mut session, "INSERT INTO fresh (id, v) VALUES (1, 10), (2, 20)");
+    rows(
+        &mut session,
+        "INSERT INTO fresh (id, v) VALUES (1, 10), (2, 20)",
+    );
     assert_eq!(
         displayed(rows(&mut session, "SELECT id, v FROM fresh ORDER BY id")),
         [["1", "10"], ["2", "20"]]
@@ -77,7 +94,10 @@ fn alter_table_rename_rebuilds_the_connection_catalog_without_losing_rows() {
     rows(&mut session, "ALTER TABLE t RENAME TO renamed");
     assert_eq!(schema_version(&stack), before + 2);
     assert!(session.node_conn().execute("SELECT id FROM t").is_err());
-    assert_eq!(displayed(rows(&mut session, "SELECT id, v FROM renamed")), [["1", "10"]]);
+    assert_eq!(
+        displayed(rows(&mut session, "SELECT id, v FROM renamed")),
+        [["1", "10"]]
+    );
 }
 
 /// Go runs every pair of one `RENAME TABLE` as one `ActionRenameTables` job:
@@ -93,8 +113,14 @@ fn rename_table_multiple_pairs_publish_one_catalog_change() {
     assert_eq!(schema_version(&stack), before + 2);
     assert!(session.node_conn().execute("SELECT id FROM t").is_err());
     assert!(session.node_conn().execute("SELECT id FROM g").is_err());
-    assert_eq!(displayed(rows(&mut session, "SELECT id, v FROM t_renamed")), [["1", "10"]]);
-    assert_eq!(displayed(rows(&mut session, "SELECT id, grp FROM g_renamed")), [["2", "20"]]);
+    assert_eq!(
+        displayed(rows(&mut session, "SELECT id, v FROM t_renamed")),
+        [["1", "10"]]
+    );
+    assert_eq!(
+        displayed(rows(&mut session, "SELECT id, grp FROM g_renamed")),
+        [["2", "20"]]
+    );
 }
 
 /// A later pair's occupied target refuses the whole `RENAME TABLE` job (1050)
@@ -111,9 +137,18 @@ fn rename_table_later_pair_failure_leaves_every_prior_pair_unpublished() {
         .expect_err("the occupied second target refuses the job");
     assert_eq!(error.code, 1050, "{}", error.message);
     assert_eq!(schema_version(&stack), before);
-    assert_eq!(displayed(rows(&mut session, "SELECT id, v FROM t")), [["1", "10"]]);
-    assert_eq!(displayed(rows(&mut session, "SELECT id, grp FROM g")), [["2", "20"]]);
-    assert!(session.node_conn().execute("SELECT id FROM t_renamed").is_err());
+    assert_eq!(
+        displayed(rows(&mut session, "SELECT id, v FROM t")),
+        [["1", "10"]]
+    );
+    assert_eq!(
+        displayed(rows(&mut session, "SELECT id, grp FROM g")),
+        [["2", "20"]]
+    );
+    assert!(session
+        .node_conn()
+        .execute("SELECT id FROM t_renamed")
+        .is_err());
 }
 
 /// A connection opened before the DDL notices it at its next statement.
@@ -122,9 +157,15 @@ fn a_second_connection_sees_the_new_table_after_the_ddl() {
     let (stack, _users, mut author) = stack_with_tables(2305);
     let mut peer = root_session(&stack, 2306);
     assert!(rows(&mut peer, "SELECT id FROM t").is_empty());
-    rows(&mut author, "CREATE TABLE shared (id BIGINT PRIMARY KEY, v BIGINT)");
+    rows(
+        &mut author,
+        "CREATE TABLE shared (id BIGINT PRIMARY KEY, v BIGINT)",
+    );
     rows(&mut author, "INSERT INTO shared (id, v) VALUES (5, 50)");
-    assert_eq!(displayed(rows(&mut peer, "SELECT id, v FROM shared")), [["5", "50"]]);
+    assert_eq!(
+        displayed(rows(&mut peer, "SELECT id, v FROM shared")),
+        [["5", "50"]]
+    );
 }
 
 /// `CREATE DATABASE` keeps its charset and collation, a table created in it
@@ -132,20 +173,30 @@ fn a_second_connection_sees_the_new_table_after_the_ddl() {
 #[test]
 fn create_and_drop_database_follow_the_ddl() {
     let (stack, _users, mut session) = stack_with_tables(2307);
-    rows(&mut session, "CREATE DATABASE extra CHARACTER SET utf8 COLLATE utf8_general_ci");
+    rows(
+        &mut session,
+        "CREATE DATABASE extra CHARACTER SET utf8 COLLATE utf8_general_ci",
+    );
     rows(&mut session, "USE extra");
     rows(&mut session, "CREATE TABLE here (id BIGINT PRIMARY KEY)");
     assert!(rows(&mut session, "SELECT id FROM here").is_empty());
     let catalog = stack.factory.catalog_snapshot();
-    let database = catalog.schema_by_name("extra").expect("the created database is published");
+    let database = catalog
+        .schema_by_name("extra")
+        .expect("the created database is published");
     assert_eq!(database.read().charset, "utf8");
     assert_eq!(database.read().collate, "utf8_general_ci");
-    let (_, here) = catalog.table_info_by_name("extra", "here").expect("extra.here");
+    let (_, here) = catalog
+        .table_info_by_name("extra", "here")
+        .expect("extra.here");
     assert_eq!(here.read().charset, "utf8");
     assert_eq!(here.read().collate, "utf8_general_ci");
     drop(catalog);
     rows(&mut session, "DROP DATABASE extra");
-    assert!(session.node_conn().execute("SELECT id FROM extra.here").is_err());
+    assert!(session
+        .node_conn()
+        .execute("SELECT id FROM extra.here")
+        .is_err());
 }
 
 /// `IF NOT EXISTS` on a table that exists queues no job, publishes no schema
@@ -173,11 +224,20 @@ fn an_already_satisfied_ddl_publishes_nothing() {
 fn a_ddl_implicitly_commits_the_open_transaction() {
     let (stack, _users, mut session) = stack_with_tables(2309);
     let mut peer = root_session(&stack, 2310);
-    session.node_conn().control_transaction("BEGIN").expect("begin");
+    session
+        .node_conn()
+        .control_transaction("BEGIN")
+        .expect("begin");
     rows(&mut session, "INSERT INTO t (id, v) VALUES (1, 10)");
     assert!(rows(&mut peer, "SELECT id FROM t").is_empty());
-    rows(&mut session, "CREATE TABLE after_ddl (id BIGINT PRIMARY KEY)");
-    assert!(!session.in_transaction(), "the implicit commit ends the transaction");
+    rows(
+        &mut session,
+        "CREATE TABLE after_ddl (id BIGINT PRIMARY KEY)",
+    );
+    assert!(
+        !session.in_transaction(),
+        "the implicit commit ends the transaction"
+    );
     assert_eq!(
         displayed(rows(&mut peer, "SELECT id, v FROM t")),
         [["1", "10"]],
@@ -194,7 +254,10 @@ fn a_ddl_implicitly_commits_the_open_transaction() {
 fn a_transaction_keeps_the_schema_its_begin_saw() {
     let (stack, _users, mut reader) = stack_with_tables(2311);
     let mut author = root_session(&stack, 2312);
-    reader.node_conn().control_transaction("BEGIN").expect("begin");
+    reader
+        .node_conn()
+        .control_transaction("BEGIN")
+        .expect("begin");
     assert!(rows(&mut reader, "SELECT id FROM t").is_empty());
     let dropper = std::thread::spawn(move || {
         rows(&mut author, "DROP TABLE t");
@@ -206,8 +269,15 @@ fn a_transaction_keeps_the_schema_its_begin_saw() {
         rows(&mut reader, "SELECT id FROM t").is_empty(),
         "a statement inside BEGIN must keep the schema BEGIN saw"
     );
-    reader.node_conn().control_transaction("COMMIT").expect("commit");
-    drop(dropper.join().expect("the drop finishes once the transaction ends"));
+    reader
+        .node_conn()
+        .control_transaction("COMMIT")
+        .expect("commit");
+    drop(
+        dropper
+            .join()
+            .expect("the drop finishes once the transaction ends"),
+    );
     let Err(error) = reader.node_conn().execute("SELECT id FROM t") else {
         panic!("after COMMIT the connection follows the domain");
     };
@@ -220,7 +290,10 @@ fn a_transaction_keeps_the_schema_its_begin_saw() {
 fn ddl_privileges_are_checked_before_the_implicit_commit_and_skip_grant_bypasses_them() {
     let (stack, users, mut root) = stack_with_tables(2313);
     rows(&mut root, "create user 'ddl_low'@'%' identified by 'abc'");
-    rows(&mut root, "grant create temporary tables on test.* to 'ddl_low'@'%'");
+    rows(
+        &mut root,
+        "grant create temporary tables on test.* to 'ddl_low'@'%'",
+    );
     let identity = users
         .authenticate_native(
             "ddl_low",
@@ -231,7 +304,9 @@ fn ddl_privileges_are_checked_before_the_implicit_commit_and_skip_grant_bypasses
         .expect("ddl_low logs in");
     let mut low = stack
         .factory
-        .open_session(super::super::node_fixture::session_context_with_identity(2314, identity))
+        .open_session(super::super::node_fixture::session_context_with_identity(
+            2314, identity,
+        ))
         .unwrap();
     rows(&mut low, "use test");
     low.node_conn().control_transaction("BEGIN").expect("begin");
@@ -245,8 +320,13 @@ fn ddl_privileges_are_checked_before_the_implicit_commit_and_skip_grant_bypasses
         denied.message,
         "CREATE command denied to user 'ddl_low'@'%' for table 'blocked'"
     );
-    assert!(low.in_transaction(), "a denied DDL must not implicitly commit");
-    low.node_conn().control_transaction("ROLLBACK").expect("rollback");
+    assert!(
+        low.in_transaction(),
+        "a denied DDL must not implicitly commit"
+    );
+    low.node_conn()
+        .control_transaction("ROLLBACK")
+        .expect("rollback");
     for (sql, database) in [
         ("CREATE DATABASE blocked_db", "blocked_db"),
         ("DROP DATABASE test", "test"),
@@ -264,13 +344,24 @@ fn ddl_privileges_are_checked_before_the_implicit_commit_and_skip_grant_bypasses
     let bypass_identity = (*users)
         .clone()
         .with_skip_grant_table(true)
-        .authenticate_native("ghost", "127.0.0.1", &super::super::node_fixture::SALT, b"ignored")
+        .authenticate_native(
+            "ghost",
+            "127.0.0.1",
+            &super::super::node_fixture::SALT,
+            b"ignored",
+        )
         .expect("skip-grant-table admits an identity without an account row");
     let mut bypass = stack
         .factory
-        .open_session(super::super::node_fixture::session_context_with_identity(2315, bypass_identity))
+        .open_session(super::super::node_fixture::session_context_with_identity(
+            2315,
+            bypass_identity,
+        ))
         .unwrap();
-    rows(&mut bypass, "CREATE TABLE test.allowed (id BIGINT PRIMARY KEY)");
+    rows(
+        &mut bypass,
+        "CREATE TABLE test.allowed (id BIGINT PRIMARY KEY)",
+    );
     assert!(schema_version(&stack) > before);
 }
 
@@ -296,7 +387,10 @@ fn lock_tables_run_as_a_cluster_lock_job() {
     assert_eq!(lock.tp, tidb_ast::TableLockType::WRITE);
     assert_eq!(lock.state, tidb_model::TableLockState::PUBLIC);
     assert_eq!(
-        lock.sessions.iter().map(|session| session.session_id).collect::<Vec<_>>(),
+        lock.sessions
+            .iter()
+            .map(|session| session.session_id)
+            .collect::<Vec<_>>(),
         [2316]
     );
     let Err(error) = second.node_conn().execute("SELECT id FROM test.t") else {
@@ -329,11 +423,17 @@ fn lock_tables_run_as_a_cluster_lock_job() {
 #[test]
 fn a_new_version_keeps_the_tables_of_untouched_schemas() {
     let (stack, _users, mut session) = stack_with_tables(2318);
-    for sql in ["CREATE DATABASE other", "CREATE TABLE other.kept (id BIGINT PRIMARY KEY)"] {
+    for sql in [
+        "CREATE DATABASE other",
+        "CREATE TABLE other.kept (id BIGINT PRIMARY KEY)",
+    ] {
         rows(&mut session, sql);
     }
     let kept = |catalog: &tidb_infoschema::SessionExtendedInfoSchema| {
-        catalog.table_info_by_name("other", "kept").expect("other.kept").1
+        catalog
+            .table_info_by_name("other", "kept")
+            .expect("other.kept")
+            .1
     };
     let before = stack.factory.catalog_snapshot();
     rows(&mut session, "CREATE DATABASE third");
@@ -351,7 +451,11 @@ fn an_executor_time_alter_refusal_commits_the_open_transaction_first() {
     let (stack, _users, mut session) = stack_with_tables(2319);
     let mut peer = root_session(&stack, 2320);
     for (id, sql, message) in [
-        (1, "ALTER TABLE t CHECK PARTITION p0", "Unsupported check partition"),
+        (
+            1,
+            "ALTER TABLE t CHECK PARTITION p0",
+            "Unsupported check partition",
+        ),
         (
             2,
             "ALTER TABLE t STATS_PERSISTENT = DEFAULT",
@@ -359,7 +463,10 @@ fn an_executor_time_alter_refusal_commits_the_open_transaction_first() {
         ),
     ] {
         session.node_conn().control_transaction("BEGIN").unwrap();
-        rows(&mut session, &format!("INSERT INTO t (id, v) VALUES ({id}, 10)"));
+        rows(
+            &mut session,
+            &format!("INSERT INTO t (id, v) VALUES ({id}, 10)"),
+        );
         let refused = session.node_conn().execute_write(sql).unwrap_err();
         assert_eq!((refused.code, refused.message.as_str()), (8200, message));
         assert_eq!(

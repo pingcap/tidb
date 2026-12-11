@@ -23,6 +23,12 @@ fn count_sign_and_missing_delimiter() {
         rows(&mut session, "select substring_index('a.b.c', '.', -2)"),
         "s:b.c"
     );
-    assert_eq!(rows(&mut session, "select substring_index('a.b.c', '.', 0)"), "s:");
-    assert_eq!(rows(&mut session, "select substring_index('abc', '.', 2)"), "s:abc");
+    assert_eq!(
+        rows(&mut session, "select substring_index('a.b.c', '.', 0)"),
+        "s:"
+    );
+    assert_eq!(
+        rows(&mut session, "select substring_index('abc', '.', 2)"),
+        "s:abc"
+    );
 }

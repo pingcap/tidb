@@ -47,13 +47,13 @@ pub(crate) fn exchange_table_partition_job(
             standalone.name.lowercase(),
         )
     {
-        return Err(DdlPlanError::from(tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[
-            format!(
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[format!(
                 "Exchange partition on system table '{standalone_schema_name}.{}'",
                 standalone.name.lowercase()
             )
-            .into(),
-        ])));
+            .into()]),
+        ));
     }
     check_exchange_tables(&partitioned, &standalone)?;
     let partition_name = partition.go_to_lower();
@@ -244,10 +244,12 @@ fn exchange_step(
     // Go `updateTable` leaves `UpdateTS` alone under EXCHANGE PARTITION
     // (`needUpdateTs`).
     let mut standalone = standalone.clone_like_go();
-    meta.update_table(active.job.schema_id, &mut standalone).map_err(meta_error)?;
+    meta.update_table(active.job.schema_id, &mut standalone)
+        .map_err(meta_error)?;
     if let Some(partitioned) = partitioned {
         let mut partitioned = partitioned.clone_like_go();
-        meta.update_table(args.pt_schema_id, &mut partitioned).map_err(meta_error)?;
+        meta.update_table(args.pt_schema_id, &mut partitioned)
+            .map_err(meta_error)?;
     }
     let mut write = job_only_write(active.job.id, Vec::new());
     write.schema_version = schema_version;
@@ -281,8 +283,7 @@ pub(super) fn on_exchange_table_partition(
     if active.job.is_rollingback() {
         return rollback_exchange_table_partition(txn, active, &args, standalone);
     }
-    let Some(partitioned) = stored_table_by_ids(txn, args.pt_schema_id, args.pt_table_id)?
-    else {
+    let Some(partitioned) = stored_table_by_ids(txn, args.pt_schema_id, args.pt_table_id)? else {
         return Err(cancel_ddl_job(
             active,
             DdlPlanError::from(
@@ -380,7 +381,10 @@ pub(super) fn on_exchange_table_partition(
     // The standalone table restricts its writes from here on: a failure
     // rolls that back rather than cancelling.
     // Go `delayForAsyncCommit`, once per visit of this state.
-    if reorg_outcome.filter(|outcome| outcome.job_id == active.job.id).is_none() {
+    if reorg_outcome
+        .filter(|outcome| outcome.job_id == active.job.id)
+        .is_none()
+    {
         crate::delay_for_async_commit();
     }
     let mut args = args;
@@ -423,7 +427,9 @@ pub(super) fn on_exchange_table_partition(
                         physical_ids: Vec::new(),
                         batch_size: 0,
                         concurrency: 1,
-                        session_vars: tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&active.job),
+                        session_vars: tidb_ddl_build::session_pool::ReorgSessionVars::of_job(
+                            &active.job,
+                        ),
                         row_count: active.job.row_count,
                         column: None,
                         sub_job: None,
@@ -459,8 +465,12 @@ pub(super) fn on_exchange_table_partition(
         let meta = txn.meta();
         let meta_error = |error| job_meta_error(&meta, error);
         (
-            meta.auto_ids(args.pt_schema_id, partitioned.id).get().map_err(meta_error)?,
-            meta.auto_ids(database_id, original_standalone_id).get().map_err(meta_error)?,
+            meta.auto_ids(args.pt_schema_id, partitioned.id)
+                .get()
+                .map_err(meta_error)?,
+            meta.auto_ids(database_id, original_standalone_id)
+                .get()
+                .map_err(meta_error)?,
         )
     };
     if let Some(replica) = &partitioned.tiflash_replica {
@@ -498,7 +508,11 @@ pub(super) fn on_exchange_table_partition(
     standalone.id = original_partition_id;
     // Go master `updateMaskingPolicyTableID` (ff28966df44): the standalone
     // table's policies follow it to its new id.
-    super::masking_policy::update_masking_policy_table_id(txn, original_standalone_id, standalone.id)?;
+    super::masking_policy::update_masking_policy_table_id(
+        txn,
+        original_standalone_id,
+        standalone.id,
+    )?;
     standalone.exchange_partition_info = None;
     {
         // Go: `DropTableOrView` of the standalone table under its old id,
@@ -507,27 +521,44 @@ pub(super) fn on_exchange_table_partition(
         // auto-ID groups.
         let meta = txn.meta();
         let meta_error = |error| job_meta_error(&meta, error);
-        meta.drop_table_or_view(database_id, original_standalone_id).map_err(meta_error)?;
-        meta.update_table(args.pt_schema_id, &mut partitioned).map_err(meta_error)?;
-        meta.create_table_or_view(database_id, &standalone).map_err(meta_error)?;
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/exchangePartitionErr").is_some_and(|val| val.bool()) {
-            return Err(DdlPlanError::plain_refusal("occur an error after updating partition id"));
+        meta.drop_table_or_view(database_id, original_standalone_id)
+            .map_err(meta_error)?;
+        meta.update_table(args.pt_schema_id, &mut partitioned)
+            .map_err(meta_error)?;
+        meta.create_table_or_view(database_id, &standalone)
+            .map_err(meta_error)?;
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/exchangePartitionErr")
+            .is_some_and(|val| val.bool())
+        {
+            return Err(DdlPlanError::plain_refusal(
+                "occur an error after updating partition id",
+            ));
         }
         let auto_ids = tidb_meta::transaction::AutoIdGroup {
             row_id: partitioned_auto_ids.row_id.max(standalone_auto_ids.row_id),
             increment_id: partitioned_auto_ids
                 .increment_id
                 .max(standalone_auto_ids.increment_id),
-            random_id: partitioned_auto_ids.random_id.max(standalone_auto_ids.random_id),
+            random_id: partitioned_auto_ids
+                .random_id
+                .max(standalone_auto_ids.random_id),
         };
-        meta.auto_ids(args.pt_schema_id, partitioned.id).put(auto_ids).map_err(meta_error)?;
-        meta.auto_ids(database_id, standalone.id).put(auto_ids).map_err(meta_error)?;
+        meta.auto_ids(args.pt_schema_id, partitioned.id)
+            .put(auto_ids)
+            .map_err(meta_error)?;
+        meta.auto_ids(database_id, standalone.id)
+            .put(auto_ids)
+            .map_err(meta_error)?;
     }
     // Go: another of the worker's sessions writes the partitioned table
     // while this step's transaction is open.
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/exchangePartitionAutoID").is_some_and(|val| val.bool()) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/exchangePartitionAutoID")
+        .is_some_and(|val| val.bool())
+    {
         let pool = txn.session().pool;
-        let se = pool.get().map_err(|error| DdlPlanError::plain_refusal(error.message))?;
+        let se = pool
+            .get()
+            .map_err(|error| DdlPlanError::plain_refusal(error.message))?;
         let kctx = tikv_client::util::with_internal_source_type(
             &tikv_client::trace::TraceContext::new(),
             tidb_kv::INTERNAL_TXN_DDL,
@@ -535,7 +566,9 @@ pub(super) fn on_exchange_table_partition(
         se.get_restricted_sql_executor()
             .exec_restricted_sql(
                 &kctx,
-                &[std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session)],
+                &[std::sync::Arc::new(
+                    tidb_sqlexec::exec_option_use_cur_session,
+                )],
                 "insert ignore into test.pt values (40000000)",
                 &[],
             )
@@ -583,14 +616,18 @@ pub(super) fn on_exchange_table_partition(
     check_table_info_valid(&standalone)?;
     let mut write = exchange_step(txn, active, &args, &standalone, None)?;
     if !tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string()) {
-        append_schema_change_mutations(txn, active.job.id, &[(
+        append_schema_change_mutations(
+            txn,
+            active.job.id,
+            &[(
                 -1,
                 SchemaChangeEvent::exchange_partition(
                     partitioned.clone_like_go(),
                     event_partition_info(vec![definition]),
                     original_standalone,
                 ),
-            )])?;
+            )],
+        )?;
     }
     active.job.finish_table_job(
         JobState::DONE,
@@ -633,13 +670,7 @@ fn rollback_exchange_table_partition(
         partitioned.exchange_partition_info = None;
         Some(partitioned)
     };
-    let write = exchange_step(
-        txn,
-        active,
-        args,
-        &standalone,
-        partitioned.as_ref(),
-    )?;
+    let write = exchange_step(txn, active, args, &standalone, partitioned.as_ref())?;
     Ok(action_step(write))
 }
 
@@ -678,7 +709,9 @@ impl CheckParam {
 
 /// Go `driver.UnwrapFromSingleQuotes` as a parameter.
 fn unquoted(value: &str) -> CheckParam {
-    CheckParam::Text(tidb_ddl_build::table_partition::unwrap_from_single_quotes(value))
+    CheckParam::Text(tidb_ddl_build::table_partition::unwrap_from_single_quotes(
+        value,
+    ))
 }
 
 /// Go `TableCommon.WritableConstraint` over `table.LoadCheckConstraint`: the
@@ -792,25 +825,60 @@ pub fn check_exchange_partition_record_validation(
         }
         tidb_ast::PartitionType::RANGE => {
             let first_less_than = |at: usize| {
-                definitions[at].less_than.snapshot().first().cloned().unwrap_or_default()
+                definitions[at]
+                    .less_than
+                    .snapshot()
+                    .first()
+                    .cloned()
+                    .unwrap_or_default()
             };
-            if definitions.len() == 1 && first_less_than(index).eq_ignore_ascii_case(PARTITION_MAX_VALUE) {
+            if definitions.len() == 1
+                && first_less_than(index).eq_ignore_ascii_case(PARTITION_MAX_VALUE)
+            {
                 check_nt = false;
             } else if pi.columns.is_empty() {
-                build_check_sql_condition_for_range_expr_partition(&pi.expr, &definitions, index, &mut buf, &mut params);
+                build_check_sql_condition_for_range_expr_partition(
+                    &pi.expr,
+                    &definitions,
+                    index,
+                    &mut buf,
+                    &mut params,
+                );
             } else {
-                let columns: Vec<String> =
-                    pi.columns.snapshot().iter().map(|column| column.lowercase().to_owned()).collect();
-                build_check_sql_condition_for_range_columns_partition(&columns, &definitions, index, &mut buf, &mut params);
+                let columns: Vec<String> = pi
+                    .columns
+                    .snapshot()
+                    .iter()
+                    .map(|column| column.lowercase().to_owned())
+                    .collect();
+                build_check_sql_condition_for_range_columns_partition(
+                    &columns,
+                    &definitions,
+                    index,
+                    &mut buf,
+                    &mut params,
+                );
             }
         }
         tidb_ast::PartitionType::LIST => {
             if pi.columns.is_empty() {
-                build_check_sql_condition_for_list_partition(&pi.expr, &definitions[index], &mut buf);
+                build_check_sql_condition_for_list_partition(
+                    &pi.expr,
+                    &definitions[index],
+                    &mut buf,
+                );
             } else {
-                let columns: Vec<String> =
-                    pi.columns.snapshot().iter().map(|column| column.original().to_owned()).collect();
-                build_check_sql_condition_for_list_columns_partition(&columns, &definitions[index], &mut buf);
+                let columns: Vec<String> = pi
+                    .columns
+                    .snapshot()
+                    .iter()
+                    .map(|column| column.original().to_owned())
+                    .collect();
+                build_check_sql_condition_for_list_columns_partition(
+                    &columns,
+                    &definitions[index],
+                    &mut buf,
+                );
             }
         }
         _ => {
@@ -868,7 +936,12 @@ fn build_check_sql_condition_for_range_expr_partition(
     params: &mut Vec<CheckParam>,
 ) {
     let less_than = |at: usize| {
-        definitions[at].less_than.snapshot().first().cloned().unwrap_or_default()
+        definitions[at]
+            .less_than
+            .snapshot()
+            .first()
+            .cloned()
+            .unwrap_or_default()
     };
     if index == 0 {
         buf.push_str(expr);
@@ -910,8 +983,8 @@ fn build_check_sql_condition_for_range_columns_partition(
     if has_lower_bound {
         let curr_vals = definitions[index - 1].less_than.snapshot();
         for i in 0..columns.len() {
-            let next_is_max = i < columns.len() - 1
-                && curr_vals[i + 1].eq_ignore_ascii_case(PARTITION_MAX_VALUE);
+            let next_is_max =
+                i < columns.len() - 1 && curr_vals[i + 1].eq_ignore_ascii_case(PARTITION_MAX_VALUE);
             if need_or {
                 buf.push_str(" OR ");
             }

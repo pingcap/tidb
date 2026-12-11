@@ -18,9 +18,6 @@
 use tidb_jemalloc as _;
 
 use tidb_ast::CiString;
-use tidb_tablecodec::table_key::{
-    encode_index_seek_key, encode_row_key_with_handle, RecordHandle,
-};
 use tidb_codec::encode_key;
 use tidb_datatype::Datum;
 use tidb_infoschema::SessionExtendedInfoSchema;
@@ -32,6 +29,7 @@ use tidb_model::partition::{PartitionDefinition, PartitionInfo};
 use tidb_model::schema_state::SchemaState;
 use tidb_model::table_info::TableInfo;
 use tidb_table::tables::{Index, TableCommon};
+use tidb_tablecodec::table_key::{encode_index_seek_key, encode_row_key_with_handle, RecordHandle};
 
 fn index(id: i64, name: &str) -> IndexInfo {
     IndexInfo {
@@ -46,49 +44,53 @@ fn index(id: i64, name: &str) -> IndexInfo {
 /// table built over its `TableInfo` (`tables.MockTableFromMeta`).
 fn catalog() -> SessionExtendedInfoSchema {
     let database = GoShared::new(DBInfo {
-            id: 1,
-            name: CiString::new("test"),
-            deprecated_tables: vec![
-                TableInfo {
-                    id: 1,
-                    name: CiString::new("table1"),
-                    indices: vec![index(1, "index1")].into(),
-                    ..TableInfo::default()
-                },
-                TableInfo {
-                    id: 2,
-                    name: CiString::new("table2"),
-                    ..TableInfo::default()
-                },
-                TableInfo {
-                    id: 3,
-                    name: CiString::new("table3"),
-                    indices: vec![index(4, "index4")].into(),
-                    partition: Some(GoShared::new(PartitionInfo {
-                        enable: true,
-                        definitions: vec![
-                            PartitionDefinition {
-                                id: 5,
-                                name: CiString::new("p0"),
-                                ..PartitionDefinition::default()
-                            },
-                            PartitionDefinition {
-                                id: 6,
-                                name: CiString::new("p1"),
-                                ..PartitionDefinition::default()
-                            },
-                        ]
-                        .into(),
-                        ..PartitionInfo::default()
-                    })),
-                    ..TableInfo::default()
-                },
-            ]
-            .into(),
-            ..DBInfo::default()
-        });
-    let mut catalog =
-        SessionExtendedInfoSchema::init_with_db_infos(vec![database.clone()], Vec::new(), Vec::new(), 1);
+        id: 1,
+        name: CiString::new("test"),
+        deprecated_tables: vec![
+            TableInfo {
+                id: 1,
+                name: CiString::new("table1"),
+                indices: vec![index(1, "index1")].into(),
+                ..TableInfo::default()
+            },
+            TableInfo {
+                id: 2,
+                name: CiString::new("table2"),
+                ..TableInfo::default()
+            },
+            TableInfo {
+                id: 3,
+                name: CiString::new("table3"),
+                indices: vec![index(4, "index4")].into(),
+                partition: Some(GoShared::new(PartitionInfo {
+                    enable: true,
+                    definitions: vec![
+                        PartitionDefinition {
+                            id: 5,
+                            name: CiString::new("p0"),
+                            ..PartitionDefinition::default()
+                        },
+                        PartitionDefinition {
+                            id: 6,
+                            name: CiString::new("p1"),
+                            ..PartitionDefinition::default()
+                        },
+                    ]
+                    .into(),
+                    ..PartitionInfo::default()
+                })),
+                ..TableInfo::default()
+            },
+        ]
+        .into(),
+        ..DBInfo::default()
+    });
+    let mut catalog = SessionExtendedInfoSchema::init_with_db_infos(
+        vec![database.clone()],
+        Vec::new(),
+        Vec::new(),
+        1,
+    );
     for table in database.read().deprecated_tables.iter_deref() {
         // Go `MockTableFromMeta`: the table over its `TableInfo`, with an
         // index per `IndexInfo` (these tables have no columns).
@@ -211,8 +213,9 @@ fn test_decode_key() {
     assert_eq!(decoded.index_name, "");
     assert_eq!(decoded.index_values, None);
 
-    let common =
-        RecordHandle::Common(encode_key(&[Datum::Int(100), Datum::new_string_datum("abc")]).unwrap());
+    let common = RecordHandle::Common(
+        encode_key(&[Datum::Int(100), Datum::new_string_datum("abc")]).unwrap(),
+    );
     let decoded = decode_key(&record_key(2, common), &catalog).unwrap();
     assert_eq!(decoded.db_id, 1);
     assert_eq!(decoded.db_name, "test");
@@ -272,10 +275,7 @@ fn test_decode_key() {
     assert_eq!(decoded.partition_name, "p1");
     assert_eq!(decoded.index_id, 4);
     assert_eq!(decoded.index_name, "index4");
-    assert_eq!(
-        decoded.index_values,
-        Some(vec!["abcde".into(), "2".into()])
-    );
+    assert_eq!(decoded.index_values, Some(vec!["abcde".into(), "2".into()]));
     assert_eq!(decoded.handle_type, HandleType::None);
     assert_eq!(decoded.handle_value, "");
     assert!(!decoded.is_partition_handle);

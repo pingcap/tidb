@@ -29,22 +29,22 @@
 
 use std::borrow::{Borrow, Cow};
 
-use tidb_tablecodec::table_key::encode_index_seek_key;
 use tidb_codec::Encoder;
 use tidb_datatype::{is_bin_collation, Datum, SessionTimeZone};
+use tidb_kv::{AssertionOp, CommonHandle, Key};
+use tidb_tablecodec::table_key::encode_index_seek_key;
 use tidb_tablecodec::{
     datum_with_prefix_len, decode_handle_in_index_value, decode_index_values_from_columns,
-    encode_truncated_index_key_refs, generate_index_value_with_columns, render_index_values_from_columns,
-    skip_index_key_columns,
-    index_kv_is_unique, IndexColumn as CodecIndexColumn, IndexInfo as CodecIndexInfo,
-    IndexValueHandle, TableColumn as CodecTableColumn, TableIndexError, TableInfo as CodecTableInfo,
+    encode_truncated_index_key_refs, generate_index_value_with_columns, index_kv_is_unique,
+    render_index_values_from_columns, skip_index_key_columns, IndexColumn as CodecIndexColumn,
+    IndexInfo as CodecIndexInfo, IndexValueHandle, TableColumn as CodecTableColumn,
+    TableIndexError, TableInfo as CodecTableInfo,
 };
-use tidb_kv::{AssertionOp, CommonHandle, Key};
 
 use tidb_datatype::UNSPECIFIED_LENGTH;
 use tidb_kv::storage::{StorageError, TableStorage};
 
-use super::{datum_text, Index, TableCommon, KvTableError, TableHandle};
+use super::{datum_text, Index, KvTableError, TableCommon, TableHandle};
 
 pub struct IndexEntryForCheck {
     pub key: Vec<u8>,
@@ -71,10 +71,7 @@ pub(crate) struct UniquePointRead {
 }
 
 impl UniquePointRead {
-    pub fn get(
-        self,
-        store: &mut dyn TableStorage,
-    ) -> Result<Option<TableHandle>, KvTableError> {
+    pub fn get(self, store: &mut dyn TableStorage) -> Result<Option<TableHandle>, KvTableError> {
         Ok(self.get_with_partition(store)?.map(|(handle, _)| handle))
     }
 
@@ -97,7 +94,10 @@ impl UniquePointRead {
                     let handle = handle.ok_or_else(|| {
                         KvTableError::Decode("index value contains no handle".to_owned())
                     })?;
-                    return Ok(Some((convert_handle(&handle), global_partition_id(&handle))));
+                    return Ok(Some((
+                        convert_handle(&handle),
+                        global_partition_id(&handle),
+                    )));
                 }
                 Err(StorageError::NotFound) => {}
                 Err(error) => return Err(KvTableError::from(error)),
@@ -188,12 +188,14 @@ impl TableCommon {
         match value {
             Ok(value) if !value.is_empty() => {
                 let (duplicate_value, duplicate_key) = hint();
-                Err(KvTableError::Mysql(tidb_terror::MysqlError::from_owned_terror(
-                    tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(&[
-                        duplicate_value.into_owned().into(),
-                        duplicate_key.into_owned().into(),
-                    ]),
-                )))
+                Err(KvTableError::Mysql(
+                    tidb_terror::MysqlError::from_owned_terror(
+                        tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(&[
+                            duplicate_value.into_owned().into(),
+                            duplicate_key.into_owned().into(),
+                        ]),
+                    ),
+                ))
             }
             Ok(_) => Ok(false),
             Err(StorageError::NotFound) => Ok(lazy),
@@ -310,7 +312,9 @@ impl TableCommon {
         for (key, distinct) in self.index_keys_for_check(index, row, handle, physical_id, zone)? {
             let value = match store.get(&Key::from_bytes(key.clone())) {
                 Ok(value) => value,
-                Err(tidb_kv::storage::StorageError::NotFound) => return Ok(IndexExistence::Missing),
+                Err(tidb_kv::storage::StorageError::NotFound) => {
+                    return Ok(IndexExistence::Missing)
+                }
                 Err(error) => return Err(KvTableError::from(error)),
             };
             if distinct {
@@ -345,9 +349,7 @@ impl TableCommon {
         store
             .set(left_key, right_value)
             .map_err(KvTableError::from)?;
-        store
-            .set(right_key, left_value)
-            .map_err(KvTableError::from)
+        store.set(right_key, left_value).map_err(KvTableError::from)
     }
 
     /// The values one index entry is built from: the indexed columns of
@@ -361,7 +363,9 @@ impl TableCommon {
     /// with `unique key uidx(a(3))` holding `'abcdef'`, inserting `'abcxyz'`
     /// is rejected.
     pub fn index_values(&self, index: &Index, row: &[Datum]) -> Vec<Datum> {
-        self.projected_index_values(index, row).map(Cow::into_owned).collect()
+        self.projected_index_values(index, row)
+            .map(Cow::into_owned)
+            .collect()
     }
 
     /// Renders duplicate-key values directly from the row projection.
@@ -385,13 +389,18 @@ impl TableCommon {
                 // Go `castIndexValuesToChangingTypes` before
                 // `TruncateIndexValues`, which cuts by the part's type.
                 let value = row.get(*offset).unwrap_or(&Datum::Null);
-                let cast = self.cast_index_values_to_changing_types(index_id, position, *offset, value);
-                let length = info.columns.get(position)
+                let cast =
+                    self.cast_index_values_to_changing_types(index_id, position, *offset, value);
+                let length = info
+                    .columns
+                    .get(position)
                     .map_or(UNSPECIFIED_LENGTH, |column| column.read().length);
                 if length == UNSPECIFIED_LENGTH {
                     return cast.map_or(Cow::Borrowed(value), Cow::Owned);
                 }
-                let Some(field_type) = self.get_idx_changing_field_type(index_id, position, *offset) else {
+                let Some(field_type) =
+                    self.get_idx_changing_field_type(index_id, position, *offset)
+                else {
                     return cast.map_or(Cow::Borrowed(value), Cow::Owned);
                 };
                 if let Some(mut cast) = cast {
@@ -408,7 +417,8 @@ impl TableCommon {
     /// the flag from exactly this test (`buildIndexColumns`).
     pub fn mv_index(&self, index: &Index) -> bool {
         index.column_offsets.iter().any(|offset| {
-            self.columns.get(*offset)
+            self.columns
+                .get(*offset)
                 .is_some_and(|column| column.read().field_type.is_array())
         })
     }
@@ -436,7 +446,8 @@ impl TableCommon {
         wrap: impl Fn(Datum) -> V,
     ) -> Result<Vec<Vec<V>>, KvTableError> {
         let is_array_part = |position: usize| {
-            self.columns.get(index.column_offsets[position])
+            self.columns
+                .get(index.column_offsets[position])
                 .is_some_and(|column| column.read().field_type.is_array())
         };
         let json_error = |error| KvTableError::Encode(format!("{error:?}"));
@@ -466,7 +477,9 @@ impl TableCommon {
                     let element = array
                         .array_get(json_index)
                         .map_err(json_error)?
-                        .ok_or_else(|| KvTableError::Encode("a JSON array element is missing".to_owned()))?;
+                        .ok_or_else(|| {
+                            KvTableError::Encode("a JSON array element is missing".to_owned())
+                        })?;
                     json_index += 1;
                     if !seen.insert(element.hash_value().map_err(json_error)?) {
                         continue;
@@ -500,10 +513,19 @@ impl TableCommon {
         if self.mv_index(index) {
             self.expand_index_values(index, values, |value| value)?
                 .into_iter()
-                .map(|values| self.encode_index_entry(index, values, handle, physical_id, zone, false))
+                .map(|values| {
+                    self.encode_index_entry(index, values, handle, physical_id, zone, false)
+                })
                 .collect()
         } else {
-            Ok(vec![self.encode_index_entry(index, values, handle, physical_id, zone, true)?])
+            Ok(vec![self.encode_index_entry(
+                index,
+                values,
+                handle,
+                physical_id,
+                zone,
+                true,
+            )?])
         }
     }
 
@@ -520,7 +542,9 @@ impl TableCommon {
         if self.mv_index(index) {
             self.expand_index_values(index, values, Cow::Owned)?
                 .into_iter()
-                .map(|values| self.encode_index_entry(index, values, handle, physical_id, zone, false))
+                .map(|values| {
+                    self.encode_index_entry(index, values, handle, physical_id, zone, false)
+                })
                 .collect()
         } else {
             let entry = self.encode_index_entry(index, values, handle, physical_id, zone, true)?;
@@ -561,7 +585,8 @@ impl TableCommon {
         zone: &SessionTimeZone,
     ) -> Result<Vec<(Vec<u8>, bool)>, KvTableError> {
         if self.mv_index(index) {
-            return Ok(self.index_entries_for_write(index, row, handle, physical_id, zone)?
+            return Ok(self
+                .index_entries_for_write(index, row, handle, physical_id, zone)?
                 .into_iter()
                 .map(|entry| (entry.key, entry.distinct))
                 .collect());
@@ -580,7 +605,14 @@ impl TableCommon {
     ) -> Result<(Vec<u8>, bool), KvTableError> {
         if index.column_offsets.len() == 1 {
             let value = self.projected_index_values(index, row).next().unwrap();
-            return self.index_key_of_values(index, &[value], Some(handle), physical_id, zone, true);
+            return self.index_key_of_values(
+                index,
+                &[value],
+                Some(handle),
+                physical_id,
+                zone,
+                true,
+            );
         }
         let values: Vec<_> = self.projected_index_values(index, row).collect();
         self.index_key_of_values(index, &values, Some(handle), physical_id, zone, true)
@@ -652,7 +684,12 @@ impl TableCommon {
             .indexes
             .iter()
             .find(|index| index.read().id == index_id)
-            .or_else(|| self.nonpublic_indexes.iter().map(|nonpublic| &nonpublic.index).find(|index| index.read().id == index_id))
+            .or_else(|| {
+                self.nonpublic_indexes
+                    .iter()
+                    .map(|nonpublic| &nonpublic.index)
+                    .find(|index| index.read().id == index_id)
+            })
         else {
             return Err(KvTableError::Decode("no such index".to_owned()));
         };
@@ -670,18 +707,20 @@ impl TableCommon {
         prefixes_applied: bool,
     ) -> Result<(Vec<u8>, bool), KvTableError> {
         let info = index.read();
-        let handle = handle.map(|handle| -> Result<tidb_kv::Handle, KvTableError> {
-            let handle = match handle {
-                TableHandle::Int(value) => tidb_kv::IntHandle::new(*value).into(),
-                TableHandle::Common(bytes) => tidb_kv::CommonHandle::new(bytes.clone())
-                    .map_err(|error| KvTableError::Encode(format!("{error:?}")))?
-                    .into(),
-            };
-            if info.global && info.global_index_version >= 1 {
-                return Ok(tidb_kv::PartitionHandle::new(physical_id, Some(handle)).into());
-            }
-            Ok(handle)
-        }).transpose()?;
+        let handle = handle
+            .map(|handle| -> Result<tidb_kv::Handle, KvTableError> {
+                let handle = match handle {
+                    TableHandle::Int(value) => tidb_kv::IntHandle::new(*value).into(),
+                    TableHandle::Common(bytes) => tidb_kv::CommonHandle::new(bytes.clone())
+                        .map_err(|error| KvTableError::Encode(format!("{error:?}")))?
+                        .into(),
+                };
+                if info.global && info.global_index_version >= 1 {
+                    return Ok(tidb_kv::PartitionHandle::new(physical_id, Some(handle)).into());
+                }
+                Ok(handle)
+            })
+            .transpose()?;
         // Key parts are already projected for ordinary row writes. The
         // remaining key metadata only controls the prefix and handle suffix.
         let index_info = CodecIndexInfo {
@@ -695,7 +734,9 @@ impl TableCommon {
         let mut truncated = None;
         if !prefixes_applied || self.changing_index_parts.contains_key(&info.id) {
             for (position, value) in values.iter().enumerate() {
-                let length = info.columns.get(position)
+                let length = info
+                    .columns
+                    .get(position)
                     .map_or(UNSPECIFIED_LENGTH, |column| column.read().length);
                 let column = &self.columns[index.column_offsets[position]];
                 if length == UNSPECIFIED_LENGTH {
@@ -703,10 +744,14 @@ impl TableCommon {
                 }
                 // During a column change the original and changing type
                 // can have different byte or rune prefix rules.
-                let value = datum_with_prefix_len(value.borrow(), length, &column.read().field_type);
+                let value =
+                    datum_with_prefix_len(value.borrow(), length, &column.read().field_type);
                 if let Cow::Owned(_) = value {
                     let parts = truncated.get_or_insert_with(|| {
-                        values.iter().map(|value| Cow::Borrowed(value.borrow())).collect::<Vec<_>>()
+                        values
+                            .iter()
+                            .map(|value| Cow::Borrowed(value.borrow()))
+                            .collect::<Vec<_>>()
                     });
                     parts[position] = value;
                 }
@@ -718,10 +763,13 @@ impl TableCommon {
         } else {
             physical_id
         };
-        let values = values.iter().enumerate().map(|(position, value)| match &truncated {
-            Some(parts) => parts[position].as_ref(),
-            None => value.borrow(),
-        });
+        let values = values
+            .iter()
+            .enumerate()
+            .map(|(position, value)| match &truncated {
+                Some(parts) => parts[position].as_ref(),
+                None => value.borrow(),
+            });
         encode_truncated_index_key_refs(
             Encoder::new(self.use_new_collation),
             Some(zone),
@@ -793,7 +841,12 @@ impl TableCommon {
     ///
     /// # Errors
     /// The key or the value does not decode as an entry of `index`.
-    pub fn gen_index_value_from_index(&self, index: &Index, key: &[u8], value: &[u8]) -> Result<Vec<Vec<u8>>, KvTableError> {
+    pub fn gen_index_value_from_index(
+        &self,
+        index: &Index,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Vec<Vec<u8>>, KvTableError> {
         let columns = self.index_entry_columns(index)?;
         render_index_values_from_columns(
             self.use_new_collation,
@@ -805,7 +858,10 @@ impl TableCommon {
         .map_err(|error| KvTableError::Decode(format!("{error:?}")))
     }
 
-    fn index_entry_columns(&self, index: &Index) -> Result<Vec<tidb_rowcodec::ColumnInfo>, KvTableError> {
+    fn index_entry_columns(
+        &self,
+        index: &Index,
+    ) -> Result<Vec<tidb_rowcodec::ColumnInfo>, KvTableError> {
         let index_id = index.read().id;
         let changing_parts = self.changing_index_parts.get(&index_id);
         let pk_is_handle = self.pk_handle_offset().is_some();
@@ -820,14 +876,18 @@ impl TableCommon {
                 })?;
                 let column = column.read();
                 let field_type = if changing_parts.is_some_and(|parts| parts.contains(&position)) {
-                    self.changing_field_types.get(&offset).unwrap_or(&column.field_type)
+                    self.changing_field_types
+                        .get(&offset)
+                        .unwrap_or(&column.field_type)
                 } else {
                     &column.field_type
                 };
                 Ok(tidb_rowcodec::ColumnInfo {
                     id: column.id,
                     is_pk_handle: pk_is_handle
-                        && column.field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
+                        && column
+                            .field_type
+                            .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
                     virtual_generated: false,
                     field_type: field_type.clone(),
                 })
@@ -851,7 +911,8 @@ impl TableCommon {
                         .columns
                         .get(position)
                         .map_or(UNSPECIFIED_LENGTH, |column| column.read().length),
-                    use_changing_type: changing_parts.is_some_and(|parts| parts.contains(&position)),
+                    use_changing_type: changing_parts
+                        .is_some_and(|parts| parts.contains(&position)),
                 })
                 .collect(),
             unique: info.unique,
@@ -1049,7 +1110,8 @@ impl TableCommon {
             if !self.index_condition_holds(index, row, zone)? {
                 continue;
             }
-            self.create_index_entries(store, 
+            self.create_index_entries(
+                store,
                 index,
                 row,
                 handle,
@@ -1069,7 +1131,8 @@ impl TableCommon {
             if !self.index_condition_holds(&index.index, row, zone)? {
                 continue;
             }
-            self.create_nonpublic_index_entries(store, 
+            self.create_nonpublic_index_entries(
+                store,
                 index,
                 row,
                 handle,
@@ -1113,7 +1176,8 @@ impl TableCommon {
                 Some(partition) if index.read().global => {
                     let partition = partition.read();
                     (partition.ddl_state == tidb_model::SchemaState::DELETE_REORGANIZATION
-                        && partition.ddl_action == tidb_model::ActionType::ACTION_TRUNCATE_TABLE_PARTITION)
+                        && partition.ddl_action
+                            == tidb_model::ActionType::ACTION_TRUNCATE_TABLE_PARTITION)
                         .then(|| partition.ids_in_ddl_to_ignore().snapshot())
                 }
                 _ => None,
@@ -1153,7 +1217,9 @@ impl TableCommon {
                     let old_partition = match decode_handle_in_index_value(&existing)
                         .map_err(|error| KvTableError::Encode(format!("{error:?}")))?
                     {
-                        Some(tidb_kv::Handle::Partition(partition)) => Some(partition.partition_id()),
+                        Some(tidb_kv::Handle::Partition(partition)) => {
+                            Some(partition.partition_id())
+                        }
                         _ => None,
                     };
                     if !old_partition.is_some_and(|pid| ignored.contains(&pid)) {
@@ -1186,7 +1252,10 @@ impl TableCommon {
                 .set_with_flags(
                     key,
                     value,
-                    deferred_check_flags(entry.distinct && lazy_check, pessimistic && check_in_prewrite),
+                    deferred_check_flags(
+                        entry.distinct && lazy_check,
+                        pessimistic && check_in_prewrite,
+                    ),
                     assertion,
                 )
                 .map_err(KvTableError::from)?;
@@ -1318,9 +1387,11 @@ impl TableCommon {
         // Go's untouched rewrite exists only where the commit drops it; for
         // pipelined DML Go disables the untouched optimization to avoid extra
         // RPCs for `MemBuffer.Get()`.
-        let write_untouched = write_untouched && store.filters_untouched_index_values() && !store.is_pipelined();
+        let write_untouched =
+            write_untouched && store.filters_untouched_index_values() && !store.is_pipelined();
         let (indexes, nonpublic) = self.partition_index_sets(physical_id);
-        self.rebuild_update_record_indices(store, 
+        self.rebuild_update_record_indices(
+            store,
             &nonpublic,
             old_row,
             new_row,
@@ -1342,7 +1413,8 @@ impl TableCommon {
             match (old_holds, new_holds) {
                 (false, false) => continue,
                 (false, true) => {
-                    self.create_index_entries(store, 
+                    self.create_index_entries(
+                        store,
                         index,
                         new_row,
                         handle,
@@ -1374,7 +1446,14 @@ impl TableCommon {
                 // (`rebuildUpdateRecordIndices` without
                 // `SkipWriteUntouchedIndices`).
                 if write_untouched {
-                    self.write_untouched_index_entries(store, index, new_row, handle, physical_id, zone)?;
+                    self.write_untouched_index_entries(
+                        store,
+                        index,
+                        new_row,
+                        handle,
+                        physical_id,
+                        zone,
+                    )?;
                 }
                 continue;
             }
@@ -1385,7 +1464,8 @@ impl TableCommon {
             // (`setAssertion`).
             if self.mv_index(index) {
                 self.remove_index_entries(store, index, old_row, handle, physical_id, zone)?;
-                self.create_index_entries(store, 
+                self.create_index_entries(
+                    store,
                     index,
                     new_row,
                     handle,
@@ -1399,10 +1479,22 @@ impl TableCommon {
             }
             let old_values: Vec<_> = self.projected_index_values(index, old_row).collect();
             let new_values: Vec<_> = self.projected_index_values(index, new_row).collect();
-            let (old_key, old_distinct) =
-                self.index_key_of_values(index, &old_values, Some(handle), physical_id, zone, true)?;
-            let (new_key, new_distinct) =
-                self.index_key_of_values(index, &new_values, Some(handle), physical_id, zone, true)?;
+            let (old_key, old_distinct) = self.index_key_of_values(
+                index,
+                &old_values,
+                Some(handle),
+                physical_id,
+                zone,
+                true,
+            )?;
+            let (new_key, new_distinct) = self.index_key_of_values(
+                index,
+                &new_values,
+                Some(handle),
+                physical_id,
+                zone,
+                true,
+            )?;
             if old_key == new_key && old_distinct == new_distinct {
                 let old_value = self.index_entry_value_marked(
                     index,
@@ -1470,19 +1562,14 @@ impl TableCommon {
             )?;
             let key = Key::from_bytes(new_key);
             let lazy_check = if new_distinct {
-                self.check_insert_key_with_hint(
-                    store,
-                    &key,
-                    lazy_dup_check,
-                    || {
-                        (
-                            Cow::Owned(duplicate_value_text_parts(
-                                new_values.iter().map(Cow::as_ref),
-                            )),
-                            Cow::Owned(self.qualified_key(index.read().name.original())),
-                        )
-                    },
-                )?
+                self.check_insert_key_with_hint(store, &key, lazy_dup_check, || {
+                    (
+                        Cow::Owned(duplicate_value_text_parts(
+                            new_values.iter().map(Cow::as_ref),
+                        )),
+                        Cow::Owned(self.qualified_key(index.read().name.original())),
+                    )
+                })?
             } else {
                 false
             };
@@ -1537,7 +1624,11 @@ impl TableCommon {
         values: &[Datum],
         zone: &SessionTimeZone,
     ) -> Result<Option<UniquePointRead>, KvTableError> {
-        let Some(index) = self.indexes.iter().find(|index| index.read().id == index_id) else {
+        let Some(index) = self
+            .indexes
+            .iter()
+            .find(|index| index.read().id == index_id)
+        else {
             return Err(KvTableError::Decode("no such index".to_owned()));
         };
         if !index.read().unique || values.contains(&Datum::Null) {
@@ -1721,8 +1812,7 @@ impl TableCommon {
 fn json_element_datum(element: &tidb_datatype::BinaryJSON) -> Result<Datum, KvTableError> {
     use tidb_datatype::{
         JSON_TYPE_CODE_DATE, JSON_TYPE_CODE_DATETIME, JSON_TYPE_CODE_DURATION,
-        JSON_TYPE_CODE_FLOAT64, JSON_TYPE_CODE_INT64, JSON_TYPE_CODE_STRING,
-        JSON_TYPE_CODE_UINT64,
+        JSON_TYPE_CODE_FLOAT64, JSON_TYPE_CODE_INT64, JSON_TYPE_CODE_STRING, JSON_TYPE_CODE_UINT64,
     };
     let json_error = |error| KvTableError::Encode(format!("{error:?}"));
     Ok(match element.type_code() {
@@ -1873,15 +1963,21 @@ mod tests {
             (Cow::Borrowed("abc"), Cow::Borrowed("table.idx"))
         };
 
-        assert!(!table.check_insert_key_with_hint(&mut store, &key, false, diagnostic).unwrap());
+        assert!(!table
+            .check_insert_key_with_hint(&mut store, &key, false, diagnostic)
+            .unwrap());
         assert_eq!(calls.get(), 0);
         // Go's deferred check only flags the key; the text is decoded from
         // the key when prewrite or a lock finds it (`extractKeyExistsErr`).
-        assert!(table.check_insert_key_with_hint(&mut store, &key, true, diagnostic).unwrap());
+        assert!(table
+            .check_insert_key_with_hint(&mut store, &key, true, diagnostic)
+            .unwrap());
         assert_eq!(calls.get(), 0);
 
         store.set(key.clone(), vec![1]).unwrap();
-        let err = table.check_insert_key_with_hint(&mut store, &key, false, diagnostic).unwrap_err();
+        let err = table
+            .check_insert_key_with_hint(&mut store, &key, false, diagnostic)
+            .unwrap_err();
         let KvTableError::Mysql(err) = err else {
             panic!("expected duplicate-key error");
         };
@@ -1915,7 +2011,10 @@ mod tests {
             .unwrap_err()
             .into_mysql_error();
         assert_eq!(error.code, 1062);
-        assert_eq!(error.message, "Duplicate entry '71' for key 'bench.PRIMARY'");
+        assert_eq!(
+            error.message,
+            "Duplicate entry '71' for key 'bench.PRIMARY'"
+        );
         assert!(matches!(
             table.insert_row(&mut store, &[Datum::Int(72), malformed], &context),
             Err(KvTableError::Encode(_))
@@ -1975,10 +2074,27 @@ mod tests {
                 Cow::Borrowed(value) if std::ptr::eq(*value, &row[1])
             ));
             let owned_value = table
-                .gen_index_value(&index, &owned.values, &row, &handle, owned.distinct, 1, &zone)
+                .gen_index_value(
+                    &index,
+                    &owned.values,
+                    &row,
+                    &handle,
+                    owned.distinct,
+                    1,
+                    &zone,
+                )
                 .unwrap();
             assert_eq!(
-                table.gen_index_value(&index, &entry.values, &row, &handle, entry.distinct, 1, &zone)
+                table
+                    .gen_index_value(
+                        &index,
+                        &entry.values,
+                        &row,
+                        &handle,
+                        entry.distinct,
+                        1,
+                        &zone
+                    )
                     .unwrap(),
                 owned_value
             );
@@ -2019,11 +2135,15 @@ mod tests {
         )];
         let handle = TableHandle::Int(7);
         let zone = SessionTimeZone::utc();
-        let mut entries = table.index_entry_keys(&index, &row, &handle, 1, &zone).unwrap();
+        let mut entries = table
+            .index_entry_keys(&index, &row, &handle, 1, &zone)
+            .unwrap();
         let entry = entries.pop().unwrap();
         assert_eq!(entry.values[0].go_bytes(), "é".as_bytes());
 
-        let value_key = Encoder::new(false).encode_key(&[Datum::Bytes(vec![0xc3])]).unwrap();
+        let value_key = Encoder::new(false)
+            .encode_key(&[Datum::Bytes(vec![0xc3])])
+            .unwrap();
         let expected = encode_index_seek_key(1, 2, &value_key);
         let value = 7_i64.to_be_bytes();
         assert_eq!(
@@ -2042,6 +2162,11 @@ mod tests {
             vec![vec![0xc3]],
         );
         assert_eq!((entry.key, entry.distinct), (expected.clone(), true));
-        assert_eq!(table.index_keys_for_row(&index, &row, &handle, 1, &zone).unwrap(), vec![(expected, true)]);
+        assert_eq!(
+            table
+                .index_keys_for_row(&index, &row, &handle, 1, &zone)
+                .unwrap(),
+            vec![(expected, true)]
+        );
     }
 }

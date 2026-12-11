@@ -18,14 +18,14 @@
 use serde::Serialize;
 
 use crate::go_runtime::{GoShared, GoSharedPointerSlice};
-use tidb_goruntime::go_runtime::GoSliceElementLayout;
-use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::job::PersistedRawJson;
 use crate::serde_helpers::{
     go_json_field_matches, ignore_unknown, impl_go_json_deserialize, impl_go_json_merge_object,
     NullNoopSeed, OptionSharedScalarSeed, SharedPointerSliceSeed, SharedStringSliceSeed,
 };
 use crate::serde_shared_slices::SharedObjectSliceSeed;
+use tidb_goruntime::go_runtime::GoSharedSlice;
+use tidb_goruntime::go_runtime::GoSliceElementLayout;
 
 /// Go `EngineAttribute`: the JSON form of a table's `ENGINE_ATTRIBUTE`.
 ///
@@ -240,9 +240,17 @@ mod tests {
     #[test]
     fn storage_class_transitions_json_includes_after_seconds() {
         for seconds in [0u64, 17] {
-            let rules = [StorageClassTransitRule { tier: "IA".to_owned(), after_days: 30, after_seconds: seconds }];
-            let json = String::from_utf8(crate::serde_helpers::to_go_json(&rules).unwrap()).unwrap();
-            assert_eq!(json, format!(r#"[{{"tier":"IA","after_days":30,"after_seconds":{seconds}}}]"#));
+            let rules = [StorageClassTransitRule {
+                tier: "IA".to_owned(),
+                after_days: 30,
+                after_seconds: seconds,
+            }];
+            let json =
+                String::from_utf8(crate::serde_helpers::to_go_json(&rules).unwrap()).unwrap();
+            assert_eq!(
+                json,
+                format!(r#"[{{"tier":"IA","after_days":30,"after_seconds":{seconds}}}]"#)
+            );
         }
     }
 

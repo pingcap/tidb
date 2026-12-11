@@ -64,8 +64,7 @@ fn create_sequence_stores_the_positive_default_options() {
     assert_eq!(info.start, 1, "model.DefaultPositiveSequenceStartValue");
     assert_eq!(info.min_value, 1, "model.DefaultPositiveSequenceMinValue");
     assert_eq!(
-        info.max_value,
-        9_223_372_036_854_775_806,
+        info.max_value, 9_223_372_036_854_775_806,
         "model.DefaultPositiveSequenceMaxValue"
     );
     assert!(info.cache, "Cache defaults to true");
@@ -82,7 +81,8 @@ fn create_sequence_stores_the_positive_default_options() {
 fn create_sequence_space_terminated_name_reports_1103() {
     let mut tk = TestKit::new();
     assert_eq!(
-        tk.must_get_err_code("create sequence `seq  `", 1103).message,
+        tk.must_get_err_code("create sequence `seq  `", 1103)
+            .message,
         "Incorrect table name 'seq  '"
     );
 }
@@ -94,7 +94,8 @@ fn create_sequence_space_terminated_name_reports_1103() {
 fn create_sequence_unsupported_table_option_reports_8227() {
     let mut tk = TestKit::new();
     assert_eq!(
-        tk.must_get_err_code("create sequence seq CHARSET=utf8", 8227).message,
+        tk.must_get_err_code("create sequence seq CHARSET=utf8", 8227)
+            .message,
         "Unsupported sequence table-option utf8"
     );
 }
@@ -108,12 +109,17 @@ fn create_sequence_accepts_a_comment_option() {
     let mut tk = TestKit::new();
     tk.must_exec("create sequence seq comment=\"test\"");
     assert_eq!(
-        tk.info_schema().sequence_in("test", "seq").expect("sequence").comment,
+        tk.info_schema()
+            .sequence_in("test", "seq")
+            .expect("sequence")
+            .comment,
         "test"
     );
     tk.must_query("show create sequence seq").check_at(
         &[1],
-        ["CREATE SEQUENCE `seq` start with 1 minvalue 1 maxvalue 9223372036854775806 \
-          increment by 1 cache 1000 nocycle ENGINE=InnoDB COMMENT='test'"],
+        [
+            "CREATE SEQUENCE `seq` start with 1 minvalue 1 maxvalue 9223372036854775806 \
+          increment by 1 cache 1000 nocycle ENGINE=InnoDB COMMENT='test'",
+        ],
     );
 }

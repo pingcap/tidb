@@ -43,7 +43,10 @@ fn masking_policy_statements_check_and_store_like_go() {
     let mut session = stack.factory.open_session(session_context(2131)).unwrap();
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
     rows(&mut session, "USE test");
-    run(&mut session, "create table t(c varchar(20), b int, g int as (b+1), j json)");
+    run(
+        &mut session,
+        "create table t(c varchar(20), b int, g int as (b+1), j json)",
+    );
     for (sql, want) in [
         (
             "create masking policy p on t(c) as nosuch enable",
@@ -94,7 +97,10 @@ fn masking_policy_statements_check_and_store_like_go() {
     ] {
         assert_eq!(refused(&mut session, sql), want, "{sql}");
     }
-    run(&mut session, "create masking policy p on t(c) as concat(c) enable");
+    run(
+        &mut session,
+        "create masking policy p on t(c) as concat(c) enable",
+    );
     for (sql, want) in [
         (
             "create masking policy p on t(c) as c enable",
@@ -124,12 +130,18 @@ fn masking_policy_statements_check_and_store_like_go() {
         assert_eq!(refused(&mut session, sql), want, "{sql}");
     }
     // IF NOT EXISTS on the policy's own column files the note and no job.
-    run(&mut session, "create masking policy if not exists p on t(c) as c enable");
+    run(
+        &mut session,
+        "create masking policy if not exists p on t(c) as c enable",
+    );
     assert_eq!(
         text(&mut session, "show warnings"),
         ["Note|8268|Masking policy 'p' already exists"]
     );
-    run(&mut session, "alter table t add masking policy p3 on (b) as b disable");
+    run(
+        &mut session,
+        "alter table t add masking policy p3 on (b) as b disable",
+    );
     let policies = "select policy_id, policy_name, db_name, table_name, column_name, column_id, \
                     expression, status, masking_type, restrict_on, created_by \
                     from mysql.tidb_masking_policy order by policy_id";
@@ -143,10 +155,16 @@ fn masking_policy_statements_check_and_store_like_go() {
         ]
     );
     assert_eq!(
-        refused(&mut session, "alter table t modify masking policy p set expression = b"),
+        refused(
+            &mut session,
+            "alter table t modify masking policy p set expression = b"
+        ),
         "8275|Masking policy expression must only reference column 'c'"
     );
-    run(&mut session, "alter table t modify masking policy p3 set restrict on none");
+    run(
+        &mut session,
+        "alter table t modify masking policy p3 set restrict on none",
+    );
     run(
         &mut session,
         "alter table t modify masking policy p3 set restrict on (ctas, delete_select)",
@@ -191,10 +209,16 @@ fn masking_policy_statements_check_and_store_like_go() {
     // Go master `isMaskedColumnTypeLengthOrPrecisionChanged`: only a
     // same-shape MODIFY reaches the job.
     assert_eq!(
-        refused(&mut session, "alter table t modify column c_new varchar(30)"),
+        refused(
+            &mut session,
+            "alter table t modify column c_new varchar(30)"
+        ),
         "8200|Unsupported modify column: masked column type/length/precision change is forbidden"
     );
-    run(&mut session, "alter table t modify column c_new varchar(20) not null");
+    run(
+        &mut session,
+        "alter table t modify column c_new varchar(20) not null",
+    );
     assert_eq!(
         text(
             &mut session,
@@ -263,17 +287,32 @@ fn ddl_jobs_keep_masking_policies_in_step_like_go() {
     let columns = "select policy_name, column_name, expression from mysql.tidb_masking_policy";
     let forbidden =
         "8200|Unsupported modify column: masked column type/length/precision change is forbidden";
-    assert_eq!(refused(&mut session, "alter table d2.h3 modify column a char(5)"), forbidden);
-    assert_eq!(text(&mut session, columns), ["p1|a|UPPER(`a`)"]);
-    run(&mut session, "alter table d2.h3 modify column a varchar(10) not null");
-    assert_eq!(text(&mut session, columns), ["p1|a|UPPER(`a`)"]);
     assert_eq!(
-        refused(&mut session, "alter table d2.h3 change column a a2 varchar(20)"),
+        refused(&mut session, "alter table d2.h3 modify column a char(5)"),
         forbidden
     );
-    run(&mut session, "alter table d2.h3 change column a a2 varchar(10)");
+    assert_eq!(text(&mut session, columns), ["p1|a|UPPER(`a`)"]);
+    run(
+        &mut session,
+        "alter table d2.h3 modify column a varchar(10) not null",
+    );
+    assert_eq!(text(&mut session, columns), ["p1|a|UPPER(`a`)"]);
+    assert_eq!(
+        refused(
+            &mut session,
+            "alter table d2.h3 change column a a2 varchar(20)"
+        ),
+        forbidden
+    );
+    run(
+        &mut session,
+        "alter table d2.h3 change column a a2 varchar(10)",
+    );
     assert_eq!(text(&mut session, columns), ["p1|a2|UPPER(`a2`)"]);
-    assert_eq!(refused(&mut session, "alter table d2.h3 change column a2 a3 int"), forbidden);
+    assert_eq!(
+        refused(&mut session, "alter table d2.h3 change column a2 a3 int"),
+        forbidden
+    );
     assert_eq!(
         text(
             &mut session,
@@ -313,9 +352,18 @@ fn test_masking_policy_modify_column_guard() {
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
     rows(&mut session, "USE test");
     run(&mut session, "drop table if exists t_guard");
-    run(&mut session, "create table t_guard(c varchar(20), d datetime(3))");
-    run(&mut session, "create masking policy p_guard_c on t_guard(c) as c enable");
-    run(&mut session, "create masking policy p_guard_d on t_guard(d) as d enable");
+    run(
+        &mut session,
+        "create table t_guard(c varchar(20), d datetime(3))",
+    );
+    run(
+        &mut session,
+        "create masking policy p_guard_c on t_guard(c) as c enable",
+    );
+    run(
+        &mut session,
+        "create masking policy p_guard_d on t_guard(d) as d enable",
+    );
     for sql in [
         "alter table t_guard modify column c varchar(64)",
         "alter table t_guard modify column d datetime(6)",
@@ -335,10 +383,16 @@ fn test_masking_policy_modify_column_guard() {
     run(&mut session, "create table t_g(e decimal(10,2))");
     run(&mut session, "create masking policy pe on t_g(e) as e");
     assert_eq!(
-        refused(&mut session, "alter table t_g modify column e decimal(10,3)"),
+        refused(
+            &mut session,
+            "alter table t_g modify column e decimal(10,3)"
+        ),
         "8200|Unsupported modify column: masked column type/length/precision change is forbidden"
     );
-    run(&mut session, "alter table t_g modify column e decimal(10,2) not null");
+    run(
+        &mut session,
+        "alter table t_g modify column e decimal(10,2) not null",
+    );
     // The submitter refuses: no MODIFY COLUMN job was queued (Go
     // `GetModifiableColumnJob`'s check; probed with gorun-master).
     assert_eq!(
@@ -385,7 +439,9 @@ fn test_masking_policy_created_before_queued_modify_column_runs() {
                 .unwrap_or_else(|| panic!("{sql} must fail"))
                 .error_string()
         });
-        prepared.recv_timeout(std::time::Duration::from_secs(30)).expect("the job is built");
+        prepared
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the job is built");
         tk.must_exec("create masking policy p on t_queued_modify(c) as mask_full(c)");
         release_tx.send(()).unwrap();
         let error = done.join().unwrap();

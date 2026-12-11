@@ -20,7 +20,7 @@
 
 use std::sync::{atomic::AtomicU64, Arc};
 
-use crate::{DistSqlContext, PagingConfig, Priority, ReplicaRead, ReplicaReadType, DistSQLContext};
+use crate::{DistSQLContext, DistSqlContext, PagingConfig, Priority, ReplicaRead, ReplicaReadType};
 use tidb_kv::{IsolationLevel, RequestSource};
 
 /// The immutable, dependency-closed request metadata produced by the builder.

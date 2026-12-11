@@ -24,10 +24,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
-use tidb_meta::transaction::Mutator;
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
 use tidb_kv::{run_in_new_txn, NewTxnStorage, NewTxnTransaction, RunInNewTxnContext};
+use tidb_meta::transaction::Mutator;
+use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
+use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
 
 pub struct ClusterBdrRoleStore<S: StoreClient> {
     opener: Arc<RealOptimisticTransactionOpener<S>>,

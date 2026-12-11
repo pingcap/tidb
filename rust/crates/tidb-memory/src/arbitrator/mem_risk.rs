@@ -493,7 +493,8 @@ impl MemArbitrator {
             let mut pos = self.entry_map.max_quota_shard_index;
             while pos > self.entry_map.min_quota_shard_index_to_check {
                 pos -= 1;
-                let entries: Vec<(u64, Arc<RootPoolEntry>)> = round.quota_shards[prio as usize][pos]
+                let entries: Vec<(u64, Arc<RootPoolEntry>)> = round.quota_shards[prio as usize]
+                    [pos]
                     .entries
                     .iter()
                     .map(|(k, v)| (*k, Arc::clone(v)))

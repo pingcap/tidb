@@ -16,27 +16,28 @@
 //!
 //! Value decoding can materialize a [`Datum`] or append directly to a chunk.
 
-use tidb_datatype::RuntimeCollator;
 use std::any::Any;
 use std::borrow::Cow;
+use tidb_datatype::RuntimeCollator;
 
 use chrono::{TimeZone, Utc};
 use chrono_tz::Tz;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{
-    parse_enum_value, parse_set_value, peek_vector_float32, BinaryJSON, BinaryLiteral, BinaryLiteralWidth, Datum,
-    CheckedJSONKeys, EncodedJSONLayout, EvalType, JSON_TYPE_CODE_OBJECT,
-    FieldType, FieldTypeCode, FieldTypeFlags, MyDecimal, MySqlDuration, RoundMode, SessionTimeZone,
-    Time, TimeType,
+    parse_enum_value, parse_set_value, peek_vector_float32, BinaryJSON, BinaryLiteral,
+    BinaryLiteralWidth, CheckedJSONKeys, Datum, EncodedJSONLayout, EvalType, FieldType,
+    FieldTypeCode, FieldTypeFlags, MyDecimal, MySqlDuration, RoundMode, SessionTimeZone, Time,
+    TimeType, JSON_TYPE_CODE_OBJECT,
 };
 
 use crate::bytes::with_decoded_bytes;
 use crate::decimal::decode_packed_decimal;
 use crate::{
-    decode_compact_bytes, decode_float, decode_int, decode_one, decode_uint, decode_uvarint, decode_varint,
-    encode_decimal_fixed, encode_float, encode_int, encode_uint, encode_varint, peek_json_len, CodecError,
-    BYTES_FLAG, COMPACT_BYTES_FLAG, DECIMAL_FLAG, DURATION_FLAG, FLOAT_FLAG, INT_FLAG, JSON_FLAG,
-    NIL_FLAG, UINT_FLAG, UVARINT_FLAG, VARINT_FLAG, VECTOR_FLOAT32_FLAG,
+    decode_compact_bytes, decode_float, decode_int, decode_one, decode_uint, decode_uvarint,
+    decode_varint, encode_decimal_fixed, encode_float, encode_int, encode_uint, encode_varint,
+    peek_json_len, CodecError, BYTES_FLAG, COMPACT_BYTES_FLAG, DECIMAL_FLAG, DURATION_FLAG,
+    FLOAT_FLAG, INT_FLAG, JSON_FLAG, NIL_FLAG, UINT_FLAG, UVARINT_FLAG, VARINT_FLAG,
+    VECTOR_FLOAT32_FLAG,
 };
 
 /// Go `SerializeMode`.
@@ -342,11 +343,9 @@ fn hash_datum_payload<'a>(
         ),
         (FieldTypeCode::Json, Datum::Json(value)) => (
             JSON_FLAG,
-            Bytes(Cow::Owned(
-                value
-                    .hash_value()
-                    .map_err(|_| CodecError::InvalidEncoding("invalid binary JSON"))?,
-            )),
+            Bytes(Cow::Owned(value.hash_value().map_err(|_| {
+                CodecError::InvalidEncoding("invalid binary JSON")
+            })?)),
         ),
         (FieldTypeCode::VectorFloat32, Datum::VectorFloat32(value)) => {
             (VECTOR_FLOAT32_FLAG, Bytes(Cow::Owned(value.serialize())))
@@ -685,8 +684,15 @@ pub struct ChunkValueDecoder {
 }
 
 enum CachedObjectLayout {
-    Complete { prefix: Vec<u8>, layout: EncodedJSONLayout },
-    Keys { keys: CheckedJSONKeys, consecutive_misses: u8, matched: bool },
+    Complete {
+        prefix: Vec<u8>,
+        layout: EncodedJSONLayout,
+    },
+    Keys {
+        keys: CheckedJSONKeys,
+        consecutive_misses: u8,
+        matched: bool,
+    },
 }
 
 impl std::fmt::Debug for ChunkValueDecoder {
@@ -719,10 +725,16 @@ impl ChunkValueDecoder {
     #[inline]
     fn check_json_layout(&mut self, encoded: &[u8], more_values: bool) -> EncodedJSONLayout {
         match &mut self.json_layout {
-            Some(CachedObjectLayout::Complete { prefix, layout }) if encoded.starts_with(prefix) => {
+            Some(CachedObjectLayout::Complete { prefix, layout })
+                if encoded.starts_with(prefix) =>
+            {
                 return *layout;
             }
-            Some(CachedObjectLayout::Keys { keys, consecutive_misses, matched }) => {
+            Some(CachedObjectLayout::Keys {
+                keys,
+                consecutive_misses,
+                matched,
+            }) => {
                 if let Some(layout) = keys.check_layout(encoded) {
                     *consecutive_misses = 0;
                     *matched = true;
@@ -741,10 +753,12 @@ impl ChunkValueDecoder {
         if let Some((layout, prefix)) = BinaryJSON::check_flat_object_layout(encoded) {
             if let Some(len) = prefix.filter(|len| more_values && *len <= 4096) {
                 match &self.json_layout {
-                    None => self.json_layout = Some(CachedObjectLayout::Complete {
-                        prefix: encoded[..len].to_vec(),
-                        layout,
-                    }),
+                    None => {
+                        self.json_layout = Some(CachedObjectLayout::Complete {
+                            prefix: encoded[..len].to_vec(),
+                            layout,
+                        })
+                    }
                     Some(CachedObjectLayout::Complete { prefix, .. })
                         if prefix.len() == len && !self.tried_key_cache =>
                     {
@@ -771,11 +785,7 @@ impl ChunkValueDecoder {
     }
 
     #[cold]
-    fn cache_checked_keys(
-        &mut self,
-        encoded: &[u8],
-        check: fn(&[u8]) -> Option<CheckedJSONKeys>,
-    ) {
+    fn cache_checked_keys(&mut self, encoded: &[u8], check: fn(&[u8]) -> Option<CheckedJSONKeys>) {
         self.tried_key_cache = true;
         if let Some(keys) = check(encoded) {
             self.json_layout = Some(CachedObjectLayout::Keys {
@@ -799,7 +809,9 @@ mod chunk_value_decoder_tests {
                 .collect::<Vec<_>>()
                 .join(",");
             let mut encoded = vec![JSON_FLAG];
-            BinaryJSON::parse(&format!("{{{members}}}")).unwrap().append_encoded_to(&mut encoded);
+            BinaryJSON::parse(&format!("{{{members}}}"))
+                .unwrap()
+                .append_encoded_to(&mut encoded);
             encoded
         };
         let ascii = make_cell(&"a".repeat(154));
@@ -811,12 +823,21 @@ mod chunk_value_decoder_tests {
         let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field_type), 3);
         let mut decoder = ChunkValueDecoder::default();
 
-        let rest = decoder.decode_one(&input, &mut chunk, 0, &field_type, Some(&Utc)).unwrap();
-        assert!(matches!(decoder.json_layout, Some(CachedObjectLayout::Keys { .. })));
-        let rest = decoder.decode_one(rest, &mut chunk, 0, &field_type, Some(&Utc)).unwrap();
+        let rest = decoder
+            .decode_one(&input, &mut chunk, 0, &field_type, Some(&Utc))
+            .unwrap();
+        assert!(matches!(
+            decoder.json_layout,
+            Some(CachedObjectLayout::Keys { .. })
+        ));
+        let rest = decoder
+            .decode_one(rest, &mut chunk, 0, &field_type, Some(&Utc))
+            .unwrap();
         assert_eq!(chunk.get_row(0).get_raw(0).as_ref(), &ascii[1..]);
         assert_eq!(chunk.get_row(1).get_raw(0).as_ref(), &unicode[1..]);
-        assert!(decoder.decode_one(rest, &mut chunk, 0, &field_type, Some(&Utc)).is_err());
+        assert!(decoder
+            .decode_one(rest, &mut chunk, 0, &field_type, Some(&Utc))
+            .is_err());
         assert_eq!(chunk.num_rows(), 2);
     }
 
@@ -829,7 +850,9 @@ mod chunk_value_decoder_tests {
             })
             .collect::<Vec<_>>()
             .join(",");
-        let cell = BinaryJSON::parse(&format!("{{{members}}}")).unwrap().encoded();
+        let cell = BinaryJSON::parse(&format!("{{{members}}}"))
+            .unwrap()
+            .encoded();
         assert!(cell.len() >= 2048);
         let mut decoder = ChunkValueDecoder::default();
         assert!(decoder.check_json_layout(&cell, true).is_valid());
@@ -874,13 +897,19 @@ fn decode_chunk_value<'a, TZ: TimeZone>(
         }
         [JSON_FLAG, payload @ ..] => {
             let length = peek_json_len(payload)?;
-            let (encoded, remain) = payload.split_at_checked(length).ok_or(CodecError::InsufficientBytes)?;
+            let (encoded, remain) = payload
+                .split_at_checked(length)
+                .ok_or(CodecError::InsufficientBytes)?;
             let layout = match (encoded.first(), decoder) {
                 (Some(&JSON_TYPE_CODE_OBJECT), Some(decoder)) => {
                     decoder.check_json_layout(encoded, !remain.is_empty())
                 }
-                (Some(&JSON_TYPE_CODE_OBJECT), None) => BinaryJSON::check_flat_object_layout(encoded)
-                    .map_or_else(|| BinaryJSON::check_encoded_layout(encoded), |(layout, _)| layout),
+                (Some(&JSON_TYPE_CODE_OBJECT), None) => {
+                    BinaryJSON::check_flat_object_layout(encoded).map_or_else(
+                        || BinaryJSON::check_encoded_layout(encoded),
+                        |(layout, _)| layout,
+                    )
+                }
                 _ => BinaryJSON::check_encoded_layout(encoded),
             };
             if !output.append_json_bytes_with_layout(column, encoded, layout) {
@@ -896,7 +925,10 @@ fn decode_chunk_value<'a, TZ: TimeZone>(
             Ok(remain)
         }
         [FLOAT_FLAG, payload @ ..]
-            if matches!(field_type.code(), FieldTypeCode::Float | FieldTypeCode::Double) =>
+            if matches!(
+                field_type.code(),
+                FieldTypeCode::Float | FieldTypeCode::Double
+            ) =>
         {
             let (remain, value) = decode_float(payload)?;
             if field_type.code() == FieldTypeCode::Float {
@@ -944,7 +976,10 @@ fn decode_chunk_value<'a, TZ: TimeZone>(
             let target = field_type.decimal();
             if target >= 0 && i64::from(scale) > target {
                 let mut rounded = MyDecimal::default();
-                if value.round(&mut rounded, target as i32, RoundMode::HalfUp).is_some() {
+                if value
+                    .round(&mut rounded, target as i32, RoundMode::HalfUp)
+                    .is_some()
+                {
                     return Err(CodecError::InvalidEncoding("cannot round decimal payload"));
                 }
                 output.append_my_decimal(column, &rounded);

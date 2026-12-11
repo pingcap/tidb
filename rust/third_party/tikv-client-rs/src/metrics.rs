@@ -11,9 +11,7 @@ use prometheus::proto::{
     Bucket as ProtoBucket, Histogram as ProtoHistogram, LabelPair, Metric, MetricFamily,
     MetricType, Summary,
 };
-use prometheus::{
-    Counter, CounterVec, Gauge, GaugeVec, HistogramOpts, Opts, Registry,
-};
+use prometheus::{Counter, CounterVec, Gauge, GaugeVec, HistogramOpts, Opts, Registry};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
@@ -335,7 +333,9 @@ impl SummaryValue {
     #[inline]
     fn observe(&self, value: f64) {
         let shard = &self.shards[Self::shard_index()];
-        shard.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        shard
+            .count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut current = shard.sum_bits.load(std::sync::atomic::Ordering::Relaxed);
         loop {
             let next = (f64::from_bits(current) + value).to_bits();
@@ -573,7 +573,9 @@ impl ShardedHistogramValue {
     #[inline]
     fn observe(&self, value: f64) {
         let shard = &self.shards[SummaryValue::shard_index()];
-        shard.count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        shard
+            .count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if !value.is_nan() {
             let idx = self.upper_bounds.partition_point(|&bound| value > bound);
             if idx < shard.buckets.len() {
@@ -750,7 +752,10 @@ impl ShardedHistogramVec {
         let desc = Desc::new(
             opts.common_opts.fq_name(),
             opts.common_opts.help,
-            variable_labels.iter().map(|label| (*label).to_owned()).collect(),
+            variable_labels
+                .iter()
+                .map(|label| (*label).to_owned())
+                .collect(),
             opts.common_opts.const_labels,
         )?;
         Ok(Self {

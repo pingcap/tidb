@@ -58,8 +58,11 @@
 //! keeps the column's SCALE, so the zero is rounded to it rather than being
 //! the bare integer zero.
 
-use tidb_datatype::{BinaryJSON, BinaryJSONValue, BinaryLiteral, CoreTime, Datum, Decimal, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum, MysqlSet, StringDatum, Time, TimeType, VectorFloat32};
 use tidb_charset::Charset;
+use tidb_datatype::{
+    BinaryJSON, BinaryJSONValue, BinaryLiteral, CoreTime, Datum, Decimal, FieldType, FieldTypeCode,
+    MySqlDuration, MysqlEnum, MysqlSet, StringDatum, Time, TimeType, VectorFloat32,
+};
 
 use crate::column::ColumnError;
 
@@ -116,8 +119,7 @@ pub fn handle_bad_null(
     }
     ctx.append_sql_warn(tidb_context::SqlWarn::raised(
         tidb_context::WarningLevel::Warning,
-        crate::table_errors::ERR_COLUMN_CANT_NULL
-            .gen_with_stack_by_args(&[column.into()]),
+        crate::table_errors::ERR_COLUMN_CANT_NULL.gen_with_stack_by_args(&[column.into()]),
     ));
     *value = get_zero_value(field_type);
     Ok(true)
@@ -141,11 +143,9 @@ pub fn handle_bad_null_in_load_data(
         "Column set to default value; NULL supplied to NOT NULL column '{column}' at row {row}"
     );
     if level == NullLevel::Error {
-        return Err(ColumnError::Mysql(
-            tidb_terror::MysqlError::from_terror(
-                &crate::table_errors::ERR_WARN_NULL_TO_NOTNULL.gen_with_stack(message),
-            ),
-        ));
+        return Err(ColumnError::Mysql(tidb_terror::MysqlError::from_terror(
+            &crate::table_errors::ERR_WARN_NULL_TO_NOTNULL.gen_with_stack(message),
+        )));
     }
     ctx.append_sql_warn(tidb_context::SqlWarn::of(
         tidb_context::WarningLevel::Warning,
@@ -234,4 +234,3 @@ fn zero_time(kind: TimeType, fsp: i64) -> Datum {
         .or_else(|_| Time::new(CoreTime::from_raw(0), kind, 0))
         .map_or(Datum::Null, Datum::new_time)
 }
-

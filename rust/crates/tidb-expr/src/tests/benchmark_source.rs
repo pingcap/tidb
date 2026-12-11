@@ -87,7 +87,9 @@ struct CountingContext {
 
 impl CountingContext {
     fn writes(&self) -> usize {
-        self.last_insert_writes.0.load(std::sync::atomic::Ordering::SeqCst)
+        self.last_insert_writes
+            .0
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -109,8 +111,9 @@ impl Columns for CountingContext {
         key: tidb_exprctx::OptionalEvalPropKey,
     ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
         (key == tidb_exprctx::OptionalEvalPropKey::SessionVars).then(|| {
-            std::sync::Arc::new(tidb_expropt::new_session_vars_provider(std::sync::Arc::new(self.last_insert_writes.clone())))
-                as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
+            std::sync::Arc::new(tidb_expropt::new_session_vars_provider(
+                std::sync::Arc::new(self.last_insert_writes.clone()),
+            )) as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
         })
     }
 }
@@ -128,11 +131,7 @@ fn benchmark_repeats_the_expression_and_returns_zero() {
         eval_built("benchmark(last_insert_id(2), null)", &ctx),
         Ok(Datum::Int(0))
     );
-    assert_eq!(
-        ctx.writes(),
-        4,
-        "the loop count is evaluated once"
-    );
+    assert_eq!(ctx.writes(), 4, "the loop count is evaluated once");
 }
 
 #[test]

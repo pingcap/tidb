@@ -216,7 +216,8 @@ impl std::error::Error for TaskCleanupBatchSizeError {}
 /// # Errors
 /// `value` is outside `[1, 1000]`.
 pub fn set_task_cleanup_batch_size(value: isize) -> Result<(), TaskCleanupBatchSizeError> {
-    if !(TASK_CLEANUP_BATCH_SIZE_LOWER_BOUND..=TASK_CLEANUP_BATCH_SIZE_UPPER_BOUND).contains(&value) {
+    if !(TASK_CLEANUP_BATCH_SIZE_LOWER_BOUND..=TASK_CLEANUP_BATCH_SIZE_UPPER_BOUND).contains(&value)
+    {
         return Err(TaskCleanupBatchSizeError { value });
     }
     TASK_CLEANUP_BATCH_SIZE.store(value as i64, AtomicOrdering::SeqCst);

@@ -32,13 +32,13 @@
 //!   `TestIsPrefixNext`, `TestPointGet`, `TestClosureExecutor`.
 //! The real MVCC and coprocessor tests above remain registered.
 
-use tidb_unistore_cophandler::{handle_cop_request, REQ_TYPE_DAG};
-use tidb_unistore_tikv::mvcc_store::{MvccStore, PessimisticLockReq, PrewriteReq};
-use tidb_unistore_kverrors::KvError;
 use prost::Message;
-use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
 use tidb_datatype::Datum;
 use tidb_proto::{coprocessor, tipb};
+use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
+use tidb_unistore_cophandler::{handle_cop_request, REQ_TYPE_DAG};
+use tidb_unistore_kverrors::KvError;
+use tidb_unistore_tikv::mvcc_store::{MvccStore, PessimisticLockReq, PrewriteReq};
 
 /// Go's batch constants (`cop_handler_test.go:40-45`).
 const START_TS: u64 = 10;
@@ -409,7 +409,9 @@ fn check_txn_status_reports_a_foreign_primary_and_rolls_it_back() {
 
     // MustPessimisticRollback(pk, startTs, startTs) leaves the key free:
     // a fresh optimistic prewrite lands where the standing lock used to be.
-    store.pessimistic_rollback(&[pk_here.to_vec()], start_ts, start_ts).unwrap();
+    store
+        .pessimistic_rollback(&[pk_here.to_vec()], start_ts, start_ts)
+        .unwrap();
     let start_version = 44_u64;
     store
         .prewrite(&PrewriteReq {

@@ -150,7 +150,9 @@ impl Session {
     /// one, else the login; empty for a session with no user.
     pub fn session_user_for_log(&self) -> String {
         match self.extension_user() {
-            Some(user) if !user.auth_username.is_empty() => format!("{}@{}", user.auth_username, user.auth_hostname),
+            Some(user) if !user.auth_username.is_empty() => {
+                format!("{}@{}", user.auth_username, user.auth_hostname)
+            }
             Some(user) => format!("{}@{}", user.username, user.hostname),
             None => String::new(),
         }
@@ -160,9 +162,7 @@ impl Session {
     pub fn extension_connection_event_info(&self) -> Option<ConnEventInfo> {
         Some(ConnEventInfo {
             connection_info: self.vars.connection_info.as_deref()?.clone(),
-            session_alias: self
-                .vars
-                .session_alias().to_owned(),
+            session_alias: self.vars.session_alias().to_owned(),
             active_roles: self
                 .active_roles()
                 .iter()
@@ -312,9 +312,7 @@ impl Session {
                 .collect(),
             database: self.vars.current_db.clone(),
             connection_info: self.vars.connection_info.clone(),
-            alias: self
-                .vars
-                .session_alias().to_owned(),
+            alias: self.vars.session_alias().to_owned(),
             node,
             execute,
             prepared,

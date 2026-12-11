@@ -42,19 +42,18 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-
-use crate::query_transport::{QueryOperation, QueryTransport};
-use tidb_kv::QueryResponseError;
-use tidb_kv::QueryResultSubset;
-use tidb_kv::CancelHandle;
+use crate::cop_store::{CopBackoffer, NativeCopSend, NativeCopStore};
 use crate::copr_cache::CoprCache;
+use crate::query_transport::{QueryOperation, QueryTransport};
 use crate::region_task::RegionTaskEpoch;
 use crate::region_task::RegionTaskPeer;
 use crate::region_task::RegionTaskTopology;
 use crate::response_channel::ResponseChannelEvent;
-use tidb_kv::TransportRequest;
-use crate::cop_store::{CopBackoffer, NativeCopSend, NativeCopStore};
 use tidb_kv::lock::SnapshotLockSet;
+use tidb_kv::CancelHandle;
+use tidb_kv::QueryResponseError;
+use tidb_kv::QueryResultSubset;
+use tidb_kv::TransportRequest;
 
 use super::tikv_rpc_contract::{build_tikv_unary_context, classify_tikv_unary_response};
 use super::{
@@ -97,7 +96,8 @@ impl From<String> for NativeCopError {
 fn cop_other_error(error: &tikv_client::Error) -> Option<&str> {
     match error {
         tikv_client::Error::KvError { message } => Some(message),
-        tikv_client::Error::MultipleKeyErrors(errors) | tikv_client::Error::ExtractedErrors(errors)
+        tikv_client::Error::MultipleKeyErrors(errors)
+        | tikv_client::Error::ExtractedErrors(errors)
             if errors.len() == 1 =>
         {
             cop_other_error(&errors[0])
@@ -118,7 +118,8 @@ impl From<NativeCopError> for QueryResponseError {
             // conflict (an `RCCheckTS` read meeting newer data) is
             // `kv.ErrWriteConflict.FastGen("%s", otherErr)`.
             NativeCopError::Client(error)
-                if cop_other_error(&error).is_some_and(|other| other.contains("write conflict")) =>
+                if cop_other_error(&error)
+                    .is_some_and(|other| other.contains("write conflict")) =>
             {
                 Self::Sql {
                     code: tidb_errno::errcode::ErrWriteConflict,
@@ -128,7 +129,9 @@ impl From<NativeCopError> for QueryResponseError {
             // Go `handleTaskOnce`: `derr.ToTiDBErr(err)` of every send error.
             NativeCopError::Client(error) => {
                 match tidb_store_driver_error::driver_error::to_tidb_err(&error) {
-                    tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(converted) => Self::Sql {
+                    tidb_store_driver_error::driver_error::ConvertedDriverError::Terror(
+                        converted,
+                    ) => Self::Sql {
                         code: u16::try_from(converted.code().value())
                             .expect("registered storage error fits the MySQL protocol"),
                         // The client reads Go's `terror.ToSQLError`
@@ -142,14 +145,14 @@ impl From<NativeCopError> for QueryResponseError {
             // Go `kvStore.CheckVisibility` -> `ToTiDBErr`: `ErrTxnAbortedByGC`
             // (9006) or `ErrPDServerTimeout`.
             NativeCopError::Terror(error) => Self::Sql {
-                code: u16::try_from(error.code().value()).expect("registered TiDB error fits the MySQL protocol"),
+                code: u16::try_from(error.code().value())
+                    .expect("registered TiDB error fits the MySQL protocol"),
                 message: error.message().to_owned(),
             },
             NativeCopError::Other(message) => Self::Source(message),
         }
     }
 }
-
 
 /// Go `maxExceedsBoundRetries`: rebuilds without buckets after a
 /// bucket-less task still met "Request range exceeds bound".
@@ -272,10 +275,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
             QueryOperation::Checksum => metadata.request_type == tidb_kv::RequestType::Checksum,
         };
         if !supported {
-            return Err(format!(
-                "unsupported coprocessor operation {:?}",
-                operation
-            ));
+            return Err(format!("unsupported coprocessor operation {:?}", operation));
         }
         // Each task source answers its own tasks in order; the worker pool
         // above it keeps or relaxes the order across tasks.
@@ -293,8 +293,8 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         let kv_context = request.kv_context().with_txn_start_ts(metadata.start_ts);
         let build_cop_tasks = tidb_tracing::start_thread_region("copr.buildCopTasks");
         let build_started = std::time::Instant::now();
-        let topology =
-            locate(self.store.as_ref(), ranges.iter(), &kv_context).map_err(|error| error.to_string())?;
+        let topology = locate(self.store.as_ref(), ranges.iter(), &kv_context)
+            .map_err(|error| error.to_string())?;
         let cache = match self.config.shared_cache.clone() {
             Some(cache) => Some(cache),
             None => CoprCache::from_optional_config(self.config.cache.as_ref())
@@ -330,7 +330,9 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         // Go copr's `ctx`: the request scope, bounded by the query deadline
         // when the statement has one.
         let call = match query_deadline {
-            Some(deadline) => tidb_gocontext::Context::with_deadline(&cancellation.context(), deadline).0,
+            Some(deadline) => {
+                tidb_gocontext::Context::with_deadline(&cancellation.context(), deadline).0
+            }
             None => cancellation.context(),
         };
         // Go's copr workers inherit `distsql.Select`'s ctx and its span.
@@ -492,7 +494,10 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             // whose `TxnStartKey` its `retry later` lines report.
             let mut backoffer =
                 tidb_kv::rpc::trace::build_in_ctx(trace_parent, statement_ctx, || {
-                    crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, variables)
+                    crate::cop_client::new_backoffer_with_vars(
+                        crate::cop_client::COP_NEXT_MAX_BACKOFF,
+                        variables,
+                    )
                     .with_rpc_interceptor(interceptors)
                 });
             // Go `copIteratorWorker.handleTaskOnce`'s backoffer: with a
@@ -500,7 +505,8 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             // MaxExecutionTime, ErrMaxExecTimeExceeded)`, and every send and
             // backoff of the task runs under it.
             if max_execution_time_ms > 0 {
-                let deadline = std::time::Instant::now() + Duration::from_millis(max_execution_time_ms);
+                let deadline =
+                    std::time::Instant::now() + Duration::from_millis(max_execution_time_ms);
                 let scope = backoffer.cancellation().with_deadline(deadline);
                 backoffer.set_cancellation(scope);
             }
@@ -520,8 +526,12 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             .map(|span| tidb_tracing::with_thread_span(Some(span)));
         self.check_active()?;
         let prepared = self.runtime.activate_attempt(attempt_id)?;
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/handleTaskOnceError").is_some_and(|value| value.bool()) {
-            return Err(NativeCopError::Other("mock handleTaskOnce error".to_owned()));
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/handleTaskOnceError")
+            .is_some_and(|value| value.bool())
+        {
+            return Err(NativeCopError::Other(
+                "mock handleTaskOnce error".to_owned(),
+            ));
         }
         let task = prepared.task();
         // Go `handleTaskOnce`: `CoprReqTimeout`, or the task's
@@ -547,7 +557,9 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             self.trace.as_ref(),
             self.cluster_id,
         );
-        if let Some(millis) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/sleepCoprRequest") {
+        if let Some(millis) =
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/sleepCoprRequest")
+        {
             std::thread::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64));
         }
         // Go `handleTaskOnce`: `RunawayChecker.BeforeCopRequest(req)`.
@@ -563,10 +575,15 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             .stamp(&mut context);
         // Go `handleTaskOnce` without a `RequestAttemptLimiter`:
         // `failpoint.InjectCall("onBeforeSendReqCtx", req)`.
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx").is_some() {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx")
+            .is_some()
+        {
             let mut req = prepared.request().to_proto();
             req.context = Some(context.clone());
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx", &mut req);
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx",
+                &mut req,
+            );
         }
         let backoffer = self.backoffer(logical_task_id);
         // Go `handleTaskOnce`: `worker.kvclient.Stats` collects the task's
@@ -590,9 +607,12 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         // a send that ended because the backoffer's `MaxExecutionTime` scope
         // passed its deadline answers the statement timeout.
         if sent.is_err()
-            && backoffer
-                .try_lock()
-                .is_ok_and(|backoffer| matches!(backoffer.cancellation().err(), Some(tikv_client::Error::ContextDeadlineExceeded)))
+            && backoffer.try_lock().is_ok_and(|backoffer| {
+                matches!(
+                    backoffer.cancellation().err(),
+                    Some(tikv_client::Error::ContextDeadlineExceeded)
+                )
+            })
         {
             return Err(NativeCopError::Terror(
                 tidb_exeerrors::ERR_MAX_EXEC_TIME_EXCEEDED.gen_with_stack_by_args(&[]),
@@ -600,10 +620,12 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         }
         // Go `err = worker.req.RunawayChecker.CheckThresholds(nil, 0, err)`.
         let sent = match (sent, &self.metadata.runaway_checker) {
-            (Err(error), Some(checker)) => match checker.check_thresholds(None, 0, Some(&error.to_string())) {
-                Some(runaway) => return Err(NativeCopError::Terror(runaway)),
-                None => return Err(error.into()),
-            },
+            (Err(error), Some(checker)) => {
+                match checker.check_thresholds(None, 0, Some(&error.to_string())) {
+                    Some(runaway) => return Err(NativeCopError::Terror(runaway)),
+                    None => return Err(error.into()),
+                }
+            }
             (sent, _) => sent?,
         };
         let cost_time = send_started.elapsed();
@@ -642,9 +664,11 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             .map_or(0, |scan| scan.processed_versions as i64);
         // Go `handleBatchCopResponse` / `handleBatchRemainsOnErr`: the batched
         // children are served, or remain, whatever the parent's own outcome.
-        let remains =
-            self.runtime
-                .accept_batch_responses_owned(attempt_id, response.response_mut(), &address)?;
+        let remains = self.runtime.accept_batch_responses_owned(
+            attempt_id,
+            response.response_mut(),
+            &address,
+        )?;
         self.handle_parent_response(
             logical_task_id,
             attempt_id,
@@ -659,13 +683,21 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         // Go `handleCopResponse`'s last step: the statement's RU details and
         // this response's processed keys against the thresholds.
         if let Some(checker) = &self.metadata.runaway_checker {
-            if let Some(runaway) =
-                checker.check_thresholds(self.kv_context.ru_details.as_deref(), processed_keys, None)
-            {
+            if let Some(runaway) = checker.check_thresholds(
+                self.kv_context.ru_details.as_deref(),
+                processed_keys,
+                None,
+            ) {
                 return Err(NativeCopError::Terror(runaway));
             }
         }
-        self.schedule_batched_remains(logical_task_id, &backoffer, &mut lock_hints, &context, remains)
+        self.schedule_batched_remains(
+            logical_task_id,
+            &backoffer,
+            &mut lock_hints,
+            &context,
+            remains,
+        )
     }
 
     /// Go `handleCopResponse` for the task's own response.
@@ -680,7 +712,10 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         region: (u64, u64, u64),
         address: String,
         response: CopReadTaskResponse,
-        (cost_time, req_stats): (std::time::Duration, Arc<tikv_client::RegionRequestRuntimeStats>),
+        (cost_time, req_stats): (
+            std::time::Duration,
+            Arc<tikv_client::RegionRequestRuntimeStats>,
+        ),
     ) -> Result<(), NativeCopError> {
         if let Some(region_error) = response.region_error_ref() {
             let error = format!("{region_error:?}");
@@ -722,18 +757,23 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             .enable_collect_execution_info
             .load()
             .then(|| {
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/disable-collect-execution")
-                    .is_some_and(|val| val.bool())
+                if tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/store/copr/disable-collect-execution",
+                )
+                .is_some_and(|val| val.bool())
                 {
                     panic!("shouldn't reachable");
                 }
                 let mut collect_cop_runtime_stats = response.collect_cop_runtime_stats(&address);
                 collect_cop_runtime_stats.resp_time = cost_time;
-                collect_cop_runtime_stats.request_rpc_stats_present = req_stats.rpc_type_count() > 0;
+                collect_cop_runtime_stats.request_rpc_stats_present =
+                    req_stats.rpc_type_count() > 0;
                 collect_cop_runtime_stats.req_stats = Some(tidb_kv::RequestStatsSample(req_stats));
                 // Go `collectKVClientRuntimeStats`: the task's backoffs, when
                 // it made any.
-                let backoffer = backoffer.try_lock().expect("the task's backoffer is free between sends");
+                let backoffer = backoffer
+                    .try_lock()
+                    .expect("the task's backoffer is free between sends");
                 if !backoffer.times_by_type().is_empty() {
                     collect_cop_runtime_stats.collect_backoff(&backoffer);
                 }
@@ -993,7 +1033,11 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             match remain.cause {
                 BatchedRemainCause::RegionError(error) => {
                     self.store.backoff_region_miss(backoffer, error)?;
-                    let topology = locate(self.store.as_ref(), remain.task.ranges.iter(), &self.kv_context)?;
+                    let topology = locate(
+                        self.store.as_ref(),
+                        remain.task.ranges.iter(),
+                        &self.kv_context,
+                    )?;
                     tasks.extend(self.runtime.child_retry_tasks(&remain.task, &topology)?);
                 }
                 BatchedRemainCause::Locked(lock) => {
@@ -1037,10 +1081,13 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
                 self.closed = true;
                 return Ok(None);
             };
-            let event = self.runtime.next_response(logical_task_id).map(|(event, charge)| {
-                self.response_charge += charge;
-                event
-            });
+            let event = self
+                .runtime
+                .next_response(logical_task_id)
+                .map(|(event, charge)| {
+                    self.response_charge += charge;
+                    event
+                });
             match event {
                 Some(ResponseChannelEvent::Result(data)) => {
                     self.check_visibility()?;
@@ -1119,7 +1166,9 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
         // issue56916 is about the cooldown of the runaway checker may block
         // the SQL execution. A read the runaway checker cooled down runs
         // slowly.
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/issue56916").is_some() || self.cooled_down() {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/issue56916").is_some()
+            || self.cooled_down()
+        {
             concurrency = 1;
             extra = 0;
         }
@@ -1139,14 +1188,15 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
     }
 }
 
-
 impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     /// Go `copIterator`'s `RunawayChecker.CheckAction() == CoolDown`.
     fn cooled_down(&self) -> bool {
         self.metadata
             .runaway_checker
             .as_ref()
-            .is_some_and(|checker| checker.check_action() == tidb_proto::resource_manager::RunawayAction::CoolDown)
+            .is_some_and(|checker| {
+                checker.check_action() == tidb_proto::resource_manager::RunawayAction::CoolDown
+            })
     }
 }
 
@@ -1287,7 +1337,10 @@ mod tests {
         let no_wait = QueryResponseError::from(NativeCopError::Client(tikv_client::Error::Static(
             tikv_client::error::StaticError::LockAcquireFailedNoWait,
         )));
-        assert!(matches!(no_wait, QueryResponseError::Sql { code: 3572, .. }), "{no_wait:?}");
+        assert!(
+            matches!(no_wait, QueryResponseError::Sql { code: 3572, .. }),
+            "{no_wait:?}"
+        );
         let max_keys_read =
             QueryResponseError::from(NativeCopError::Task(super::CopReadTaskError::MaxKeysRead));
         assert!(
@@ -1313,7 +1366,10 @@ mod tests {
             "{converted:?}"
         );
         let stale = cache
-            .check_visibility_at(u64::MAX, std::time::Instant::now() + std::time::Duration::from_secs(100))
+            .check_visibility_at(
+                u64::MAX,
+                std::time::Instant::now() + std::time::Duration::from_secs(100),
+            )
             .unwrap_err();
         let stale = QueryResponseError::from(NativeCopError::Client(stale));
         assert!(
@@ -1338,11 +1394,19 @@ mod checksum_variables_tests {
         )
         .with_variables(variables.clone());
         let request = request.bind(tidb_kv::TransportBinding::new()).unwrap();
-        let backoffer = crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, request.variables());
+        let backoffer = crate::cop_client::new_backoffer_with_vars(
+            crate::cop_client::COP_NEXT_MAX_BACKOFF,
+            request.variables(),
+        );
         assert!(std::sync::Arc::ptr_eq(backoffer.variables(), &variables));
         assert_eq!(backoffer.variables().backoff_weight, 30);
         assert_eq!(
-            crate::cop_client::new_backoffer_with_vars(crate::cop_client::COP_NEXT_MAX_BACKOFF, None).variables().backoff_weight,
+            crate::cop_client::new_backoffer_with_vars(
+                crate::cop_client::COP_NEXT_MAX_BACKOFF,
+                None
+            )
+            .variables()
+            .backoff_weight,
             tikv_client::Variables::default().backoff_weight
         );
     }
@@ -1354,7 +1418,8 @@ fn opt_row_hint(request_source_internal: bool) -> bool {
     if request_source_internal {
         return false;
     }
-    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/disableFixedRowCountHint").is_none()
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/disableFixedRowCountHint")
+        .is_none()
 }
 
 /// Go `pkg/store/copr/coprocessor_test.go`'s ignored-lock-hint cases (Go
@@ -1367,9 +1432,11 @@ mod lock_hint_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
-    use tidb_proto::{CoprocessorRequest, CoprocessorResponse, KvrpcLockInfo, StoreBatchTaskResponse};
     use tidb_kv::lock::LockRecoveryResult;
     use tidb_kv::{KeyRange, KvRequestMetadata, PartitionedKeyRanges, RequestType, StoreType};
+    use tidb_proto::{
+        CoprocessorRequest, CoprocessorResponse, KvrpcLockInfo, StoreBatchTaskResponse,
+    };
 
     /// Go `ignoredLockHintCopClient` plus client-go's lock resolver.
     struct IgnoredLockHintCopStore {
@@ -1539,8 +1606,16 @@ mod lock_hint_tests {
         assert_eq!(logical_order.len(), 1, "every child rides the parent's RPC");
         let mut locks = SnapshotLockSet::default();
         let classified = LockRecoveryResult {
-            ignore_locks: if store.committed_hint { Vec::new() } else { hints.to_vec() },
-            access_locks: if store.committed_hint { hints.to_vec() } else { Vec::new() },
+            ignore_locks: if store.committed_hint {
+                Vec::new()
+            } else {
+                hints.to_vec()
+            },
+            access_locks: if store.committed_hint {
+                hints.to_vec()
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         };
         locks.absorb(&classified);
@@ -1637,7 +1712,11 @@ mod lock_hint_tests {
                 assert_eq!(sent.len(), 1, "{case}");
                 assert_eq!(sent[0].tasks.len(), children, "{case}");
                 let context = sent[0].context.as_ref().unwrap();
-                let hinted = if committed { &context.committed_locks } else { &context.resolved_locks };
+                let hinted = if committed {
+                    &context.committed_locks
+                } else {
+                    &context.resolved_locks
+                };
                 assert_eq!(hinted, &[42, 43], "{case}");
                 // Go `result.remains`: each locked child runs again as a task
                 // of its own, and a locked parent sends its task again.
@@ -1652,7 +1731,11 @@ mod lock_hint_tests {
                 );
                 assert_eq!(store.lock_fast_backoffs.load(Ordering::SeqCst), 1, "{case}");
                 // Suppressing duplicate hint backoffs must still resolve every lock.
-                assert_eq!(store.cleaned_keys.load(Ordering::SeqCst), expected_cleaned_keys, "{case}");
+                assert_eq!(
+                    store.cleaned_keys.load(Ordering::SeqCst),
+                    expected_cleaned_keys,
+                    "{case}"
+                );
             }
         }
     }
@@ -1665,12 +1748,12 @@ mod lock_hint_tests {
 mod pre_charge_hint_tests {
     use super::*;
     use std::sync::Mutex;
+    use tidb_kv::lock::LockRecoveryResult;
+    use tidb_kv::{KeyRange, KvRequestMetadata, PartitionedKeyRanges, RequestType, StoreType};
     use tidb_proto::{
         CoprocessorExecDetailsV2, CoprocessorKeyRange, CoprocessorRequest, CoprocessorResponse,
         CoprocessorScanDetailV2, KvrpcLockInfo,
     };
-    use tidb_kv::lock::LockRecoveryResult;
-    use tidb_kv::{KeyRange, KvRequestMetadata, PartitionedKeyRanges, RequestType, StoreType};
 
     /// Answers the first page with 4096 read bytes and a remaining range,
     /// the second as the last page; records each send's hint.
@@ -1721,7 +1804,10 @@ mod pre_charge_hint_tests {
             Ok(NativeCopSend::Response(
                 CoprocessorResponse {
                     data: b"page".to_vec().into(),
-                    range: first.then(|| CoprocessorKeyRange { start: b"a".to_vec().into(), end: b"b".to_vec().into() }),
+                    range: first.then(|| CoprocessorKeyRange {
+                        start: b"a".to_vec().into(),
+                        end: b"b".to_vec().into(),
+                    }),
                     exec_details_v2: Some(Box::new(CoprocessorExecDetailsV2 {
                         scan_detail_v2: Some(CoprocessorScanDetailV2 {
                             processed_versions_size: 4096,
@@ -1748,7 +1834,11 @@ mod pre_charge_hint_tests {
             unreachable!("no lock")
         }
 
-        fn backoff_region_miss(&self, _backoffer: &CopBackoffer, reason: String) -> Result<(), tikv_client::Error> {
+        fn backoff_region_miss(
+            &self,
+            _backoffer: &CopBackoffer,
+            reason: String,
+        ) -> Result<(), tikv_client::Error> {
             panic!("unexpected region miss: {reason}")
         }
 
@@ -1775,7 +1865,11 @@ mod pre_charge_hint_tests {
         let topology = vec![RegionTaskTopology {
             region_id: 1,
             region_epoch: Some(RegionTaskEpoch::default()),
-            peer: Some(RegionTaskPeer { id: 1, store_id: 1, ..Default::default() }),
+            peer: Some(RegionTaskPeer {
+                id: 1,
+                store_id: 1,
+                ..Default::default()
+            }),
             start_key: b"a".to_vec(),
             end_key: b"z".to_vec(),
             ..Default::default()

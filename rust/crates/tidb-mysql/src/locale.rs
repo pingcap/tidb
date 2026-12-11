@@ -121,7 +121,9 @@ pub fn locale_format_style(locale: &str) -> (LocaleFormatStyle, bool) {
         lowered = crate::to_lowercase_cow(locale);
         lowered.as_bytes()
     };
-    styles.get(key).map_or((COMMA_DOT, false), |&style| (style, true))
+    styles
+        .get(key)
+        .map_or((COMMA_DOT, false), |&style| (style, true))
 }
 
 impl LocaleFormatStyle {

@@ -24,12 +24,14 @@ use std::sync::{Arc, Mutex};
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::adaptive_limit_controller::{AdaptiveLimitConfig, AdaptiveLimitController};
+use tidb_executor_internal_exec::adaptive_limit_controller::{
+    AdaptiveLimitConfig, AdaptiveLimitController,
+};
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
-use tidb_planner_core_operator_physicalop::PushedDownLimit;
 use tidb_kv::{Handle, IntHandle};
+use tidb_planner_core_operator_physicalop::PushedDownLimit;
 
 use super::{IndexWorker, LookupTask, Shared, TaskDone};
 
@@ -59,7 +61,12 @@ struct OversizedChunkSelectResult {
 
 impl OversizedChunkSelectResult {
     fn new(rows: Vec<i64>) -> Self {
-        Self { meta: int_meta(), rows, returned: false, error: None }
+        Self {
+            meta: int_meta(),
+            rows,
+            returned: false,
+            error: None,
+        }
     }
 }
 
@@ -125,7 +132,10 @@ fn new_controller(window: u64) -> Arc<AdaptiveLimitController> {
 }
 
 /// Go `newExtractionWorker`: an index worker over one int handle column.
-fn new_extraction_worker(controller: Option<Arc<AdaptiveLimitController>>, batch_size: usize) -> IndexWorker {
+fn new_extraction_worker(
+    controller: Option<Arc<AdaptiveLimitController>>,
+    batch_size: usize,
+) -> IndexWorker {
     let ctx = crate::StmtContext::default();
     let statement = crate::remote_scan::pushdown_statement_context(&ctx);
     let shared = Arc::new(Shared {
@@ -200,7 +210,10 @@ fn capture_tasks<'a>(
 }
 
 fn int_values(handles: &[Handle]) -> Vec<i64> {
-    handles.iter().map(|handle| handle.int_value().expect("an int handle")).collect()
+    handles
+        .iter()
+        .map(|handle| handle.int_value().expect("an int handle"))
+        .collect()
 }
 
 /// Go `TestAdaptiveLimitEligibility`'s pending-handle half: handles beyond
@@ -213,7 +226,8 @@ fn test_adaptive_limit_pending_handles() {
     let mut handles = Vec::new();
     let mut pending_handles_mem_usage = 0;
     for i in 0..5 {
-        pending_handles_mem_usage += worker.append_extracted_handle(&mut handles, Handle::Int(IntHandle::new(i)));
+        pending_handles_mem_usage +=
+            worker.append_extracted_handle(&mut handles, Handle::Int(IntHandle::new(i)));
     }
     worker.consume_pending_handles_memory(pending_handles_mem_usage);
     assert_eq!(handles.len(), 2);
@@ -232,7 +246,8 @@ fn test_adaptive_limit_pending_handles() {
     let mut handles = Vec::new();
     let mut pending_handles_mem_usage = 0;
     for i in 0..4 {
-        pending_handles_mem_usage += worker.append_extracted_handle(&mut handles, Handle::Int(IntHandle::new(i)));
+        pending_handles_mem_usage +=
+            worker.append_extracted_handle(&mut handles, Handle::Int(IntHandle::new(i)));
     }
     worker.consume_pending_handles_memory(pending_handles_mem_usage);
     assert_eq!(worker.pending_handles.len(), 2);
@@ -241,7 +256,10 @@ fn test_adaptive_limit_pending_handles() {
     assert!(worker.pending_handles.is_empty());
     assert_eq!(worker.pending_handles_mem_usage, 0);
     assert_eq!(worker.mem_tracker.bytes_consumed(), 0);
-    worker.pushed_limit = Some(PushedDownLimit { offset: 0, count: 5 });
+    worker.pushed_limit = Some(PushedDownLimit {
+        offset: 0,
+        count: 5,
+    });
     worker.scanned_keys = 5;
     worker.pending_handles = vec![Handle::Int(IntHandle::new(5))];
     assert!(!worker.reached_pushed_limit());
@@ -250,14 +268,23 @@ fn test_adaptive_limit_pending_handles() {
 
     // An oversized DistSQL chunk is admitted two handles at a time.
     let mut worker = new_extraction_worker(Some(new_controller(2)), 2);
-    worker.pushed_limit = Some(PushedDownLimit { offset: 0, count: 5 });
+    worker.pushed_limit = Some(PushedDownLimit {
+        offset: 0,
+        count: 5,
+    });
     let mut result = OversizedChunkSelectResult::new(vec![1, 2, 3, 4, 5]);
     let mut chk = Chunk::new(&[FieldType::new(FieldTypeCode::LongLong)], 32, 32);
     for (round, expected) in [vec![1, 2], vec![3, 4], vec![5]].into_iter().enumerate() {
         worker.batch_size = 2;
-        let (handles, _, _) = worker.extract_task_handles(&mut result, &mut chk, &[0]).unwrap();
+        let (handles, _, _) = worker
+            .extract_task_handles(&mut result, &mut chk, &[0])
+            .unwrap();
         assert_eq!(int_values(&handles), expected, "round {round}");
-        assert_eq!(worker.pending_handles.len(), [3, 1, 0][round], "round {round}");
+        assert_eq!(
+            worker.pending_handles.len(),
+            [3, 1, 0][round],
+            "round {round}"
+        );
         if round < 2 {
             assert!(worker.mem_tracker.bytes_consumed() > 0, "round {round}");
         } else {
@@ -270,16 +297,26 @@ fn test_adaptive_limit_pending_handles() {
     // A canceled worker context releases nothing it never reserved.
     let canceled_controller = new_controller(2);
     let mut canceled_worker = new_extraction_worker(Some(Arc::clone(&canceled_controller)), 2);
-    let (canceled_ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+    let (canceled_ctx, cancel) =
+        tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
     cancel.cancel();
     canceled_worker.ctx = canceled_ctx;
     let (result_tx, _result_rx) = sync_channel::<TaskDone>(4);
     let (work_tx, _work_rx) = sync_channel::<LookupTask>(4);
     let mut source = OversizedChunkSelectResult::new(vec![1]);
     let error = canceled_worker
-        .fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx))
+        .fetch_handles(
+            &mut source,
+            None,
+            &mut chk,
+            &[0],
+            capture_tasks(&result_tx, &work_tx),
+        )
         .expect_err("a canceled reservation fails the extraction");
-    assert!(format!("{error:?}").contains("context canceled"), "{error:?}");
+    assert!(
+        format!("{error:?}").contains("context canceled"),
+        "{error:?}"
+    );
     assert_eq!(canceled_controller.snapshot().lookup_reserved, 0);
 }
 
@@ -296,9 +333,18 @@ fn test_adaptive_limit_reservation_exit_paths() {
     let mut source = OversizedChunkSelectResult::new(vec![1]);
     source.error = Some("adaptive limit extraction failed");
     let error = worker
-        .fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx))
+        .fetch_handles(
+            &mut source,
+            None,
+            &mut chk,
+            &[0],
+            capture_tasks(&result_tx, &work_tx),
+        )
         .expect_err("the extraction error surfaces");
-    assert!(format!("{error:?}").contains("adaptive limit extraction failed"), "{error:?}");
+    assert!(
+        format!("{error:?}").contains("adaptive limit extraction failed"),
+        "{error:?}"
+    );
     let snapshot = controller.snapshot();
     assert_eq!(snapshot.lookup_reserved, 0);
     assert_eq!(snapshot.lookup_handles, 0);
@@ -308,7 +354,15 @@ fn test_adaptive_limit_reservation_exit_paths() {
     let controller = new_controller(2);
     let mut worker = new_extraction_worker(Some(Arc::clone(&controller)), 2);
     let mut source = OversizedChunkSelectResult::new(Vec::new());
-    assert!(worker.fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx)).unwrap());
+    assert!(worker
+        .fetch_handles(
+            &mut source,
+            None,
+            &mut chk,
+            &[0],
+            capture_tasks(&result_tx, &work_tx)
+        )
+        .unwrap());
     assert_eq!(controller.snapshot().lookup_reserved, 0);
 
     // partial extraction dispatch: the task owns the trimmed reservation
@@ -317,7 +371,15 @@ fn test_adaptive_limit_reservation_exit_paths() {
     let (result_tx, result_rx) = sync_channel::<TaskDone>(4);
     let (work_tx, work_rx) = sync_channel::<LookupTask>(4);
     let mut source = OversizedChunkSelectResult::new(vec![1]);
-    assert!(worker.fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx)).unwrap());
+    assert!(worker
+        .fetch_handles(
+            &mut source,
+            None,
+            &mut chk,
+            &[0],
+            capture_tasks(&result_tx, &work_tx)
+        )
+        .unwrap());
     let done = result_rx.try_recv().expect("one dispatched task");
     assert_eq!(done.adaptive_limit_reservation, 1);
     assert_eq!(done.handles, 1);
@@ -333,9 +395,20 @@ fn test_adaptive_limit_reservation_exit_paths() {
     // finished before dispatch
     let controller = new_controller(2);
     let mut worker = new_extraction_worker(Some(Arc::clone(&controller)), 2);
-    worker.shared.finished.store(true, std::sync::atomic::Ordering::Release);
+    worker
+        .shared
+        .finished
+        .store(true, std::sync::atomic::Ordering::Release);
     let mut source = OversizedChunkSelectResult::new(vec![1, 2]);
-    assert!(!worker.fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx)).unwrap());
+    assert!(!worker
+        .fetch_handles(
+            &mut source,
+            None,
+            &mut chk,
+            &[0],
+            capture_tasks(&result_tx, &work_tx)
+        )
+        .unwrap());
     assert_eq!(controller.snapshot().lookup_reserved, 0);
 
     // a closed result channel aborts the dispatched reservation
@@ -345,6 +418,14 @@ fn test_adaptive_limit_reservation_exit_paths() {
     drop(result_rx);
     let (work_tx, _work_rx) = sync_channel::<LookupTask>(4);
     let mut source = OversizedChunkSelectResult::new(vec![1, 2]);
-    assert!(!worker.fetch_handles(&mut source, None, &mut chk, &[0], capture_tasks(&result_tx, &work_tx)).unwrap());
+    assert!(!worker
+        .fetch_handles(
+            &mut source,
+            None,
+            &mut chk,
+            &[0],
+            capture_tasks(&result_tx, &work_tx)
+        )
+        .unwrap());
     assert_eq!(controller.snapshot().lookup_reserved, 0);
 }

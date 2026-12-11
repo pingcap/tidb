@@ -963,4 +963,3 @@ pub struct PseudoStatsTable {
     /// kinds Go never caches a `PseudoTable` for.
     pub cacheable: bool,
 }
-

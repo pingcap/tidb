@@ -21,9 +21,9 @@ use tidb_datatype::FieldType;
 use tidb_expr::schema::Schema;
 use tidb_stats_handle_usage_indexusage::{new_sample, StmtIndexUsageCollector};
 
-use tidb_stmtctx::used_stats::UsedStatsInfoForTable;
 use crate::Executor;
 use tidb_driver_error::ExecError;
+use tidb_stmtctx::used_stats::UsedStatsInfoForTable;
 use tidb_table::tables::TableCommon;
 
 /// Go `IndexUsageReporter`: common reporting rules for coprocessor and point
@@ -49,7 +49,13 @@ impl<'a> IndexUsageReporter<'a> {
         kv_requests: u64,
         accessed_rows: u64,
     ) {
-        self.report_cop_index_usage(table.table_id(), index_id, stats, kv_requests, accessed_rows);
+        self.report_cop_index_usage(
+            table.table_id(),
+            index_id,
+            stats,
+            kv_requests,
+            accessed_rows,
+        );
     }
 
     /// Go `ReportCopIndexUsage`.
@@ -413,7 +419,6 @@ impl Executor for CopIndexUsageExec {
     fn new_chunk(&self) -> Chunk {
         self.child.new_chunk()
     }
-
 }
 
 #[cfg(test)]

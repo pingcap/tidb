@@ -105,7 +105,9 @@ fn init_internal_client(
         default_transport_client_builder()?
     };
     let builder = builder.timeout(std::time::Duration::from_secs(5 * 60));
-    with_cluster_tls(builder, security)?.build().map_err(|error| error.to_string())
+    with_cluster_tls(builder, security)?
+        .build()
+        .map_err(|error| error.to_string())
 }
 
 /// Go `Security.ToTLSConfig` on an HTTP client: the cluster CA as its only
@@ -148,8 +150,7 @@ where
     F: std::future::Future<Output = tikv_client::Result<T>> + Send,
     T: Send,
 {
-    tidb_kv::driver::tikv_store::block_on_store_runtime(request)?
-        .map_err(|error| error.to_string())
+    tidb_kv::driver::tikv_store::block_on_store_runtime(request)?.map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -167,22 +168,45 @@ mod tests {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut request = [0u8; 4096];
                 let read = stream.read(&mut request).unwrap();
-                let first = String::from_utf8_lossy(&request[..read]).lines().next().unwrap().to_owned();
+                let first = String::from_utf8_lossy(&request[..read])
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .to_owned();
                 let body = format!("{answer} {first}");
-                write!(stream, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
             });
             port
         };
         let proxy = serve("proxy");
         let target = serve("direct");
         let proxy_url = format!("http://127.0.0.1:{proxy}");
-        let client = super::proxy_from_environment(|key| (key == "HTTP_PROXY").then(|| proxy_url.clone()))
+        let client =
+            super::proxy_from_environment(|key| (key == "HTTP_PROXY").then(|| proxy_url.clone()))
+                .unwrap()
+                .build()
+                .unwrap();
+        let direct = client
+            .get(format!("http://127.0.0.1:{target}/status"))
+            .send()
             .unwrap()
-            .build()
+            .text()
             .unwrap();
-        let direct = client.get(format!("http://127.0.0.1:{target}/status")).send().unwrap().text().unwrap();
         assert_eq!(direct, "direct GET /status HTTP/1.1");
-        let proxied = client.get("http://10.255.255.1:20180/config").send().unwrap().text().unwrap();
-        assert_eq!(proxied, "proxy GET http://10.255.255.1:20180/config HTTP/1.1");
+        let proxied = client
+            .get("http://10.255.255.1:20180/config")
+            .send()
+            .unwrap()
+            .text()
+            .unwrap();
+        assert_eq!(
+            proxied,
+            "proxy GET http://10.255.255.1:20180/config HTTP/1.1"
+        );
     }
 }

@@ -2,9 +2,9 @@
 //! Go AWS SDK credential configuration shared by objstore and metering_sdk.
 
 // Every test binary runs on jemalloc, as the server binary does.
+use aws_credential_types::provider::ProvideCredentials;
 #[cfg(test)]
 use tidb_jemalloc as _;
-use aws_credential_types::provider::ProvideCredentials;
 
 /// Go AWS SDK profile credentials: explicit profiles bypass ambient credentials,
 /// while source profiles, role assumption, SSO and credential processes remain

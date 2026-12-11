@@ -166,7 +166,10 @@ fn a_cached_table_refuses_ddl_until_nocache_as_go_does() {
     assert!(!created[0][1].contains("CACHED ON"), "{}", created[0][1]);
     // Go `finishDDLJob`: NOCACHE deletes the lock row on `w.sess`.
     assert_eq!(
-        displayed(rows(&mut session, "SELECT count(*) FROM mysql.table_cache_meta")),
+        displayed(rows(
+            &mut session,
+            "SELECT count(*) FROM mysql.table_cache_meta"
+        )),
         [["0"]]
     );
     session
@@ -359,7 +362,10 @@ fn a_split_seen_by_a_cop_read_keeps_routing_new_tables_like_go() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(141)).unwrap();
     rows(&mut session, "CREATE TABLE test.t1 (a INT, b INT)");
-    rows(&mut session, "INSERT INTO test.t1 VALUES (1, 1), (2, NULL), (3, 3)");
+    rows(
+        &mut session,
+        "INSERT INTO test.t1 VALUES (1, 1), (2, NULL), (3, 3)",
+    );
     assert_eq!(
         displayed(rows(&mut session, "SELECT COUNT(*) FROM test.t1")),
         [["3"]]
@@ -382,9 +388,7 @@ fn a_split_seen_by_a_cop_read_keeps_routing_new_tables_like_go() {
         assert_eq!(
             displayed(rows(
                 &mut session,
-                &format!(
-                    "SELECT COUNT(*), COUNT(b), COUNT(1) FROM test.{table} IGNORE INDEX (ia)"
-                ),
+                &format!("SELECT COUNT(*), COUNT(b), COUNT(1) FROM test.{table} IGNORE INDEX (ia)"),
             )),
             [["2", "1", "2"]]
         );
@@ -533,7 +537,10 @@ fn ddl_notifier_table_store_delivers_in_order_and_cleans_up() {
     let mut list = store.list(reader.as_mut()).expect("list starts");
     let listed = list.read(reader.as_mut(), 2).expect("first page");
     assert_eq!(listed.len(), 2);
-    assert_eq!(listed[0].event.get_create_table_info().name.original(), "t1");
+    assert_eq!(
+        listed[0].event.get_create_table_info().name.original(),
+        "t1"
+    );
     assert_eq!(
         listed[1].event.get_create_table_info().name.original(),
         "t2#special-char?in'name"
@@ -546,7 +553,10 @@ fn ddl_notifier_table_store_delivers_in_order_and_cleans_up() {
             .collect::<Vec<_>>(),
         [(3, -1)]
     );
-    assert_eq!(listed[0].event.get_create_table_info().name.original(), "t3");
+    assert_eq!(
+        listed[0].event.get_create_table_info().name.original(),
+        "t3"
+    );
     list.close(reader.as_mut());
     pool.put(reader);
 
@@ -608,7 +618,8 @@ fn table_lifecycle_ddl_updates_statistics_like_go() {
         .table_info_by_name("test", "stats_lifecycle")
         .expect("created table is published")
         .1
-        .read().id;
+        .read()
+        .id;
     assert_eq!(
         displayed(rows(
             &mut session,
@@ -636,7 +647,8 @@ fn table_lifecycle_ddl_updates_statistics_like_go() {
         .table_info_by_name("test", "stats_lifecycle_like")
         .expect("CREATE TABLE LIKE result is published")
         .1
-        .read().id;
+        .read()
+        .id;
     assert_eq!(
         displayed(rows(
             &mut session,
@@ -662,7 +674,8 @@ fn table_lifecycle_ddl_updates_statistics_like_go() {
         .table_info_by_name("test", "stats_lifecycle")
         .expect("truncated table is published")
         .1
-        .read().id;
+        .read()
+        .id;
     assert_ne!(new_id, old_id, "truncate allocates a new physical ID");
     assert_eq!(
         displayed(rows(
@@ -720,7 +733,8 @@ fn ddl_after_loaded_statistics_matches_go() {
         .table_info_by_name("test", "stats_ddl_after_load")
         .expect("created table is published")
         .1
-        .read().id;
+        .read()
+        .id;
     assert!(stack
         .factory
         .stats()
@@ -752,12 +766,15 @@ fn ddl_after_loaded_statistics_matches_go() {
     let check_reload = |session: &mut Session| {
         let peer = stack.factory.open_session(session_context(76)).unwrap();
         let peer_catalog = peer.shared_catalog();
-        assert!(!peer_catalog
-            .lock()
-            .unwrap()
-            .table_statistics_in(&peer_catalog.stats_handle(), table_id)
-            .unwrap()
-            .column_load_needed(1, true).1);
+        assert!(
+            !peer_catalog
+                .lock()
+                .unwrap()
+                .table_statistics_in(&peer_catalog.stats_handle(), table_id)
+                .unwrap()
+                .column_load_needed(1, true)
+                .1
+        );
         let mut snapshot = (*stack.factory.stats().load()).clone();
         let table = snapshot.get(&table_id).unwrap().loaded().unwrap();
         let table = table.copy_as(tidb_stats::CopyIntent::AllDataWritable);
@@ -772,12 +789,15 @@ fn ddl_after_loaded_statistics_matches_go() {
             tidb_stats_handle_syncload::stats_watch::TableStatsState::Loaded(Arc::new(table)),
         );
         stack.factory.stats().store_after_analyze(snapshot);
-        assert!(peer_catalog
-            .lock()
-            .unwrap()
-            .table_statistics_in(&peer_catalog.stats_handle(), table_id)
-            .unwrap()
-            .column_load_needed(1, true).1);
+        assert!(
+            peer_catalog
+                .lock()
+                .unwrap()
+                .table_statistics_in(&peer_catalog.stats_handle(), table_id)
+                .unwrap()
+                .column_load_needed(1, true)
+                .1
+        );
         let read_count = tidb_stats_handle_metrics::READ_STATS_HISTOGRAM.get_sample_count();
         rows(
             session,
@@ -819,7 +839,8 @@ fn ddl_after_loaded_statistics_matches_go() {
                 .unwrap()
                 .table_statistics_in(&peer_catalog.stats_handle(), table_id)
                 .unwrap()
-                .column_load_needed(1, true).1,
+                .column_load_needed(1, true)
+                .1,
             "the peer still sees an evicted column after the domain load completes"
         );
         assert!(
@@ -850,11 +871,13 @@ fn ddl_after_loaded_statistics_matches_go() {
         .catalog
         .get_latest()
         .table_info_by_name("test", "stats_ddl_after_load")
-        .is_some_and(|(_, table)| table.read().columns.iter_deref().any(|column| column
-            .read()
-            .name
-            .lowercase()
-            == "c10")));
+        .is_some_and(
+            |(_, table)| table.read().columns.iter_deref().any(|column| column
+                .read()
+                .name
+                .lowercase()
+                == "c10")
+        ));
     check_reload(&mut session);
 }
 
@@ -885,7 +908,8 @@ fn flashback_cluster_event_refreshes_statistics_versions_like_go() {
         .table_info_by_name("test", "stats_flashback_event")
         .expect("table is published")
         .1
-        .read().id;
+        .read()
+        .id;
     let before = displayed(rows(
         &mut session,
         &format!(
@@ -938,7 +962,8 @@ fn delayed_create_and_add_column_events_preserve_newer_statistics_like_go() {
         .table_info_by_name("test", "stats_delayed_create")
         .expect("created table is published")
         .1
-        .read().clone_like_go();
+        .read()
+        .clone_like_go();
     let create_id = create_table.id;
     let create_before = displayed(rows(
         &mut session,
@@ -994,7 +1019,8 @@ fn delayed_create_and_add_column_events_preserve_newer_statistics_like_go() {
             .table_info_by_name("test", "stats_delayed_column")
             .expect("altered table is published")
             .1
-            .read().clone_like_go();
+            .read()
+            .clone_like_go();
         let columns = table
             .columns
             .iter_deref()
@@ -1133,7 +1159,8 @@ fn add_column_ddl_initializes_statistics_like_go() {
         .table_info_by_name("test", "stats_add_column")
         .expect("created table is published")
         .1
-        .read().id;
+        .read()
+        .id;
     let old_version = displayed(rows(
         &mut session,
         &format!("SELECT version FROM mysql.stats_meta WHERE table_id = {table_id}"),
@@ -1153,7 +1180,8 @@ fn add_column_ddl_initializes_statistics_like_go() {
         .table_info_by_name("test", "stats_add_column")
         .expect("altered table is published")
         .1
-        .read().columns
+        .read()
+        .columns
         .iter_deref()
         .find(|column| column.read().name.lowercase() == "b")
         .expect("added column is published")
@@ -1189,7 +1217,8 @@ fn add_column_ddl_initializes_statistics_like_go() {
         .table_info_by_name("test", "stats_add_column")
         .expect("altered table is published")
         .1
-        .read().columns
+        .read()
+        .columns
         .iter_deref()
         .find(|column| column.read().name.lowercase() == "c")
         .expect("defaulted column is published")
@@ -1230,7 +1259,8 @@ fn add_column_ddl_initializes_statistics_like_go() {
         .table_info_by_name("test", "stats_add_column")
         .expect("altered table is published")
         .1
-        .read().columns
+        .read()
+        .columns
         .iter_deref()
         .find(|column| column.read().name.lowercase() == "d")
         .expect("NOT NULL column is published")
@@ -1270,7 +1300,8 @@ fn add_column_ddl_initializes_statistics_like_go() {
             .table_info_by_name("test", "stats_add_column")
             .expect("altered table is published")
             .1
-            .read().columns
+            .read()
+            .columns
             .iter_deref()
             .find(|column| column.read().name.lowercase() == "e")
             .expect("virtual column is published")
@@ -1409,7 +1440,8 @@ fn add_column_ddl_initializes_statistics_like_go() {
         .table_info_by_name("test", "stats_add_column")
         .expect("altered table is published")
         .1
-        .read().columns
+        .read()
+        .columns
         .iter_deref()
         .find(|column| column.read().name.lowercase() == "h")
         .expect("applied sub-job column is published")
@@ -1468,7 +1500,8 @@ fn system_table_ddl_does_not_publish_statistics_events_like_go() {
         .table_info_by_name("mysql", "stats_no_event")
         .expect("system table is published")
         .1
-        .read().id;
+        .read()
+        .id;
     assert_no_stats(&mut session, &[old_id]);
     rows(
         &mut session,
@@ -1491,7 +1524,8 @@ fn system_table_ddl_does_not_publish_statistics_events_like_go() {
         .table_info_by_name("mysql", "stats_no_event")
         .expect("truncated system table is published")
         .1
-        .read().id;
+        .read()
+        .id;
     assert_ne!(new_id, old_id);
     assert_no_stats(&mut session, &[old_id, new_id]);
     rows(&mut session, "DROP TABLE mysql.stats_no_event");
@@ -2162,13 +2196,15 @@ fn prepared_select_replans_after_another_session_changes_columns() {
             &format!("INSERT INTO test.{table} VALUES (1, 10)"),
         );
         let statement = reader
-            .node_conn().prepare_general(&format!(
+            .node_conn()
+            .prepare_general(&format!(
                 "SELECT * FROM test.{table} WHERE id {comparison} ?"
             ))
             .expect("prepare");
         let select = |session: &mut Session| {
             let crate::domain::session_api::GeneralExecuteOutcome::Rows(mut result) = session
-                .node_conn().execute_general(&statement, &[PreparedValue::SignedLongLong(1)])
+                .node_conn()
+                .execute_general(&statement, &[PreparedValue::SignedLongLong(1)])
                 .expect("execute")
             else {
                 panic!("SELECT returns rows")
@@ -2223,10 +2259,12 @@ fn prepared_update_replans_after_another_session_adds_a_column() {
         "INSERT INTO test.prepared_schema VALUES (1, 10)",
     );
     let statement = writer
-        .node_conn().prepare_general("UPDATE test.prepared_schema SET v = v + 1 WHERE id = ?")
+        .node_conn()
+        .prepare_general("UPDATE test.prepared_schema SET v = v + 1 WHERE id = ?")
         .expect("prepare");
     writer
-        .node_conn().execute_general(&statement, &[PreparedValue::SignedLongLong(1)])
+        .node_conn()
+        .execute_general(&statement, &[PreparedValue::SignedLongLong(1)])
         .expect("populate prepared cache");
     // Keep the prepared handle alive while a separate connection publishes DDL.
     rows(
@@ -2234,7 +2272,8 @@ fn prepared_update_replans_after_another_session_adds_a_column() {
         "ALTER TABLE test.prepared_schema ADD COLUMN extra INT DEFAULT 7",
     );
     writer
-        .node_conn().execute_general(&statement, &[PreparedValue::SignedLongLong(1)])
+        .node_conn()
+        .execute_general(&statement, &[PreparedValue::SignedLongLong(1)])
         .expect("execute against the new schema");
     assert_eq!(
         displayed(rows(&mut writer, "SELECT * FROM test.prepared_schema")),
@@ -2245,7 +2284,8 @@ fn prepared_update_replans_after_another_session_adds_a_column() {
         "ALTER TABLE test.prepared_schema DROP COLUMN extra",
     );
     writer
-        .node_conn().execute_general(&statement, &[PreparedValue::SignedLongLong(1)])
+        .node_conn()
+        .execute_general(&statement, &[PreparedValue::SignedLongLong(1)])
         .expect("execute after dropping the column");
     assert_eq!(
         displayed(rows(&mut writer, "SELECT * FROM test.prepared_schema")),
@@ -2259,7 +2299,10 @@ fn prepared_update_replans_after_another_session_adds_a_column() {
 #[test]
 fn cluster_create_table_foreign_key_resolves_parent_like_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut s = stack.factory.open_session(session_context(901)).expect("session");
+    let mut s = stack
+        .factory
+        .open_session(session_context(901))
+        .expect("session");
     let code = |s: &mut crate::Session, sql: &str| {
         s.node_conn()
             .execute_write(sql)
@@ -2276,7 +2319,12 @@ fn cluster_create_table_foreign_key_resolves_parent_like_go() {
     );
     let meta = rows(&mut s, "SHOW CREATE TABLE test.fk_c");
     let ddl = displayed(meta)[0][1].clone();
-    assert!(ddl.contains("CONSTRAINT `fk_1` FOREIGN KEY (`pid`) REFERENCES `fk_p` (`id`) ON DELETE CASCADE"), "{ddl}");
+    assert!(
+        ddl.contains(
+            "CONSTRAINT `fk_1` FOREIGN KEY (`pid`) REFERENCES `fk_p` (`id`) ON DELETE CASCADE"
+        ),
+        "{ddl}"
+    );
     assert!(ddl.contains("KEY `fk_1` (`pid`)"), "auto FK index: {ddl}");
     // Missing parent: 1824 (checks on); accepted with checks off.
     assert_eq!(
@@ -2434,7 +2482,10 @@ fn historical_read_batch_schema_data_and_timestamp_lifetime() {
         vec![vec!["1", "10"]]
     );
     rows(&mut session, "EXPLAIN UPDATE t SET v=30");
-    session.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
+    session
+        .node_conn()
+        .control_transaction("BEGIN PESSIMISTIC")
+        .unwrap();
     let error = session
         .node_conn()
         .execute("SELECT * FROM t FOR UPDATE")
@@ -2445,7 +2496,10 @@ fn historical_read_batch_schema_data_and_timestamp_lifetime() {
         "can not execute write statement when 'tidb_snapshot' is set"
     );
     session.node_conn().control_transaction("ROLLBACK").unwrap();
-    session.node_conn().control_transaction("BEGIN OPTIMISTIC").unwrap();
+    session
+        .node_conn()
+        .control_transaction("BEGIN OPTIMISTIC")
+        .unwrap();
     assert_eq!(
         displayed(rows(&mut session, "SELECT * FROM t FOR UPDATE")),
         vec![vec!["1", "10"]]
@@ -2993,7 +3047,11 @@ fn ignored_table_options_warn_through_the_parser_as_go_does() {
     // then the write.
     let sql = "CREATE TABLE test.a (id INT PRIMARY KEY) PAGE_CHECKSUM=1 COMPRESSION='zlib'";
     let parsed = session.parse_at_statement_boundary(sql).unwrap();
-    assert!(session.node_conn().execute_stmt(sql, &parsed).unwrap().is_none());
+    assert!(session
+        .node_conn()
+        .execute_stmt(sql, &parsed)
+        .unwrap()
+        .is_none());
     let warnings = displayed(rows(&mut session, "SHOW WARNINGS"));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(warnings[0][..2], ["Warning", "1064"]);
@@ -3004,7 +3062,11 @@ fn ignored_table_options_warn_through_the_parser_as_go_does() {
     );
     let sql = "CREATE TABLE test.b (a INT)";
     let parsed = session.parse_at_statement_boundary(sql).unwrap();
-    assert!(session.node_conn().execute_stmt(sql, &parsed).unwrap().is_none());
+    assert!(session
+        .node_conn()
+        .execute_stmt(sql, &parsed)
+        .unwrap()
+        .is_none());
     assert!(rows(&mut session, "SHOW WARNINGS").is_empty());
     let created = displayed(rows(&mut session, "SHOW CREATE TABLE test.a"));
     assert!(
@@ -3251,12 +3313,17 @@ fn the_domain_reports_its_ddl_and_binding_statuses() {
     );
     // Session scope only: GLOBAL drops it.
     assert_eq!(
-        displayed(rows(&mut session, "SHOW STATUS LIKE 'last_plan_binding_update_time'")),
+        displayed(rows(
+            &mut session,
+            "SHOW STATUS LIKE 'last_plan_binding_update_time'"
+        )),
         [["last_plan_binding_update_time", "0000-00-00 00:00:00"]]
     );
-    assert!(
-        displayed(rows(&mut session, "SHOW GLOBAL STATUS LIKE 'last_plan_binding%'")).is_empty()
-    );
+    assert!(displayed(rows(
+        &mut session,
+        "SHOW GLOBAL STATUS LIKE 'last_plan_binding%'"
+    ))
+    .is_empty());
 }
 
 /// Go's label-rule DDL on the production node: `ALTER TABLE [PARTITION]
@@ -3652,7 +3719,8 @@ fn result_column_flags_follow_gos_null_and_binary_stamps() {
         ("SELECT GREATEST(a, b) FROM t", 4224),
     ] {
         let mut result = session.node_conn().execute(sql).unwrap();
-        let fields = crate::domain::resultset_source::ResultSetSource::fields(result.source()).unwrap();
+        let fields =
+            crate::domain::resultset_source::ResultSetSource::fields(result.source()).unwrap();
         assert_eq!(fields[0].field_type.flags, flag, "{sql}");
     }
 }
@@ -4253,7 +4321,10 @@ fn table_metadata_answers_follow_go() {
         .execute_write("ALTER TABLE md ADD INDEX kb (b), ALTER INDEX kb INVISIBLE")
         .unwrap_err();
     let invisible = format!("{invisible:?}");
-    assert!(invisible.contains("Key 'kb' doesn't exist in table 'md'"), "{invisible}");
+    assert!(
+        invisible.contains("Key 'kb' doesn't exist in table 'md'"),
+        "{invisible}"
+    );
 }
 
 /// Bootstrap creates Go's `sys` schema with `schema_unused_indexes` and the
@@ -4282,7 +4353,11 @@ fn bootstrap_views_and_column_defaults_follow_go() {
         "select column_name, column_default from information_schema.columns \
          where table_schema = 'test' and table_name = 'nd' order by ordinal_position",
     ));
-    assert_eq!(defaults, [["a", "NULL"], ["b", "NULL"], ["c", "5"]], "{defaults:?}");
+    assert_eq!(
+        defaults,
+        [["a", "NULL"], ["b", "NULL"], ["c", "5"]],
+        "{defaults:?}"
+    );
 }
 
 /// Go refuses an unsupported ALTER specification only after the table
@@ -4471,7 +4546,8 @@ fn add_and_drop_column_run_as_persisted_jobs_like_go() {
         key.extend_from_slice(&((value as u64) ^ (1 << 63)).to_be_bytes());
         key
     }
-    let index = |id: i64, index: i64| tidb_tablecodec::table_key::encode_table_index_prefix(id, index);
+    let index =
+        |id: i64, index: i64| tidb_tablecodec::table_key::encode_table_index_prefix(id, index);
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1941)).unwrap();
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
@@ -5377,7 +5453,8 @@ fn modify_column_runs_as_a_persisted_job_like_go() {
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
-    let index = |id: i64, index: i64| tidb_tablecodec::table_key::encode_table_index_prefix(id, index);
+    let index =
+        |id: i64, index: i64| tidb_tablecodec::table_key::encode_table_index_prefix(id, index);
     const TEMP: i64 = 0x7fff_0000_0000_0000;
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1944)).unwrap();
@@ -5592,19 +5669,27 @@ fn modify_column_runs_as_a_persisted_job_like_go() {
     // The filled-in time lies between the clock readings around the ALTER,
     // however long the job took (a zone applied wrongly is hours off).
     let seconds = |session: &mut Session, sql: &str| -> i64 {
-        displayed(rows(session, sql))[0][0].parse().expect("a unix timestamp")
+        displayed(rows(session, sql))[0][0]
+            .parse()
+            .expect("a unix timestamp")
     };
     let before = seconds(&mut session, "select unix_timestamp()");
     rows(&mut session, "alter table tz modify a timestamp not null");
     let filled = seconds(&mut session, "select unix_timestamp(a) from tz");
     let after = seconds(&mut session, "select unix_timestamp()");
-    assert!((before..=after).contains(&filled), "{before} <= {filled} <= {after}");
+    assert!(
+        (before..=after).contains(&filled),
+        "{before} <= {filled} <= {after}"
+    );
     rows(&mut session, "set @@time_zone = 'Asia/Tokyo'");
     let before = seconds(&mut session, "select unix_timestamp()");
     rows(&mut session, "alter table tz modify b timestamp not null");
     let filled = seconds(&mut session, "select unix_timestamp(b) from tz");
     let after = seconds(&mut session, "select unix_timestamp()");
-    assert!((before..=after).contains(&filled), "{before} <= {filled} <= {after}");
+    assert!(
+        (before..=after).contains(&filled),
+        "{before} <= {filled} <= {after}"
+    );
 }
 
 /// TRUNCATE TABLE runs as Go's persisted job (`executor.TruncateTable`, the
@@ -5701,8 +5786,14 @@ fn concurrent_create_tables_go_through_one_submit_loop() {
                     .open_session(session_context(170 + worker))
                     .expect("session opens");
                 barrier.wait();
-                rows(&mut session, &format!("CREATE TABLE test.fast_{worker} (id int primary key)"));
-                rows(&mut session, &format!("INSERT INTO test.fast_{worker} VALUES ({worker})"));
+                rows(
+                    &mut session,
+                    &format!("CREATE TABLE test.fast_{worker} (id int primary key)"),
+                );
+                rows(
+                    &mut session,
+                    &format!("INSERT INTO test.fast_{worker} VALUES ({worker})"),
+                );
             });
         }
     });
@@ -5724,12 +5815,21 @@ fn concurrent_create_tables_go_through_one_submit_loop() {
     let mut created: Vec<String> = jobs
         .iter()
         .flat_map(|job| {
-            assert!(job[0] == "create table" || job[0] == "create tables", "{jobs:?}");
+            assert!(
+                job[0] == "create table" || job[0] == "create tables",
+                "{jobs:?}"
+            );
             job[1].split(',').map(str::to_owned).collect::<Vec<_>>()
         })
         .collect();
     created.sort();
-    assert_eq!(created, (0..8).map(|worker| format!("fast_{worker}")).collect::<Vec<_>>(), "{jobs:?}");
+    assert_eq!(
+        created,
+        (0..8)
+            .map(|worker| format!("fast_{worker}"))
+            .collect::<Vec<_>>(),
+        "{jobs:?}"
+    );
 }
 
 /// Go `executeFlashbackTable` / `executeRecoverTable` and `onRecoverTable`,
@@ -5748,7 +5848,8 @@ fn flashback_and_recover_table_bring_a_dropped_table_back_as_go() {
     fn query(session: &mut Session, sql: &str) -> Vec<Vec<String>> {
         displayed(rows(session, sql))
     }
-    let auto_increment = "select auto_increment from information_schema.tables where table_name = 'rt'";
+    let auto_increment =
+        "select auto_increment from information_schema.tables where table_name = 'rt'";
     for sql in [
         "replace into mysql.tidb values ('tikv_gc_safe_point', '20000101-00:00:00 +0000', '')",
         "create table test.rt (id int primary key auto_increment, v int)",
@@ -5764,7 +5865,10 @@ fn flashback_and_recover_table_bring_a_dropped_table_back_as_go() {
     assert_eq!(query(&mut session, table_id), id);
     assert_eq!(query(&mut session, auto_increment), [["0"]]);
     query(&mut session, "insert into test.rt (v) values (30)");
-    assert_eq!(query(&mut session, "select id, v from test.rt"), [["30001", "30"]]);
+    assert_eq!(
+        query(&mut session, "select id, v from test.rt"),
+        [["30001", "30"]]
+    );
     assert_eq!(
         query_error(&mut session, "flashback table test.rt"),
         (
@@ -5776,7 +5880,10 @@ fn flashback_and_recover_table_bring_a_dropped_table_back_as_go() {
     query(&mut session, "drop table test.rt");
     query(&mut session, "flashback table test.rt to rt2");
     assert_eq!(query(&mut session, "show tables in test"), [["rt2"]]);
-    assert_eq!(query(&mut session, "select id, v from test.rt2"), Vec::<Vec<String>>::new());
+    assert_eq!(
+        query(&mut session, "select id, v from test.rt2"),
+        Vec::<Vec<String>>::new()
+    );
     assert_eq!(
         query_error(&mut session, "flashback table test.rt to rt2"),
         (
@@ -5817,7 +5924,10 @@ fn flashback_and_recover_table_bring_a_dropped_table_back_as_go() {
                 .to_owned()
         )
     );
-    assert_eq!(query(&mut session, "select @@global.tidb_gc_enable"), [["1"]]);
+    assert_eq!(
+        query(&mut session, "select @@global.tidb_gc_enable"),
+        [["1"]]
+    );
 }
 
 /// Go `TestFlashbackTable`'s foreign-key cases (b1322c5d663): a standalone
@@ -5841,9 +5951,13 @@ fn test_flashback_table_foreign_keys() {
     // Go `mockGC`: the delete-range emulator stopped, so a dropped table
     // keeps its rows, and the GC safe point 48 hours back.
     tidb_ddl_util::emulator_gc_disable();
-    let time_before_drop =
-        (chrono::Local::now() - chrono::Duration::hours(48)).format("%Y%m%d-%H:%M:%S %z").to_string();
-    query(&mut session, "delete from mysql.tidb where variable_name in ( 'tikv_gc_safe_point','tikv_gc_enable' )");
+    let time_before_drop = (chrono::Local::now() - chrono::Duration::hours(48))
+        .format("%Y%m%d-%H:%M:%S %z")
+        .to_string();
+    query(
+        &mut session,
+        "delete from mysql.tidb where variable_name in ( 'tikv_gc_safe_point','tikv_gc_enable' )",
+    );
     query(
         &mut session,
         &format!(
@@ -5864,17 +5978,35 @@ fn test_flashback_table_foreign_keys() {
     ] {
         query(&mut session, sql);
     }
-    assert_eq!(query_error(&mut session, "flashback table c to p").0, ERR_UNSUPPORTED_DDL_OPERATION);
-    assert_eq!(query(&mut session, "show tables like 'p'"), Vec::<Vec<String>>::new());
+    assert_eq!(
+        query_error(&mut session, "flashback table c to p").0,
+        ERR_UNSUPPORTED_DDL_OPERATION
+    );
+    assert_eq!(
+        query(&mut session, "show tables like 'p'"),
+        Vec::<Vec<String>>::new()
+    );
     query(&mut session, "create table p (id int primary key)");
-    assert_eq!(query_error(&mut session, "flashback table c").0, ERR_UNSUPPORTED_DDL_OPERATION);
-    assert_eq!(query(&mut session, "show tables like 'c'"), Vec::<Vec<String>>::new());
+    assert_eq!(
+        query_error(&mut session, "flashback table c").0,
+        ERR_UNSUPPORTED_DDL_OPERATION
+    );
+    assert_eq!(
+        query(&mut session, "show tables like 'c'"),
+        Vec::<Vec<String>>::new()
+    );
 
     // The same guard applies when recovering a parent another table refers to.
     query(&mut session, "drop table p");
     query(&mut session, "set foreign_key_checks = 0");
-    query(&mut session, "create table c (id int primary key, pid int, foreign key (pid) references p(id))");
-    assert_eq!(query_error(&mut session, "recover table p").0, ERR_UNSUPPORTED_DDL_OPERATION);
+    query(
+        &mut session,
+        "create table c (id int primary key, pid int, foreign key (pid) references p(id))",
+    );
+    assert_eq!(
+        query_error(&mut session, "recover table p").0,
+        ERR_UNSUPPORTED_DDL_OPERATION
+    );
 
     // Renaming a self-referencing table also renames its foreign-key endpoint.
     for sql in [
@@ -5899,7 +6031,10 @@ fn test_flashback_table_foreign_keys() {
     );
     query(&mut session, "insert into restored_tree values (3, 1)");
     query(&mut session, "delete from restored_tree where id = 1");
-    assert_eq!(query(&mut session, "select * from restored_tree"), Vec::<Vec<String>>::new());
+    assert_eq!(
+        query(&mut session, "select * from restored_tree"),
+        Vec::<Vec<String>>::new()
+    );
 }
 
 /// Go `executeFlashbackDatabase` / `onRecoverSchema`, pinned to gorun: the
@@ -5938,10 +6073,16 @@ fn flashback_database_brings_a_dropped_schema_back_as_go() {
         [["0"]]
     );
     query(&mut session, "insert into d1.t (v) values (30)");
-    assert_eq!(query(&mut session, "select id, v from d1.t"), [["30001", "30"]]);
+    assert_eq!(
+        query(&mut session, "select id, v from d1.t"),
+        [["30001", "30"]]
+    );
     assert_eq!(
         query_error(&mut session, "flashback database d1"),
-        (1007, "Can't create database 'd1'; database exists".to_owned())
+        (
+            1007,
+            "Can't create database 'd1'; database exists".to_owned()
+        )
     );
 
     query(&mut session, "drop database d1");
@@ -5963,9 +6104,15 @@ fn flashback_database_brings_a_dropped_schema_back_as_go() {
     );
     assert_eq!(
         query_error(&mut session, "flashback database nosuch"),
-        (1105, "Can't find dropped database: nosuch in DDL history jobs".to_owned())
+        (
+            1105,
+            "Can't find dropped database: nosuch in DDL history jobs".to_owned()
+        )
     );
-    assert_eq!(query(&mut session, "select @@global.tidb_gc_enable"), [["1"]]);
+    assert_eq!(
+        query(&mut session, "select @@global.tidb_gc_enable"),
+        [["1"]]
+    );
 }
 
 /// Go `addHistoryDDLJob2Table`, run on the DDL step's session: the history
@@ -6046,7 +6193,10 @@ fn ddl_mdl_info_row_is_gos_replace_on_the_step_session() {
     });
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
-        let registered = displayed(rows(&mut probe, "select table_ids from mysql.tidb_mdl_info"));
+        let registered = displayed(rows(
+            &mut probe,
+            "select table_ids from mysql.tidb_mdl_info",
+        ));
         if registered == [[table_id.clone()]] {
             break;
         }
@@ -6091,7 +6241,10 @@ fn ddl_delete_range_row_is_gos_insert_on_a_pooled_session() {
     assert_eq!(recorded.len(), 1, "{recorded:?}");
     assert_eq!(recorded[0][0], "1");
     let ts = recorded[0][1].parse::<u64>().unwrap();
-    assert!(ts > finished_ts, "delete-range ts {ts} is not after FinishedTS {finished_ts}");
+    assert!(
+        ts > finished_ts,
+        "delete-range ts {ts} is not after FinishedTS {finished_ts}"
+    );
 }
 
 /// Go `CommandDDLJobsExec` over `ddl.processJobs`: ADMIN PAUSE / RESUME /
@@ -6304,23 +6457,38 @@ fn the_ddl_session_pool_is_gos_sess_pool_over_the_node() {
     use tidb_ddl_build::session_pool::DdlSessionPool;
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(304)).unwrap();
-    rows(&mut session, "CREATE TABLE test.ddlsess (a INT PRIMARY KEY)");
+    rows(
+        &mut session,
+        "CREATE TABLE test.ddlsess (a INT PRIMARY KEY)",
+    );
     let pool = crate::ddl_session_pool::NodeDdlSessionPool::default();
     pool.bind(&stack.factory);
-    let sess_pool = pool.sess_pool().expect("a bound pool has Go's session pool");
+    let sess_pool = pool
+        .sess_pool()
+        .expect("a bound pool has Go's session pool");
     let context = sess_pool.get().expect("a pooled session");
     let sess = tidb_ddl_session::Session::new(Arc::clone(&context));
     let background = tidb_sqlexec::BackgroundContext;
     sess.run_in_txn(|sess| {
         assert!(sess.txn().unwrap().is_some_and(|txn| txn.start_ts() > 0));
-        sess.execute(&background, "INSERT INTO test.ddlsess VALUES (1)", "test", &[])
-            .map(|_| ())
-            .map_err(|error| tidb_ddl_session::Error::new(error.to_string()))
+        sess.execute(
+            &background,
+            "INSERT INTO test.ddlsess VALUES (1)",
+            "test",
+            &[],
+        )
+        .map(|_| ())
+        .map_err(|error| tidb_ddl_session::Error::new(error.to_string()))
     })
     .expect("the transaction commits");
     sess.begin(&background).unwrap();
-    sess.execute(&background, "INSERT INTO test.ddlsess VALUES (2)", "test", &[])
-        .unwrap();
+    sess.execute(
+        &background,
+        "INSERT INTO test.ddlsess VALUES (2)",
+        "test",
+        &[],
+    )
+    .unwrap();
     sess.rollback();
     assert!(sess.txn().unwrap().is_none());
     let read = sess
@@ -6340,8 +6508,14 @@ fn a_sync_load_reads_an_evicted_column_on_the_domains_sessions_as_go() {
     use tidb_stats_handle_syncload::sync_load::StatisticsItemLoader as _;
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(310)).unwrap();
-    rows(&mut session, "CREATE TABLE test.synced (id INT PRIMARY KEY, v INT)");
-    rows(&mut session, "INSERT INTO test.synced VALUES (1, 1), (2, 2), (3, 3)");
+    rows(
+        &mut session,
+        "CREATE TABLE test.synced (id INT PRIMARY KEY, v INT)",
+    );
+    rows(
+        &mut session,
+        "INSERT INTO test.synced VALUES (1, 1), (2, 2), (3, 3)",
+    );
     rows(&mut session, "ANALYZE TABLE test.synced");
     let table_id = match rows(
         &mut session,
@@ -6363,7 +6537,13 @@ fn a_sync_load_reads_an_evicted_column_on_the_domains_sessions_as_go() {
     evicted.hist_coll.drop_evicted();
     stats.publish_analyzed_table(table_id, evicted);
     let v_column = 2;
-    assert!(stats.get(table_id).unwrap().column_load_needed(v_column, true).1);
+    assert!(
+        stats
+            .get(table_id)
+            .unwrap()
+            .column_load_needed(v_column, true)
+            .1
+    );
 
     let loader = tidb_domain_core::domain::ClusterStatisticsItemLoader {
         domain: Arc::downgrade(&stack.factory),
@@ -6372,17 +6552,15 @@ fn a_sync_load_reads_an_evicted_column_on_the_domains_sessions_as_go() {
         global_vars: stack.factory.global_vars.clone(),
     };
     loader
-        .load_items(
-            &[tidb_model::StatsLoadItem {
-                table_item_id: tidb_model::TableItemID {
-                    table_id,
-                    id: v_column,
-                    is_index: false,
-                    is_sync_load_failed: false,
-                },
-                full_load: true,
-            }],
-        )
+        .load_items(&[tidb_model::StatsLoadItem {
+            table_item_id: tidb_model::TableItemID {
+                table_id,
+                id: v_column,
+                is_index: false,
+                is_sync_load_failed: false,
+            },
+            full_load: true,
+        }])
         .expect("the item loads on the domain's sessions");
     let table = stats.get(table_id).unwrap();
     assert!(!table.column_load_needed(v_column, true).1);
@@ -6403,8 +6581,14 @@ fn a_sync_load_fails_under_the_read_failpoints_then_loads() {
     use tidb_stats_handle_syncload::sync_load::StatisticsItemLoader as _;
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(315)).unwrap();
-    rows(&mut session, "CREATE TABLE test.t (a INT, b INT, c INT, PRIMARY KEY (a), KEY idx (b))");
-    rows(&mut session, "INSERT INTO test.t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)");
+    rows(
+        &mut session,
+        "CREATE TABLE test.t (a INT, b INT, c INT, PRIMARY KEY (a), KEY idx (b))",
+    );
+    rows(
+        &mut session,
+        "INSERT INTO test.t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)",
+    );
     rows(&mut session, "ANALYZE TABLE test.t ALL COLUMNS");
     let table_id = match rows(
         &mut session,
@@ -6417,7 +6601,12 @@ fn a_sync_load_fails_under_the_read_failpoints_then_loads() {
     let stats = &stack.factory.stats;
     let c_column = 3;
     let item = tidb_model::StatsLoadItem {
-        table_item_id: tidb_model::TableItemID { table_id, id: c_column, is_index: false, is_sync_load_failed: false },
+        table_item_id: tidb_model::TableItemID {
+            table_id,
+            id: c_column,
+            is_index: false,
+            is_sync_load_failed: false,
+        },
         full_load: true,
     };
     let loader = tidb_domain_core::domain::ClusterStatisticsItemLoader {
@@ -6427,14 +6616,34 @@ fn a_sync_load_fails_under_the_read_failpoints_then_loads() {
         global_vars: stack.factory.global_vars.clone(),
     };
     for (path, terms) in [
-        ("github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOnePanic", "panic"),
-        ("github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOneFail", "return(true)"),
-        ("github.com/pingcap/tidb/pkg/statistics/handle/syncload/handleOneItemTaskPanic", "panic"),
+        (
+            "github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOnePanic",
+            "panic",
+        ),
+        (
+            "github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOneFail",
+            "return(true)",
+        ),
+        (
+            "github.com/pingcap/tidb/pkg/statistics/handle/syncload/handleOneItemTaskPanic",
+            "panic",
+        ),
     ] {
-        let evicted = Arc::new(stats.get(table_id).unwrap().copy_as(tidb_stats::CopyIntent::AllDataWritable));
+        let evicted = Arc::new(
+            stats
+                .get(table_id)
+                .unwrap()
+                .copy_as(tidb_stats::CopyIntent::AllDataWritable),
+        );
         evicted.hist_coll.drop_evicted();
         stats.publish_analyzed_table(table_id, evicted);
-        assert!(stats.get(table_id).unwrap().column_load_needed(c_column, true).1);
+        assert!(
+            stats
+                .get(table_id)
+                .unwrap()
+                .column_load_needed(c_column, true)
+                .1
+        );
         {
             let _guard = tidb_failpoint::enable_for_test(path, terms);
             let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -6443,14 +6652,25 @@ fn a_sync_load_fails_under_the_read_failpoints_then_loads() {
             // A panic inside the statistics session is Go `CallWithSCtx`'s
             // recovered error; outside it, the worker's (`handle_task`).
             match (terms, failed) {
-                ("return(true)", Ok(Err(error))) => assert_eq!(error, "gofail ReadStatsForOne error"),
+                ("return(true)", Ok(Err(error))) => {
+                    assert_eq!(error, "gofail ReadStatsForOne error")
+                }
                 ("panic", Ok(Err(error))) => assert!(error.contains("panic"), "{path}: {error}"),
                 ("panic", Err(_)) => {}
                 (_, other) => panic!("{path}: {:?}", other.map(|result| result.map(|_| ()))),
             }
-            assert!(stats.get(table_id).unwrap().column_load_needed(c_column, true).1, "{path}");
+            assert!(
+                stats
+                    .get(table_id)
+                    .unwrap()
+                    .column_load_needed(c_column, true)
+                    .1,
+                "{path}"
+            );
         }
-        loader.load_items(std::slice::from_ref(&item)).expect("the item loads once the failpoint is off");
+        loader
+            .load_items(std::slice::from_ref(&item))
+            .expect("the item loads once the failpoint is off");
         let table = stats.get(table_id).unwrap();
         assert!(!table.column_load_needed(c_column, true).1, "{path}");
         let column = table.hist_coll.get_column(c_column).unwrap();
@@ -6464,11 +6684,17 @@ fn a_sync_load_fails_under_the_read_failpoints_then_loads() {
 fn workload_learning_saves_read_table_cost_metrics() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(313)).unwrap();
-    rows(&mut session, "CREATE TABLE test.test (a int, b int, index idx(a))");
+    rows(
+        &mut session,
+        "CREATE TABLE test.test (a int, b int, index idx(a))",
+    );
     let handle = tidb_workloadlearning::Handle::new(workload_learning_pool(&stack));
     let metrics = std::collections::HashMap::from([(1, workload_metric("test", 10, 10, 10, 1.0))]);
     handle.save_table_read_cost_metrics(&metrics, now_naive(), now_naive());
-    assert_eq!(rows(&mut session, "SELECT * FROM mysql.tidb_workload_values").len(), 1);
+    assert_eq!(
+        rows(&mut session, "SELECT * FROM mysql.tidb_workload_values").len(),
+        1
+    );
 }
 
 /// Go `workloadlearning.TestAccumulateMetricsGroupByTableID`.
@@ -6476,22 +6702,55 @@ fn workload_learning_saves_read_table_cost_metrics() {
 fn workload_learning_accumulates_metrics_by_table_id() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(314)).unwrap();
-    rows(&mut session, "CREATE TABLE test.test1 (a int, b int, index idx(a))");
-    rows(&mut session, "CREATE TABLE test.test2 (a int, b int, index idx(b))");
+    rows(
+        &mut session,
+        "CREATE TABLE test.test1 (a int, b int, index idx(a))",
+    );
+    rows(
+        &mut session,
+        "CREATE TABLE test.test2 (a int, b int, index idx(b))",
+    );
     let catalog = stack.factory.catalog.get_latest();
-    let id = |name: &str| catalog.table_info_by_name("test", name).unwrap().1.read().id;
-    let mut previous = std::collections::HashMap::from([(id("test1"), workload_metric("test1", 10, 10, 1, 0.0))]);
+    let id = |name: &str| {
+        catalog
+            .table_info_by_name("test", name)
+            .unwrap()
+            .1
+            .read()
+            .id
+    };
+    let mut previous =
+        std::collections::HashMap::from([(id("test1"), workload_metric("test1", 10, 10, 1, 0.0))]);
     tidb_workloadlearning::accumulate_metrics_group_by_table_id(
-        vec![Some(workload_metric("test1", 10, 10, 0, 0.0)), Some(workload_metric("test2", 10, 10, 0, 0.0))],
+        vec![
+            Some(workload_metric("test1", 10, 10, 0, 0.0)),
+            Some(workload_metric("test2", 10, 10, 0, 0.0)),
+        ],
         2,
         &mut previous,
         &catalog,
     );
     assert_eq!(previous.len(), 2);
     let test1 = &previous[&id("test1")];
-    assert_eq!((test1.read_frequency, test1.table_scan_time, test1.table_mem_usage, test1.table_read_cost), (3, 30, 30, 0.0));
+    assert_eq!(
+        (
+            test1.read_frequency,
+            test1.table_scan_time,
+            test1.table_mem_usage,
+            test1.table_read_cost
+        ),
+        (3, 30, 30, 0.0)
+    );
     let test2 = &previous[&id("test2")];
-    assert_eq!((test2.read_frequency, test2.table_scan_time, test2.table_mem_usage, test2.table_read_cost), (2, 20, 20, 0.0));
+    assert_eq!(
+        (
+            test2.read_frequency,
+            test2.table_scan_time,
+            test2.table_mem_usage,
+            test2.table_read_cost
+        ),
+        (2, 20, 20, 0.0)
+    );
 }
 
 /// Go master's `storage.GetTableSizeStats` reads `mysql.stats_meta` and
@@ -6503,7 +6762,10 @@ fn workload_learning_accumulates_metrics_by_table_id() {
 fn table_sizes_are_read_per_statement_not_from_a_process_cache() {
     let (stack, _users) = cop_backed_stack();
     let mut first = stack.factory.open_session(session_context(308)).unwrap();
-    rows(&mut first, "CREATE TABLE test.sized (id INT PRIMARY KEY, v VARCHAR(64))");
+    rows(
+        &mut first,
+        "CREATE TABLE test.sized (id INT PRIMARY KEY, v VARCHAR(64))",
+    );
     rows(
         &mut first,
         "INSERT INTO test.sized VALUES (1, 'aaaaaaaaaaaaaaaa'), (2, 'bbbbbbbbbbbbbbbb')",
@@ -6542,7 +6804,10 @@ fn a_ttl_session_reports_its_last_statements_affected_rows() {
     use tidb_ttl_ttlworker::SessionVars as _;
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(81))
+        .expect("session opens");
     rows(&mut session, "create table test.t(a int primary key)");
     let affected = stack
         .factory
@@ -6550,7 +6815,9 @@ fn a_ttl_session_reports_its_last_statements_affected_rows() {
         .with_session(|pooled| {
             pooled.with_session_context(|context| {
                 let se = tidb_ttl::session::TtlSession::new(
-                    tidb_ttl_ttlworker::SctxRef(tidb_ttl_ttlworker::SysSessionContext::ttl_session_context(context)),
+                    tidb_ttl_ttlworker::SctxRef(
+                        tidb_ttl_ttlworker::SysSessionContext::ttl_session_context(context),
+                    ),
                     Box::new(|| {}),
                 );
                 let run = |sql: &str| {
@@ -6577,48 +6844,92 @@ fn a_ttl_session_reports_its_last_statements_affected_rows() {
 fn test_ttl_delete_rejects_reused_key_name() {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(81))
+        .expect("session opens");
     rows(&mut session, "use test");
     rows(&mut session, "create table ttl_key_reuse (id int primary key clustered, other int, ts datetime) TTL=ts + interval 1 day");
-    rows(&mut session, "insert into ttl_key_reuse values (1,100,'2000-01-01')");
+    rows(
+        &mut session,
+        "insert into ttl_key_reuse values (1,100,'2000-01-01')",
+    );
     let physical_table = |stack: &UnistoreClusterStack| {
-        let info = stack.factory.catalog.get_latest().table_info_by_name("test", "ttl_key_reuse").expect("table").1;
-        tidb_ttl::cache::table::new_physical_table("test".into(), &info, "".into()).expect("physical table")
+        let info = stack
+            .factory
+            .catalog
+            .get_latest()
+            .table_info_by_name("test", "ttl_key_reuse")
+            .expect("table")
+            .1;
+        tidb_ttl::cache::table::new_physical_table("test".into(), &info, "".into())
+            .expect("physical table")
     };
     let tbl = physical_table(&stack);
     let expire = tidb_timer::go_time::GoTime::from_unix(1_577_836_800, 0);
     // Retain the scanned key and metadata, then reuse its SQL name for another column.
     let key_rows = vec![vec![tidb_datatype::Datum::new_int(1)]];
-    rows(&mut session, "insert into ttl_key_reuse values (2,1,'2000-01-01')");
-    rows(&mut session, "alter table ttl_key_reuse rename column id to old_id");
-    rows(&mut session, "alter table ttl_key_reuse rename column other to id");
+    rows(
+        &mut session,
+        "insert into ttl_key_reuse values (2,1,'2000-01-01')",
+    );
+    rows(
+        &mut session,
+        "alter table ttl_key_reuse rename column id to old_id",
+    );
+    rows(
+        &mut session,
+        "alter table ttl_key_reuse rename column other to id",
+    );
     let execute = |tbl: &tidb_ttl::cache::table::PhysicalTable| {
-        let sql = tidb_ttl::sql_builder::build_delete_sql(tbl, &key_rows, &expire).expect("delete sql");
+        let sql =
+            tidb_ttl::sql_builder::build_delete_sql(tbl, &key_rows, &expire).expect("delete sql");
         stack
             .factory
             .advanced_sys_session_pool()
             .with_session(|pooled| {
                 pooled.with_session_context(|context| {
                     let se = tidb_ttl::session::TtlSession::new(
-                        tidb_ttl_ttlworker::SctxRef(tidb_ttl_ttlworker::SysSessionContext::ttl_session_context(context)),
+                        tidb_ttl_ttlworker::SctxRef(
+                            tidb_ttl_ttlworker::SysSessionContext::ttl_session_context(context),
+                        ),
                         Box::new(|| {}),
                     );
                     let tbl_se = tidb_ttl_ttlworker::session::new_table_session(&se, tbl, &expire);
-                    let (_, retry, err) = tbl_se.execute_sql_with_check(&tidb_gocontext::Context::background(), None, &sql);
+                    let (_, retry, err) = tbl_se.execute_sql_with_check(
+                        &tidb_gocontext::Context::background(),
+                        None,
+                        &sql,
+                    );
                     Ok::<_, tidb_syssession::SysSessionError>((retry, err))
                 })
             })
             .unwrap()
     };
     let (retry, err) = execute(&tbl);
-    assert!(err.as_deref().is_some_and(|err| err.contains("key column")), "{err:?}");
+    assert!(
+        err.as_deref().is_some_and(|err| err.contains("key column")),
+        "{err:?}"
+    );
     assert!(!retry);
     // The DELETE may run before metadata validation, but it must be rolled back.
-    assert_eq!(displayed(rows(&mut session, "select old_id,id from ttl_key_reuse order by old_id")), [["1", "100"], ["2", "1"]]);
+    assert_eq!(
+        displayed(rows(
+            &mut session,
+            "select old_id,id from ttl_key_reuse order by old_id"
+        )),
+        [["1", "100"], ["2", "1"]]
+    );
     // A refreshed binding still deletes the originally scanned row, not the later row.
     let tbl = physical_table(&stack);
     assert_eq!(execute(&tbl), (false, None));
-    assert_eq!(displayed(rows(&mut session, "select old_id,id from ttl_key_reuse order by old_id")), [["2", "1"]]);
+    assert_eq!(
+        displayed(rows(
+            &mut session,
+            "select old_id,id from ttl_key_reuse order by old_id"
+        )),
+        [["2", "1"]]
+    );
     rows(&mut session, "admin check table ttl_key_reuse");
 }
 
@@ -6632,10 +6943,19 @@ fn a_ttl_job_deletes_string_keys_holding_percent_signs_as_written() {
     let _boost = boost_ttl_job_schedule_for_test();
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let _ttl_job_manager = stack.factory.start_ttl_job_manager().expect("the TTL job manager starts");
-    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
+    let _ttl_job_manager = stack
+        .factory
+        .start_ttl_job_manager()
+        .expect("the TTL job manager starts");
+    let mut session = stack
+        .factory
+        .open_session(session_context(81))
+        .expect("session opens");
     rows(&mut session, "use test");
-    rows(&mut session, "create table t(id varchar(10) primary key, t timestamp) TTL=`t` + INTERVAL 1 DAY");
+    rows(
+        &mut session,
+        "create table t(id varchar(10) primary key, t timestamp) TTL=`t` + INTERVAL 1 DAY",
+    );
     let table_id: i64 = displayed(rows(
         &mut session,
         "select TIDB_TABLE_ID from information_schema.tables where table_schema='test' and table_name='t'",
@@ -6644,10 +6964,20 @@ fn a_ttl_job_deletes_string_keys_holding_percent_signs_as_written() {
         .unwrap();
     wait_ttl_job_finished(&mut session, table_id);
 
-    rows(&mut session, "insert into t values('a%%b', now() - interval 25 hour)");
+    rows(
+        &mut session,
+        "insert into t values('a%%b', now() - interval 25 hour)",
+    );
     rows(&mut session, "insert into t values('a%b', now())");
-    rows(&mut session, "insert into t values('x%n', now() - interval 25 hour)");
-    let cli = stack.factory.ttl_job_manager().expect("started").get_command_cli();
+    rows(
+        &mut session,
+        "insert into t values('x%n', now() - interval 25 hour)",
+    );
+    let cli = stack
+        .factory
+        .ttl_job_manager()
+        .expect("started")
+        .get_command_cli();
     let res = tidb_ttl_client::command::trigger_new_ttl_job(
         &tidb_ttl_client::Context::background(),
         cli.as_ref(),
@@ -6657,7 +6987,10 @@ fn a_ttl_job_deletes_string_keys_holding_percent_signs_as_written() {
     .unwrap();
     let job_id = res.table_result.unwrap()[0].job_id.clone();
     wait_ttl_job_finished(&mut session, table_id);
-    assert_eq!(displayed(rows(&mut session, "select id from t order by id")), [["a%b"]]);
+    assert_eq!(
+        displayed(rows(&mut session, "select id from t order by id")),
+        [["a%b"]]
+    );
     assert_eq!(
         displayed(rows(
             &mut session,
@@ -6676,10 +7009,19 @@ fn ttl_job_manager_runs_scheduled_and_triggered_jobs_like_go() {
     let _boost = boost_ttl_job_schedule_for_test();
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let _ttl_job_manager = stack.factory.start_ttl_job_manager().expect("the TTL job manager starts");
-    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
+    let _ttl_job_manager = stack
+        .factory
+        .start_ttl_job_manager()
+        .expect("the TTL job manager starts");
+    let mut session = stack
+        .factory
+        .open_session(session_context(81))
+        .expect("session opens");
     rows(&mut session, "use test");
-    rows(&mut session, "create table t(id int primary key, t timestamp) TTL=`t` + INTERVAL 1 DAY");
+    rows(
+        &mut session,
+        "create table t(id int primary key, t timestamp) TTL=`t` + INTERVAL 1 DAY",
+    );
     let table_id: i64 = displayed(rows(
         &mut session,
         "select TIDB_TABLE_ID from information_schema.tables where table_schema='test' and table_name='t'",
@@ -6690,9 +7032,15 @@ fn ttl_job_manager_runs_scheduled_and_triggered_jobs_like_go() {
     // make sure the table had run a job one time to make the test stable
     wait_ttl_job_finished(&mut session, table_id);
 
-    rows(&mut session, "insert into t values(1, now() - interval 25 hour)");
+    rows(
+        &mut session,
+        "insert into t values(1, now() - interval 25 hour)",
+    );
     rows(&mut session, "insert into t values(2, now())");
-    rows(&mut session, "insert into t values(3, now() - interval 25 hour)");
+    rows(
+        &mut session,
+        "insert into t values(3, now() - interval 25 hour)",
+    );
     rows(&mut session, "insert into t values(4, now())");
 
     // Go `ttl/session.ExecuteSQL`: the job's statements run under
@@ -6701,14 +7049,24 @@ fn ttl_job_manager_runs_scheduled_and_triggered_jobs_like_go() {
     let recorded = Arc::clone(&sources);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         use tikv_client::proto::kvrpcpb;
-        if let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::kvrpcpb::PrewriteRequest>() {
-            recorded
-                .lock()
-                .unwrap()
-                .push(request.context.as_ref().map(|context| context.request_source.clone()).unwrap_or_default());
+        if let Some(request) = request
+            .as_any()
+            .downcast_ref::<tikv_client::proto::kvrpcpb::PrewriteRequest>()
+        {
+            recorded.lock().unwrap().push(
+                request
+                    .context
+                    .as_ref()
+                    .map(|context| context.request_source.clone())
+                    .unwrap_or_default(),
+            );
         }
     })));
-    let cli = stack.factory.ttl_job_manager().expect("started").get_command_cli();
+    let cli = stack
+        .factory
+        .ttl_job_manager()
+        .expect("started")
+        .get_command_cli();
     let res = tidb_ttl_client::command::trigger_new_ttl_job(
         &tidb_ttl_client::Context::background(),
         cli.as_ref(),
@@ -6730,7 +7088,10 @@ fn ttl_job_manager_runs_scheduled_and_triggered_jobs_like_go() {
     stack.rpc.set_send_hook(None);
     let sources = sources.lock().unwrap().clone();
     assert!(sources.contains(&"internal_TTL".to_owned()), "{sources:?}");
-    assert_eq!(displayed(rows(&mut session, "select id from t order by id asc")), [["2"], ["4"]]);
+    assert_eq!(
+        displayed(rows(&mut session, "select id from t order by id asc")),
+        [["2"], ["4"]]
+    );
     // The finished job's history row carries Go's summary of the two deletions.
     assert_eq!(
         displayed(rows(
@@ -6753,12 +7114,21 @@ fn ttl_job_compares_datetime_against_the_global_zone_wall_clock() {
     let _boost = boost_ttl_job_schedule_for_test();
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let _ttl_job_manager = stack.factory.start_ttl_job_manager().expect("the TTL job manager starts");
-    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
+    let _ttl_job_manager = stack
+        .factory
+        .start_ttl_job_manager()
+        .expect("the TTL job manager starts");
+    let mut session = stack
+        .factory
+        .open_session(session_context(81))
+        .expect("session opens");
     rows(&mut session, "set @@global.time_zone='+08:00'");
     rows(&mut session, "set @@time_zone='+08:00'");
     rows(&mut session, "use test");
-    rows(&mut session, "create table t(id int primary key, t datetime) TTL=`t` + INTERVAL 1 DAY");
+    rows(
+        &mut session,
+        "create table t(id int primary key, t datetime) TTL=`t` + INTERVAL 1 DAY",
+    );
     let table_id: i64 = displayed(rows(
         &mut session,
         "select TIDB_TABLE_ID from information_schema.tables where table_schema='test' and table_name='t'",
@@ -6767,13 +7137,31 @@ fn ttl_job_compares_datetime_against_the_global_zone_wall_clock() {
         .unwrap();
     wait_ttl_job_finished(&mut session, table_id);
 
-    rows(&mut session, "insert into t values(1, now() - interval 25 hour)");
-    rows(&mut session, "insert into t values(2, now() - interval 23 hour)");
-    let cli = stack.factory.ttl_job_manager().expect("started").get_command_cli();
-    tidb_ttl_client::command::trigger_new_ttl_job(&tidb_ttl_client::Context::background(), cli.as_ref(), "test", "t")
-        .unwrap();
+    rows(
+        &mut session,
+        "insert into t values(1, now() - interval 25 hour)",
+    );
+    rows(
+        &mut session,
+        "insert into t values(2, now() - interval 23 hour)",
+    );
+    let cli = stack
+        .factory
+        .ttl_job_manager()
+        .expect("started")
+        .get_command_cli();
+    tidb_ttl_client::command::trigger_new_ttl_job(
+        &tidb_ttl_client::Context::background(),
+        cli.as_ref(),
+        "test",
+        "t",
+    )
+    .unwrap();
     wait_ttl_job_finished(&mut session, table_id);
-    assert_eq!(displayed(rows(&mut session, "select id from t order by id")), [["2"]]);
+    assert_eq!(
+        displayed(rows(&mut session, "select id from t order by id")),
+        [["2"]]
+    );
 }
 
 /// Go `TestTriggerTTLJobWithIndexScan` (c5c97d97a64): a table whose TTL
@@ -6784,10 +7172,19 @@ fn ttl_job_with_index_scan_persists_the_scan_index_like_go() {
     let _boost = boost_ttl_job_schedule_for_test();
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let _ttl_job_manager = stack.factory.start_ttl_job_manager().expect("the TTL job manager starts");
-    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
+    let _ttl_job_manager = stack
+        .factory
+        .start_ttl_job_manager()
+        .expect("the TTL job manager starts");
+    let mut session = stack
+        .factory
+        .open_session(session_context(81))
+        .expect("session opens");
     rows(&mut session, "use test");
-    rows(&mut session, "create table t(id int primary key, t timestamp, index idx_t(t)) TTL=`t` + INTERVAL 1 DAY");
+    rows(
+        &mut session,
+        "create table t(id int primary key, t timestamp, index idx_t(t)) TTL=`t` + INTERVAL 1 DAY",
+    );
     let table_id: i64 = displayed(rows(
         &mut session,
         "select TIDB_TABLE_ID from information_schema.tables where table_schema='test' and table_name='t'",
@@ -6803,38 +7200,69 @@ fn ttl_job_with_index_scan_persists_the_scan_index_like_go() {
     // make sure the table had run a job one time to make the test stable
     wait_ttl_job_finished(&mut session, table_id);
 
-    rows(&mut session, "insert into t values(1, now() - interval 48 hour)");
+    rows(
+        &mut session,
+        "insert into t values(1, now() - interval 48 hour)",
+    );
     rows(&mut session, "insert into t values(2, now())");
-    rows(&mut session, "insert into t values(3, now() - interval 48 hour)");
+    rows(
+        &mut session,
+        "insert into t values(3, now() - interval 48 hour)",
+    );
     rows(&mut session, "insert into t values(4, now())");
 
-    assert_eq!(trigger_ttl_job_reading_scan_index(&stack, &mut session, table_id), index_id);
-    assert_eq!(displayed(rows(&mut session, "select id from t order by id asc")), [["2"], ["4"]]);
+    assert_eq!(
+        trigger_ttl_job_reading_scan_index(&stack, &mut session, table_id),
+        index_id
+    );
+    assert_eq!(
+        displayed(rows(&mut session, "select id from t order by id asc")),
+        [["2"], ["4"]]
+    );
 
     // Go `lockNewJob(.., allowIndexScan=false)`: with the index scan switched
     // off the task keeps the PK scan format, a NULL scan_index_id.
-    rows(&mut session, "set @@global.tidb_ttl_enable_index_scan = OFF");
-    rows(&mut session, "insert into t values(5, now() - interval 48 hour)");
-    assert_eq!(trigger_ttl_job_reading_scan_index(&stack, &mut session, table_id), "NULL");
-    assert_eq!(displayed(rows(&mut session, "select id from t order by id asc")), [["2"], ["4"]]);
+    rows(
+        &mut session,
+        "set @@global.tidb_ttl_enable_index_scan = OFF",
+    );
+    rows(
+        &mut session,
+        "insert into t values(5, now() - interval 48 hour)",
+    );
+    assert_eq!(
+        trigger_ttl_job_reading_scan_index(&stack, &mut session, table_id),
+        "NULL"
+    );
+    assert_eq!(
+        displayed(rows(&mut session, "select id from t order by id asc")),
+        [["2"], ["4"]]
+    );
     rows(&mut session, "set @@global.tidb_ttl_enable_index_scan = ON");
 }
 
 /// Triggers a TTL job on `test.t`, reads its task's `scan_index_id` while the
 /// job's finish transaction is held, then lets the job finish.
-fn trigger_ttl_job_reading_scan_index(stack: &UnistoreClusterStack, session: &mut crate::Session, table_id: i64) -> String {
+fn trigger_ttl_job_reading_scan_index(
+    stack: &UnistoreClusterStack,
+    session: &mut crate::Session,
+    table_id: i64,
+) -> String {
     // TriggerNewTTLJob does not keep the job's tasks alive until it returns.
     // Hold the finish transaction before commit so this session can still
     // read the persisted scan index before the task rows are removed.
     let finish_gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)> = Arc::default();
     let held = Arc::clone(&finish_gate);
-    let _finish = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ttl/ttlworker/ttl-finish", move |_| {
-        let (allowed, changed) = &*held;
-        let mut allowed = allowed.lock().unwrap();
-        while !*allowed {
-            allowed = changed.wait(allowed).unwrap();
-        }
-    });
+    let _finish = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ttl/ttlworker/ttl-finish",
+        move |_| {
+            let (allowed, changed) = &*held;
+            let mut allowed = allowed.lock().unwrap();
+            while !*allowed {
+                allowed = changed.wait(allowed).unwrap();
+            }
+        },
+    );
     struct AllowFinish(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
     impl Drop for AllowFinish {
         fn drop(&mut self) {
@@ -6844,7 +7272,11 @@ fn trigger_ttl_job_reading_scan_index(stack: &UnistoreClusterStack, session: &mu
     }
     let allow_finish = AllowFinish(finish_gate);
 
-    let cli = stack.factory.ttl_job_manager().expect("started").get_command_cli();
+    let cli = stack
+        .factory
+        .ttl_job_manager()
+        .expect("started")
+        .get_command_cli();
     let res = tidb_ttl_client::command::trigger_new_ttl_job(
         &tidb_ttl_client::Context::background(),
         cli.as_ref(),
@@ -6864,7 +7296,10 @@ fn trigger_ttl_job_reading_scan_index(stack: &UnistoreClusterStack, session: &mu
 
     let scan_index_id = displayed(rows(
         session,
-        &format!("select scan_index_id from mysql.tidb_ttl_task where job_id = '{}'", table_result.job_id),
+        &format!(
+            "select scan_index_id from mysql.tidb_ttl_task where job_id = '{}'",
+            table_result.job_id
+        ),
     ));
     assert_eq!(scan_index_id.len(), 1, "{scan_index_id:?}");
 
@@ -6898,7 +7333,10 @@ fn related_table_ids_include_tables_planned_before_activation_like_go() {
         ))[0][0]
             .clone()
     };
-    let (rt1, rt2) = (id(&mut session, "test", "rt1"), id(&mut session, "test", "rt2"));
+    let (rt1, rt2) = (
+        id(&mut session, "test", "rt1"),
+        id(&mut session, "test", "rt2"),
+    );
     // Go master c4994b2578d matches the name under the column's collation:
     // the schema is `INFORMATION_SCHEMA`.
     let trx = id(&mut session, "INFORMATION_SCHEMA", "TIDB_TRX");
@@ -6911,7 +7349,10 @@ fn related_table_ids_include_tables_planned_before_activation_like_go() {
         ids.sort();
         ids
     };
-    session.node_conn().execute_write("SET autocommit = 0").unwrap();
+    session
+        .node_conn()
+        .execute_write("SET autocommit = 0")
+        .unwrap();
     rows(&mut session, "SELECT * FROM test.rt1");
     rows(&mut session, "SELECT * FROM test.rt2");
     let mut expected = vec![rt1, rt2.clone(), trx.clone()];
@@ -6919,7 +7360,10 @@ fn related_table_ids_include_tables_planned_before_activation_like_go() {
     assert_eq!(related(&mut session), expected);
     session.node_conn().execute_write("ROLLBACK").unwrap();
     // A memory-table read activates nothing: its context is discarded.
-    rows(&mut session, "SELECT COUNT(*) FROM information_schema.ENGINES");
+    rows(
+        &mut session,
+        "SELECT COUNT(*) FROM information_schema.ENGINES",
+    );
     rows(&mut session, "SELECT * FROM test.rt2");
     let mut expected = vec![rt2, trx];
     expected.sort();
@@ -6948,7 +7392,10 @@ fn admin_show_ddl_reports_the_owner_and_running_jobs_like_go() {
             };
             Ok(tidb_ddl::ddl_history::DdlInfo {
                 schema_ver: 77,
-                jobs: vec![job(4, "create table t (a int)"), job(3, "alter table u add index i (a)")],
+                jobs: vec![
+                    job(4, "create table t (a int)"),
+                    job(3, "alter table u add index i (a)"),
+                ],
             })
         }
     }
@@ -6982,13 +7429,19 @@ fn plan_cache_rename_table_rebuilds_for_the_renamed_table() {
     let mut tk_ddl = stack.factory.open_session(session_context(940)).unwrap();
     let last = |tk: &mut Session| displayed(rows(tk, "select @@last_plan_from_cache"));
     rows(&mut tk, "use test");
-    rows(&mut tk, "set session transaction_isolation = 'REPEATABLE-READ'");
+    rows(
+        &mut tk,
+        "set session transaction_isolation = 'REPEATABLE-READ'",
+    );
     rows(&mut tk, "set session tidb_enable_prepared_plan_cache = 1");
     rows(&mut tk, "create table t (a int)");
     rows(&mut tk, "create table t_new (a int)");
     rows(&mut tk, "insert into t values (1)");
     rows(&mut tk, "insert into t_new values (2)");
-    rows(&mut tk, "prepare s from 'select a from t where a < ? order by a'");
+    rows(
+        &mut tk,
+        "prepare s from 'select a from t where a < ? order by a'",
+    );
     rows(&mut tk, "set @a = 10");
     assert_eq!(displayed(rows(&mut tk, "execute s using @a")), [["1"]]);
     assert_eq!(displayed(rows(&mut tk, "execute s using @a")), [["1"]]);
@@ -7003,9 +7456,15 @@ fn plan_cache_rename_table_rebuilds_for_the_renamed_table() {
     assert_eq!(displayed(rows(&mut tk, "execute s using @a")), [["2"]]);
     assert_eq!(last(&mut tk), [["1"]]);
     rows(&mut tk, "insert into t values (3)");
-    assert_eq!(displayed(rows(&mut tk, "execute s using @a")), [["2"], ["3"]]);
+    assert_eq!(
+        displayed(rows(&mut tk, "execute s using @a")),
+        [["2"], ["3"]]
+    );
     assert_eq!(last(&mut tk), [["0"]]);
-    assert_eq!(displayed(rows(&mut tk, "execute s using @a")), [["2"], ["3"]]);
+    assert_eq!(
+        displayed(rows(&mut tk, "execute s using @a")),
+        [["2"], ["3"]]
+    );
     assert_eq!(last(&mut tk), [["1"]]);
     tk.node_conn().control_transaction("rollback").unwrap();
 }
@@ -7022,14 +7481,22 @@ fn test_correlated_column_path_not_pruned_by_risk() {
     rows(&mut tk, "use test");
     rows(&mut tk, "set @@tidb_enable_collect_execution_info=0");
     rows(&mut tk, "create table t_outer (id char(36) primary key)");
-    rows(&mut tk, "insert into t_outer values (lpad(5,36,'0')), (lpad(7,36,'0'))");
+    rows(
+        &mut tk,
+        "insert into t_outer values (lpad(5,36,'0')), (lpad(7,36,'0'))",
+    );
     rows(
         &mut tk,
         "create table t (id char(36) primary key, a char(36) default null, b char(36) not null, \
          v char(36) not null, key idx_a (a), key idx_b (b))",
     );
     let values = (1..=1000)
-        .map(|i| format!("(lpad({i},36,'0'),lpad({i},36,'0'),lpad({},36,'0'),lpad({i},36,'0'))", i % 20))
+        .map(|i| {
+            format!(
+                "(lpad({i},36,'0'),lpad({i},36,'0'),lpad({},36,'0'),lpad({i},36,'0'))",
+                i % 20
+            )
+        })
         .collect::<Vec<_>>()
         .join(",");
     rows(&mut tk, &format!("insert into t values {values}"));
@@ -7041,14 +7508,20 @@ fn test_correlated_column_path_not_pruned_by_risk() {
         .map(|row| row.join(" "))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(plan.contains("index:idx_a(a) range: decided by [eq(test.t.a, test.t_outer.id)]"), "{plan}");
+    assert!(
+        plan.contains("index:idx_a(a) range: decided by [eq(test.t.a, test.t_outer.id)]"),
+        "{plan}"
+    );
     assert!(!plan.contains("index:idx_b(b)"), "{plan}");
     let mut result = displayed(rows(&mut tk, query));
     result.sort();
     assert_eq!(
         result,
         [
-            ["000000000000000000000000000000000005", "000000000000000000000000000000000005"],
+            [
+                "000000000000000000000000000000000005",
+                "000000000000000000000000000000000005"
+            ],
             ["000000000000000000000000000000000007", "NULL"],
         ]
     );
@@ -7078,8 +7551,14 @@ fn test_process_modify_column_options_generated() {
 fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(316)).unwrap();
-    rows(&mut session, "CREATE TABLE test.t (a INT, b INT, c INT, PRIMARY KEY (a))");
-    rows(&mut session, "INSERT INTO test.t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)");
+    rows(
+        &mut session,
+        "CREATE TABLE test.t (a INT, b INT, c INT, PRIMARY KEY (a))",
+    );
+    rows(
+        &mut session,
+        "INSERT INTO test.t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)",
+    );
     rows(&mut session, "SET @@session.tidb_analyze_version = 2");
     rows(&mut session, "ANALYZE TABLE test.t ALL COLUMNS");
     let table_id = match rows(
@@ -7092,14 +7571,25 @@ fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
     };
     let stats = &stack.factory.stats;
     let evict = || {
-        let evicted = Arc::new(stats.get(table_id).unwrap().copy_as(tidb_stats::CopyIntent::AllDataWritable));
+        let evicted = Arc::new(
+            stats
+                .get(table_id)
+                .unwrap()
+                .copy_as(tidb_stats::CopyIntent::AllDataWritable),
+        );
         evicted.hist_coll.drop_evicted();
         stats.publish_analyzed_table(table_id, evicted);
         assert!(stats.get(table_id).unwrap().column_load_needed(3, true).1);
     };
-    rows(&mut session, "SET GLOBAL tidb_stats_load_pseudo_timeout = ON");
+    rows(
+        &mut session,
+        "SET GLOBAL tidb_stats_load_pseudo_timeout = ON",
+    );
     rows(&mut session, "SET @@session.tidb_slow_log_threshold = 0");
-    rows(&mut session, "SET @@session.tidb_stats_load_sync_wait = 100");
+    rows(
+        &mut session,
+        "SET @@session.tidb_stats_load_sync_wait = 100",
+    );
 
     evict();
     {
@@ -7107,18 +7597,29 @@ fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
             "github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOneFail",
             "return(true)",
         );
-        let _assert = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/assertSyncStatsFailed", "return(true)");
+        let _assert = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/assertSyncStatsFailed",
+            "return(true)",
+        );
         // not fail sql for timeout when pseudo=true
         rows(&mut session, "select * from test.t where c > 1");
     }
 
     evict();
     {
-        let _assert =
-            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/planner/core/rule/assertSyncWaitFailed", "return(true)");
-        rows(&mut session, "select /*+ MAX_EXECUTION_TIME(1) */ * from test.t where c > 1");
+        let _assert = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/planner/core/rule/assertSyncWaitFailed",
+            "return(true)",
+        );
+        rows(
+            &mut session,
+            "select /*+ MAX_EXECUTION_TIME(1) */ * from test.t where c > 1",
+        );
     }
-    rows(&mut session, "SET GLOBAL tidb_stats_load_pseudo_timeout = DEFAULT");
+    rows(
+        &mut session,
+        "SET GLOBAL tidb_stats_load_pseudo_timeout = DEFAULT",
+    );
 }
 
 /// Go `checkNewAutoRandomBits` (`tests/integrationtest/t/ddl/primary_key_handle.test`):
@@ -7131,7 +7632,10 @@ fn modify_to_auto_random_refuses_shard_bits_the_counter_overflows_like_go() {
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
     rows(&mut session, "USE test");
     rows(&mut session, "set @@tidb_allow_remove_auto_inc = 1");
-    rows(&mut session, "create table t (a bigint auto_increment primary key)");
+    rows(
+        &mut session,
+        "create table t (a bigint auto_increment primary key)",
+    );
     rows(&mut session, "insert into t values (1<<(64-5))");
     let error = session
         .node_conn()
@@ -7154,7 +7658,10 @@ fn modify_to_auto_random_refuses_shard_bits_the_counter_overflows_like_go() {
 #[test]
 fn test_mdl_internal_session_read_only_does_not_block_ddl_and_validates_write() {
     let (stack, _users) = cop_backed_stack();
-    let mut ddl = stack.factory.open_session(session_context(82)).expect("session opens");
+    let mut ddl = stack
+        .factory
+        .open_session(session_context(82))
+        .expect("session opens");
     for sql in [
         "use test",
         "create table t_ro(a int)",
@@ -7166,12 +7673,23 @@ fn test_mdl_internal_session_read_only_does_not_block_ddl_and_validates_write() 
     ] {
         rows(&mut ddl, sql);
     }
-    let mut internal = stack.factory.open_system_session().expect("system session opens");
+    let mut internal = stack
+        .factory
+        .open_system_session()
+        .expect("system session opens");
     let refused = |session: &mut Session, sql: &str| super::table_mode::refusal(session, sql);
-    for sql in ["set @@tidb_retry_limit=2", "begin optimistic", "select * from test.t_ro", "select * from mysql.mdl_sys_ro"] {
+    for sql in [
+        "set @@tidb_retry_limit=2",
+        "begin optimistic",
+        "select * from test.t_ro",
+        "select * from mysql.mdl_sys_ro",
+    ] {
         assert_eq!(refused(&mut internal, sql), None, "{sql}");
     }
-    for alter in ["alter table mysql.mdl_sys_ro add column b int", "alter table test.t_ro add column b int"] {
+    for alter in [
+        "alter table mysql.mdl_sys_ro add column b int",
+        "alter table test.t_ro add column b int",
+    ] {
         let (done_tx, done) = std::sync::mpsc::channel();
         let ddl_thread = std::thread::spawn(move || {
             let result = super::table_mode::refusal(&mut ddl, alter);
@@ -7180,14 +7698,24 @@ fn test_mdl_internal_session_read_only_does_not_block_ddl_and_validates_write() 
         });
         let result = done
             .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap_or_else(|_| panic!("{alter} should not be blocked by a non-pessimistic internal read-only select"));
+            .unwrap_or_else(|_| {
+                panic!(
+                    "{alter} should not be blocked by a non-pessimistic internal read-only select"
+                )
+            });
         assert_eq!(result, None, "{alter}");
         ddl = ddl_thread.join().unwrap();
     }
-    assert_eq!(refused(&mut internal, "insert into test.t_w values (1)"), None);
+    assert_eq!(
+        refused(&mut internal, "insert into test.t_w values (1)"),
+        None
+    );
     let error = refused(&mut internal, "commit").expect("the write commits over a changed schema");
     assert!(error.contains("Information schema is changed"), "{error}");
-    assert_eq!(displayed(rows(&mut ddl, "select count(*) from test.t_w")), [["0"]]);
+    assert_eq!(
+        displayed(rows(&mut ddl, "select count(*) from test.t_w")),
+        [["0"]]
+    );
     let _ = refused(&mut internal, "rollback");
 
     // Writing an MDL-locked user table t_rw (after an earlier DDL) and then
@@ -7197,10 +7725,17 @@ fn test_mdl_internal_session_read_only_does_not_block_ddl_and_validates_write() 
         assert_eq!(refused(&mut internal, sql), None, "{sql}");
     }
     rows(&mut ddl, "alter table test.t_rw add column b int");
-    for sql in ["insert into test.t_rw(a) values (1)", "select * from test.t_rw", "commit"] {
+    for sql in [
+        "insert into test.t_rw(a) values (1)",
+        "select * from test.t_rw",
+        "commit",
+    ] {
         assert_eq!(refused(&mut internal, sql), None, "{sql}");
     }
-    assert_eq!(displayed(rows(&mut ddl, "select a, b from test.t_rw")), [["1", "NULL"]]);
+    assert_eq!(
+        displayed(rows(&mut ddl, "select a, b from test.t_rw")),
+        [["1", "NULL"]]
+    );
 }
 
 /// Go `TestMDLInternalSessionDDLSystemTableWriteValidatedAtCommit`
@@ -7211,8 +7746,14 @@ fn test_mdl_internal_session_read_only_does_not_block_ddl_and_validates_write() 
 #[test]
 fn test_mdl_internal_session_ddl_system_table_write_validated_at_commit() {
     let (stack, _users) = cop_backed_stack();
-    let mut ddl = stack.factory.open_session(session_context(83)).expect("session opens");
-    let mut internal = stack.factory.open_system_session().expect("system session opens");
+    let mut ddl = stack
+        .factory
+        .open_session(session_context(83))
+        .expect("session opens");
+    let mut internal = stack
+        .factory
+        .open_system_session()
+        .expect("system session opens");
     let refused = |session: &mut Session, sql: &str| super::table_mode::refusal(session, sql);
     for sql in [
         "set @@tidb_retry_limit=0",
@@ -7227,7 +7768,10 @@ fn test_mdl_internal_session_ddl_system_table_write_validated_at_commit() {
     // the internal session.
     let (done_tx, done) = std::sync::mpsc::channel();
     let ddl_thread = std::thread::spawn(move || {
-        let _ = done_tx.send(super::table_mode::refusal(&mut ddl, "alter table mysql.tidb_ddl_history add column mdl_commit_col int"));
+        let _ = done_tx.send(super::table_mode::refusal(
+            &mut ddl,
+            "alter table mysql.tidb_ddl_history add column mdl_commit_col int",
+        ));
     });
     let result = done
         .recv_timeout(std::time::Duration::from_secs(10))
@@ -7251,27 +7795,45 @@ fn ddl_jobs_never_reads_history_below_min_job_id() {
     tk.must_exec("create database if not exists test");
     tk.must_exec("use test");
     tk.must_exec("create table hist_bound_t (a int)");
-    let job_id: i64 = tk.must_query("admin show ddl jobs 1").rows()[0][0].parse().unwrap();
+    let job_id: i64 = tk.must_query("admin show ddl jobs 1").rows()[0][0]
+        .parse()
+        .unwrap();
     stack
         .factory
         .meta_store
         .get()
         .unwrap()
-        .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
-            let mut txn = txn;
-            tidb_structure::TxStructure::new(&mut txn, tidb_tablecodec::table_key::META_PREFIX).h_set(
-                tidb_meta::key::DDL_JOB_HISTORY,
-                &tidb_meta::key::job_id_key(1),
-                b"{not a job",
-            )
-        })
+        .run_in_new_txn(
+            &tidb_gocontext::Context::background(),
+            tidb_kv::INTERNAL_TXN_DDL,
+            false,
+            &mut |txn| {
+                let mut txn = txn;
+                tidb_structure::TxStructure::new(&mut txn, tidb_tablecodec::table_key::META_PREFIX)
+                    .h_set(
+                        tidb_meta::key::DDL_JOB_HISTORY,
+                        &tidb_meta::key::job_id_key(1),
+                        b"{not a job",
+                    )
+            },
+        )
         .unwrap();
-    assert!(tk.exec_to_err("select count(*) from information_schema.ddl_jobs").is_some(), "an unbounded read decodes the entry");
+    assert!(
+        tk.exec_to_err("select count(*) from information_schema.ddl_jobs")
+            .is_some(),
+        "an unbounded read decodes the entry"
+    );
     assert_eq!(
-        tk.must_query(&format!("select job_id, table_name from information_schema.ddl_jobs where job_id >= {job_id}")).rows(),
+        tk.must_query(&format!(
+            "select job_id, table_name from information_schema.ddl_jobs where job_id >= {job_id}"
+        ))
+        .rows(),
         [[job_id.to_string(), "hist_bound_t".to_owned()]]
     );
-    assert!(tk.must_query("select job_id from information_schema.ddl_jobs where state = 'queueing'").rows().is_empty());
+    assert!(tk
+        .must_query("select job_id from information_schema.ddl_jobs where state = 'queueing'")
+        .rows()
+        .is_empty());
 }
 
 /// moves to history with its arguments dropped instead of failing the step.
@@ -7296,38 +7858,54 @@ fn cancelled_job_history_entry_too_large_drops_its_args() {
         .join(", ");
     tk.must_exec(&format!("create table wide ({columns})"));
     let fired = std::sync::atomic::AtomicBool::new(false);
-    let _cancel = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
-        let job = job.downcast_mut::<tidb_model::Job>().unwrap();
-        if job.type_ == tidb_model::ActionType::ACTION_CREATE_TABLE
-            && job.table_name.to_string() == "big"
-            && !fired.swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            tidb_kv::set_txn_entry_size_limit(4096);
-            job.state = tidb_model::JobState::CANCELLING;
-        }
-    });
+    let _cancel = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        move |job| {
+            let job = job.downcast_mut::<tidb_model::Job>().unwrap();
+            if job.type_ == tidb_model::ActionType::ACTION_CREATE_TABLE
+                && job.table_name.to_string() == "big"
+                && !fired.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                tidb_kv::set_txn_entry_size_limit(4096);
+                job.state = tidb_model::JobState::CANCELLING;
+            }
+        },
+    );
     let error = tk.must_exec_to_err("create table big like wide");
-    assert!(error.error_string().contains("Cancelled DDL job"), "{}", error.error_string());
+    assert!(
+        error.error_string().contains("Cancelled DDL job"),
+        "{}",
+        error.error_string()
+    );
     tidb_kv::set_txn_entry_size_limit(_restore.0);
     // Go `GetHistoryJobByID` reads the meta entry, which the step wrote
     // after the limit was lowered (the history table row went in first).
-    let job_id: i64 = tk.must_query("admin show ddl jobs 1").rows()[0][0].parse().unwrap();
+    let job_id: i64 = tk.must_query("admin show ddl jobs 1").rows()[0][0]
+        .parse()
+        .unwrap();
     let mut history = None;
     stack
         .factory
         .meta_store
         .get()
         .unwrap()
-        .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
-            history = tidb_meta::transaction::Mutator::new(txn).get_history_ddl_job::<tidb_model::Job>(job_id)?;
-            Ok(())
-        })
+        .run_in_new_txn(
+            &tidb_gocontext::Context::background(),
+            tidb_kv::INTERNAL_TXN_DDL,
+            false,
+            &mut |txn| {
+                history = tidb_meta::transaction::Mutator::new(txn)
+                    .get_history_ddl_job::<tidb_model::Job>(job_id)?;
+                Ok(())
+            },
+        )
         .unwrap();
     let mut history = history.expect("the cancelled job is in history");
     assert_eq!(history.state, tidb_model::JobState::CANCELLED);
     let encoded = String::from_utf8(history.encode(false).unwrap()).unwrap();
     assert!(encoded.contains(r#""raw_args":null"#), "{encoded}");
-    tk.must_query("admin show ddl jobs 1").check_contain("cancelled");
+    tk.must_query("admin show ddl jobs 1")
+        .check_contain("cancelled");
 }
 
 /// Go `attributes_sql_test.go`'s `TestDropSchema` (aa35ae3bb3d): DROP
@@ -7356,7 +7934,10 @@ fn test_drop_schema_deletes_only_existing_label_rules() {
     // with another value for one of its partitions, and for a
     // non-partitioned table.
     rows(&mut tk, "alter table t1 attributes=\"merge_option=allow\"");
-    rows(&mut tk, "alter table t1 partition p0 attributes=\"merge_option=deny\"");
+    rows(
+        &mut tk,
+        "alter table t1 partition p0 attributes=\"merge_option=deny\"",
+    );
     rows(&mut tk, "alter table t3 attributes=\"merge_option=deny\"");
     let rule_id = |table: &str, partition: &str| {
         if partition.is_empty() {
@@ -7374,18 +7955,37 @@ fn test_drop_schema_deletes_only_existing_label_rules() {
     // settings of the tests.
     tidb_ddl_util::emulator_gc_disable();
     for table in ["big1", "big2"] {
-        rows(&mut tk, &format!("create table {table} (c int) partition by hash(c) partitions {partition_cnt}"));
+        rows(
+            &mut tk,
+            &format!(
+                "create table {table} (c int) partition by hash(c) partitions {partition_cnt}"
+            ),
+        );
     }
     // A rule of a partitioned table covers all its partitions.
-    rows(&mut tk, "alter table big1 attributes=\"merge_option=allow\"");
+    rows(
+        &mut tk,
+        "alter table big1 attributes=\"merge_option=allow\"",
+    );
     expected.push(rule_id("big1", ""));
-    for (table, partition) in [("big1", "p0"), ("big2", "p1798"), ("big2", "p1799"), ("big2", "p8191")] {
-        rows(&mut tk, &format!("alter table {table} partition {partition} attributes=\"merge_option=deny\""));
+    for (table, partition) in [
+        ("big1", "p0"),
+        ("big2", "p1798"),
+        ("big2", "p1799"),
+        ("big2", "p8191"),
+    ] {
+        rows(
+            &mut tk,
+            &format!("alter table {table} partition {partition} attributes=\"merge_option=deny\""),
+        );
         expected.push(rule_id(table, partition));
     }
     // A rule of another schema must be kept.
     rows(&mut tk, "create table test.t1 (c int)");
-    rows(&mut tk, "alter table test.t1 attributes=\"merge_option=deny\"");
+    rows(
+        &mut tk,
+        "alter table test.t1 attributes=\"merge_option=deny\"",
+    );
     assert_eq!(
         displayed(rows(&mut tk, "select * from information_schema.attributes")).len(),
         expected.len() + 1
@@ -7405,12 +8005,19 @@ fn test_drop_schema_deletes_only_existing_label_rules() {
         },
     );
     rows(&mut tk, "drop database drop_db");
-    let mut deleted = deleted.lock().unwrap().clone().expect("the drop deletes label rules");
+    let mut deleted = deleted
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the drop deletes label rules");
     deleted.sort();
     expected.sort();
     assert_eq!(deleted, expected);
     assert_eq!(
-        displayed(rows(&mut tk, "select id from information_schema.attributes")),
+        displayed(rows(
+            &mut tk,
+            "select id from information_schema.attributes"
+        )),
         [["schema/test/t1"]]
     );
     tidb_ddl_util::emulator_gc_enable();
@@ -7430,7 +8037,10 @@ fn test_drop_schema_with_many_partitions() {
     const TABLE_CNT: u64 = 2;
     let partition_cnt = tidb_mysql::consts::PartitionCountLimit;
     for i in 0..TABLE_CNT {
-        rows(&mut tk, &format!("create table t{i} (a int) partition by hash(a) partitions {partition_cnt}"));
+        rows(
+            &mut tk,
+            &format!("create table t{i} (a int) partition by hash(a) partitions {partition_cnt}"),
+        );
     }
     // Keep the delete ranges so they can be counted below.
     tidb_ddl_util::emulator_gc_disable();
@@ -7444,7 +8054,10 @@ fn test_drop_schema_with_many_partitions() {
             if let Some(job) = job.downcast_ref::<tidb_model::Job>() {
                 if job.type_ == tidb_model::ActionType::ACTION_DROP_SCHEMA {
                     if let Some(error) = job.error.as_ref() {
-                        observed.lock().unwrap().get_or_insert_with(|| format!("{error:?}"));
+                        observed
+                            .lock()
+                            .unwrap()
+                            .get_or_insert_with(|| format!("{error:?}"));
                     }
                 }
             }
@@ -7452,7 +8065,11 @@ fn test_drop_schema_with_many_partitions() {
     );
     let result = tk.node_conn().execute_write("drop database many_parts");
     tidb_kv::set_txn_entry_size_limit(origin_limit);
-    assert!(step_error.lock().unwrap().is_none(), "{:?}", step_error.lock().unwrap());
+    assert!(
+        step_error.lock().unwrap().is_none(),
+        "{:?}",
+        step_error.lock().unwrap()
+    );
     result.expect("drop database");
     assert_eq!(
         displayed(rows(&mut tk, "select count(*) from mysql.gc_delete_range")),
@@ -7460,7 +8077,6 @@ fn test_drop_schema_with_many_partitions() {
     );
     tidb_ddl_util::emulator_gc_enable();
 }
-
 
 /// Go `TestReorgPartitionPrimaryKeyIndexEntries` (Go 39cac66e56f): REORGANIZE
 /// PARTITION backfills a PRIMARY KEY only when it has index entries of its
@@ -7470,7 +8086,10 @@ fn reorg_partition_backfills_only_a_primary_key_with_index_entries() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1951)).unwrap();
     rows(&mut session, "use test");
-    for (table, pk_type, want_pk_entries) in [("tClustered", "clustered", false), ("tNonClustered", "nonclustered", true)] {
+    for (table, pk_type, want_pk_entries) in [
+        ("tClustered", "clustered", false),
+        ("tNonClustered", "nonclustered", true),
+    ] {
         rows(
             &mut session,
             &format!(
@@ -7478,7 +8097,10 @@ fn reorg_partition_backfills_only_a_primary_key_with_index_entries() {
                  partition by range (b) (partition p0 values less than (10), partition pMax values less than (MAXVALUE))"
             ),
         );
-        rows(&mut session, &format!("insert into {table} values (1,11,1),(2,12,2),(3,13,3),(4,14,4)"));
+        rows(
+            &mut session,
+            &format!("insert into {table} values (1,11,1),(2,12,2),(3,13,3),(4,14,4)"),
+        );
         rows(
             &mut session,
             &format!(
@@ -7503,10 +8125,18 @@ fn reorg_partition_backfills_only_a_primary_key_with_index_entries() {
                 .meta_store
                 .get()
                 .unwrap()
-                .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_OTHERS, true, &mut |txn| {
-                    found = !tidb_structure::transaction::RawTransaction::scan_prefix(txn, &prefix)?.is_empty();
-                    Ok(())
-                })
+                .run_in_new_txn(
+                    &tidb_gocontext::Context::background(),
+                    tidb_kv::INTERNAL_TXN_OTHERS,
+                    true,
+                    &mut |txn| {
+                        found = !tidb_structure::transaction::RawTransaction::scan_prefix(
+                            txn, &prefix,
+                        )?
+                        .is_empty();
+                        Ok(())
+                    },
+                )
                 .unwrap();
             found
         };
@@ -7514,8 +8144,16 @@ fn reorg_partition_backfills_only_a_primary_key_with_index_entries() {
         assert!(have_entries(idx), "{table}");
         rows(&mut session, &format!("admin check table {table}"));
         assert_eq!(
-            displayed(rows(&mut session, &format!("select a,b,c from {table} order by a"))),
-            [["1", "11", "1"], ["2", "12", "2"], ["3", "13", "3"], ["4", "14", "4"]]
+            displayed(rows(
+                &mut session,
+                &format!("select a,b,c from {table} order by a")
+            )),
+            [
+                ["1", "11", "1"],
+                ["2", "12", "2"],
+                ["3", "13", "3"],
+                ["4", "14", "4"]
+            ]
         );
     }
 }

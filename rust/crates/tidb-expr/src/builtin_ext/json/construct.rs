@@ -112,7 +112,6 @@ pub(super) fn json_array(
         .map_err(super::binary_json_error)
 }
 
-
 /// One `JSON_ARRAY`/`JSON_OBJECT` value as Go builds it: the argument's own
 /// `castXAsJSON` signature with ParseToJSON cleared (`DisableParseJSONFlag4Expr`),
 /// and SQL NULL as JSON `null`. A DATE/DATETIME/TIME argument stays a JSON

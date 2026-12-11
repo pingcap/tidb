@@ -15,9 +15,9 @@
 //! Go `pkg/expression/constant_fold.go`, reduced to the part this tier can
 //! observe.
 
-use tidb_exprctx::context::Columns;
 use crate::expression::Expression;
 use tidb_datatype::Datum;
+use tidb_exprctx::context::Columns;
 
 /// How Go's expression rewriter constructs functions under the current AST
 /// parent (`newFunctionWithInit`).
@@ -144,7 +144,9 @@ fn fold_constant_in_mode_inner(
         Some(Folded::IfNullSecond(second)) => {
             if let Expression::ScalarFunction(function) = expr {
                 let second_type = function.args[1].static_type().cloned();
-                if let (Some(ret_type), Some(second_type)) = (function.ret_type.as_mut(), second_type) {
+                if let (Some(ret_type), Some(second_type)) =
+                    (function.ret_type.as_mut(), second_type)
+                {
                     ret_type.set_charset_name(second_type.charset_name());
                     ret_type.set_collation_name(second_type.collation_name());
                 }
@@ -323,15 +325,17 @@ fn special_fold(
             if let Expression::Constant(constant) = argument {
                 let deferred = constant.literal_value().is_none();
                 let value = crate::eval_expression_once(expr, ctx).ok()?;
-                let mut folded =
-                    crate::constant::Constant::new(value, expr.static_type()?.clone());
+                let mut folded = crate::constant::Constant::new(value, expr.static_type()?.clone());
                 folded.collation = func.collation.clone();
                 Some(Folded::Constant(folded, deferred))
             } else if argument
                 .static_type()
                 .is_some_and(|field| field.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL))
             {
-                Some(Folded::Constant(crate::constant::Constant::new_zero(), false))
+                Some(Folded::Constant(
+                    crate::constant::Constant::new_zero(),
+                    false,
+                ))
             } else {
                 None
             }
@@ -438,8 +442,7 @@ fn has_runtime_warning_cast(expr: &Expression) -> bool {
         {
             &[0]
         }
-        "vitess_hash"
-        | "tidb_shard" => &[0],
+        "vitess_hash" | "tidb_shard" => &[0],
         // `FORMAT(number, decimals)` wraps its second argument to ETInt.
         "format" => &[1],
         // `builtinCharSig.evalString` appends ErrInvalidCharacterString
@@ -683,12 +686,12 @@ fn is_deferred_function(name: &str, arg_count: usize) -> bool {
 
 #[cfg(test)]
 mod deferred_function_tests {
-    use tidb_exprctx::Columns;
     use super::*;
-    use tidb_exprctx::context::NoColumns;
     use crate::expression::{Expression, ScalarFunction};
     use tidb_ast::CiString;
     use tidb_datatype::FieldType;
+    use tidb_exprctx::context::NoColumns;
+    use tidb_exprctx::Columns;
 
     /// A context whose statement clock the test pins, so NOW() evaluations
     /// are deterministic and two executions can observe the difference.
@@ -784,9 +787,11 @@ mod deferred_function_tests {
                             FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
                         )),
                     ],
-                ).unwrap(),
+                )
+                .unwrap(),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let warnings = WarningCollector(std::cell::RefCell::new(Vec::new()));
         fold_constant_in_mode(&mut expr, &warnings, ConstantFoldMode::Normal);
         assert!(
@@ -806,7 +811,8 @@ mod deferred_function_tests {
             "last_insert_id",
             FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
             vec![],
-        ).unwrap();
+        )
+        .unwrap();
         fold_constant_in_mode(&mut expr, &NoColumns, ConstantFoldMode::Normal);
         assert!(matches!(expr, Expression::ScalarFunction(_)));
     }
@@ -841,7 +847,8 @@ mod deferred_function_tests {
                 Datum::Int(42),
                 int_type,
             ))],
-        ).unwrap();
+        )
+        .unwrap();
         let context = RecordingColumns(crate::test_identity::TestSession::default());
         fold_constant_in_mode(&mut expr, &context, ConstantFoldMode::Normal);
 
@@ -874,7 +881,8 @@ mod deferred_function_tests {
                 name,
                 FieldType::new(tidb_datatype::FieldTypeCode::VarString),
                 vec![],
-            ).unwrap();
+            )
+            .unwrap();
             fold_constant_in_mode(&mut expr, &NoColumns, ConstantFoldMode::Normal);
             assert!(
                 matches!(expr, Expression::ScalarFunction(_)),
@@ -901,7 +909,8 @@ mod deferred_function_tests {
                     FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
                 )),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let mut expr = crate::new_function::new_function_base(
             &crate::NoColumns,
             "benchmark",
@@ -913,7 +922,8 @@ mod deferred_function_tests {
                 )),
                 inner,
             ],
-        ).unwrap();
+        )
+        .unwrap();
         fold_constant_in_mode(&mut expr, &NoColumns, ConstantFoldMode::Normal);
 
         // The benchmark's cast argument must still be a scalar function.
@@ -933,7 +943,8 @@ mod deferred_function_tests {
             "now",
             FieldType::new(tidb_datatype::FieldTypeCode::Datetime),
             vec![],
-        ).unwrap();
+        )
+        .unwrap();
 
         // Fold once under clock 1000.
         let mut expr = now_node.clone();
@@ -984,7 +995,6 @@ pub fn move_live_warnings_to_stash(ctx: &dyn crate::Columns, bookmark: usize) {
         }
     }
 }
-
 
 /// The columns context the fold evaluates against: reads like
 /// [`ZonedNoColumns`](crate::ZonedNoColumns) but every warning the evaluated

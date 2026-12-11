@@ -15,8 +15,8 @@
 use super::merge_path_tests::as_multiset;
 use super::tests::{eq_on, join_with_memory, run, NoColumns};
 use super::*;
-use tidb_variable::mem_quota::StatementMemory;
 use tidb_vardef::OomAction;
+use tidb_variable::mem_quota::StatementMemory;
 
 /// A build side big enough that its chunks outweigh any quota worth
 /// setting, with duplicate keys so each probe row walks a multi-entry
@@ -372,12 +372,20 @@ fn a_cross_join_still_cancels_rather_than_spilling() {
 /// Go `TestIssue59377`: the build fetcher's injected error reaches `Next`.
 #[test]
 fn test_issue59377() {
-    let _issue = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/Issue59377", "return");
+    let _issue = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/Issue59377",
+        "return",
+    );
     let mut join = inner_join(tight_quota());
     join.open().unwrap();
     let mut chunk = join.new_chunk();
-    let error = join.next(&mut chunk).expect_err("the injected error reaches Next");
-    assert!(format!("{error:?}").contains("Random failpoint error is triggered"), "{error:?}");
+    let error = join
+        .next(&mut chunk)
+        .expect_err("the injected error reaches Next");
+    assert!(
+        format!("{error:?}").contains("Random failpoint error is triggered"),
+        "{error:?}"
+    );
     let _ = join.close();
 }
 
@@ -386,8 +394,14 @@ fn test_issue59377() {
 /// the full result or an error, never a hang, and `Close` still succeeds.
 #[test]
 fn test_hash_join_random_fail() {
-    let _slow = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/slowWorkers", "return(true)");
-    let _random = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/panicOrError", "return(true)");
+    let _slow = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/slowWorkers",
+        "return(true)",
+    );
+    let _random = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/panicOrError",
+        "return(true)",
+    );
     for _ in 0..15 {
         for kind in [JoinKind::Inner, JoinKind::Left] {
             let mut join = join_with_memory(

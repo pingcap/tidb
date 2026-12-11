@@ -1276,15 +1276,15 @@ where
                     (Some(ctx), None, Some(span)) => Box::pin(
                         ACTIVE_TRACE_CONTEXT.scope(ctx, CLIENT_SPAN_SCOPE.scope(span, future)),
                     ),
-                    (None, Some(owner), Some(span)) => Box::pin(
-                        crate::async_util::with_background_rpc_context(
+                    (None, Some(owner), Some(span)) => {
+                        Box::pin(crate::async_util::with_background_rpc_context(
                             owner,
                             CLIENT_SPAN_SCOPE.scope(span, future),
-                        ),
-                    ),
-                    (None, Some(owner), None) => {
-                        Box::pin(crate::async_util::with_background_rpc_context(owner, future))
+                        ))
                     }
+                    (None, Some(owner), None) => Box::pin(
+                        crate::async_util::with_background_rpc_context(owner, future),
+                    ),
                     (None, None, Some(span)) => Box::pin(CLIENT_SPAN_SCOPE.scope(span, future)),
                     (None, None, None) | (Some(_), None, None) => unreachable!(),
                 };

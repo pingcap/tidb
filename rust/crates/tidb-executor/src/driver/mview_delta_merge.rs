@@ -22,8 +22,9 @@
 //! Go merges on a reader / workers / writer pipeline; this merges and writes
 //! each chunk in turn, which writes the same rows.
 
-
-use tidb_planner::common_plans::{DataReaderSnapshot, MViewDeltaMerge, MViewDeltaMergePlanned, MViewFullUpdateLookup};
+use tidb_planner::common_plans::{
+    DataReaderSnapshot, MViewDeltaMerge, MViewDeltaMergePlanned, MViewFullUpdateLookup,
+};
 use tidb_planner::mview::{AggInfo, AggKind, BuildResult};
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 
@@ -60,7 +61,10 @@ impl DeltaMergeWriterStats {
     /// Go `stmtMessage`.
     #[must_use]
     pub fn stmt_message(self) -> String {
-        format!("Rows inserted: {}  Updated: {}  Deleted: {}", self.insert_rows, self.update_rows, self.delete_rows)
+        format!(
+            "Rows inserted: {}  Updated: {}  Deleted: {}",
+            self.insert_rows, self.update_rows, self.delete_rows
+        )
     }
 }
 
@@ -111,13 +115,26 @@ fn format_agg_dependency(info: &AggInfo) -> String {
             }
         }
     };
-    let deps = info.dependencies.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+    let deps = info
+        .dependencies
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
     format!("{name}@{}->[{deps}]", info.mv_offset)
 }
 
 /// Go master `MViewDeltaMerge.ExplainInfo`.
 fn explain_info(build: &BuildResult, full_update: bool) -> String {
-    let mut info = format!("agg_deps:[{}]", build.agg_infos.iter().map(format_agg_dependency).collect::<Vec<_>>().join(", "));
+    let mut info = format!(
+        "agg_deps:[{}]",
+        build
+            .agg_infos
+            .iter()
+            .map(format_agg_dependency)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     if full_update {
         info.push_str(", full_update:index_lookup");
     }
@@ -127,7 +144,9 @@ fn explain_info(build: &BuildResult, full_update: bool) -> String {
 /// Go `findMVFullUpdateIndexJoinTemplatePlan`: the template's IndexJoin,
 /// or the one an IndexHashJoin embeds (the Rust planner has no
 /// IndexMergeJoin).
-fn find_index_join(plan: &PhysicalPlan) -> Option<&tidb_planner_core_operator_physicalop::PhysicalIndexJoin> {
+fn find_index_join(
+    plan: &PhysicalPlan,
+) -> Option<&tidb_planner_core_operator_physicalop::PhysicalIndexJoin> {
     match plan {
         PhysicalPlan::IndexJoin(join) => Some(join),
         PhysicalPlan::IndexHashJoin(join) => Some(&join.physical_index_join),
@@ -141,15 +160,19 @@ fn extract_full_update_lookup_template(
     lookup_plan: &PhysicalPlan,
     build: &BuildResult,
 ) -> Result<MViewFullUpdateLookup, DriverError> {
-    let join = find_index_join(lookup_plan)
-        .ok_or_else(|| plain("mview full-update lookup template: expected index join plan but not found"))?;
+    let join = find_index_join(lookup_plan).ok_or_else(|| {
+        plain("mview full-update lookup template: expected index join plan but not found")
+    })?;
     let inner = join
         .base
         .children()
         .get(join.inner_child_idx)
         .cloned()
         .ok_or_else(|| plain("mview full-update lookup template: index join inner plan is nil"))?;
-    let inner_schema = inner.schema().map(|schema| schema.columns.clone()).unwrap_or_default();
+    let inner_schema = inner
+        .schema()
+        .map(|schema| schema.columns.clone())
+        .unwrap_or_default();
     if inner_schema.len() != build.full_update_lookup_column_count {
         return Err(plain(format!(
             "mview full-update lookup template: unexpected inner schema length: got {}, expected {}",
@@ -171,7 +194,9 @@ fn extract_full_update_lookup_template(
             plain(format!("mview full-update lookup template: invalid inner join key at position {key_pos}"))
         })?;
         if output_mv_offsets[index].is_some() {
-            return Err(plain(format!("mview full-update lookup template: duplicate key result col idx {index}")));
+            return Err(plain(format!(
+                "mview full-update lookup template: duplicate key result col idx {index}"
+            )));
         }
         output_mv_offsets[index] = Some(build.group_key_mv_offsets[key_pos]);
         key_result_col_idxes.push(index);
@@ -189,7 +214,9 @@ fn extract_full_update_lookup_template(
         }
     }
     if non_key.next().is_some() {
-        return Err(plain("mview full-update lookup template: non-key column mapping mismatch"));
+        return Err(plain(
+            "mview full-update lookup template: non-key column mapping mismatch",
+        ));
     }
     Ok(MViewFullUpdateLookup {
         inner,
@@ -213,7 +240,9 @@ fn mlog_is_empty(plan: &PhysicalPlan) -> bool {
             // join (a log side folded to a dual can make the planner pick an
             // index or merge join).
             _ if plan.join_type().is_some() => {
-                if plan.join_type() != Some(tidb_planner_core_base::LogicalJoinType::LeftOuter) || children.len() != 2 {
+                if plan.join_type() != Some(tidb_planner_core_base::LogicalJoinType::LeftOuter)
+                    || children.len() != 2
+                {
                     return false;
                 }
                 plan = &children[0];
@@ -221,7 +250,10 @@ fn mlog_is_empty(plan: &PhysicalPlan) -> bool {
             }
             PhysicalPlan::HashAgg(agg) if agg.group_by_items.is_empty() => return false,
             PhysicalPlan::StreamAgg(agg) if agg.group_by_items.is_empty() => return false,
-            PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_) | PhysicalPlan::Projection(_) | PhysicalPlan::Selection(_) => {}
+            PhysicalPlan::HashAgg(_)
+            | PhysicalPlan::StreamAgg(_)
+            | PhysicalPlan::Projection(_)
+            | PhysicalPlan::Selection(_) => {}
             _ => return false,
         }
         if children.len() != 1 {
@@ -250,21 +282,29 @@ pub fn plan_mview_delta_merge(
     // Go `buildRefreshMaterializedViewImplement`: the window's upper bound
     // is the statement transaction's TS, which must be set.
     if retained_upper_tso == 0 {
-        return Err(plain("RefreshMaterializedViewImplementStmt: invalid transaction start tso"));
+        return Err(plain(
+            "RefreshMaterializedViewImplementStmt: invalid transaction start tso",
+        ));
     }
     // Go master `WithMLogCommitTSEstimation` around the merge source's
     // optimization: the retained log window the commit-ts filters are
     // estimated over.
-    let plan_ctx = ctx.clone().with_mlog_commit_ts_estimation(tidb_exprctx::MLogCommitTSEstimation {
-        mlog_table_id: build.mlog_table_id,
-        retained_lower_tso: plan.mlog_retained_lower_tso,
-        retained_upper_tso,
-    });
+    let plan_ctx =
+        ctx.clone()
+            .with_mlog_commit_ts_estimation(tidb_exprctx::MLogCommitTSEstimation {
+                mlog_table_id: build.mlog_table_id,
+                retained_lower_tso: plan.mlog_retained_lower_tso,
+                retained_upper_tso,
+            });
     // Go optimizes the merge source and the lookup template under one
     // session: both draw from its plan-id and column-id counters.
-    let (plan_ids, column_ids) =
-        (tidb_planner_core_base::PlanIdAllocator::new(), tidb_planner_core_base::ColumnIdAllocator::new());
-    let source = super::planner_bridge::physical_select_plan_with_allocators(&crate::driver::planner_bridge::driver_hooks(catalog), &build.merge_source_select,
+    let (plan_ids, column_ids) = (
+        tidb_planner_core_base::PlanIdAllocator::new(),
+        tidb_planner_core_base::ColumnIdAllocator::new(),
+    );
+    let source = super::planner_bridge::physical_select_plan_with_allocators(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        &build.merge_source_select,
         catalog,
         current_db,
         &plan_ctx,
@@ -287,27 +327,39 @@ pub fn plan_mview_delta_merge(
         Some(template) if !empty => {
             // Go `lookupIS`: an AS OF refresh plans and reads the lookup at
             // its target (the GC safe point checked, the target's schema).
-            let snapshot =
-                if plan.options.to_ts > 0 { Some(full_update_snapshot(plan.options.to_ts)?) } else { None };
-            let lookup_catalog = snapshot.as_ref().map_or(catalog, |snapshot| &snapshot.info_schema);
+            let snapshot = if plan.options.to_ts > 0 {
+                Some(full_update_snapshot(plan.options.to_ts)?)
+            } else {
+                None
+            };
+            let lookup_catalog = snapshot
+                .as_ref()
+                .map_or(catalog, |snapshot| &snapshot.info_schema);
             // Go `validateMVFullUpdateSupportingIndex`.
-            let base = lookup_catalog.table_info_by_id(build.base_table_id).ok_or_else(|| {
-                plain(format!(
+            let base = lookup_catalog
+                .table_info_by_id(build.base_table_id)
+                .ok_or_else(|| {
+                    plain(format!(
                     "mview full-update lookup template: base table id {} not found in infoschema",
                     build.base_table_id
                 ))
-            })?;
-            let indexes =
-                tidb_mviewutil::find_visible_indexes_with_prefix_covering_columns(&base.read(), &build.group_key_base_cols);
+                })?;
+            let indexes = tidb_mviewutil::find_visible_indexes_with_prefix_covering_columns(
+                &base.read(),
+                &build.group_key_base_cols,
+            );
             if indexes.is_empty() {
                 return Err(plain(
                     "refresh materialized view fast with MIN/MAX requires base table index whose leading columns cover all GROUP BY columns",
                 ));
             }
             let mut select = template.clone();
-            tidb_planner::mview::set_full_update_lookup_index_hint(&mut select, &indexes).map_err(plain)?;
+            tidb_planner::mview::set_full_update_lookup_index_hint(&mut select, &indexes)
+                .map_err(plain)?;
             let lookup_ctx = plan_ctx.clone().with_inl_join_inner_multi_pattern(true);
-            let lookup_plan = super::planner_bridge::physical_select_plan_with_allocators(&crate::driver::planner_bridge::driver_hooks(catalog), &select,
+            let lookup_plan = super::planner_bridge::physical_select_plan_with_allocators(
+                &crate::driver::planner_bridge::driver_hooks(catalog),
+                &select,
                 lookup_catalog,
                 current_db,
                 &lookup_ctx,
@@ -315,7 +367,9 @@ pub fn plan_mview_delta_merge(
                 &column_ids,
             )
             .map_err(super::planner_error_to_driver)?;
-            let width = lookup_plan.schema().map_or(0, |schema| schema.columns.len());
+            let width = lookup_plan
+                .schema()
+                .map_or(0, |schema| schema.columns.len());
             if width != build.full_update_lookup_column_count {
                 return Err(plain(format!(
                     "mview full-update lookup template: unexpected output schema length: got {width}, expected {}",
@@ -331,11 +385,17 @@ pub fn plan_mview_delta_merge(
     let root_ids = tidb_planner_core_base::PlanIdAllocator::new();
     Ok((
         PhysicalPlan::Dml(tidb_planner_core_operator_physicalop::PhysicalDmlRoot {
-            base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(&plan_ids, "MViewDeltaMerge", 0),
+            base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
+                &plan_ids,
+                "MViewDeltaMerge",
+                0,
+            ),
             go_operator: "MViewDeltaMerge".to_owned(),
             explain_info: Some(explain_info(build, full_update.is_some())),
             select_plan: Some(Box::new(source)),
-            full_update_inner: full_update.as_ref().map(|lookup| Box::new(lookup.inner.clone())),
+            full_update_inner: full_update
+                .as_ref()
+                .map(|lookup| Box::new(lookup.inner.clone())),
             ..Default::default()
         }),
         empty,
@@ -394,7 +454,10 @@ pub(crate) fn merge_order(build: &BuildResult) -> Result<Vec<usize>, DriverError
         }
     }
     if queue.len() != infos.len() {
-        let mut unresolved: Vec<usize> = (0..infos.len()).filter(|index| !queue.contains(index)).map(output_of).collect();
+        let mut unresolved: Vec<usize> = (0..infos.len())
+            .filter(|index| !queue.contains(index))
+            .map(output_of)
+            .collect();
         unresolved.sort_unstable();
         return Err(plain(format!(
             "MViewDeltaMerge aggregate dependencies are unresolved or cyclic, unresolved output column ids: {unresolved:?}"
@@ -406,7 +469,8 @@ pub(crate) fn merge_order(build: &BuildResult) -> Result<Vec<usize>, DriverError
 /// Go `lookupIS` at an AS OF target, when the merge needs the MIN / MAX
 /// lookup (Go computes it only there): the target's timestamp and schema,
 /// the GC safe point checked.
-pub type FullUpdateSnapshotProvider<'a> = dyn Fn(u64) -> Result<DataReaderSnapshot, DriverError> + 'a;
+pub type FullUpdateSnapshotProvider<'a> =
+    dyn Fn(u64) -> Result<DataReaderSnapshot, DriverError> + 'a;
 
 /// Go `newDataReaderBuilderWithSnapshot`'s reader: the statement context
 /// whose store reads at a snapshot timestamp.
@@ -429,9 +493,21 @@ pub fn optimize_mview_delta_merge(
     full_update_snapshot: &FullUpdateSnapshotProvider<'_>,
 ) -> Result<(), DriverError> {
     let build = build_merge_source(plan, catalog, ctx)?;
-    let (root, mlog_empty, full_update) =
-        plan_mview_delta_merge(plan, &build, catalog, current_db, ctx, retained_upper_tso, full_update_snapshot)?;
-    plan.planned = Some(Box::new(MViewDeltaMergePlanned { build, root, mlog_empty, full_update }));
+    let (root, mlog_empty, full_update) = plan_mview_delta_merge(
+        plan,
+        &build,
+        catalog,
+        current_db,
+        ctx,
+        retained_upper_tso,
+        full_update_snapshot,
+    )?;
+    plan.planned = Some(Box::new(MViewDeltaMergePlanned {
+        build,
+        root,
+        mlog_empty,
+        full_update,
+    }));
     Ok(())
 }
 
@@ -441,7 +517,9 @@ pub fn optimize_mview_delta_merge(
 ///
 /// The optimizer did not plan it.
 pub fn planned(plan: &MViewDeltaMerge) -> Result<&MViewDeltaMergePlanned, DriverError> {
-    plan.planned.as_deref().ok_or_else(|| plain("MViewDeltaMerge: the plan is not optimized"))
+    plan.planned
+        .as_deref()
+        .ok_or_else(|| plain("MViewDeltaMerge: the plan is not optimized"))
 }
 
 /// Go master `MViewDeltaMergeAggExec`: merges the window into the view and
@@ -458,7 +536,11 @@ pub fn run_mview_delta_merge(
 ) -> Result<DeltaMergeWriterStats, DriverError> {
     let planned = planned(plan)?;
     let build = &planned.build;
-    let (mut root, mlog_empty, full_update) = (planned.root.clone(), planned.mlog_empty, planned.full_update.as_ref());
+    let (mut root, mlog_empty, full_update) = (
+        planned.root.clone(),
+        planned.mlog_empty,
+        planned.full_update.as_ref(),
+    );
     // Go `newDataReaderBuilderWithSnapshot(v.FullUpdateInnerSource,
     // v.FullUpdateSnapshot)`: an AS OF target's recompute reads the base table
     // at the target, over the target's schema.
@@ -470,7 +552,12 @@ pub fn run_mview_delta_merge(
                 &snapshot.info_schema,
                 &snapshot_reader(snapshot.ts)?,
             ),
-            None => super::physical_builder::full_update_reader_builder(&lookup.inner, &lookup.join, catalog, ctx),
+            None => super::physical_builder::full_update_reader_builder(
+                &lookup.inner,
+                &lookup.join,
+                catalog,
+                ctx,
+            ),
         })
         .transpose()?;
     crate::explain::publish_physical_process_info(ctx, &root, catalog)?;
@@ -479,7 +566,10 @@ pub fn run_mview_delta_merge(
     if mlog_empty {
         // Go `Open` with `MLogEmpty`: nothing to merge.
         if let Some(runtime) = ctx.executor_runtime_stats_source() {
-            runtime.register_stats(root_id, Box::new(tidb_executor_mviewdeltamergeagg::MergeRuntimeStats::new(0)));
+            runtime.register_stats(
+                root_id,
+                Box::new(tidb_executor_mviewdeltamergeagg::MergeRuntimeStats::new(0)),
+            );
         }
         return Ok(DeltaMergeWriterStats::default());
     }
@@ -487,17 +577,25 @@ pub fn run_mview_delta_merge(
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root_plan) = &mut root else {
         unreachable!("an MViewDeltaMerge plan is a DML root")
     };
-    let physical = root_plan.select_plan.as_deref_mut().expect("the merge source");
+    let physical = root_plan
+        .select_plan
+        .as_deref_mut()
+        .expect("the merge source");
     let source = super::physical_builder::build_dml_source(physical, catalog, ctx)?;
     let source_types = source.ret_field_types().to_vec();
     // Go `buildMViewDeltaMerge`.
-    let mut agg_mappings = super::mview_delta_merge_agg_builder::build_mview_delta_merge_agg_mappings(build, &source_types)?;
-    let min_max_recompute = super::mview_delta_merge_agg_builder::build_mview_delta_merge_min_max_recompute(
-        build,
-        full_update,
-        full_update_reader,
-        &mut agg_mappings,
-    )?;
+    let mut agg_mappings =
+        super::mview_delta_merge_agg_builder::build_mview_delta_merge_agg_mappings(
+            build,
+            &source_types,
+        )?;
+    let min_max_recompute =
+        super::mview_delta_merge_agg_builder::build_mview_delta_merge_min_max_recompute(
+            build,
+            full_update,
+            full_update_reader,
+            &mut agg_mappings,
+        )?;
     // Go `wrapTableWithMLogIfExists(target, tables.MLogSourceRefresh)`.
     let mlogs = super::dml::MLogTables::wrap(
         catalog,
@@ -505,7 +603,13 @@ pub fn run_mview_delta_merge(
         tidb_table::tables::mview_log::MLogSourceStmt::Refresh,
     )?;
     let mlog = mlogs.get(&plan.database, &plan.name);
-    let target = super::mview_delta_merge_agg_builder::SessionTargetTable::new(catalog, &plan.database, &plan.name, ctx, mlog);
+    let target = super::mview_delta_merge_agg_builder::SessionTargetTable::new(
+        catalog,
+        &plan.database,
+        &plan.name,
+        ctx,
+        mlog,
+    );
     let mut exec = tidb_executor_mviewdeltamergeagg::Exec::new(source);
     exec.agg_mappings = agg_mappings;
     exec.delta_agg_col_count = delta as i64;
@@ -543,7 +647,13 @@ mod tests {
     use super::*;
 
     fn info(kind: AggKind, mv_offset: usize, dependencies: Vec<usize>) -> AggInfo {
-        AggInfo { kind, mv_offset, arg_col_name: String::new(), arg_not_null: false, dependencies }
+        AggInfo {
+            kind,
+            mv_offset,
+            arg_col_name: String::new(),
+            arg_not_null: false,
+            dependencies,
+        }
     }
 
     #[test]
@@ -551,7 +661,9 @@ mod tests {
         let mut sum = info(AggKind::Sum, 1, vec![1]);
         sum.arg_col_name = "b".to_owned();
         assert_eq!(format_agg_dependency(&sum), "sum(b)@1->[1]");
-        assert_eq!(format_agg_dependency(&info(AggKind::CountStar, 2, vec![0])), "count(*)@2->[0]");
+        assert_eq!(
+            format_agg_dependency(&info(AggKind::CountStar, 2, vec![0])),
+            "count(*)@2->[0]"
+        );
     }
-
 }

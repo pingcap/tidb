@@ -194,9 +194,16 @@ impl<T> GoAppend<T> for ColumnBuffer<T> {
 /// response bytes. Wire words need no alignment to be read as byte arrays.
 pub(crate) enum ColumnOffsets {
     Owned(ColumnBuffer<i64>),
-    Wire { bytes: Bytes, capacity: usize },
+    Wire {
+        bytes: Bytes,
+        capacity: usize,
+    },
     // Sparse reconstruction can defer allocating the original capacity.
-    Inline { words: [i64; 2], len: usize, capacity: usize },
+    Inline {
+        words: [i64; 2],
+        len: usize,
+        capacity: usize,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -339,7 +346,9 @@ impl ColumnOffsets {
             }
             Self::Inline { len: 0, .. } => 0..0,
             Self::Inline { words, len, .. } => {
-                let [start, end] = words[..*len][row..].first_chunk::<2>().expect("cell offsets");
+                let [start, end] = words[..*len][row..]
+                    .first_chunk::<2>()
+                    .expect("cell offsets");
                 *start as usize..*end as usize
             }
         }
@@ -386,7 +395,11 @@ impl ColumnOffsets {
                 bytes.advance(count * 8);
                 *capacity -= count;
             }
-            Self::Inline { words, len, capacity } => {
+            Self::Inline {
+                words,
+                len,
+                capacity,
+            } => {
                 words.copy_within(count..*len, 0);
                 *len -= count;
                 *capacity -= count;
@@ -431,7 +444,12 @@ impl ColumnOffsets {
                     .map(i64::from_ne_bytes),
             );
             *self = words.into();
-        } else if let Self::Inline { words, len, capacity } = self {
+        } else if let Self::Inline {
+            words,
+            len,
+            capacity,
+        } = self
+        {
             let mut owned = Vec::with_capacity(*capacity);
             owned.extend_from_slice(&words[..*len]);
             *self = owned.into();

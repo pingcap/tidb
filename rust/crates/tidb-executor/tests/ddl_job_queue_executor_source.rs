@@ -28,9 +28,21 @@ use tidb_model::{ActionType, Job, SchemaState};
 fn is_job_rollbackable_matches_the_go_matrix() {
     let cases = [
         (ActionType::ACTION_DROP_INDEX, SchemaState::NONE, true),
-        (ActionType::ACTION_DROP_INDEX, SchemaState::DELETE_ONLY, false),
-        (ActionType::ACTION_DROP_SCHEMA, SchemaState::DELETE_ONLY, false),
-        (ActionType::ACTION_DROP_COLUMN, SchemaState::DELETE_ONLY, false),
+        (
+            ActionType::ACTION_DROP_INDEX,
+            SchemaState::DELETE_ONLY,
+            false,
+        ),
+        (
+            ActionType::ACTION_DROP_SCHEMA,
+            SchemaState::DELETE_ONLY,
+            false,
+        ),
+        (
+            ActionType::ACTION_DROP_COLUMN,
+            SchemaState::DELETE_ONLY,
+            false,
+        ),
     ];
     for (action_type, schema_state, expected) in cases {
         let mut job = Job::default();

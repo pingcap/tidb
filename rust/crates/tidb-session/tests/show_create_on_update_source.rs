@@ -16,8 +16,5 @@ fn on_update_clause_round_trips() {
         .unwrap();
 
     let shown = strings(&mut session, "show create table t");
-    assert!(
-        shown.contains("ON UPDATE CURRENT_TIMESTAMP"),
-        "{shown}"
-    );
+    assert!(shown.contains("ON UPDATE CURRENT_TIMESTAMP"), "{shown}");
 }

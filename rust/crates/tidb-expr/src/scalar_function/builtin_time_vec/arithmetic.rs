@@ -28,7 +28,8 @@ pub(super) fn eval(
                 let nanos = if subtract {
                     time_diff::subtract_duration(a, b)?
                 } else {
-                    a.checked_add(b).ok_or_else(|| time_diff::duration_overflow(a, b))?
+                    a.checked_add(b)
+                        .ok_or_else(|| time_diff::duration_overflow(a, b))?
                 };
                 Ok(Some(nanos.to_ne_bytes()))
             })

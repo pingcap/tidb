@@ -100,7 +100,6 @@ impl ClientSocket {
         }
     }
 
-
     /// Go `linux.GetSockUID` + `user.LookupId(uid)`: the OS user of the
     /// process on the other end of a Unix-domain socket (`SO_PEERCRED` on
     /// Linux, `LOCAL_PEERCRED` elsewhere, as Go's `sys_linux.go` and
@@ -143,11 +142,9 @@ impl ClientSocket {
         match self {
             Self::Tcp(stream) => stream.peek(buffer),
             #[cfg(unix)]
-            Self::Unix(stream) => {
-                rustix::net::recv(stream, buffer, rustix::net::RecvFlags::PEEK)
-                    .map(|(read, _)| read)
-                    .map_err(io::Error::from)
-            }
+            Self::Unix(stream) => rustix::net::recv(stream, buffer, rustix::net::RecvFlags::PEEK)
+                .map(|(read, _)| read)
+                .map_err(io::Error::from),
         }
     }
 }

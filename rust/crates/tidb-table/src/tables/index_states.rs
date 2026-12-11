@@ -30,17 +30,17 @@
 use std::borrow::Cow;
 
 use tidb_datatype::{Datum, SessionTimeZone};
+use tidb_kv::storage::TableStorage;
+use tidb_kv::{AssertionOp, Key};
 use tidb_tablecodec::{
     decode_current_temp_index_value, decode_handle_in_index_value, index_key_to_temp_index_key,
     temp_index_key_to_index_key, TempIndexValueElem,
 };
-use tidb_kv::storage::TableStorage;
-use tidb_kv::{AssertionOp, Key};
 
 use tidb_kv::storage::StorageError;
 
 use super::index_entries::convert_handle;
-use super::{TableCommon, KvTableError, NonPublicIndex, TableHandle};
+use super::{KvTableError, NonPublicIndex, TableCommon, TableHandle};
 
 /// Go `tablecodec.TempIndexKeyTypeNone`: not a temporary-index write.
 const TEMP_INDEX_KEY_TYPE_NONE: u8 = 0;
@@ -130,7 +130,9 @@ impl TableCommon {
     /// The indexes Go's batch checker walks (`t.Indices()` that are
     /// `IsIndexWritable`): the public ones, then each writable one a DDL is
     /// still adding or dropping, as the write path orders them.
-    pub(crate) fn writable_unique_check_indexes(&self) -> Vec<(super::Index, Option<NonPublicIndex>)> {
+    pub(crate) fn writable_unique_check_indexes(
+        &self,
+    ) -> Vec<(super::Index, Option<NonPublicIndex>)> {
         self.indexes
             .iter()
             .map(|index| (index.clone(), None))
@@ -152,19 +154,27 @@ impl TableCommon {
         key: &[u8],
     ) -> Result<Option<TableHandle>, KvTableError> {
         if tidb_tablecodec::table_key::is_temp_index_key(key) {
-            return Ok(self.fetch_duplicated_handle_for_temp_index_key(store, key)?.0);
+            return Ok(self
+                .fetch_duplicated_handle_for_temp_index_key(store, key)?
+                .0);
         }
         let Some(value) = self.get_key_in_txn(store, key)? else {
             return Ok(None);
         };
-        let handle = decode_handle_in_index_value(&value).map_err(|e| KvTableError::Decode(format!("{e:?}")))?;
-        let handle = handle.ok_or_else(|| KvTableError::Decode("index value contains no handle".to_owned()))?;
+        let handle = decode_handle_in_index_value(&value)
+            .map_err(|e| KvTableError::Decode(format!("{e:?}")))?;
+        let handle = handle
+            .ok_or_else(|| KvTableError::Decode("index value contains no handle".to_owned()))?;
         Ok(Some(convert_handle(&handle)))
     }
 
     /// Go `getKeyInTxn`: the value the transaction sees, `None` for absent
     /// (or deleted).
-    fn get_key_in_txn(&self, store: &mut dyn TableStorage, key: &[u8]) -> Result<Option<Vec<u8>>, KvTableError> {
+    fn get_key_in_txn(
+        &self,
+        store: &mut dyn TableStorage,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, KvTableError> {
         match store.get(&Key::from_bytes(key.to_vec())) {
             Ok(value) if value.is_empty() => Ok(None),
             Ok(value) => Ok(Some(value)),
@@ -192,7 +202,8 @@ impl TableCommon {
             let handle = decode_handle_in_index_value(&origin).map_err(decode_error)?;
             return Ok((handle.as_ref().map(convert_handle), None));
         };
-        let Some(current) = decode_current_temp_index_value(&temp_raw).map_err(decode_error)? else {
+        let Some(current) = decode_current_temp_index_value(&temp_raw).map_err(decode_error)?
+        else {
             return Ok((None, Some(temp_raw)));
         };
         if current.delete {
@@ -302,14 +313,12 @@ impl TableCommon {
                 let (duplicate, previous) =
                     self.fetch_duplicated_handle_for_temp_index_key(store, &probe)?;
                 if duplicate.is_some() {
-                    return Err(KvTableError::Mysql(
-                        tidb_terror::MysqlError::from_terror(
-                            &tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(&[
-                                self.index_duplicate_value_text(kv_index, row).into(),
-                                (self.qualified_key(kv_index.read().name.original())).into(),
-                            ]),
-                        ),
-                    ));
+                    return Err(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
+                        &tidb_kv::kv_errors::ERR_KEY_EXISTS.fast_gen_by_args(&[
+                            self.index_duplicate_value_text(kv_index, row).into(),
+                            (self.qualified_key(kv_index.read().name.original())).into(),
+                        ]),
+                    )));
                 }
                 let previous = previous.unwrap_or_default();
                 let stored = if key_is_temp {
@@ -333,17 +342,13 @@ impl TableCommon {
             // `BackfillStateInapplicable`: the index key itself, checked like
             // a public unique entry but written without an assertion.
             let key = Key::from_bytes(key);
-            let lazy_check = self.check_insert_key_with_hint(
-                store,
-                &key,
-                lazy_dup_check,
-                || {
+            let lazy_check =
+                self.check_insert_key_with_hint(store, &key, lazy_dup_check, || {
                     (
                         Cow::Owned(self.index_duplicate_value_text(kv_index, row)),
                         Cow::Owned(self.qualified_key(kv_index.read().name.original())),
                     )
-                },
-            )?;
+                })?;
             store
                 .set_with_flags(
                     key,
@@ -398,15 +403,17 @@ impl TableCommon {
             };
             if let Some(key) = key {
                 let mut ok_to_delete = true;
-                if distinct && index.backfill_state != tidb_model::BackfillState::INAPPLICABLE
-                {
+                if distinct && index.backfill_state != tidb_model::BackfillState::INAPPLICABLE {
                     if let Some(origin) = self.get_key_in_txn(store, &key)? {
                         let origin_handle = decode_handle_in_index_value(&origin)
                             .map_err(|error| KvTableError::Encode(format!("{error:?}")))?;
                         // Go: a global index value always encodes the
                         // partition, so the full handle is compared -- the
                         // same handle in another partition is another row.
-                        if !origin_handle.as_ref().is_some_and(|origin| full_handle.equal(origin)) {
+                        if !origin_handle
+                            .as_ref()
+                            .is_some_and(|origin| full_handle.equal(origin))
+                        {
                             // The key now belongs to an ingested row.
                             ok_to_delete = false;
                         }
@@ -465,10 +472,18 @@ impl TableCommon {
                 continue;
             }
             if old_holds {
-                self.remove_nonpublic_index_entries(store, index, old_row, handle, physical_id, zone)?;
+                self.remove_nonpublic_index_entries(
+                    store,
+                    index,
+                    old_row,
+                    handle,
+                    physical_id,
+                    zone,
+                )?;
             }
             if new_holds && index.is_index_writable() {
-                self.create_nonpublic_index_entries(store, 
+                self.create_nonpublic_index_entries(
+                    store,
                     index,
                     new_row,
                     handle,
@@ -515,27 +530,54 @@ mod tests {
         let mut temp = key.clone();
         index_key_to_temp_index_key(&mut temp).unwrap();
         let cases = [
-            (SchemaState::DELETE_ONLY, BackfillState::RUNNING, None, TEMP_INDEX_KEY_TYPE_DELETE),
-            (SchemaState::WRITE_ONLY, BackfillState::RUNNING, None, TEMP_INDEX_KEY_TYPE_DELETE),
-            (SchemaState::WRITE_REORGANIZATION, BackfillState::RUNNING, None, TEMP_INDEX_KEY_TYPE_BACKFILL),
+            (
+                SchemaState::DELETE_ONLY,
+                BackfillState::RUNNING,
+                None,
+                TEMP_INDEX_KEY_TYPE_DELETE,
+            ),
+            (
+                SchemaState::WRITE_ONLY,
+                BackfillState::RUNNING,
+                None,
+                TEMP_INDEX_KEY_TYPE_DELETE,
+            ),
+            (
+                SchemaState::WRITE_REORGANIZATION,
+                BackfillState::RUNNING,
+                None,
+                TEMP_INDEX_KEY_TYPE_BACKFILL,
+            ),
             (
                 SchemaState::WRITE_REORGANIZATION,
                 BackfillState::READY_TO_MERGE,
                 Some(key.clone()),
                 TEMP_INDEX_KEY_TYPE_MERGE,
             ),
-            (SchemaState::WRITE_REORGANIZATION, BackfillState::MERGING, Some(key.clone()), TEMP_INDEX_KEY_TYPE_MERGE),
+            (
+                SchemaState::WRITE_REORGANIZATION,
+                BackfillState::MERGING,
+                Some(key.clone()),
+                TEMP_INDEX_KEY_TYPE_MERGE,
+            ),
         ];
         for (state, backfill, want_key, want_ver) in cases {
             let (got_key, got_temp, got_ver) =
                 gen_temp_idx_key_by_state(&nonpublic(state, backfill), key.clone()).unwrap();
-            assert_eq!((got_key, got_temp, got_ver), (want_key, Some(temp.clone()), want_ver), "{state:?} {backfill:?}");
+            assert_eq!(
+                (got_key, got_temp, got_ver),
+                (want_key, Some(temp.clone()), want_ver),
+                "{state:?} {backfill:?}"
+            );
         }
         let (got_key, got_temp, got_ver) = gen_temp_idx_key_by_state(
             &nonpublic(SchemaState::WRITE_ONLY, BackfillState::INAPPLICABLE),
             key.clone(),
         )
         .unwrap();
-        assert_eq!((got_key, got_temp, got_ver), (Some(key), None, TEMP_INDEX_KEY_TYPE_NONE));
+        assert_eq!(
+            (got_key, got_temp, got_ver),
+            (Some(key), None, TEMP_INDEX_KEY_TYPE_NONE)
+        );
     }
 }

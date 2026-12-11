@@ -2,7 +2,7 @@
 
 //! Go date-part and duration signatures from builtin_time_vec.go.
 
-use super::super::{ScalarFunction, vec_eval};
+use super::super::{vec_eval, ScalarFunction};
 use super::week::invalid_date;
 use crate::expression::Expression;
 use crate::{Columns, EvalError};

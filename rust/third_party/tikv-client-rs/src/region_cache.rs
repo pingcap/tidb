@@ -1045,7 +1045,6 @@ impl RegionCacheMap {
     }
 }
 
-
 pub struct RegionCache<Client = RetryClient<Cluster>> {
     // Go RegionCache.mu. Only in-memory index operations hold this lock.
     region_cache: StdRwLock<RegionCacheMap>,
@@ -1570,7 +1569,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 cached.update_liveness_metric();
                 cache.insert(cached.meta.id, cached);
             }
-            }
+        }
     }
 
     async fn clean_up_stale_store_metrics(
@@ -1672,7 +1671,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             }
             cached.set_resolve_state(StoreResolveState::Tombstone);
             cached.health_check_running.store(false, Ordering::Release);
-                return Ok(None);
+            return Ok(None);
         };
         if store.address.is_empty() {
             return Err(Error::StringError(format!(
@@ -1784,10 +1783,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     Ok(region)
                 }
                 Err(_) => {
-                    if let Some(region) = self.write_regions()
-                        .ver_id_to_region
-                        .get_mut(&ver_id)
-                    {
+                    if let Some(region) = self.write_regions().ver_id_to_region.get_mut(&ver_id) {
                         region.set_sync_flags(NEED_RELOAD_ON_ACCESS);
                     }
                     Ok(old_region)
@@ -1925,10 +1921,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     Ok(region)
                 }
                 Err(_) => {
-                    if let Some(region) = self.write_regions()
-                        .ver_id_to_region
-                        .get_mut(&ver_id)
-                    {
+                    if let Some(region) = self.write_regions().ver_id_to_region.get_mut(&ver_id) {
                         region.set_sync_flags(NEED_RELOAD_ON_ACCESS);
                     }
                     Ok(old_region)
@@ -1948,7 +1941,9 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                 let regions = self.read_regions();
                 let cached = regions.id_to_ver_id.get(&id).and_then(|version| {
                     let region = regions.ver_id_to_region.get(version).unwrap();
-                    region.check_ttl(now_epoch_secs()).then_some((version, region))
+                    region
+                        .check_ttl(now_epoch_secs())
+                        .then_some((version, region))
                 });
                 if let Some((version, region)) = cached {
                     let flags =
@@ -1959,7 +1954,11 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                     (Some((version.clone(), region.region.clone())), None)
                 } else {
                     // Register under the index lock, before a loader can notify its waiters.
-                    let notified = regions.on_my_way_id.get(&id).cloned().map(Notify::notified_owned);
+                    let notified = regions
+                        .on_my_way_id
+                        .get(&id)
+                        .cloned()
+                        .map(Notify::notified_owned);
                     (None, notified)
                 }
             };
@@ -1981,9 +1980,7 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
                         Ok(region)
                     }
                     Err(_) => {
-                        if let Some(region) = self.write_regions()
-                            .ver_id_to_region
-                            .get_mut(&ver_id)
+                        if let Some(region) = self.write_regions().ver_id_to_region.get_mut(&ver_id)
                         {
                             region.set_sync_flags(NEED_RELOAD_ON_ACCESS);
                         }
@@ -3013,15 +3010,16 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         // old cached region is no-leader (a leader may step down as a
         // learner during a conf change, and with hibernate regions PD's
         // leader stays stale until requests reach the followers).
-        if let Some(old_region) =
-            first_intersected_region.filter(|cached| cached.invalid_reason == InvalidReason::NoLeader)
+        if let Some(old_region) = first_intersected_region
+            .filter(|cached| cached.invalid_reason == InvalidReason::NoLeader)
         {
             let old_work_tikv_idx = old_region.region.leader.as_ref().map_or(0, |leader| {
                 self.access_index(&old_region.region, leader, EndpointType::TiKv)
             });
             let tikv_peers = self.access_peers(region, EndpointType::TiKv);
             if !tikv_peers.is_empty() {
-                region.leader = Some(tikv_peers[(old_work_tikv_idx + 1) % tikv_peers.len()].clone());
+                region.leader =
+                    Some(tikv_peers[(old_work_tikv_idx + 1) % tikv_peers.len()].clone());
             }
         }
         let inherited_state = first_intersected_region.map(|cached| {
@@ -3338,7 +3336,9 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     /// explicit all-store discovery and remains separate from region peers.
     pub async fn get_tiflash_compute_stores(&self) -> Result<Vec<Store>> {
         self.tiflash_compute_store_cache
-            .get_or_load(&self.keyspace, || self.inner_client.clone().get_all_stores())
+            .get_or_load(&self.keyspace, || {
+                self.inner_client.clone().get_all_stores()
+            })
             .await
     }
 
@@ -3539,12 +3539,9 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
     /// Returns whether a cached region captured an older failure epoch for a
     /// peer store. Missing snapshots retain compatibility with callers that
     /// supplied an uncached region directly.
-    pub(crate) fn store_epoch_is_stale(
-        &self,
-        ver_id: &RegionVerId,
-        store_id: StoreId,
-    ) -> bool {
-        let expected = self.read_regions()
+    pub(crate) fn store_epoch_is_stale(&self, ver_id: &RegionVerId, store_id: StoreId) -> bool {
+        let expected = self
+            .read_regions()
             .ver_id_to_region
             .get(ver_id)
             .and_then(|region| region.store_epochs.get(&store_id).copied());
@@ -3568,7 +3565,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
         ver_id: &RegionVerId,
         store_id: StoreId,
     ) -> bool {
-        let expected = self.read_regions()
+        let expected = self
+            .read_regions()
             .ver_id_to_region
             .get(ver_id)
             .and_then(|region| region.store_epochs.get(&store_id).copied());
@@ -3749,7 +3747,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             }
         }
         let leader_peer_id = region.leader.as_ref().map(|leader| leader.id);
-        let store_epochs = self.read_regions()
+        let store_epochs = self
+            .read_regions()
             .ver_id_to_region
             .get(&region.ver_id())
             .map(|cached| cached.store_epochs.clone())
@@ -4327,7 +4326,8 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             self.set_region_proxy_store(&region.ver_id(), None).await;
             return Ok(None);
         }
-        let cached_proxy_store_id = self.read_regions()
+        let cached_proxy_store_id = self
+            .read_regions()
             .ver_id_to_region
             .get(&region.ver_id())
             .and_then(|cached| cached.proxy_store_id);
@@ -5206,20 +5206,32 @@ mod test {
 
         let mut previous: Option<metapb::Peer> = None;
         for i in 0..=3 {
-            let located = cache.get_region_by_key(&Key::from(b"a".to_vec())).await.unwrap();
+            let located = cache
+                .get_region_by_key(&Key::from(b"a".to_vec()))
+                .await
+                .unwrap();
             let leader = located.leader.clone().expect("a working peer");
             match &previous {
                 None => assert_eq!(i, 0),
                 Some(previous) => assert_ne!(previous, &leader),
             }
             cache
-                .invalidate_cached_region_with_reason(located.ver_id(), super::InvalidReason::NoLeader)
+                .invalidate_cached_region_with_reason(
+                    located.ver_id(),
+                    super::InvalidReason::NoLeader,
+                )
                 .await;
-            assert_eq!(cache.invalid_reason(&located.ver_id()).await, Some(super::InvalidReason::NoLeader));
+            assert_eq!(
+                cache.invalid_reason(&located.ver_id()).await,
+                Some(super::InvalidReason::NoLeader)
+            );
             previous = Some(leader);
         }
         // The fifth lookup wraps back to the first peer.
-        let located = cache.get_region_by_key(&Key::from(b"a".to_vec())).await.unwrap();
+        let located = cache
+            .get_region_by_key(&Key::from(b"a".to_vec()))
+            .await
+            .unwrap();
         assert_eq!(located.leader.unwrap().store_id, 2);
     }
 
@@ -5271,14 +5283,29 @@ mod test {
     #[tokio::test]
     async fn invalidated_regions_stay_cached_with_their_first_reason() {
         let client = Arc::new(MockRetryClient::default());
-        client.regions.lock().await.insert(1, region_with_leader(1, b"", b""));
+        client
+            .regions
+            .lock()
+            .await
+            .insert(1, region_with_leader(1, b"", b""));
         let cache = RegionCache::new(client.clone());
-        let located = cache.get_region_by_key(&Key::from(b"a".to_vec())).await.unwrap();
-        let loads = client.get_region_count.load(std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(cache.invalid_reason(&located.ver_id()).await, Some(super::InvalidReason::Ok));
+        let located = cache
+            .get_region_by_key(&Key::from(b"a".to_vec()))
+            .await
+            .unwrap();
+        let loads = client
+            .get_region_count
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            cache.invalid_reason(&located.ver_id()).await,
+            Some(super::InvalidReason::Ok)
+        );
 
         cache
-            .invalidate_cached_region_with_reason(located.ver_id(), super::InvalidReason::EpochNotMatch)
+            .invalidate_cached_region_with_reason(
+                located.ver_id(),
+                super::InvalidReason::EpochNotMatch,
+            )
             .await;
         cache.invalidate_region_cache(located.ver_id()).await;
         assert_eq!(
@@ -5291,9 +5318,20 @@ mod test {
         );
         // Source `GetCachedRegionWithRLock` still answers the invalid region.
         assert!(cache.get_cached_region(&located.ver_id()).await.is_some());
-        cache.get_region_by_key(&Key::from(b"a".to_vec())).await.unwrap();
-        assert_eq!(client.get_region_count.load(std::sync::atomic::Ordering::SeqCst), loads + 1);
-        assert_eq!(cache.invalid_reason(&located.ver_id()).await, Some(super::InvalidReason::Ok));
+        cache
+            .get_region_by_key(&Key::from(b"a".to_vec()))
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .get_region_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            loads + 1
+        );
+        assert_eq!(
+            cache.invalid_reason(&located.ver_id()).await,
+            Some(super::InvalidReason::Ok)
+        );
         assert_eq!(super::InvalidReason::NoLeader.to_string(), "NoLeader");
     }
 
@@ -5408,9 +5446,7 @@ mod test {
         client.regions.lock().await.insert(3, unavailable);
         let error = cache.get_region_by_id(3).await.unwrap_err();
         assert!(error.to_string().contains("no available peers, region:"));
-        assert!(!cache.read_regions()
-            .id_to_ver_id
-            .contains_key(&3));
+        assert!(!cache.read_regions().id_to_ver_id.contains_key(&3));
     }
 
     #[tokio::test]
@@ -5690,7 +5726,8 @@ mod test {
         );
         assert_eq!(client.get_region_count.load(SeqCst), 2);
         assert_eq!(
-            cache.read_regions()
+            cache
+                .read_regions()
                 .key_to_ver_id
                 .keys()
                 .cloned()
@@ -5782,19 +5819,15 @@ mod test {
         assert_eq!(client.get_region_count.load(SeqCst), 0);
 
         assert_eq!(cache.gc_round_at(now_epoch_secs(), 50).await, (1, 0, false));
-        assert!(
-            cache.read_regions().ver_id_to_region[&old.ver_id()]
-                .has_sync_flags(NEED_DELAYED_RELOAD_READY)
-        );
+        assert!(cache.read_regions().ver_id_to_region[&old.ver_id()]
+            .has_sync_flags(NEED_DELAYED_RELOAD_READY));
 
         // A source reload failure is deliberately hidden: callers retain the
         // old live region and the cache requests another synchronous reload.
         assert_eq!(cache.get_region_by_id(1).await.unwrap(), old);
         assert_eq!(client.get_region_count.load(SeqCst), 1);
-        assert!(
-            cache.read_regions().ver_id_to_region[&old.ver_id()]
-                .has_sync_flags(NEED_RELOAD_ON_ACCESS)
-        );
+        assert!(cache.read_regions().ver_id_to_region[&old.ver_id()]
+            .has_sync_flags(NEED_RELOAD_ON_ACCESS));
 
         let mut refreshed = old.clone();
         refreshed.region.region_epoch.as_mut().unwrap().version = 1;
@@ -5834,7 +5867,8 @@ mod test {
         });
         assert!(cache.add_region(cached.clone()).await);
         let now = now_epoch_secs();
-        cache.write_regions()
+        cache
+            .write_regions()
             .ver_id_to_region
             .get_mut(&cached.ver_id())
             .unwrap()
@@ -5872,7 +5906,8 @@ mod test {
         assert!(cache.add_region(last.clone()).await);
 
         let now = now_epoch_secs();
-        cache.write_regions()
+        cache
+            .write_regions()
             .ver_id_to_region
             .get_mut(&first.ver_id())
             .unwrap()
@@ -5882,20 +5917,20 @@ mod test {
 
         assert_eq!(cache.gc_round_at(now, 1).await, (1, 1, true));
         assert_eq!(cache.gc_round_at(now, 1).await, (1, 0, true));
-        assert!(
-            cache.read_regions().ver_id_to_region[&unhealthy.ver_id()]
-                .has_sync_flags(NEED_EXPIRE_AFTER_TTL)
-        );
+        assert!(cache.read_regions().ver_id_to_region[&unhealthy.ver_id()]
+            .has_sync_flags(NEED_EXPIRE_AFTER_TTL));
         assert_eq!(cache.gc_round_at(now, 1).await, (1, 0, false));
 
-        cache.write_regions()
+        cache
+            .write_regions()
             .ver_id_to_region
             .get_mut(&unhealthy.ver_id())
             .unwrap()
             .ttl
             .store(now - 1, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(cache.gc_round_at(now, 1).await, (1, 1, true));
-        assert!(!cache.read_regions()
+        assert!(!cache
+            .read_regions()
             .ver_id_to_region
             .contains_key(&unhealthy.ver_id()));
 
@@ -5916,7 +5951,8 @@ mod test {
         }
         let cache = Arc::new(RegionCache::new(client));
         assert!(cache.add_region(region_with_leader(99, b"x", b"z")).await);
-        cache.write_regions()
+        cache
+            .write_regions()
             .on_my_way_id
             .insert(7, Arc::new(Notify::new()));
 
@@ -5941,10 +5977,7 @@ mod test {
         periodic.start_background_refresh(Duration::from_millis(5));
         tokio::time::timeout(Duration::from_millis(200), async {
             loop {
-                if periodic.read_regions()
-                    .id_to_ver_id
-                    .contains_key(&8)
-                {
+                if periodic.read_regions().id_to_ver_id.contains_key(&8) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -6622,14 +6655,18 @@ mod test {
             .unwrap()
             .is_empty());
         assert!(owner
-            .get_or_load("", || async { Err::<Vec<metapb::Store>, _>("must stay cached") })
+            .get_or_load("", || async {
+                Err::<Vec<metapb::Store>, _>("must stay cached")
+            })
             .await
             .unwrap()
             .is_empty());
         owner.invalidate();
         assert_eq!(
             owner
-                .get_or_load("", || async { Err::<Vec<metapb::Store>, _>("PD unavailable") })
+                .get_or_load("", || async {
+                    Err::<Vec<metapb::Store>, _>("PD unavailable")
+                })
                 .await
                 .unwrap_err(),
             "PD unavailable"
@@ -7020,11 +7057,9 @@ mod test {
                 .unwrap(),
             None
         );
-        assert!(
-            cache
-                .store_epoch_is_stale(&region.ver_id(), leader.store_id)
-        );
-        assert!(cache.read_regions()
+        assert!(cache.store_epoch_is_stale(&region.ver_id(), leader.store_id));
+        assert!(cache
+            .read_regions()
             .ver_id_to_region
             .get(&region.ver_id())
             .unwrap()
@@ -7499,20 +7534,16 @@ mod test {
             .replica_candidates(&region, &[], &[], &ReplicaSelectorState::default())
             .await
             .unwrap();
-        assert!(
-            !cache.read_regions().ver_id_to_region[&region.ver_id()]
-                .has_sync_flags(NEED_DELAYED_RELOAD_PENDING)
-        );
+        assert!(!cache.read_regions().ver_id_to_region[&region.ver_id()]
+            .has_sync_flags(NEED_DELAYED_RELOAD_PENDING));
 
         cache.store_cache.read().unwrap()[&2].set_resolve_state(StoreResolveState::Resolved);
         cache
             .replica_candidates(&region, &[], &[], &ReplicaSelectorState::default())
             .await
             .unwrap();
-        assert!(
-            cache.read_regions().ver_id_to_region[&region.ver_id()]
-                .has_sync_flags(NEED_DELAYED_RELOAD_PENDING)
-        );
+        assert!(cache.read_regions().ver_id_to_region[&region.ver_id()]
+            .has_sync_flags(NEED_DELAYED_RELOAD_PENDING));
     }
 
     #[tokio::test]
@@ -8185,7 +8216,8 @@ mod test {
         );
 
         let version = region_with_leader(3, b"b", b"c").ver_id();
-        cache.write_regions()
+        cache
+            .write_regions()
             .ver_id_to_region
             .get_mut(&version)
             .unwrap()
@@ -8379,10 +8411,8 @@ mod test {
         let cache = RegionCache::new(Arc::new(MockRetryClient::default()));
         let cached = region(1, vec![], vec![]);
         assert!(cache.add_region(cached.clone()).await);
-        assert!(
-            !cache.read_regions().ver_id_to_region[&cached.ver_id()]
-                .has_sync_flags(NEED_RELOAD_ON_ACCESS)
-        );
+        assert!(!cache.read_regions().ver_id_to_region[&cached.ver_id()]
+            .has_sync_flags(NEED_RELOAD_ON_ACCESS));
     }
 
     #[tokio::test]
@@ -8537,10 +8567,8 @@ mod test {
         let cached = region(1, vec![], vec![]);
         assert!(cache.add_region(cached.clone()).await);
         assert!(cache.mark_region_reload_on_access(&cached.ver_id()).await);
-        assert!(
-            cache.read_regions().ver_id_to_region[&cached.ver_id()]
-                .has_sync_flags(NEED_RELOAD_ON_ACCESS)
-        );
+        assert!(cache.read_regions().ver_id_to_region[&cached.ver_id()]
+            .has_sync_flags(NEED_RELOAD_ON_ACCESS));
     }
 
     #[tokio::test]
@@ -8564,10 +8592,8 @@ mod test {
         let cached = region(1, vec![], vec![]);
         assert!(cache.add_region(cached.clone()).await);
         assert!(cache.mark_region_delayed_reload(&cached.ver_id()).await);
-        assert!(
-            cache.read_regions().ver_id_to_region[&cached.ver_id()]
-                .has_sync_flags(NEED_DELAYED_RELOAD_PENDING)
-        );
+        assert!(cache.read_regions().ver_id_to_region[&cached.ver_id()]
+            .has_sync_flags(NEED_DELAYED_RELOAD_PENDING));
     }
 
     #[tokio::test]
@@ -8973,9 +8999,7 @@ mod test {
         let cache = RegionCache::new(client);
         let mut backoffer = RetryBackoffer::noop(Cancellation::default());
         cache.refresh_region_index(&mut backoffer).await?;
-        assert!(cache.read_regions()
-            .id_to_ver_id
-            .contains_key(&1));
+        assert!(cache.read_regions().id_to_ver_id.contains_key(&1));
         Ok(())
     }
 
@@ -9214,27 +9238,43 @@ mod test {
             ]
         };
         let addresses = |stores: Vec<metapb::Store>| {
-            let mut addresses: Vec<String> = stores.into_iter().map(|store| store.address).collect();
+            let mut addresses: Vec<String> =
+                stores.into_iter().map(|store| store.address).collect();
             addresses.sort();
             addresses
         };
         // API V1 returns only shared compute stores.
-        assert_eq!(addresses(super::reload_tiflash_compute_stores(cluster(up), "")), ["empty:3930", "shared:3930"]);
+        assert_eq!(
+            addresses(super::reload_tiflash_compute_stores(cluster(up), "")),
+            ["empty:3930", "shared:3930"]
+        );
         // API V2 prefers stores dedicated to the keyspace.
-        assert_eq!(addresses(super::reload_tiflash_compute_stores(cluster(up), "KS1")), ["ks1:3930"]);
+        assert_eq!(
+            addresses(super::reload_tiflash_compute_stores(cluster(up), "KS1")),
+            ["ks1:3930"]
+        );
         // It falls back to the shared stores when the dedicated store is
         // Offline or Tombstone, or when none is dedicated.
         for recycled in [metapb::StoreState::Offline, metapb::StoreState::Tombstone] {
             assert_eq!(
-                addresses(super::reload_tiflash_compute_stores(cluster(recycled), "KS1")),
+                addresses(super::reload_tiflash_compute_stores(
+                    cluster(recycled),
+                    "KS1"
+                )),
                 ["empty:3930", "shared:3930"],
                 "{recycled:?}"
             );
         }
-        assert_eq!(addresses(super::reload_tiflash_compute_stores(cluster(up), "KS3")), ["empty:3930", "shared:3930"]);
+        assert_eq!(
+            addresses(super::reload_tiflash_compute_stores(cluster(up), "KS3")),
+            ["empty:3930", "shared:3930"]
+        );
         // The Up dedicated store wins over a recycled one.
         let mut stores = cluster(metapb::StoreState::Offline);
         stores.push(store(5, "ks1b:3930", Some("KS1"), up));
-        assert_eq!(addresses(super::reload_tiflash_compute_stores(stores, "KS1")), ["ks1b:3930"]);
+        assert_eq!(
+            addresses(super::reload_tiflash_compute_stores(stores, "KS1")),
+            ["ks1b:3930"]
+        );
     }
 }

@@ -60,17 +60,23 @@ impl WriteBatch {
         if lock.hdr.op == KvrpcOp::PessimisticLock as i32 as u8 {
             // "Write nothing as if PessimisticRollback is called."
         } else if lock.hdr.op != KvrpcOp::Lock as i32 as u8 {
-            self.db.push((key.to_vec(), self.commit_ts, lock.value, user_meta));
+            self.db
+                .push((key.to_vec(), self.commit_ts, lock.value, user_meta));
         } else if key == lock.primary.as_slice() {
             let op_lock_key = encode_extra_txn_status_key(key, self.start_ts);
-            self.db.push((op_lock_key, self.start_ts, Vec::new(), user_meta));
+            self.db
+                .push((op_lock_key, self.start_ts, Vec::new(), user_meta));
         }
         self.locks.push((key.to_vec(), None));
     }
 
     pub(crate) fn delete_version(&mut self, key: &[u8], version: u64) {
-        self.db
-            .push((key.to_vec(), version, Vec::new(), DbUserMeta::new(0, version)));
+        self.db.push((
+            key.to_vec(),
+            version,
+            Vec::new(),
+            DbUserMeta::new(0, version),
+        ));
     }
 }
 
@@ -90,7 +96,8 @@ impl tidb_unistore_mvcc::db_writer::WriteBatch for WriteBatch {
                 .push((key.to_vec(), self.commit_ts, lock.value.clone(), user_meta));
         } else if key == lock.primary.as_slice() {
             let op_lock_key = encode_extra_txn_status_key(key, self.start_ts);
-            self.db.push((op_lock_key, self.start_ts, Vec::new(), user_meta));
+            self.db
+                .push((op_lock_key, self.start_ts, Vec::new(), user_meta));
         }
         self.locks.push((key.to_vec(), None));
     }
@@ -146,7 +153,9 @@ pub(crate) struct DbWriter {
 
 impl<T> std::fmt::Debug for Job<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Job").field("entries", &self.entries.len()).finish()
+        f.debug_struct("Job")
+            .field("entries", &self.entries.len())
+            .finish()
     }
 }
 

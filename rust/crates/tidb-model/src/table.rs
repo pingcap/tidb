@@ -33,8 +33,6 @@ use tidb_parser::ConfigDurationError;
 
 use crate::column::ColumnInfo;
 use crate::go_runtime::{GoShared, GoSharedPointerSlice};
-use tidb_goruntime::go_runtime::GoSliceElementLayout;
-use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::index::IndexColumn;
 use crate::schema_state::SchemaState;
 use crate::serde_helpers::{
@@ -42,6 +40,8 @@ use crate::serde_helpers::{
     FatalSeed, GoValueSlice, NullNoopSeed, OptionObjectSliceSeed, OptionValueSliceSeed,
     SharedCiStringSliceSeed, ValueMergeSeed,
 };
+use tidb_goruntime::go_runtime::GoSharedSlice;
+use tidb_goruntime::go_runtime::GoSliceElementLayout;
 
 /// Serde adapters for the `ast` enums used by these structs.
 ///
@@ -518,8 +518,12 @@ impl MViewInitBuildState {
     #[must_use]
     pub fn access_error_message(self, object_name: &str) -> String {
         match self {
-            Self::DEFERRED => format!("materialized view {object_name} is not ready: initial build has not completed"),
-            Self::BUILDING => format!("materialized view {object_name} initial build is in progress"),
+            Self::DEFERRED => format!(
+                "materialized view {object_name} is not ready: initial build has not completed"
+            ),
+            Self::BUILDING => {
+                format!("materialized view {object_name} initial build is in progress")
+            }
             _ => String::new(),
         }
     }
@@ -549,28 +553,56 @@ pub struct MaterializedViewInfo {
     #[serde(rename = "base_table_ids")]
     pub base_table_ids: GoValueSlice<i64>,
     /// The initial-build state.
-    #[serde(rename = "init_build_state", default, skip_serializing_if = "MViewInitBuildState::is_ready_state")]
+    #[serde(
+        rename = "init_build_state",
+        default,
+        skip_serializing_if = "MViewInitBuildState::is_ready_state"
+    )]
     pub init_build_state: MViewInitBuildState,
     /// The view's SELECT text.
     #[serde(rename = "sql_content", default)]
     pub sql_content: String,
     /// The refresh method.
-    #[serde(rename = "refresh_method", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "refresh_method",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub refresh_method: String,
     /// The refresh schedule's START WITH expression.
-    #[serde(rename = "refresh_start_with", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "refresh_start_with",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub refresh_start_with: String,
     /// The refresh schedule's NEXT expression.
-    #[serde(rename = "refresh_next", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "refresh_next",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub refresh_next: String,
     /// The refresh-delay warning threshold, in seconds.
-    #[serde(rename = "alert_warning_sec", default, skip_serializing_if = "crate::serde_helpers::is_zero_i64")]
+    #[serde(
+        rename = "alert_warning_sec",
+        default,
+        skip_serializing_if = "crate::serde_helpers::is_zero_i64"
+    )]
     pub alert_warning_sec: i64,
     /// The refresh-overdue threshold, in seconds.
-    #[serde(rename = "alert_overdue_sec", default, skip_serializing_if = "crate::serde_helpers::is_zero_i64")]
+    #[serde(
+        rename = "alert_overdue_sec",
+        default,
+        skip_serializing_if = "crate::serde_helpers::is_zero_i64"
+    )]
     pub alert_overdue_sec: i64,
     /// Whether a failed refresh alerts.
-    #[serde(rename = "alert_refresh_failed", default, skip_serializing_if = "crate::serde_helpers::is_false")]
+    #[serde(
+        rename = "alert_refresh_failed",
+        default,
+        skip_serializing_if = "crate::serde_helpers::is_false"
+    )]
     pub alert_refresh_failed: bool,
     /// The SQL mode the definition was created under.
     #[serde(rename = "definition_sql_mode", default)]
@@ -610,7 +642,9 @@ impl_go_json_merge_object!(MaterializedViewInfo, destination, map, key, {
     } else if go_json_field_matches(&key, "refresh_schedule_sql_mode") {
         map.next_value_seed(NullNoopSeed(&mut destination.refresh_schedule_sql_mode))?;
     } else if go_json_field_matches(&key, "definition_div_precision_increment") {
-        map.next_value_seed(NullNoopSeed(&mut destination.definition_div_precision_increment))?;
+        map.next_value_seed(NullNoopSeed(
+            &mut destination.definition_div_precision_increment,
+        ))?;
     } else if go_json_field_matches(&key, "definition_time_zone") {
         map.next_value_seed(ValueMergeSeed(&mut destination.definition_time_zone))?;
     } else {
@@ -655,22 +689,41 @@ pub struct MaterializedViewLogInfo {
     #[serde(rename = "base_table_id", default)]
     pub base_table_id: i64,
     /// The dependent materialized views' IDs.
-    #[serde(rename = "dependent_mview_ids", skip_serializing_if = "GoValueSlice::is_empty")]
+    #[serde(
+        rename = "dependent_mview_ids",
+        skip_serializing_if = "GoValueSlice::is_empty"
+    )]
     pub dependent_mview_ids: GoValueSlice<i64>,
     /// The base-table columns the log records.
     #[serde(rename = "columns")]
     pub columns: GoValueSlice<CiString>,
     /// The purge method.
-    #[serde(rename = "purge_method", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "purge_method",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub purge_method: String,
     /// The purge schedule's START WITH expression.
-    #[serde(rename = "purge_start_with", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "purge_start_with",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub purge_start_with: String,
     /// The purge schedule's NEXT expression.
-    #[serde(rename = "purge_next", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "purge_next",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub purge_next: String,
     /// The accumulated-rows alert threshold.
-    #[serde(rename = "log_accumulation_alert_rows", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "log_accumulation_alert_rows",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub log_accumulation_alert_rows: Option<u64>,
     /// The SQL mode the purge schedule is evaluated under.
     #[serde(rename = "purge_schedule_sql_mode", default)]
@@ -693,7 +746,9 @@ impl_go_json_merge_object!(MaterializedViewLogInfo, destination, map, key, {
     if go_json_field_matches(&key, "base_table_id") {
         map.next_value_seed(NullNoopSeed(&mut destination.base_table_id))?;
     } else if go_json_field_matches(&key, "dependent_mview_ids") {
-        map.next_value_seed(OptionValueSliceSeed(destination.dependent_mview_ids.raw_mut()))?;
+        map.next_value_seed(OptionValueSliceSeed(
+            destination.dependent_mview_ids.raw_mut(),
+        ))?;
     } else if go_json_field_matches(&key, "columns") {
         map.next_value_seed(OptionObjectSliceSeed(destination.columns.raw_mut()))?;
     } else if go_json_field_matches(&key, "purge_method") {
@@ -725,7 +780,8 @@ pub const MATERIALIZED_VIEW_LOG_OLD_NEW_COLUMN_NAME: &str = "_MLOG$_OLD_NEW";
 /// prefix and as much of the base table's name as fits.
 #[must_use]
 pub fn materialized_view_log_table_name(base_table_name: &CiString) -> CiString {
-    let max_len = tidb_mysql::consts::MaxTableNameLength - MATERIALIZED_VIEW_LOG_TABLE_NAME_PREFIX.chars().count();
+    let max_len = tidb_mysql::consts::MaxTableNameLength
+        - MATERIALIZED_VIEW_LOG_TABLE_NAME_PREFIX.chars().count();
     let name: String = base_table_name.original().chars().take(max_len).collect();
     CiString::new(format!("{MATERIALIZED_VIEW_LOG_TABLE_NAME_PREFIX}{name}"))
 }
@@ -1229,7 +1285,9 @@ impl TTLInfo {
     /// Go `GetJobInterval`, in nanoseconds. Empty persisted values retain the
     /// v6.5-compatible one-hour default.
     pub fn get_job_interval(&self) -> Result<i64, ConfigDurationError> {
-        if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/meta/model/overwrite-ttl-job-interval") {
+        if let Some(value) = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/meta/model/overwrite-ttl-job-interval",
+        ) {
             return Ok(value.int());
         }
         let source = if self.job_interval.is_empty() {

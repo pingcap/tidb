@@ -60,13 +60,19 @@ pub fn check_materialized_view_select(select: &QueryStmt) -> Result<(), MysqlErr
         return Ok(());
     };
     if select.with.is_some() {
-        return Err(unsupported("CREATE MATERIALIZED VIEW does not support common table expressions"));
+        return Err(unsupported(
+            "CREATE MATERIALIZED VIEW does not support common table expressions",
+        ));
     }
     if select.lock.is_some() {
-        return Err(unsupported("CREATE MATERIALIZED VIEW does not support locking clauses"));
+        return Err(unsupported(
+            "CREATE MATERIALIZED VIEW does not support locking clauses",
+        ));
     }
     if select.into_outfile.is_some() {
-        return Err(unsupported("CREATE MATERIALIZED VIEW does not support SELECT INTO"));
+        return Err(unsupported(
+            "CREATE MATERIALIZED VIEW does not support SELECT INTO",
+        ));
     }
     let Some(from) = &select.from else {
         return Ok(());
@@ -78,10 +84,14 @@ pub fn check_materialized_view_select(select: &QueryStmt) -> Result<(), MysqlErr
         return Ok(());
     };
     if table.as_of.is_some() {
-        return Err(unsupported("CREATE MATERIALIZED VIEW does not support AS OF"));
+        return Err(unsupported(
+            "CREATE MATERIALIZED VIEW does not support AS OF",
+        ));
     }
     if table.sample.is_some() {
-        return Err(unsupported("CREATE MATERIALIZED VIEW does not support TABLESAMPLE"));
+        return Err(unsupported(
+            "CREATE MATERIALIZED VIEW does not support TABLESAMPLE",
+        ));
     }
     Ok(())
 }
@@ -89,14 +99,22 @@ pub fn check_materialized_view_select(select: &QueryStmt) -> Result<(), MysqlErr
 /// Go `FindVisibleIndexWithPrefixCoveringColumns`: the first public visible
 /// key layout a MIN/MAX refresh can use.
 #[must_use]
-pub fn find_visible_index_with_prefix_covering_columns(base: &TableInfo, group_by_cols: &[String]) -> Option<String> {
-    find_indexes_with_prefix_covering_columns(base, group_by_cols, "", true).into_iter().next()
+pub fn find_visible_index_with_prefix_covering_columns(
+    base: &TableInfo,
+    group_by_cols: &[String],
+) -> Option<String> {
+    find_indexes_with_prefix_covering_columns(base, group_by_cols, "", true)
+        .into_iter()
+        .next()
 }
 
 /// Go `FindVisibleIndexesWithPrefixCoveringColumns`: every public visible key
 /// layout a MIN/MAX refresh can use.
 #[must_use]
-pub fn find_visible_indexes_with_prefix_covering_columns(base: &TableInfo, group_by_cols: &[String]) -> Vec<String> {
+pub fn find_visible_indexes_with_prefix_covering_columns(
+    base: &TableInfo,
+    group_by_cols: &[String],
+) -> Vec<String> {
     find_indexes_with_prefix_covering_columns(base, group_by_cols, "", true)
 }
 
@@ -111,8 +129,13 @@ pub fn has_index_with_prefix_covering_columns(
     excluded_index_name: &str,
     require_visible_public: bool,
 ) -> bool {
-    !find_indexes_with_prefix_covering_columns(base, group_by_cols, excluded_index_name, require_visible_public)
-        .is_empty()
+    !find_indexes_with_prefix_covering_columns(
+        base,
+        group_by_cols,
+        excluded_index_name,
+        require_visible_public,
+    )
+    .is_empty()
 }
 
 fn find_indexes_with_prefix_covering_columns(
@@ -125,10 +148,16 @@ fn find_indexes_with_prefix_covering_columns(
     if prefix_len == 0 {
         return Vec::new();
     }
-    let group_by: Vec<String> = group_by_cols.iter().map(|col| tidb_hack::go_to_lower(col)).collect();
+    let group_by: Vec<String> = group_by_cols
+        .iter()
+        .map(|col| tidb_hack::go_to_lower(col))
+        .collect();
     let excluded = tidb_hack::go_to_lower(excluded_index_name);
     let mut names = Vec::new();
-    if base.pk_is_handle && prefix_len == 1 && excluded != tidb_hack::go_to_lower(tidb_mysql::consts::PrimaryKeyName) {
+    if base.pk_is_handle
+        && prefix_len == 1
+        && excluded != tidb_hack::go_to_lower(tidb_mysql::consts::PrimaryKeyName)
+    {
         if let Some(pk) = base.get_pk_col_info() {
             if group_by.iter().any(|col| col == pk.read().name.lowercase()) {
                 names.push(tidb_mysql::consts::PrimaryKeyName.to_owned());
@@ -153,7 +182,11 @@ fn find_indexes_with_prefix_covering_columns(
     names
 }
 
-fn index_prefix_covers_columns(index: &tidb_model::IndexInfo, prefix_len: usize, group_by: &[String]) -> bool {
+fn index_prefix_covers_columns(
+    index: &tidb_model::IndexInfo,
+    prefix_len: usize,
+    group_by: &[String],
+) -> bool {
     let mut matched: Vec<String> = Vec::with_capacity(prefix_len);
     for column in index.columns.iter_deref().take(prefix_len) {
         let column = column.read();

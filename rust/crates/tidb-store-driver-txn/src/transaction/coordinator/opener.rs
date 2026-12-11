@@ -165,10 +165,7 @@ where
     /// [`Self::begin`] at a start timestamp from the oracle Go's
     /// `newOracleFuture` picks: the cached low-resolution one when
     /// `low_resolution`.
-    pub fn begin_with_oracle(
-        &self,
-        low_resolution: bool,
-    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    pub fn begin_with_oracle(&self, low_resolution: bool) -> Result<TikvTxn<S>, tidb_kv::Error> {
         if !low_resolution {
             return self.begin();
         }
@@ -201,10 +198,7 @@ where
     /// what makes "a max-ts read must not publish" a property of the only
     /// function that can turn a read timestamp into a write one, rather than a
     /// comment somewhere upstream.
-    pub fn begin_at(
-        &self,
-        start_ts: u64,
-    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    pub fn begin_at(&self, start_ts: u64) -> Result<TikvTxn<S>, tidb_kv::Error> {
         if start_ts == u64::MAX {
             return Err(tidb_kv::Error::from(
                 "refusing to publish at the max-ts read marker: u64::MAX is the latest-committed \
@@ -257,10 +251,7 @@ where
     /// [`Self::prepare_read_only_start_ts`].
     ///
     /// The native snapshot option enforces read-only access.
-    pub fn begin_read_only_at(
-        &self,
-        start_ts: u64,
-    ) -> Result<TikvTxn<S>, tidb_kv::Error> {
+    pub fn begin_read_only_at(&self, start_ts: u64) -> Result<TikvTxn<S>, tidb_kv::Error> {
         self.open_at(Some(start_ts), true)
     }
 
@@ -305,8 +296,7 @@ where
         &self,
         options: &tidb_kv::SnapshotReadOptions,
     ) -> Result<TikvTxn<S>, tidb_kv::Error> {
-        let mut snapshot =
-            TikvTxn::new_opened(&self.store, u64::MAX, true, self.authority_id())?;
+        let mut snapshot = TikvTxn::new_opened(&self.store, u64::MAX, true, self.authority_id())?;
         snapshot.set_snapshot_read_options(options);
         if let Some(name) = self.resource_group_name.as_deref() {
             tidb_kv::new_txn::TxnResourceGroup::set_resource_group_name(&mut snapshot, name);
@@ -349,8 +339,13 @@ where
                 "PD returned zero start timestamp".to_owned(),
             ));
         }
-        let mut transaction =
-            TikvTxn::new_opened_with(&self.store, start_ts, read_only, pipelined, self.authority_id())?;
+        let mut transaction = TikvTxn::new_opened_with(
+            &self.store,
+            start_ts,
+            read_only,
+            pipelined,
+            self.authority_id(),
+        )?;
         transaction.set_commit_protocol(self.protocol);
         if let Some(resource_group_name) = self.resource_group_name.as_deref() {
             tidb_kv::new_txn::TxnResourceGroup::set_resource_group_name(
@@ -386,15 +381,11 @@ where
         Some(self)
     }
 
-    fn begin(
-        &self,
-    ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+    fn begin(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         Ok(Box::new(RealOptimisticTransactionOpener::begin(self)?))
     }
 
-    fn begin_read_only(
-        &self,
-    ) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+    fn begin_read_only(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         Ok(Box::new(RealOptimisticTransactionOpener::begin_read_only(
             self,
         )?))

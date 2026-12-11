@@ -18,9 +18,7 @@
 #[path = "privilege/role_grant.rs"]
 mod role_grant;
 
-use tidb_ast::{
-    GrantLevel, ObjectTypeType, GrantPrivilege, GrantProxyStmt, GrantStmt, RevokeStmt,
-};
+use tidb_ast::{GrantLevel, GrantPrivilege, GrantProxyStmt, GrantStmt, ObjectTypeType, RevokeStmt};
 use tidb_lexer::TokenKind;
 
 use crate::{PResult, Parser};

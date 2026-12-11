@@ -27,30 +27,38 @@ fn show_create_sequence_round_trips_the_captured_text() {
     tk.must_exec("create sequence s1");
     tk.must_query("show create sequence s1").check_at(
         &[1],
-        ["CREATE SEQUENCE `s1` start with 1 minvalue 1 maxvalue 9223372036854775806 \
-          increment by 1 cache 1000 nocycle ENGINE=InnoDB"],
+        [
+            "CREATE SEQUENCE `s1` start with 1 minvalue 1 maxvalue 9223372036854775806 \
+          increment by 1 cache 1000 nocycle ENGINE=InnoDB",
+        ],
     );
 
     tk.must_exec("create sequence s2 start with 5 increment by 3 minvalue 2 maxvalue 20 cache 2");
     tk.must_query("show create sequence s2").check_at(
         &[1],
-        ["CREATE SEQUENCE `s2` start with 5 minvalue 2 maxvalue 20 increment by 3 \
-          cache 2 nocycle ENGINE=InnoDB"],
+        [
+            "CREATE SEQUENCE `s2` start with 5 minvalue 2 maxvalue 20 increment by 3 \
+          cache 2 nocycle ENGINE=InnoDB",
+        ],
     );
 
     tk.must_exec("create sequence s5 increment by -1 minvalue -3 maxvalue 10 start with 1");
     tk.must_query("show create sequence s5").check_at(
         &[1],
-        ["CREATE SEQUENCE `s5` start with 1 minvalue -3 maxvalue 10 increment by -1 \
-          cache 1000 nocycle ENGINE=InnoDB"],
+        [
+            "CREATE SEQUENCE `s5` start with 1 minvalue -3 maxvalue 10 increment by -1 \
+          cache 1000 nocycle ENGINE=InnoDB",
+        ],
     );
 
     // ALTER rewrites the printed options, and only the ones it names.
     tk.must_exec("alter sequence s2 increment by 5");
     tk.must_query("show create sequence s2").check_at(
         &[1],
-        ["CREATE SEQUENCE `s2` start with 5 minvalue 2 maxvalue 20 increment by 5 \
-          cache 2 nocycle ENGINE=InnoDB"],
+        [
+            "CREATE SEQUENCE `s2` start with 5 minvalue 2 maxvalue 20 increment by 5 \
+          cache 2 nocycle ENGINE=InnoDB",
+        ],
     );
 }
 
@@ -86,7 +94,10 @@ fn conflicting_option_values_are_4136() {
             format!("Sequence 'test.{name}' values are conflicting"),
             "{sql}"
         );
-        assert!(tk.info_schema().sequence_in("test", name).is_none(), "{sql}");
+        assert!(
+            tk.info_schema().sequence_in("test", name).is_none(),
+            "{sql}"
+        );
     }
     // `start with 0 minvalue 0` is VALID (captured OK): the bounds only have
     // to be ordered, not positive.
@@ -100,7 +111,8 @@ fn an_alter_into_a_conflicting_state_is_4136_and_changes_nothing() {
     let mut tk = TestKit::new();
     tk.must_exec("create sequence s maxvalue 100");
     assert_eq!(
-        tk.must_get_err_code("alter sequence s increment by 0", 4136).message,
+        tk.must_get_err_code("alter sequence s increment by 0", 4136)
+            .message,
         "Sequence 'test.s' values are conflicting"
     );
     assert_eq!(
@@ -145,7 +157,8 @@ fn a_missing_sequence_is_4139_for_drop_and_1146_for_alter() {
         "Unknown SEQUENCE: 'test.nosuch'"
     );
     assert_eq!(
-        tk.must_get_err_code("alter sequence nosuch increment by 2", 1146).message,
+        tk.must_get_err_code("alter sequence nosuch increment by 2", 1146)
+            .message,
         "Table 'test.nosuch' doesn't exist"
     );
     // `IF EXISTS` silences both.
@@ -161,7 +174,8 @@ fn drop_sequence_drops_the_names_it_finds_before_reporting() {
     let mut tk = TestKit::new();
     tk.must_exec("create sequence s1");
     assert_eq!(
-        tk.must_get_err_code("drop sequence s1, nosuch", 4139).message,
+        tk.must_get_err_code("drop sequence s1, nosuch", 4139)
+            .message,
         "Unknown SEQUENCE: 'test.nosuch'"
     );
     assert!(tk.info_schema().sequence_in("test", "s1").is_none());

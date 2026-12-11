@@ -132,7 +132,11 @@ impl std::fmt::Display for PlanCacheParams {
         if self.0.is_empty() {
             return Ok(());
         }
-        write!(f, " [arguments: {}]", tidb_datatype::datums_to_str_no_err_smart(&self.0))
+        write!(
+            f,
+            " [arguments: {}]",
+            tidb_datatype::datums_to_str_no_err_smart(&self.0)
+        )
     }
 }
 
@@ -151,8 +155,12 @@ struct LazyStatement {
 }
 impl LazyStatement {
     fn rendered(&self) -> &(String, String) {
-        self.rendered_plan
-            .get_or_init(|| self.plan_source.as_ref().map(crate::PlanSource::render).unwrap_or_default())
+        self.rendered_plan.get_or_init(|| {
+            self.plan_source
+                .as_ref()
+                .map(crate::PlanSource::render)
+                .unwrap_or_default()
+        })
     }
 }
 impl StmtExecLazyInfo for LazyStatement {
@@ -239,10 +247,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
 
     /// Go `SessionVars.EnableRedactLog`, one of `OFF`, `ON` and `MARKER`.
     fn redact_log_mode(&self) -> String {
-        let mode = self
-            .session_vars()
-            .enable_redact_log()
-            .to_ascii_uppercase();
+        let mode = self.session_vars().enable_redact_log().to_ascii_uppercase();
         match mode.as_str() {
             "ON" | "MARKER" => mode,
             _ => "OFF".to_owned(),
@@ -328,9 +333,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 return;
             }
             let effective = tidb_variable::slow_log_rules::EffectiveSlowLogRules::new(
-                &self
-                    .session_vars()
-                    .slow_log_rules().to_owned(),
+                &self.session_vars().slow_log_rules().to_owned(),
                 &tidb_variable::slow_log_rules::global_slow_log_rules(),
                 conn_id,
             );
@@ -351,14 +354,15 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 rules = Some(effective);
             }
         }
-        let session_alias = self
-            .session_vars()
-            .session_alias().to_owned();
+        let session_alias = self.session_vars().session_alias().to_owned();
         let exec_detail = observation.cop_stats.exec_details();
         let cop_tasks = observation.cop_stats.cop_tasks_details();
         // Go `getEncodedPlan` / `getBinaryPlan` as the slow log writes them.
-        let (encoded_plan, summary_binary_plan) =
-            plan.plan_source.as_ref().map(crate::PlanSource::render).unwrap_or_default();
+        let (encoded_plan, summary_binary_plan) = plan
+            .plan_source
+            .as_ref()
+            .map(crate::PlanSource::render)
+            .unwrap_or_default();
         let plan_digest = if observation.routed {
             String::new()
         } else {
@@ -371,29 +375,30 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             &tidb_variable::slow_log::load_tikv_exec_details(&observation.exec_details),
         );
         if let Some(rules) = rules {
-            match_rules = rules.should_write_slow_log(&tidb_variable::slow_log_rules::SlowLogRuleValues {
-                conn_id,
-                session_alias: session_alias.clone(),
-                db: self.session_vars().current_db.clone(),
-                exec_retry_count: phases.exec_retry_count,
-                query_time: elapsed,
-                parse_time: phases.parse,
-                compile_time: phases.compile,
-                rewrite_time: durations.rewrite_phase_info.duration_rewrite,
-                optimize_time: durations.duration_optimizer.total,
-                wait_ts: durations.duration_wait_ts,
-                is_internal: self.session_vars().restricted_sql,
-                digest: observation.digest.to_string(),
-                num_cop_tasks: cop_tasks.as_ref().map(|details| details.num_cop_tasks),
-                mem_max,
-                disk_max,
-                write_sql_response_total: phases.write_sql_resp,
-                succ: succeeded,
-                resource_group: self.observed_resource_group(),
-                kv_exec_detail: Some(kv_exec_detail),
-                exec_detail: exec_detail.clone(),
-                plan_digest: plan_digest.clone(),
-            });
+            match_rules =
+                rules.should_write_slow_log(&tidb_variable::slow_log_rules::SlowLogRuleValues {
+                    conn_id,
+                    session_alias: session_alias.clone(),
+                    db: self.session_vars().current_db.clone(),
+                    exec_retry_count: phases.exec_retry_count,
+                    query_time: elapsed,
+                    parse_time: phases.parse,
+                    compile_time: phases.compile,
+                    rewrite_time: durations.rewrite_phase_info.duration_rewrite,
+                    optimize_time: durations.duration_optimizer.total,
+                    wait_ts: durations.duration_wait_ts,
+                    is_internal: self.session_vars().restricted_sql,
+                    digest: observation.digest.to_string(),
+                    num_cop_tasks: cop_tasks.as_ref().map(|details| details.num_cop_tasks),
+                    mem_max,
+                    disk_max,
+                    write_sql_response_total: phases.write_sql_resp,
+                    succ: succeeded,
+                    resource_group: self.observed_resource_group(),
+                    kv_exec_detail: Some(kv_exec_detail),
+                    exec_detail: exec_detail.clone(),
+                    plan_digest: plan_digest.clone(),
+                });
             if !match_rules && !force {
                 return;
             }
@@ -448,7 +453,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             _ => (false, false),
         };
         let login = self
-            .session_vars().login_user
+            .session_vars()
+            .login_user
             .as_deref()
             .and_then(|identity| identity.split_once('@'))
             .map(|(user, host)| (user.to_owned(), host.to_owned()));
@@ -480,7 +486,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             plan_from_binding: !observation.routed && self.session_vars().found_in_binding,
             has_more_results: false,
             prev_stmt: if observation.label == "Commit" {
-                self.session_vars().prev_stmt_text
+                self.session_vars()
+                    .prev_stmt_text
                     .as_deref()
                     .map(|text| tidb_variable::slow_log::format_sql(text, self.query_log_max_len()))
                     .unwrap_or_default()
@@ -520,11 +527,10 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             // and every point reader's (`PointGetExecutor.Close`).
             cpu_usages: tidb_variable::slow_log::CpuUsages {
                 tikv_cpu_time: exec_detail.cop_exec_details.time_detail.process_time
-                    + Duration::from_nanos(
-                        u64::try_from(self.sql_tikv_cpu_time())
-                            .unwrap_or(0),
-                    ),
-                tidb_cpu_time: Duration::from_nanos(u64::try_from(self.sql_tidb_cpu_time()).unwrap_or(0)),
+                    + Duration::from_nanos(u64::try_from(self.sql_tikv_cpu_time()).unwrap_or(0)),
+                tidb_cpu_time: Duration::from_nanos(
+                    u64::try_from(self.sql_tidb_cpu_time()).unwrap_or(0),
+                ),
             },
             storage_kv,
             storage_mpp,
@@ -532,7 +538,11 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             result_rows,
             warnings: self.slow_log_warnings(),
             resource_group_name: self.observed_resource_group(),
-            ru_details: Some(ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total)),
+            ru_details: Some(ru_details_for_statement_log(
+                &observation.ru_details,
+                &observation.label,
+                statement_ru_total,
+            )),
             mem_max,
             mem_arbitration: self.statement_mem_arbitration(),
             disk_max,
@@ -549,7 +559,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             exec_retry_time: phases.exec_retry_time(elapsed),
             ..tidb_variable::slow_log::SlowQueryLogItems::default()
         };
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertSyncStatsFailed").is_some_and(|val| val.bool())
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertSyncStatsFailed")
+            .is_some_and(|val| val.bool())
             && !items.is_sync_stats_failed
         {
             panic!("isSyncStatsFailed should be true");
@@ -625,7 +636,10 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     /// Go `FinishExecuteStmt`: the statement's commit and lock-keys details
     /// attach to its plan's root operator in its `RuntimeStatsColl`
     /// (`RuntimeStatsWithCommit`), which `EXPLAIN FOR CONNECTION` renders.
-    fn register_commit_runtime_stats(&self, exec_detail: &tidb_execdetails::exec_details::ExecDetails) {
+    fn register_commit_runtime_stats(
+        &self,
+        exec_detail: &tidb_execdetails::exec_details::ExecDetails,
+    ) {
         if exec_detail.commit_detail.is_none()
             && exec_detail.lock_keys_detail.is_none()
             && exec_detail.shared_lock_keys_detail.is_none()
@@ -672,18 +686,28 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         // REFRESH MATERIALIZED VIEW / PURGE MATERIALIZED VIEW LOG statement."
         let dml = matches!(
             stmt_type,
-            "Insert" | "Replace" | "Delete" | "Update" | "NTDML-Delete" | "NTDML-Update" | "NTDML-Insert" | "NTDML-Replace"
+            "Insert"
+                | "Replace"
+                | "Delete"
+                | "Update"
+                | "NTDML-Delete"
+                | "NTDML-Update"
+                | "NTDML-Insert"
+                | "NTDML-Replace"
         );
         if dml && self.session_vars().restricted_sql && self.session_vars().in_mview_maintenance {
             return;
         }
         let label = match stmt_type {
-            "Insert" | "Replace" | "Delete" | "Update" | "NTDML-Delete" | "NTDML-Update" | "NTDML-Insert" | "NTDML-Replace" => stmt_type,
+            "Insert" | "Replace" | "Delete" | "Update" | "NTDML-Delete" | "NTDML-Update"
+            | "NTDML-Insert" | "NTDML-Replace" => stmt_type,
             "PurgeMaterializedViewLog" => "PurgeMLog",
             "RefreshMaterializedView" => "RefreshMV",
             _ => return,
         };
-        tidb_metrics::executor::AFFECTED_ROWS.with_label_values(&[label]).inc_by(affected_rows as f64);
+        tidb_metrics::executor::AFFECTED_ROWS
+            .with_label_values(&[label])
+            .inc_by(affected_rows as f64);
     }
 
     /// Go `ExecStmt.updatePrevStmt`: the statement text a later slow
@@ -706,8 +730,10 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             return;
         }
         let (start_ts, for_update_ts) = self.txn_start_and_for_update_ts();
-        let mut last_ru_consumption = observation.ru_details.read_ru() + observation.ru_details.write_ru();
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockRUConsumption").is_some() {
+        let mut last_ru_consumption =
+            observation.ru_details.read_ru() + observation.ru_details.write_ru();
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockRUConsumption").is_some()
+        {
             last_ru_consumption = observation.text.len() as f64;
         }
         self.session_vars_mut().last_query_info = tidb_sessionstates::QueryInfo {
@@ -722,7 +748,6 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         };
     }
 
-
     /// Go `ExecStmt.SummaryStmt`: the statement's statement-summary record,
     /// unless the summary admission skips it.
     fn summary_stmt(
@@ -735,9 +760,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
         result_rows: i64,
         statement_ru_total: f64,
     ) {
-        use crate::adapter::{
-            decide_summary_stmt, SummaryAction, SummaryGate, SummaryStmtKind,
-        };
+        use crate::adapter::{decide_summary_stmt, SummaryAction, SummaryGate, SummaryStmtKind};
         let user = self.summary_user();
         let action = decide_summary_stmt(&SummaryGate {
             // Go `sessVars.InRestrictedSQL`: an internal session's statements
@@ -790,7 +813,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             .prepared_params()
             .filter(|params| !params.is_empty())
             .map(|params| {
-                Arc::new(PlanCacheParams(params.to_vec())) as Arc<dyn std::fmt::Display + Send + Sync>
+                Arc::new(PlanCacheParams(params.to_vec()))
+                    as Arc<dyn std::fmt::Display + Send + Sync>
             });
         let plan = self
             .process_plan_info_cell()
@@ -857,7 +881,11 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 .clone(),
             keyspace_id: self.observed_keyspace_id(),
             resource_group_name: self.observed_resource_group(),
-            ru_detail: Some(ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total)),
+            ru_detail: Some(ru_details_for_statement_log(
+                &observation.ru_details,
+                &observation.label,
+                statement_ru_total,
+            )),
             // Go `SQLCPUUsages.GetCPUUsages()`, whose TiKV time this node
             // keeps as the coprocessor responses' plus the point readers'.
             cpu_usages: tidb_ppcpuusage::CpuUsages {
@@ -912,7 +940,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                 } else {
                     plan.plan_digest
                 },
-                binary_plan_enabled: !observation.routed && tidb_variable::sysvar::generate_binary_plan(),
+                binary_plan_enabled: !observation.routed
+                    && tidb_variable::sysvar::generate_binary_plan(),
                 plan_source: (!observation.routed).then_some(plan.plan_source).flatten(),
                 rendered_plan: std::sync::OnceLock::new(),
             }),
@@ -925,8 +954,8 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
 /// point or batch point get, or a table sample reads TiKV; a TiFlash table
 /// reader reads TiFlash.
 fn plan_storage_flags(plan: &tidb_planner_core_operator_physicalop::PhysicalPlan) -> (bool, bool) {
-    use tidb_planner_core_operator_physicalop::PhysicalPlan;
     use tidb_kv::store_type::StoreType;
+    use tidb_planner_core_operator_physicalop::PhysicalPlan;
     let (mut tikv, mut tiflash) = (false, false);
     let mut stack = vec![plan];
     while let Some(node) = stack.pop() {
@@ -979,7 +1008,9 @@ const PLAN_REPLAYER_SESSION_FINISHED_TASK_KEY_LEN: usize = 128;
 
 /// What Go `ExecStmt.checkPlanReplayerCapture` reaches through `sctx` and
 /// its domain's `PlanReplayerHandle`.
-pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_replayer::PlanReplayerSession {
+pub trait PlanReplayerCapture:
+    crate::sessionctx::SessionContext + crate::plan_replayer::PlanReplayerSession
+{
     /// Go `GetPlanReplayerHandle().GetTasks()`; `None` without a handle.
     fn plan_replayer_capture_tasks(&self) -> Option<Vec<tidb_replayer::PlanReplayerTaskKey>>;
     /// Go `GetPlanReplayerHandle().SendTask(dumpTask)`.
@@ -1015,7 +1046,10 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
         if continues {
             // Go `checkPlanReplayerContinuesCapture`.
             if !observation.plan_replayer_continues_capture_valid
-                || self.session_vars().plan_replayer_finished_task_key.contains(&key)
+                || self
+                    .session_vars()
+                    .plan_replayer_finished_task_key
+                    .contains(&key)
             {
                 return;
             }
@@ -1032,10 +1066,10 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
         if tasks.is_empty() || key.sql_digest.is_empty() || key.plan_digest.is_empty() {
             return;
         }
-        if tasks
-            .iter()
-            .any(|task| task.sql_digest == key.sql_digest && (task.plan_digest == "*" || task.plan_digest == key.plan_digest))
-        {
+        if tasks.iter().any(|task| {
+            task.sql_digest == key.sql_digest
+                && (task.plan_digest == "*" || task.plan_digest == key.plan_digest)
+        }) {
             self.send_plan_replayer_dump_task(key, observation, plan, txn_ts, false);
         }
     }
@@ -1058,7 +1092,12 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
             // statement: the statement's original text either way.
             exec_stmts: vec![observation.text.clone()],
             // Go `getEncodedPlan(stmtCtx, false)`.
-            encoded_plan: plan.plan_source.as_ref().map(tidb_stmtctx::PlanSource::render).unwrap_or_default().0,
+            encoded_plan: plan
+                .plan_source
+                .as_ref()
+                .map(tidb_stmtctx::PlanSource::render)
+                .unwrap_or_default()
+                .0,
             analyze: false,
             is_capture: true,
             is_continues_capture,
@@ -1073,7 +1112,11 @@ pub trait PlanReplayerCapture: crate::sessionctx::SessionContext + crate::plan_r
 pub fn decode_hex_digest(hex: &str) -> Vec<u8> {
     hex.as_bytes()
         .chunks_exact(2)
-        .map_while(|pair| std::str::from_utf8(pair).ok().and_then(|pair| u8::from_str_radix(pair, 16).ok()))
+        .map_while(|pair| {
+            std::str::from_utf8(pair)
+                .ok()
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        })
         .collect()
 }
 
@@ -1138,7 +1181,11 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
                     exec_duration_ns: i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX),
                     top_ru_enabled: top_ru,
                     ru_details: top_ru.then(|| Arc::clone(&observation.ru_details)),
-                    user: if top_ru { self.top_ru_user() } else { String::new() },
+                    user: if top_ru {
+                        self.top_ru_user()
+                    } else {
+                        String::new()
+                    },
                     total_ru_v2: statement_ru_total,
                     ..tidb_topsql_stmtstats::ExecFinishInfo::default()
                 }),
@@ -1150,10 +1197,20 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
         // statement reaches.
         if phases.compile_finished || phases.execution_started {
             let plan_info = self.process_plan_info_cell();
-            let plan = plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let plan = plan_info
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (txn_ts, _) = self.txn_start_and_for_update_ts();
             self.check_plan_replayer_capture(observation, &plan, txn_ts);
-            self.log_slow_query(observation, elapsed, succeeded, result_rows, &plan, phases, statement_ru_total);
+            self.log_slow_query(
+                observation,
+                elapsed,
+                succeeded,
+                result_rows,
+                &plan,
+                phases,
+                statement_ru_total,
+            );
             drop(plan);
             self.update_prev_stmt(observation);
             self.record_last_query_info(observation, error, statement_ru_total);
@@ -1167,8 +1224,9 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
                 } else {
                     observation.label.as_str()
                 };
-                let record_db_label =
-                    tidb_config::config_tree::config::get_global_config().status.record_db_label;
+                let record_db_label = tidb_config::config_tree::config::get_global_config()
+                    .status
+                    .record_db_label;
                 let resource_group = self.observed_resource_group();
                 for db in tidb_metrics::metricsutil::get_db_names(
                     record_db_label,
@@ -1181,7 +1239,15 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
                 }
             }
         }
-        self.summary_stmt(observation, phases, elapsed, succeeded, affected_rows, result_rows, statement_ru_total);
+        self.summary_stmt(
+            observation,
+            phases,
+            elapsed,
+            succeeded,
+            affected_rows,
+            result_rows,
+            statement_ru_total,
+        );
     }
 
     /// Go `ExecStmt.finishStatementRU` over this statement's evidence.
@@ -1194,43 +1260,48 @@ pub trait FinishExecuteStmt: ExecStmtObservation + PlanReplayerCapture {
         }
         let (plan, analyze_plan, coll) = {
             let plan_info = self.process_plan_info_cell();
-            let plan_info = plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let plan_info = plan_info
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (
-                plan_info
-                    .stmt_plan
-                    .as_ref()
-                    .and_then(crate::StoredPlan::get::<tidb_planner_core_operator_physicalop::PhysicalPlan>),
-                plan_info
-                    .stmt_plan
-                    .as_ref()
-                    .and_then(crate::StoredPlan::get::<tidb_planner::plan_builder::analyze::Analyze>),
-                plan_info
-                    .stmt_runtime_stats_coll
-                    .as_ref()
-                    .and_then(crate::StoredPlan::get::<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>),
+                plan_info.stmt_plan.as_ref().and_then(
+                    crate::StoredPlan::get::<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+                ),
+                plan_info.stmt_plan.as_ref().and_then(
+                    crate::StoredPlan::get::<tidb_planner::plan_builder::analyze::Analyze>,
+                ),
+                plan_info.stmt_runtime_stats_coll.as_ref().and_then(
+                    crate::StoredPlan::get::<
+                        Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
+                    >,
+                ),
             )
         };
         let writes = crate::statement_ru_plan_walk::snapshot_statement_ru_writes(
             observation.cop_stats.exec_details().commit_detail.as_ref(),
         );
         let is_commit = observation.label == "Commit";
-        crate::statement_ru_plan_walk::finish_statement_ru(&crate::statement_ru_plan_walk::StatementRuFinish {
-            plan: plan.as_deref(),
-            analyze_plan: analyze_plan.as_deref(),
-            label: &observation.label,
-            runtime_stats_coll: coll.as_deref().and_then(|source| source.runtime_stats_coll()),
-            metrics: Some(&observation.ruv2_metrics),
-            writes,
-            found_in_plan_cache: facts.found_in_plan_cache,
-            normalized_sql: &observation.normalized,
-            sql: &observation.text,
-            // A COMMIT runs no executor: its completion is the statement's.
-            root_eof: facts.root_eof || (is_commit && succeeded),
-            succeeded,
-            ineligible: facts.cursor_exists,
-            read_only_or_select: facts.read_only_or_select,
-            connection_id: facts.connection_id,
-        })
+        crate::statement_ru_plan_walk::finish_statement_ru(
+            &crate::statement_ru_plan_walk::StatementRuFinish {
+                plan: plan.as_deref(),
+                analyze_plan: analyze_plan.as_deref(),
+                label: &observation.label,
+                runtime_stats_coll: coll
+                    .as_deref()
+                    .and_then(|source| source.runtime_stats_coll()),
+                metrics: Some(&observation.ruv2_metrics),
+                writes,
+                found_in_plan_cache: facts.found_in_plan_cache,
+                normalized_sql: &observation.normalized,
+                sql: &observation.text,
+                // A COMMIT runs no executor: its completion is the statement's.
+                root_eof: facts.root_eof || (is_commit && succeeded),
+                succeeded,
+                ineligible: facts.cursor_exists,
+                read_only_or_select: facts.read_only_or_select,
+                connection_id: facts.connection_id,
+            },
+        )
     }
 }
 
@@ -1265,8 +1336,16 @@ fn ru_details_for_statement_log(
         return Arc::clone(ru_details);
     }
     let write = matches!(label, "Insert" | "Replace" | "Update" | "Delete" | "Commit");
-    let (read_ru, write_ru) = if write { (0.0, statement_ru_total) } else { (statement_ru_total, 0.0) };
-    Arc::new(tikv_client::RuDetails::new_with(read_ru, write_ru, ru_details.ru_wait_duration()))
+    let (read_ru, write_ru) = if write {
+        (0.0, statement_ru_total)
+    } else {
+        (statement_ru_total, 0.0)
+    };
+    Arc::new(tikv_client::RuDetails::new_with(
+        read_ru,
+        write_ru,
+        ru_details.ru_wait_duration(),
+    ))
 }
 
 /// The statement's plan as Go `observeStmtBeginForTopProfiling` reads it off
@@ -1352,9 +1431,8 @@ pub fn top_profiling_begin_info(
         info.ru_details = Some(Arc::clone(ru_details));
         info.user = user.to_owned();
         // Go `stmtstats.NormalizeRUVersion(do.GetRUVersion())`.
-        info.ru_version = tidb_topsql_stmtstats::normalize_ru_version(
-            tidb_topsql_stmtstats::bound_ru_version(),
-        );
+        info.ru_version =
+            tidb_topsql_stmtstats::normalize_ru_version(tidb_topsql_stmtstats::bound_ru_version());
     }
     info
 }

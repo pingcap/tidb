@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `streamhelper/advancer_test.go`, `subscription_test.go`,
 //! `regioniter_test.go` and `basic_lib_for_test.go` over the fake cluster.
 
@@ -28,7 +27,9 @@ use tidb_proto::backup::{storage_backend, Local, StorageBackend, StreamBackupTas
 
 use super::advancer::{CheckpointAdvancer, ResolveLockPlan};
 use super::advancer_cliext::{EventType, StreamMeta, TaskEvent};
-use super::advancer_env::{LockResolverEnv, LogBackupClient, LogBackupFlushIntervalGetter, LogBackupService};
+use super::advancer_env::{
+    LockResolverEnv, LogBackupClient, LogBackupFlushIntervalGetter, LogBackupService,
+};
 use super::client::PauseTaskOption;
 use super::collector::ClusterCollector;
 use super::config::{CommandConfig, Config};
@@ -55,8 +56,16 @@ fn whole_task(ranges: &[Range], start_ts: u64) -> TaskEvent {
     TaskEvent {
         type_: EventType::Add,
         name: "whole".into(),
-        info: Some(StreamBackupTaskInfo { name: "whole".into(), start_ts, ..Default::default() }),
-        ranges: if ranges.is_empty() { vec![Range::default()] } else { ranges.to_vec() },
+        info: Some(StreamBackupTaskInfo {
+            name: "whole".into(),
+            start_ts,
+            ..Default::default()
+        }),
+        ranges: if ranges.is_empty() {
+            vec![Range::default()]
+        } else {
+            ranges.to_vec()
+        },
         err: None,
     }
 }
@@ -84,12 +93,23 @@ impl TestEnv {
     }
 
     fn send(&self, e: TaskEvent) {
-        let ch = self.task_ch.lock().unwrap().clone().expect("the task listener has begun");
+        let ch = self
+            .task_ch
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the task listener has begun");
         ch.send(e).unwrap();
     }
 
     fn unregister_task(&self) {
-        self.send(TaskEvent { type_: EventType::Del, name: "whole".into(), info: None, ranges: Vec::new(), err: None });
+        self.send(TaskEvent {
+            type_: EventType::Del,
+            name: "whole".into(),
+            info: None,
+            ranges: Vec::new(),
+            err: None,
+        });
     }
 
     fn put_task(&self) {
@@ -97,11 +117,23 @@ impl TestEnv {
     }
 
     fn resume_task(&self) {
-        self.send(TaskEvent { type_: EventType::Resume, name: "whole".into(), info: None, ranges: Vec::new(), err: None });
+        self.send(TaskEvent {
+            type_: EventType::Resume,
+            name: "whole".into(),
+            info: None,
+            ranges: Vec::new(),
+            err: None,
+        });
     }
 
     fn pause(&self) {
-        self.send(TaskEvent { type_: EventType::Pause, name: "whole".into(), info: None, ranges: Vec::new(), err: None });
+        self.send(TaskEvent {
+            type_: EventType::Pause,
+            name: "whole".into(),
+            info: None,
+            ranges: Vec::new(),
+            err: None,
+        });
     }
 }
 
@@ -112,7 +144,12 @@ impl StreamMeta for TestEnv {
         Ok(())
     }
 
-    fn upload_v3_global_checkpoint_for_task(&self, _ctx: &Context, _task_name: &str, checkpoint: u64) -> Result<()> {
+    fn upload_v3_global_checkpoint_for_task(
+        &self,
+        _ctx: &Context,
+        _task_name: &str,
+        checkpoint: u64,
+    ) -> Result<()> {
         let mut cp = self.checkpoint.lock().unwrap();
         if checkpoint < *cp {
             return Err(errors::errorf("checkpoint rolling back"));
@@ -133,14 +170,31 @@ impl StreamMeta for TestEnv {
         Ok(())
     }
 
-    fn pause_task(&self, _ctx: &Context, task_name: &str, _opts: Vec<PauseTaskOption>) -> Result<()> {
-        self.send(TaskEvent { type_: EventType::Pause, name: task_name.into(), info: None, ranges: Vec::new(), err: None });
+    fn pause_task(
+        &self,
+        _ctx: &Context,
+        task_name: &str,
+        _opts: Vec<PauseTaskOption>,
+    ) -> Result<()> {
+        self.send(TaskEvent {
+            type_: EventType::Pause,
+            name: task_name.into(),
+            info: None,
+            ranges: Vec::new(),
+            err: None,
+        });
         Ok(())
     }
 }
 
 impl TiKVClusterMeta for TestEnv {
-    fn region_scan(&self, ctx: &Context, key: &[u8], end_key: &[u8], limit: usize) -> Result<Vec<RegionWithLeader>> {
+    fn region_scan(
+        &self,
+        ctx: &Context,
+        key: &[u8],
+        end_key: &[u8],
+        limit: usize,
+    ) -> Result<Vec<RegionWithLeader>> {
         self.cluster.region_scan(ctx, key, end_key, limit)
     }
     fn stores(&self, ctx: &Context) -> Result<Vec<Store>> {
@@ -158,7 +212,11 @@ impl TiKVClusterMeta for TestEnv {
 }
 
 impl LogBackupService for TestEnv {
-    fn get_log_backup_client(&self, ctx: &Context, store_id: u64) -> Result<Arc<dyn LogBackupClient>> {
+    fn get_log_backup_client(
+        &self,
+        ctx: &Context,
+        store_id: u64,
+    ) -> Result<Arc<dyn LogBackupClient>> {
         self.cluster.get_log_backup_client(ctx, store_id)
     }
     fn clear_cache(&self, ctx: &Context, store_id: u64) -> Result<()> {
@@ -167,7 +225,13 @@ impl LogBackupService for TestEnv {
 }
 
 impl LockResolverEnv for TestEnv {
-    fn resolve_locks_on_range(&self, _ctx: &Context, _start_key: &[u8], _end_key: &[u8], _plan: ResolveLockPlan) -> Result<()> {
+    fn resolve_locks_on_range(
+        &self,
+        _ctx: &Context,
+        _start_key: &[u8],
+        _end_key: &[u8],
+        _plan: ResolveLockPlan,
+    ) -> Result<()> {
         Ok(())
     }
 }
@@ -186,7 +250,10 @@ fn new_advancer(env: &Arc<TestEnv>) -> Arc<CheckpointAdvancer> {
 
 /// Go `UpdateCheckPointLagLimit` on a command-config advancer.
 fn update_check_point_lag_limit(adv: &CheckpointAdvancer, limit: Duration) {
-    adv.update_config(Arc::new(CommandConfig { check_point_lag_limit: limit, ..CommandConfig::default() }));
+    adv.update_config(Arc::new(CommandConfig {
+        check_point_lag_limit: limit,
+        ..CommandConfig::default()
+    }));
 }
 
 /// Go `require.Eventually`.
@@ -202,12 +269,17 @@ fn eventually(timeout: Duration, mut f: impl FnMut() -> bool) {
 }
 
 /// Go `shouldFinishInTime`.
-fn should_finish_in_time<T: Send + 'static>(d: Duration, name: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+fn should_finish_in_time<T: Send + 'static>(
+    d: Duration,
+    name: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
     let (tx, rx) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(d).unwrap_or_else(|_| panic!("{name} should finish in {d:?}, but not"))
+    rx.recv_timeout(d)
+        .unwrap_or_else(|_| panic!("{name} should finish in {d:?}, but not"))
 }
 
 fn grpc_err(code: tonic::Code, msg: &str) -> errors::Error {
@@ -277,12 +349,19 @@ struct RecordStorage {
 }
 
 impl tidb_objstore::storeapi::Storage for RecordStorage {
-    fn write_file(&self, ctx: &Context, name: &str, data: &[u8]) -> tidb_objstore::error::Result<()> {
+    fn write_file(
+        &self,
+        ctx: &Context,
+        name: &str,
+        data: &[u8],
+    ) -> tidb_objstore::error::Result<()> {
         if let Some(on_write) = &self.on_write {
             on_write();
         }
         if self.fail_writes {
-            return Err(tidb_objstore::Error::other("injected external storage error"));
+            return Err(tidb_objstore::Error::other(
+                "injected external storage error",
+            ));
         }
         self.write_count.fetch_add(1, Ordering::SeqCst);
         self.inner.write_file(ctx, name, data)
@@ -326,10 +405,20 @@ impl tidb_objstore::storeapi::Storage for RecordStorage {
     ) -> tidb_objstore::error::Result<Box<dyn tidb_objstore::objectio::Writer>> {
         self.inner.create(ctx, path, option)
     }
-    fn rename(&self, ctx: &Context, old_file_name: &str, new_file_name: &str) -> tidb_objstore::error::Result<()> {
+    fn rename(
+        &self,
+        ctx: &Context,
+        old_file_name: &str,
+        new_file_name: &str,
+    ) -> tidb_objstore::error::Result<()> {
         self.inner.rename(ctx, old_file_name, new_file_name)
     }
-    fn presign_file(&self, ctx: &Context, file_name: &str, expire: Duration) -> tidb_objstore::error::Result<String> {
+    fn presign_file(
+        &self,
+        ctx: &Context,
+        file_name: &str,
+        expire: Duration,
+    ) -> tidb_objstore::error::Result<String> {
         self.inner.presign_file(ctx, file_name, expire)
     }
     fn close(&self) {
@@ -345,11 +434,20 @@ struct StorageCounters {
 }
 
 fn install_record_storage(adv: &CheckpointAdvancer, fail_writes: bool) -> StorageCounters {
-    let counters = StorageCounters { create: Arc::default(), close: Arc::default(), write: Arc::default() };
-    let (create, close, write) = (Arc::clone(&counters.create), Arc::clone(&counters.close), Arc::clone(&counters.write));
+    let counters = StorageCounters {
+        create: Arc::default(),
+        close: Arc::default(),
+        write: Arc::default(),
+    };
+    let (create, close, write) = (
+        Arc::clone(&counters.create),
+        Arc::clone(&counters.close),
+        Arc::clone(&counters.write),
+    );
     adv.set_create_global_checkpoint_storage(Arc::new(move |ctx, backend| {
         create.fetch_add(1, Ordering::SeqCst);
-        let inner = tidb_objstore::create(ctx, backend, false).map_err(|e| errors::errorf(e.to_string()))?;
+        let inner = tidb_objstore::create(ctx, backend, false)
+            .map_err(|e| errors::errorf(e.to_string()))?;
         Ok(Arc::new(RecordStorage {
             inner,
             close_count: Arc::clone(&close),
@@ -363,7 +461,9 @@ fn install_record_storage(adv: &CheckpointAdvancer, fail_writes: bool) -> Storag
 
 fn local_backend(dir: &std::path::Path) -> StorageBackend {
     StorageBackend {
-        backend: Some(storage_backend::Backend::Local(Local { path: dir.to_str().unwrap().to_owned() })),
+        backend: Some(storage_backend::Backend::Local(Local {
+            path: dir.to_str().unwrap().to_owned(),
+        })),
     }
 }
 
@@ -390,9 +490,18 @@ fn test_tick_writes_global_checkpoint_to_storage() {
     assert_eq!(counters.create.load(Ordering::SeqCst), 1);
     let writes_after_checkpoint = counters.write.load(Ordering::SeqCst);
     adv.on_tick(&ctx).unwrap();
-    assert_eq!(counters.write.load(Ordering::SeqCst), writes_after_checkpoint);
+    assert_eq!(
+        counters.write.load(Ordering::SeqCst),
+        writes_after_checkpoint
+    );
     assert_eq!(counters.create.load(Ordering::SeqCst), 1);
-    let data = std::fs::read(dir.path().join("v1").join("global_checkpoint").join("central_global.ts")).unwrap();
+    let data = std::fs::read(
+        dir.path()
+            .join("v1")
+            .join("global_checkpoint")
+            .join("central_global.ts"),
+    )
+    .unwrap();
     assert_eq!(data.len(), 8);
     assert_eq!(u64::from_le_bytes(data.try_into().unwrap()), checkpoint);
     adv.on_stop();
@@ -415,13 +524,16 @@ fn test_tick_ignores_global_checkpoint_storage_failure() {
     let gc_blocked_before_write = Arc::new(AtomicBool::new(false));
     let (flag, cluster) = (Arc::clone(&gc_blocked_before_write), Arc::clone(&c));
     adv.set_create_global_checkpoint_storage(Arc::new(move |ctx, backend| {
-        let inner = tidb_objstore::create(ctx, backend, false).map_err(|e| errors::errorf(e.to_string()))?;
+        let inner = tidb_objstore::create(ctx, backend, false)
+            .map_err(|e| errors::errorf(e.to_string()))?;
         let (flag, cluster) = (Arc::clone(&flag), Arc::clone(&cluster));
         Ok(Arc::new(RecordStorage {
             inner,
             close_count: Arc::default(),
             write_count: Arc::default(),
-            on_write: Some(Box::new(move || flag.store(cluster.lock().service_gc_safe_point_set, Ordering::SeqCst))),
+            on_write: Some(Box::new(move || {
+                flag.store(cluster.lock().service_gc_safe_point_set, Ordering::SeqCst)
+            })),
             fail_writes: true,
         }) as Arc<dyn tidb_objstore::storeapi::Storage>)
     }));
@@ -462,20 +574,27 @@ fn test_with_failure() {
 fn test_collector_failure() {
     let c = Cluster::new_basic(4, true);
     c.set_on_get_client(Some(Arc::new(|_| {
-        Err(grpc_err(tonic::Code::DataLoss, "Exiled requests from the client, please slow down and listen a story"))
+        Err(grpc_err(
+            tonic::Code::DataLoss,
+            "Exiled requests from the client, please slow down and listen a story",
+        ))
     })));
     let keys: Vec<String> = (0..10000).map(|i| format!("{i:04}")).collect();
     c.split_and_scatter(&keys.iter().map(String::as_str).collect::<Vec<_>>());
     let env = TestEnv::new(&c);
     let adv = new_advancer(&env);
-    should_finish_in_time(Duration::from_secs(30), "scan with always fail", move || {
-        let ctx = Context::background();
-        let coll = ClusterCollector::new(&ctx, Arc::clone(&env) as Arc<dyn LogBackupService>);
-        // The sending may or may not fail here: batching is asynchronous.
-        let _ = adv.get_checkpoint_in_range(&ctx, &[], &[], &coll);
-        // ...but this must fail, not get stuck.
-        assert!(coll.finish(&ctx).is_err());
-    });
+    should_finish_in_time(
+        Duration::from_secs(30),
+        "scan with always fail",
+        move || {
+            let ctx = Context::background();
+            let coll = ClusterCollector::new(&ctx, Arc::clone(&env) as Arc<dyn LogBackupService>);
+            // The sending may or may not fail here: batching is asynchronous.
+            let _ = adv.get_checkpoint_in_range(&ctx, &[], &[], &coll);
+            // ...but this must fail, not get stuck.
+            assert!(coll.finish(&ctx).is_err());
+        },
+    );
 }
 
 /// Go `TestOneStoreFailure`.
@@ -519,11 +638,16 @@ fn test_gc_service_safe_point() {
     assert_eq!(c.lock().service_gc_safe_point, cp - 1);
     assert!(c.lock().service_gc_safe_point_set);
     env.unregister_task();
-    eventually(Duration::from_secs(3), || c.lock().service_gc_safe_point_deleted);
+    eventually(Duration::from_secs(3), || {
+        c.lock().service_gc_safe_point_deleted
+    });
 }
 
 fn kr(s: &str, e: &str) -> Range {
-    Range { start_key: s.as_bytes().to_vec(), end_key: e.as_bytes().to_vec() }
+    Range {
+        start_key: s.as_bytes().to_vec(),
+        end_key: e.as_bytes().to_vec(),
+    }
 }
 
 /// Go `TestTaskRanges`.
@@ -538,7 +662,9 @@ fn test_task_ranges() {
     let adv = new_advancer(&env);
     adv.start_task_listener(&ctx);
     let a = Arc::clone(&adv);
-    should_finish_in_time(Duration::from_secs(10), "first advancing", move || a.on_tick(&Context::background()).unwrap());
+    should_finish_in_time(Duration::from_secs(10), "first advancing", move || {
+        a.on_tick(&Context::background()).unwrap()
+    });
     assert!(env.get_checkpoint() > 0);
 }
 
@@ -554,14 +680,18 @@ fn test_task_ranges_with_split() {
     let adv = new_advancer(&env);
     adv.start_task_listener(&ctx);
     let a = Arc::clone(&adv);
-    should_finish_in_time(Duration::from_secs(10), "first advancing", move || a.on_tick(&Context::background()).unwrap());
+    should_finish_in_time(Duration::from_secs(10), "first advancing", move || {
+        a.on_tick(&Context::background()).unwrap()
+    });
     let fst_checkpoint = env.get_checkpoint();
     assert!(fst_checkpoint > 0);
     c.split_and_scatter(&["0002"]);
     c.advance_checkpoints();
     c.flush_all_except(&["0000", "0049"]);
     let a = Arc::clone(&adv);
-    should_finish_in_time(Duration::from_secs(10), "second advancing", move || a.on_tick(&Context::background()).unwrap());
+    should_finish_in_time(Duration::from_secs(10), "second advancing", move || {
+        a.on_tick(&Context::background()).unwrap()
+    });
     assert!(env.get_checkpoint() > fst_checkpoint);
 }
 
@@ -582,9 +712,16 @@ fn test_clear_cache() {
     let has_failed = Arc::new(AtomicBool::new(false));
     for sid in c.store_ids() {
         let (failed, has_failed) = (Arc::clone(&failed_store_id), Arc::clone(&has_failed));
-        c.lock().store_map.get_mut(&sid).unwrap().on_get_region_checkpoint = Some(Arc::new(move |_| {
+        c.lock()
+            .store_map
+            .get_mut(&sid)
+            .unwrap()
+            .on_get_region_checkpoint = Some(Arc::new(move |_| {
             // One failed store is enough.
-            if has_failed.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            if has_failed
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
                 *failed.lock().unwrap() = sid;
                 return Err(errors::errorf("failed to get checkpoint"));
             }
@@ -595,7 +732,9 @@ fn test_clear_cache() {
     let adv = new_advancer(&env);
     adv.start_task_listener(&ctx);
     let a = Arc::clone(&adv);
-    let res = should_finish_in_time(Duration::from_secs(1), "ticking", move || a.on_tick(&Context::background()));
+    let res = should_finish_in_time(Duration::from_secs(1), "ticking", move || {
+        a.on_tick(&Context::background())
+    });
     assert!(res.is_err());
     let failed = *failed_store_id.lock().unwrap();
     assert!(failed > 0, "failed to mark the cluster");
@@ -613,7 +752,11 @@ fn test_blocked() {
     let (first_tx, first_rx) = crossbeam_channel::bounded::<()>(1);
     for sid in c.store_ids() {
         let (block_rx, first_tx) = (block_rx.clone(), first_tx.clone());
-        c.lock().store_map.get_mut(&sid).unwrap().on_get_region_checkpoint = Some(Arc::new(move |_| {
+        c.lock()
+            .store_map
+            .get_mut(&sid)
+            .unwrap()
+            .on_get_region_checkpoint = Some(Arc::new(move |_| {
             let _ = first_tx.try_send(());
             // Blocks, as a TiKV that is down or too busy.
             let _ = block_rx.recv();
@@ -624,12 +767,20 @@ fn test_blocked() {
     let adv = new_advancer(&env);
     adv.start_task_listener(&ctx);
     // Enough headroom that the blocked RPC is seen before the timeout.
-    adv.update_config(Arc::new(CommandConfig { tick_duration: Duration::from_millis(100), ..CommandConfig::default() }));
+    adv.update_config(Arc::new(CommandConfig {
+        tick_duration: Duration::from_millis(100),
+        ..CommandConfig::default()
+    }));
     let (err_tx, err_rx) = crossbeam_channel::bounded(1);
     let a = Arc::clone(&adv);
     std::thread::spawn(move || err_tx.send(a.on_tick(&Context::background())).unwrap());
-    first_rx.recv_timeout(Duration::from_secs(5)).expect("wait until blocked request observed");
-    let err = err_rx.recv_timeout(Duration::from_secs(5)).expect("ticking").unwrap_err();
+    first_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("wait until blocked request observed");
+    let err = err_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("ticking")
+        .unwrap_err();
     assert!(err.to_string().contains("deadline exceeded"), "{err}");
     drop(block_tx);
 }
@@ -672,7 +823,9 @@ fn test_owner_dropped() {
     let (tick_tx, tick_rx) = crossbeam_channel::bounded(1);
     let a = Arc::clone(&adv);
     std::thread::spawn(move || tick_tx.send(a.on_tick(&Context::background())).unwrap());
-    enter_rx.recv_timeout(Duration::from_secs(1)).expect("in-flight OnTick enters subscribeTick");
+    enter_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("in-flight OnTick enters subscribeTick");
     let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(1);
     let a = Arc::clone(&adv);
     std::thread::spawn(move || {
@@ -680,11 +833,19 @@ fn test_owner_dropped() {
         stop_tx.send(()).unwrap();
     });
     std::thread::sleep(Duration::from_millis(50));
-    assert!(stop_rx.try_recv().is_err(), "OnStop returned before subscribeTick was released");
+    assert!(
+        stop_rx.try_recv().is_err(),
+        "OnStop returned before subscribeTick was released"
+    );
     drop(release_tx);
     drop(guard);
-    tick_rx.recv_timeout(Duration::from_secs(1)).expect("in-flight OnTick finishes").unwrap();
-    stop_rx.recv_timeout(Duration::from_secs(1)).expect("OnStop finishes");
+    tick_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("in-flight OnTick finishes")
+        .unwrap();
+    stop_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("OnStop finishes");
     assert!(!adv.has_subscriptions());
     let cp = c.advance_checkpoints();
     adv.on_tick(&ctx).unwrap();
@@ -796,12 +957,16 @@ fn test_check_point_resume() {
     eventually(Duration::from_secs(5), || adv.on_tick(&ctx).is_ok());
     // In time the checkpoint exceeds the limit again.
     c.advance_cluster_time_by(minutes(2), false);
-    eventually(Duration::from_secs(5), || adv.on_tick(&ctx).is_err_and(|e| e.to_string().contains("lagged too large")));
+    eventually(Duration::from_secs(5), || {
+        adv.on_tick(&ctx)
+            .is_err_and(|e| e.to_string().contains("lagged too large"))
+    });
     cancel.cancel();
 }
 
 fn lagged_err(res: &Result<()>) -> bool {
-    res.as_ref().is_err_and(|e| e.to_string().contains("check point lagged too large"))
+    res.as_ref()
+        .is_err_and(|e| e.to_string().contains("check point lagged too large"))
 }
 
 /// Go `TestUnregisterAfterPause`: a re-added task of a paused one is
@@ -996,7 +1161,8 @@ fn test_gc_checkpoint() {
     eventually(Duration::from_secs(5), || adv.on_tick(&ctx).is_ok());
     env.resume_task();
     eventually(Duration::from_secs(5), || {
-        adv.on_tick(&ctx).is_err_and(|e| e.to_string().contains("greater than the target"))
+        adv.on_tick(&ctx)
+            .is_err_and(|e| e.to_string().contains("greater than the target"))
     });
     cancel.cancel();
 }
@@ -1041,7 +1207,11 @@ fn test_sub_basic() {
     sub.pending_errors().unwrap();
     let s = collect_checkpoint_spans(&sub, cp);
     sub.drop_subscriber();
-    assert!(s.min_value() >= cp, "s.MinValue() = {}, cp = {cp}", s.min_value());
+    assert!(
+        s.min_value() >= cp,
+        "s.MinValue() = {}, cp = {cp}",
+        s.min_value()
+    );
 }
 
 /// Go `TestNormalError`: a failed connect is retried.
@@ -1074,7 +1244,9 @@ fn test_normal_error() {
 fn test_encounter_error() {
     let ctx = Context::background();
     let c = Cluster::new_basic(4, true);
-    c.split_and_scatter(&["0001", "0002", "0003", "0008", "0009", "0010", "0100", "0956", "1000"]);
+    c.split_and_scatter(&[
+        "0001", "0002", "0003", "0008", "0009", "0010", "0100", "0956", "1000",
+    ]);
     let mut sub = new_subscriber(&c);
     install_subscribe_support(&c);
     sub.update_store_topology(&ctx).unwrap();
@@ -1091,7 +1263,10 @@ fn test_encounter_error() {
     c.flush_all();
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while sub.pending_errors().is_ok() {
-        assert!(std::time::Instant::now() < deadline, "the stream's error was never pending");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stream's error was never pending"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
     sub.handle_errors();
@@ -1124,7 +1299,10 @@ fn test_store_offline() {
     c.split_and_scatter(&["0001", "0002", "0003", "0008", "0009"]);
     install_subscribe_support(&c);
     c.set_on_get_client(Some(Arc::new(|_| {
-        Err(grpc_err(tonic::Code::DataLoss, "upon an eclipsed night, some of data (not all data) have fled from the dataset"))
+        Err(grpc_err(
+            tonic::Code::DataLoss,
+            "upon an eclipsed night, some of data (not all data) have fled from the dataset",
+        ))
     })));
     let mut sub = new_subscriber(&c);
     sub.update_store_topology(&ctx).unwrap();
@@ -1139,7 +1317,9 @@ fn test_store_offline() {
 fn test_store_removed() {
     let ctx = Context::background();
     let c = Cluster::new_basic(4, true);
-    c.split_and_scatter(&["0001", "0002", "0003", "0008", "0009", "0010", "0100", "0956", "1000"]);
+    c.split_and_scatter(&[
+        "0001", "0002", "0003", "0008", "0009", "0010", "0100", "0956", "1000",
+    ]);
     install_subscribe_support(&c);
     let mut sub = new_subscriber(&c);
     sub.update_store_topology(&ctx).unwrap();
@@ -1160,18 +1340,34 @@ fn test_store_removed() {
     sub.pending_errors().unwrap();
     let s = collect_checkpoint_spans(&sub, cp);
     sub.drop_subscriber();
-    assert!(s.min_value() >= cp, "s.MinValue() = {}, cp = {cp}", s.min_value());
+    assert!(
+        s.min_value() >= cp,
+        "s.MinValue() = {}, cp = {cp}",
+        s.min_value()
+    );
 }
 
 /// Go `constantRegions`.
 struct ConstantRegions(Vec<RegionWithLeader>);
 
 impl TiKVClusterMeta for ConstantRegions {
-    fn region_scan(&self, _ctx: &Context, key: &[u8], end_key: &[u8], limit: usize) -> Result<Vec<RegionWithLeader>> {
-        let want = Range { start_key: key.to_vec(), end_key: end_key.to_vec() };
+    fn region_scan(
+        &self,
+        _ctx: &Context,
+        key: &[u8],
+        end_key: &[u8],
+        limit: usize,
+    ) -> Result<Vec<RegionWithLeader>> {
+        let want = Range {
+            start_key: key.to_vec(),
+            end_key: end_key.to_vec(),
+        };
         let mut result = Vec::new();
         for region in &self.0 {
-            let rng = Range { start_key: region.region.start_key.clone(), end_key: region.region.end_key.clone() };
+            let rng = Range {
+                start_key: region.region.start_key.clone(),
+                end_key: region.region.end_key.clone(),
+            };
             if crate::spans::overlaps(&want, &rng) && result.len() < limit {
                 result.push(region.clone());
             } else if region.region.start_key.as_slice() > key {
@@ -1181,16 +1377,27 @@ impl TiKVClusterMeta for ConstantRegions {
         Ok(result)
     }
     fn stores(&self, _ctx: &Context) -> Result<Vec<Store>> {
-        Err(grpc_err(tonic::Code::Unimplemented, "Unsupported operation"))
+        Err(grpc_err(
+            tonic::Code::Unimplemented,
+            "Unsupported operation",
+        ))
     }
     fn block_gc_until(&self, _ctx: &Context, _at: u64) -> Result<u64> {
-        Err(grpc_err(tonic::Code::Unimplemented, "Unsupported operation"))
+        Err(grpc_err(
+            tonic::Code::Unimplemented,
+            "Unsupported operation",
+        ))
     }
     fn unblock_gc(&self, _ctx: &Context) -> Result<()> {
-        Err(grpc_err(tonic::Code::Unimplemented, "Unsupported operation"))
+        Err(grpc_err(
+            tonic::Code::Unimplemented,
+            "Unsupported operation",
+        ))
     }
     fn fetch_current_ts(&self, _ctx: &Context) -> Result<u64> {
-        Ok(tikv_client::oracle::go_time_to_ts(std::time::SystemTime::now()))
+        Ok(tikv_client::oracle::go_time_to_ts(
+            std::time::SystemTime::now(),
+        ))
     }
 }
 
@@ -1229,11 +1436,36 @@ fn test_region_iterator() {
         a
     };
     let cases: Vec<(Vec<String>, &str, &str, Vec<String>)> = vec![
-        (s(&["0001", "0003", "0008", "0078"]), "0077", "0079", s(&["0008", "0078", ""])),
-        (s(&["0001", "0005", "0008", "0097"]), "0000", "0008", s(&["", "0001", "0005", "0008"])),
-        (many_regions(0, 10000), "000001", "005000", many_regions(1, 5001)),
-        (many_regions(0, 10000), "000100", "", with(many_regions(100, 10000), false, true)),
-        (many_regions(0, 10000), "", "003000", with(many_regions(0, 3001), true, false)),
+        (
+            s(&["0001", "0003", "0008", "0078"]),
+            "0077",
+            "0079",
+            s(&["0008", "0078", ""]),
+        ),
+        (
+            s(&["0001", "0005", "0008", "0097"]),
+            "0000",
+            "0008",
+            s(&["", "0001", "0005", "0008"]),
+        ),
+        (
+            many_regions(0, 10000),
+            "000001",
+            "005000",
+            many_regions(1, 5001),
+        ),
+        (
+            many_regions(0, 10000),
+            "000100",
+            "",
+            with(many_regions(100, 10000), false, true),
+        ),
+        (
+            many_regions(0, 10000),
+            "",
+            "003000",
+            with(many_regions(0, 3001), true, false),
+        ),
     ];
     let ctx = Context::background();
     for (i, (boundary, start, end, required)) in cases.into_iter().enumerate() {
@@ -1245,7 +1477,9 @@ fn test_region_iterator() {
             collected.extend(iter.next(&ctx).unwrap());
         }
         let ranges = |v: &[RegionWithLeader]| {
-            v.iter().map(|r| (r.region.start_key.clone(), r.region.end_key.clone())).collect::<Vec<_>>()
+            v.iter()
+                .map(|r| (r.region.start_key.clone(), r.region.end_key.clone()))
+                .collect::<Vec<_>>()
         };
         assert_eq!(ranges(&required), ranges(&collected), "case#{i}");
     }
@@ -1266,12 +1500,23 @@ fn test_get_log_backup_flush_interval_from_tikv_config() {
     };
     let got = get_log_backup_flush_interval_from_tikv_config(
         &ctx,
-        &fetch(vec![r#"{"log-backup":{"max-flush-interval":"20s"}}"#, r#"{"log-backup":{"max-flush-interval":"30s"}}"#]),
+        &fetch(vec![
+            r#"{"log-backup":{"max-flush-interval":"20s"}}"#,
+            r#"{"log-backup":{"max-flush-interval":"30s"}}"#,
+        ]),
     )
     .unwrap();
     assert_eq!(got, Duration::from_secs(30));
-    let err = get_log_backup_flush_interval_from_tikv_config(&ctx, &fetch(vec![r#"{"log-backup":{"enable":true}}"#])).unwrap_err();
-    assert!(err.to_string().contains("log-backup.max-flush-interval is not found"), "{err}");
+    let err = get_log_backup_flush_interval_from_tikv_config(
+        &ctx,
+        &fetch(vec![r#"{"log-backup":{"enable":true}}"#]),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("log-backup.max-flush-interval is not found"),
+        "{err}"
+    );
     let err = get_log_backup_flush_interval_from_tikv_config(&ctx, &fetch(vec![])).unwrap_err();
     assert!(err.to_string().contains("no TiKV config found"), "{err}");
 }

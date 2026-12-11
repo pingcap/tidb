@@ -384,8 +384,10 @@ pub fn compile_like_to_regexp(pattern: impl AsRef<[u8]>, escape: u8) -> String {
     }
     let mut result = String::with_capacity(pattern.len() + 2);
     result.push('^');
-    walk_pattern(go_chars(pattern), char::from(escape), |weight, kind| {
-        match kind {
+    walk_pattern(
+        go_chars(pattern),
+        char::from(escape),
+        |weight, kind| match kind {
             PatternType::Match => {
                 if matches!(
                     weight,
@@ -409,15 +411,17 @@ pub fn compile_like_to_regexp(pattern: impl AsRef<[u8]>, escape: u8) -> String {
             }
             PatternType::One => result.push('.'),
             PatternType::Any => result.push_str(".*"),
-        }
-    });
+        },
+    );
     result.push('$');
     result
 }
 
 /// Matches a binary string against a compiled binary wildcard pattern.
 pub fn do_match_binary(input: &[u8], weights: &[u8], types: &[PatternType]) -> bool {
-    do_match_units(input.iter().copied(), weights, types, |left, right| left == right)
+    do_match_units(input.iter().copied(), weights, types, |left, right| {
+        left == right
+    })
 }
 
 /// Matches a Unicode string against a compiled Unicode wildcard pattern.
@@ -472,7 +476,9 @@ fn do_match_units<T: Copy, I: Iterator<Item = T> + Clone>(
                 index += 1;
                 continue;
             }
-            Some(PatternType::Match) if input.next().is_some_and(|c| matcher(c, weights[index])) => {
+            Some(PatternType::Match)
+                if input.next().is_some_and(|c| matcher(c, weights[index])) =>
+            {
                 index += 1;
                 continue;
             }
@@ -480,7 +486,9 @@ fn do_match_units<T: Copy, I: Iterator<Item = T> + Clone>(
             _ => {}
         }
         // Let the most recent % consume one more input unit and retry its suffix.
-        let Some((suffix, cursor)) = &mut retry else { return false };
+        let Some((suffix, cursor)) = &mut retry else {
+            return false;
+        };
         if cursor.next().is_none() {
             return false;
         }
@@ -752,8 +760,7 @@ pub fn lower_one_string_excluding_escape_char(value: &mut [u8], escape: u8) -> u
 /// Escapes `?` for a glob path pattern.
 pub fn escape_glob_question_mark(value: impl AsRef<[u8]>) -> String {
     let bytes = value.as_ref();
-    let mut escaped =
-        String::with_capacity(bytes.len() + memchr::memchr_iter(b'?', bytes).count());
+    let mut escaped = String::with_capacity(bytes.len() + memchr::memchr_iter(b'?', bytes).count());
     for chunk in bytes.utf8_chunks() {
         let text = chunk.valid();
         if text.contains('?') {
@@ -839,7 +846,8 @@ fn escape_json_html(compact: &str) -> Option<String> {
     };
     const BLOCK_SIZE: usize = 256;
     for (index, block) in bytes[first..].chunks(BLOCK_SIZE).enumerate() {
-        if index == 0 || memchr3(b'<', b'>', b'&', block).is_some() || memchr(0xe2, block).is_some() {
+        if index == 0 || memchr3(b'<', b'>', b'&', block).is_some() || memchr(0xe2, block).is_some()
+        {
             escape_block(first + index * BLOCK_SIZE, block);
         }
     }
@@ -917,7 +925,16 @@ pub fn go_json_indent(src: &str, prefix: &str, indent: &str) -> String {
                     .position(|byte| {
                         matches!(
                             byte,
-                            b' ' | b'\t' | b'\n' | b'\r' | b'{' | b'}' | b'[' | b']' | b',' | b':' | b'"'
+                            b' ' | b'\t'
+                                | b'\n'
+                                | b'\r'
+                                | b'{'
+                                | b'}'
+                                | b'['
+                                | b']'
+                                | b','
+                                | b':'
+                                | b'"'
                         )
                     })
                     .map_or(rest.len(), |index| index + 1);
@@ -1003,8 +1020,14 @@ mod tests {
         );
         assert_eq!(go_json_indent("\"success!\"", "", " "), "\"success!\"");
         assert_eq!(go_json_indent(" \t42\r\n", "p", "i"), "42\r\n");
-        assert_eq!(go_json_indent(" \n[ 1 ]\t\r\n", "p", "i"), "[\npi1\np]\t\r\n");
-        assert_eq!(go_json_html_escape(r#"{"a":"<&>"}"#), r#"{"a":"\u003c\u0026\u003e"}"#);
+        assert_eq!(
+            go_json_indent(" \n[ 1 ]\t\r\n", "p", "i"),
+            "[\npi1\np]\t\r\n"
+        );
+        assert_eq!(
+            go_json_html_escape(r#"{"a":"<&>"}"#),
+            r#"{"a":"\u003c\u0026\u003e"}"#
+        );
     }
 
     #[test]
@@ -1020,7 +1043,10 @@ mod tests {
         let input = format!("\"<{text}\u{2028}€\u{2029}\"");
         let escaped = format!("\"\\u003c{text}\\u2028€\\u2029\"");
         assert_eq!(go_json_html_escape(&input), escaped);
-        assert_eq!(go_json_marshal(&format!("<{text}\u{2028}€\u{2029}")), escaped);
+        assert_eq!(
+            go_json_marshal(&format!("<{text}\u{2028}€\u{2029}")),
+            escaped
+        );
     }
 
     #[test]
@@ -1209,7 +1235,10 @@ mod tests {
         text.extend_from_slice(b"\xe7\x81AZ\xf0\x9f");
         let mut expected = vec![b'b'; 67];
         expected.extend_from_slice(b"\xe7\x81Az\xf0\x9f");
-        assert_eq!(lower_one_string_excluding_escape_char(&mut text, b'\\'), b'\\');
+        assert_eq!(
+            lower_one_string_excluding_escape_char(&mut text, b'\\'),
+            b'\\'
+        );
         assert_eq!(text, expected);
     }
 

@@ -13,11 +13,13 @@ fn an_added_timestamp_columns_default_reads_in_the_session_zone() {
     tk.must_exec("create table t1 (c2 year, primary key (c2))");
     tk.must_exec("insert into t1 set c2 = '1912'");
     tk.must_exec("alter table t1 add column c3 timestamp null default '1976-08-29 16:28:11'");
-    tk.must_query("select c3 from t1").check(["1976-08-29 16:28:11"]);
+    tk.must_query("select c3 from t1")
+        .check(["1976-08-29 16:28:11"]);
     tk.must_exec("alter table t1 add index idx1 (c2, c3)");
     tk.must_exec("admin check table t1");
     tk.must_exec("set @@time_zone = '+00:00'");
-    tk.must_query("select c3 from t1").check(["1976-08-29 08:28:11"]);
+    tk.must_query("select c3 from t1")
+        .check(["1976-08-29 08:28:11"]);
 }
 
 /// Go `IndexReaderExecutor` over a prefix index of a clustered table
@@ -30,12 +32,16 @@ fn a_prefix_index_reads_a_clustered_columns_full_value() {
     tk.must_exec("set @@tidb_enable_clustered_index = 'on'");
     tk.must_exec("create table t1(c1 varchar(100), c2 varchar(100), c3 varchar(100), primary key (c1,c2), key idx1 (c2(1)))");
     tk.must_exec("insert into t1 select 'a', 'cd', 'ef'");
-    tk.must_query("select c2 from t1 use index(idx1)").check(["cd"]);
-    tk.must_query("select count(1) from t1 use index(idx1) where c2 = 'cd'").check(["1"]);
+    tk.must_query("select c2 from t1 use index(idx1)")
+        .check(["cd"]);
+    tk.must_query("select count(1) from t1 use index(idx1) where c2 = 'cd'")
+        .check(["1"]);
     tk.must_exec("create table t2(c1 varchar(100), c2 varchar(100), c3 varchar(100), primary key (c1,c2(1)), key idx1 (c1,c2))");
     tk.must_exec("insert into t2 select 'a', 'cd', 'ef'");
-    tk.must_query("select c2 from t2 use index(idx1)").check(["cd"]);
-    tk.must_query("select count(1) from t2 use index(idx1) where c2 = 'cd'").check(["1"]);
+    tk.must_query("select c2 from t2 use index(idx1)")
+        .check(["cd"]);
+    tk.must_query("select count(1) from t2 use index(idx1) where c2 = 'cd'")
+        .check(["1"]);
 }
 
 /// Go `IndexLookUpExecutor` keeping the index order: the table side reads
@@ -48,11 +54,16 @@ fn a_keep_order_index_lookup_sorts_by_the_extra_handle() {
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a int, b int, c int, index ib(b))");
     tk.must_exec("insert into t values (1, 30, 100), (2, 20, 200), (3, 10, 300), (4, 40, 400)");
-    tk.must_query("select c from t force index(ib) where b < 40 order by b").check(["300", "200", "100"]);
-    tk.must_query("select c from t force index(ib) where b < 40 order by b desc").check(["100", "200", "300"]);
-    tk.must_exec("create table p (a int, b int, c int, index ib(b)) partition by hash(a) partitions 3");
+    tk.must_query("select c from t force index(ib) where b < 40 order by b")
+        .check(["300", "200", "100"]);
+    tk.must_query("select c from t force index(ib) where b < 40 order by b desc")
+        .check(["100", "200", "300"]);
+    tk.must_exec(
+        "create table p (a int, b int, c int, index ib(b)) partition by hash(a) partitions 3",
+    );
     tk.must_exec("insert into p values (1, 30, 100), (2, 20, 200), (3, 10, 300), (4, 40, 400)");
-    tk.must_query("select c from p force index(ib) where b < 40 order by b").check(["300", "200", "100"]);
+    tk.must_query("select c from p force index(ib) where b < 40 order by b")
+        .check(["300", "200", "100"]);
 }
 
 /// Go `IndexLookUpExecutor`'s table task fills a virtual column the table
@@ -62,16 +73,22 @@ fn a_keep_order_index_lookup_sorts_by_the_extra_handle() {
 fn an_index_lookup_fills_the_virtual_columns_its_filter_reads() {
     let mut tk = TestKit::new();
     for (table, handle) in [("t", "a bigint primary key"), ("u", "a bigint")] {
-        tk.must_exec(&format!("create table {table} ({handle}, b bigint as (a+10), c bigint, index ic(c))"));
-        tk.must_exec(&format!("insert into {table} (a, c) values (1, 21), (2, 22), (3, 23)"));
+        tk.must_exec(&format!(
+            "create table {table} ({handle}, b bigint as (a+10), c bigint, index ic(c))"
+        ));
+        tk.must_exec(&format!(
+            "insert into {table} (a, c) values (1, 21), (2, 22), (3, 23)"
+        ));
         for (suffix, expected) in [
             ("", &["12", "13"][..]),
             (" limit 1", &["12"][..]),
             (" limit 1 offset 1", &["13"][..]),
             (" desc limit 1", &["13"][..]),
         ] {
-            tk.must_query(&format!("select b from {table} force index(ic) where c >= 21 and b > 11 order by c{suffix}"))
-                .check(expected);
+            tk.must_query(&format!(
+                "select b from {table} force index(ic) where c >= 21 and b > 11 order by c{suffix}"
+            ))
+            .check(expected);
         }
     }
 }
@@ -88,8 +105,10 @@ fn an_index_join_reads_its_covering_inner_side_per_task() {
     tk.must_exec("insert into o values (1, 10), (2, 20), (3, 30), (2, 5), (4, 0)");
     tk.must_exec("create table i (b int, c int, d int, index bc(b, c))");
     tk.must_exec("insert into i values (1, 1, 0), (1, 11, 0), (2, 6, 0), (2, 21, 0), (3, 29, 0), (3, 31, 0), (5, 5, 0)");
-    tk.must_query("select /*+ inl_join(i) */ o.a, i.c from o join i on o.a = i.b order by o.a, i.c")
-        .check(["1 1", "1 11", "2 6", "2 6", "2 21", "2 21", "3 29", "3 31"]);
+    tk.must_query(
+        "select /*+ inl_join(i) */ o.a, i.c from o join i on o.a = i.b order by o.a, i.c",
+    )
+    .check(["1 1", "1 11", "2 6", "2 6", "2 21", "2 21", "3 29", "3 31"]);
     tk.must_query("select /*+ inl_join(i) */ o.a, o.c, i.c from o join i on o.a = i.b and i.c > o.c order by o.a, o.c, i.c")
         .check(["1 10 11", "2 5 6", "2 5 21", "2 20 21", "3 30 31"]);
     // `i.d` is not in the index: the inner side is an index lookup
@@ -102,12 +121,16 @@ fn an_index_join_reads_its_covering_inner_side_per_task() {
     // handle the ranges of its keys.
     tk.must_exec("create table h (a int primary key, v int)");
     tk.must_exec("insert into h values (1, 100), (3, 300), (5, 500)");
-    tk.must_query("select /*+ inl_join(h) */ o.a, h.v from o join h on o.a = h.a order by o.a, o.c")
-        .check(["1 100", "3 300"]);
+    tk.must_query(
+        "select /*+ inl_join(h) */ o.a, h.v from o join h on o.a = h.a order by o.a, o.c",
+    )
+    .check(["1 100", "3 300"]);
     tk.must_exec("create table k (a int, b int, v int, primary key (a, b) clustered)");
     tk.must_exec("insert into k values (1, 1, 11), (2, 2, 22), (2, 3, 23), (4, 4, 44)");
-    tk.must_query("select /*+ inl_join(k) */ o.a, k.v from o join k on o.a = k.a order by o.a, o.c, k.v")
-        .check(["1 11", "2 22", "2 23", "2 22", "2 23", "4 44"]);
+    tk.must_query(
+        "select /*+ inl_join(k) */ o.a, k.v from o join k on o.a = k.a order by o.a, o.c, k.v",
+    )
+    .check(["1 11", "2 22", "2 23", "2 22", "2 23", "4 44"]);
     // A condition the store cannot evaluate stays a Selection above the
     // task's reader, and a computed column a Projection
     // (`buildExecutorForIndexJoinInternal`'s Selection arm,
@@ -140,34 +163,45 @@ fn a_union_scan_reads_the_buffer_over_its_table_readers_ranges() {
     tk.must_exec("insert into u values (4, 40, 'w')");
     tk.must_exec("update u set b = 21 where a = 2");
     tk.must_exec("delete from u where a = 3");
-    tk.must_query("select a, b, c from u order by a").check(["1 10 x", "2 21 y", "4 40 w"]);
-    tk.must_query("select a, b from u where b > 15 order by a").check(["2 21", "4 40"]);
-    tk.must_query("select _tidb_rowid, a from u where a >= 2 order by a").check(["2 2", "4 4"]);
+    tk.must_query("select a, b, c from u order by a")
+        .check(["1 10 x", "2 21 y", "4 40 w"]);
+    tk.must_query("select a, b from u where b > 15 order by a")
+        .check(["2 21", "4 40"]);
+    tk.must_query("select _tidb_rowid, a from u where a >= 2 order by a")
+        .check(["2 2", "4 4"]);
     tk.must_exec("insert into p values (5, 50)");
     tk.must_exec("update p set b = 11 where a = 1");
     tk.must_exec("delete from p where a = 2");
-    tk.must_query("select a, b from p where a between 1 and 5 order by a").check(["1 11", "3 30", "5 50"]);
-    tk.must_query("select a, b from p where a between 1 and 5 order by a desc").check(["5 50", "3 30", "1 11"]);
+    tk.must_query("select a, b from p where a between 1 and 5 order by a")
+        .check(["1 11", "3 30", "5 50"]);
+    tk.must_query("select a, b from p where a between 1 and 5 order by a desc")
+        .check(["5 50", "3 30", "1 11"]);
     // A virtual column of a buffered row is the union scan's to evaluate
     // (`us.virtualColumnIndex`): the mem reader decodes the stored ones.
     tk.must_exec("insert into v (a, c) values (1, 100)");
     tk.must_exec("insert into v (a, c) values (2, 200)");
-    tk.must_query("select a, b, c from v order by a").check(["1 11 100", "2 12 200"]);
+    tk.must_query("select a, b, c from v order by a")
+        .check(["1 11 100", "2 12 200"]);
     // A covering index read (`buildMemIndexReader(us, x)`): the buffered
     // index entries over the reader's ranges, decoded to its output columns.
     tk.must_exec("insert into x values (4, 25, 400)");
     tk.must_exec("update x set b = 5 where a = 1");
     tk.must_exec("delete from x where a = 3");
-    tk.must_query("select b from x use index(ib) where b > 4 order by b").check(["5", "20", "25"]);
-    tk.must_query("select b from x use index(ib) where b > 4 order by b desc").check(["25", "20", "5"]);
+    tk.must_query("select b from x use index(ib) where b > 4 order by b")
+        .check(["5", "20", "25"]);
+    tk.must_query("select b from x use index(ib) where b > 4 order by b desc")
+        .check(["25", "20", "5"]);
     tk.must_query("select b, _tidb_rowid from x use index(ib) where b between 5 and 25 order by b")
         .check(["5 1", "20 2", "25 4"]);
     // An index lookup (`buildMemIndexLookUpReader(us, x)`): the buffered
     // entries' handles, then those handles' buffered rows.
-    tk.must_query("select b, c from x use index(ib) where b > 4 order by b").check(["5 100", "20 200", "25 400"]);
-    tk.must_query("select b, c from x use index(ib) where b > 4 and c < 400 order by b desc").check(["20 200", "5 100"]);
+    tk.must_query("select b, c from x use index(ib) where b > 4 order by b")
+        .check(["5 100", "20 200", "25 400"]);
+    tk.must_query("select b, c from x use index(ib) where b > 4 and c < 400 order by b desc")
+        .check(["20 200", "5 100"]);
     tk.must_exec("rollback");
-    tk.must_query("select a, b from p order by a").check(["1 10", "2 20", "3 30"]);
+    tk.must_query("select a, b from p order by a")
+        .check(["1 10", "2 20", "3 30"]);
 }
 
 /// Go `TableReaderExecutor.Open` reads a clustered table's range groups
@@ -184,9 +218,13 @@ fn a_union_scan_over_a_table_readers_range_groups_reads_its_kv_ranges() {
     tk.must_exec("begin");
     tk.must_exec("insert into tc values (1,4,1),(2,2,1),(3,1,1),(2,9,1)");
     tk.must_query("select * from tc where a in (1,2) order by b")
-        .check(["1 1 0", "2 2 1", "2 3 0", "1 4 1", "1 5 0", "2 8 0", "2 9 1"]);
+        .check([
+            "1 1 0", "2 2 1", "2 3 0", "1 4 1", "1 5 0", "2 8 0", "2 9 1",
+        ]);
     tk.must_query("select * from tc where a in (1,2) order by b desc")
-        .check(["2 9 1", "2 8 0", "1 5 0", "1 4 1", "2 3 0", "2 2 1", "1 1 0"]);
+        .check([
+            "2 9 1", "2 8 0", "1 5 0", "1 4 1", "2 3 0", "2 2 1", "1 1 0",
+        ]);
     tk.must_exec("rollback");
 }
 
@@ -203,12 +241,14 @@ fn an_index_lookup_reads_its_range_groups_under_a_union_scan() {
         .check(["1 1 0 0", "2 3 0 0", "1 5 0 0", "2 8 0 0"]);
     tk.must_exec("begin");
     tk.must_exec("insert into tl values (1,4,1,1),(2,2,1,1),(3,1,1,1),(2,9,1,1)");
-    tk.must_query("select * from tl where a in (1,2) order by b").check([
-        "1 1 0 0", "2 2 1 1", "2 3 0 0", "1 4 1 1", "1 5 0 0", "2 8 0 0", "2 9 1 1",
-    ]);
-    tk.must_query("select * from tl where a in (1,2) order by b desc").check([
-        "2 9 1 1", "2 8 0 0", "1 5 0 0", "1 4 1 1", "2 3 0 0", "2 2 1 1", "1 1 0 0",
-    ]);
+    tk.must_query("select * from tl where a in (1,2) order by b")
+        .check([
+            "1 1 0 0", "2 2 1 1", "2 3 0 0", "1 4 1 1", "1 5 0 0", "2 8 0 0", "2 9 1 1",
+        ]);
+    tk.must_query("select * from tl where a in (1,2) order by b desc")
+        .check([
+            "2 9 1 1", "2 8 0 0", "1 5 0 0", "1 4 1 1", "2 3 0 0", "2 2 1 1", "1 1 0 0",
+        ]);
     tk.must_exec("rollback");
 }
 
@@ -221,7 +261,8 @@ fn an_index_reader_reads_its_range_groups_under_a_union_scan() {
     let mut tk = TestKit::new();
     tk.must_exec("create table tl (a int, b int, c int, d int, index iab(a,b))");
     tk.must_exec("insert into tl values (1,5,0,0),(2,3,0,0),(1,1,0,0),(3,2,0,0),(2,8,0,0)");
-    tk.must_query("select a, b from tl where a in (1,2) order by b").check(["1 1", "2 3", "1 5", "2 8"]);
+    tk.must_query("select a, b from tl where a in (1,2) order by b")
+        .check(["1 1", "2 3", "1 5", "2 8"]);
     tk.must_exec("begin");
     tk.must_exec("insert into tl values (1,4,1,1),(2,2,1,1),(3,1,1,1),(2,9,1,1)");
     tk.must_query("select a, b from tl where a in (1,2) order by b")
@@ -247,10 +288,12 @@ fn a_union_scan_reads_a_partitioned_tables_readers() {
     tk.must_exec("delete from tp where a=4");
     tk.must_query("select * from tp order by a")
         .check(["1 10 1", "2 21 2", "3 30 3", "5 50 5", "6 60 6", "7 5 7"]);
-    tk.must_query("select * from tp order by a desc limit 3").check(["7 5 7", "6 60 6", "5 50 5"]);
+    tk.must_query("select * from tp order by a desc limit 3")
+        .check(["7 5 7", "6 60 6", "5 50 5"]);
     tk.must_query("select a, b from tp where a > 1 order by a desc")
         .check(["7 5", "6 60", "5 50", "3 30", "2 21"]);
-    tk.must_query("select b from tp where b > 0 order by b").check(["5", "10", "21", "30", "50", "60"]);
+    tk.must_query("select b from tp where b > 0 order by b")
+        .check(["5", "10", "21", "30", "50", "60"]);
     tk.must_query("select * from tp where b > 0 order by b")
         .check(["7 5 7", "1 10 1", "2 21 2", "3 30 3", "5 50 5", "6 60 6"]);
     tk.must_query("select * from tp use index(ib) where b > 0 order by b")
@@ -269,23 +312,32 @@ fn a_temporary_tables_readers_read_through_the_union_scan() {
     let mut tk = TestKit::new();
     tk.must_exec("create temporary table lt (a int primary key, b int, index ib(b))");
     tk.must_exec("insert into lt values (1,30),(2,20),(3,10)");
-    tk.must_query("select * from lt order by a").check(["1 30", "2 20", "3 10"]);
-    tk.must_query("select b from lt where b > 0 order by b").check(["10", "20", "30"]);
-    tk.must_query("select * from lt use index(ib) where b > 0 order by b desc").check(["1 30", "2 20", "3 10"]);
+    tk.must_query("select * from lt order by a")
+        .check(["1 30", "2 20", "3 10"]);
+    tk.must_query("select b from lt where b > 0 order by b")
+        .check(["10", "20", "30"]);
+    tk.must_query("select * from lt use index(ib) where b > 0 order by b desc")
+        .check(["1 30", "2 20", "3 10"]);
     tk.must_exec("begin");
     tk.must_exec("insert into lt values (4,25)");
     tk.must_exec("update lt set b=5 where a=1");
     tk.must_exec("delete from lt where a=2");
-    tk.must_query("select * from lt order by a").check(["1 5", "3 10", "4 25"]);
-    tk.must_query("select b from lt where b > 0 order by b").check(["5", "10", "25"]);
-    tk.must_query("select * from lt use index(ib) where b > 0 order by b desc").check(["4 25", "3 10", "1 5"]);
+    tk.must_query("select * from lt order by a")
+        .check(["1 5", "3 10", "4 25"]);
+    tk.must_query("select b from lt where b > 0 order by b")
+        .check(["5", "10", "25"]);
+    tk.must_query("select * from lt use index(ib) where b > 0 order by b desc")
+        .check(["4 25", "3 10", "1 5"]);
     tk.must_exec("rollback");
-    tk.must_query("select * from lt order by a").check(["1 30", "2 20", "3 10"]);
+    tk.must_query("select * from lt order by a")
+        .check(["1 30", "2 20", "3 10"]);
     tk.must_exec("create global temporary table gt (a int primary key, b int, index ib(b)) on commit delete rows");
     tk.must_exec("begin");
     tk.must_exec("insert into gt values (1,30),(2,20)");
-    tk.must_query("select * from gt order by a").check(["1 30", "2 20"]);
-    tk.must_query("select * from gt use index(ib) where b > 0 order by b").check(["2 20", "1 30"]);
+    tk.must_query("select * from gt order by a")
+        .check(["1 30", "2 20"]);
+    tk.must_query("select * from gt use index(ib) where b > 0 order by b")
+        .check(["2 20", "1 30"]);
     tk.must_exec("commit");
     tk.must_query("select * from gt").check(Vec::<&str>::new());
 }
@@ -327,11 +379,21 @@ fn an_index_joins_inner_aggregate_is_built_per_task() {
     tk.must_exec("create table o (a int, b int)");
     tk.must_exec("create table i (a int, b int, c int, index ia(a))");
     tk.must_exec("insert into o values (1,10),(2,20),(3,30)");
-    tk.must_exec("insert into i values (1,1,100),(1,2,101),(2,3,200),(3,4,300),(3,5,301),(3,6,302)");
+    tk.must_exec(
+        "insert into i values (1,1,100),(1,2,101),(2,3,200),(3,4,300),(3,5,301),(3,6,302)",
+    );
     let stream = "select /*+ INL_JOIN(t2) */ o.a, t2.s from o join (select a, sum(c) s from i group by a) t2 on o.a=t2.a order by o.a";
     let hash = "select /*+ INL_JOIN(t2) */ o.a, t2.s from o join (select /*+ HASH_AGG() */ a, sum(c) s from i group by a) t2 on o.a=t2.a order by o.a";
-    assert!(tk.must_query(&format!("explain {stream}")).rows().iter().any(|row| row[0].contains("StreamAgg") && row[0].contains("(Probe)")));
-    assert!(tk.must_query(&format!("explain {hash}")).rows().iter().any(|row| row[0].contains("HashAgg") && row[0].contains("(Probe)")));
+    assert!(tk
+        .must_query(&format!("explain {stream}"))
+        .rows()
+        .iter()
+        .any(|row| row[0].contains("StreamAgg") && row[0].contains("(Probe)")));
+    assert!(tk
+        .must_query(&format!("explain {hash}"))
+        .rows()
+        .iter()
+        .any(|row| row[0].contains("HashAgg") && row[0].contains("(Probe)")));
     tk.must_query(stream).check(["1 201", "2 200", "3 903"]);
     tk.must_query(hash).check(["1 201", "2 200", "3 903"]);
     tk.must_query(
@@ -365,16 +427,24 @@ fn an_index_joins_inner_hash_join_is_built_per_task() {
     tk.must_exec("insert into i values (1,10),(2,20),(3,30),(4,10)");
     tk.must_exec("insert into c values (10,100),(10,101),(30,300)");
     let sql = "select /*+ INL_JOIN(dt) */ o.a, dt.x from o join (select /*+ HASH_JOIN(c) */ i.a, c.x from i join c on i.b = c.b) dt on o.a = dt.a order by o.a, dt.x";
-    assert!(tk.must_query(&format!("explain format='brief' {sql}")).rows().iter().any(|row| row[0].contains("IndexHashJoin") && row[4].contains("inner:HashJoin")));
-    tk.must_query(sql).check(["1 100", "1 101", "3 300", "4 100", "4 101"]);
+    assert!(tk
+        .must_query(&format!("explain format='brief' {sql}"))
+        .rows()
+        .iter()
+        .any(|row| row[0].contains("IndexHashJoin") && row[4].contains("inner:HashJoin")));
+    tk.must_query(sql)
+        .check(["1 100", "1 101", "3 300", "4 100", "4 101"]);
     tk.must_exec("begin");
     tk.must_exec("insert into i values (2,30)");
     tk.must_exec("insert into c values (20,200)");
-    tk.must_query(sql).check(["1 100", "1 101", "2 200", "2 300", "3 300", "4 100", "4 101"]);
+    tk.must_query(sql).check([
+        "1 100", "1 101", "2 200", "2 300", "3 300", "4 100", "4 101",
+    ]);
     tk.must_exec("rollback");
     // The V1 hash join (`buildHashJoinFromChildExecs`).
     tk.must_exec("set @@tidb_hash_join_version='legacy'");
-    tk.must_query(sql).check(["1 100", "1 101", "3 300", "4 100", "4 101"]);
+    tk.must_query(sql)
+        .check(["1 100", "1 101", "3 300", "4 100", "4 101"]);
 }
 
 /// Go `buildTableReaderForIndexJoin` / `buildIndexReaderForIndexJoin` /
@@ -391,27 +461,37 @@ fn an_index_join_reads_a_partitioned_inner_table_per_task() {
     tk.must_exec("create table p (a int primary key, b int, c int, index ib(b)) partition by hash(a) partitions 4");
     tk.must_exec("create table g (a int, b int, c int, index gb(b) global) partition by hash(a) partitions 4");
     tk.must_exec("insert into o values (1,10),(2,20),(3,30),(5,50),(6,60)");
-    tk.must_exec("insert into p values (1,10,100),(2,20,200),(3,30,300),(4,40,400),(5,50,500),(6,10,600)");
-    tk.must_exec("insert into g values (1,10,100),(2,20,200),(3,30,300),(4,40,400),(5,50,500),(6,10,600)");
+    tk.must_exec(
+        "insert into p values (1,10,100),(2,20,200),(3,30,300),(4,40,400),(5,50,500),(6,10,600)",
+    );
+    tk.must_exec(
+        "insert into g values (1,10,100),(2,20,200),(3,30,300),(4,40,400),(5,50,500),(6,10,600)",
+    );
     let table = "select /*+ INL_JOIN(p) */ o.a, p.c from o join p on o.a = p.a order by o.a";
     let lookup = "select /*+ INL_JOIN(p) */ o.a, p.c from o join p use index(ib) on o.b = p.b order by o.a, p.c";
     let global = "select /*+ INL_JOIN(g) */ o.a, g.c from o join g use index(gb) on o.b = g.b order by o.a, g.c";
-    tk.must_query(table).check(["1 100", "2 200", "3 300", "5 500", "6 600"]);
+    tk.must_query(table)
+        .check(["1 100", "2 200", "3 300", "5 500", "6 600"]);
     tk.must_query("select /*+ INL_JOIN(p) */ o.a, p.b from o join p use index(ib) on o.b = p.b order by o.a, p.b")
         .check(["1 10", "1 10", "2 20", "3 30", "5 50"]);
-    tk.must_query(lookup).check(["1 100", "1 600", "2 200", "3 300", "5 500"]);
+    tk.must_query(lookup)
+        .check(["1 100", "1 600", "2 200", "3 300", "5 500"]);
     tk.must_query("select /*+ INL_JOIN(p) */ o.a, p.c from o join p on o.a = p.a where p.a in (1,2,5) order by o.a")
         .check(["1 100", "2 200", "5 500"]);
-    tk.must_query(global).check(["1 100", "1 600", "2 200", "3 300", "5 500"]);
+    tk.must_query(global)
+        .check(["1 100", "1 600", "2 200", "3 300", "5 500"]);
     tk.must_query("select /*+ INL_JOIN(g) */ o.a, g.b from o join g use index(gb) on o.b = g.b order by o.a, g.b")
         .check(["1 10", "1 10", "2 20", "3 30", "5 50"]);
     tk.must_exec("begin");
     tk.must_exec("insert into p values (7,20,700)");
     tk.must_exec("update p set c=c+1 where a=3");
     tk.must_exec("insert into g values (7,20,700)");
-    tk.must_query(table).check(["1 100", "2 200", "3 301", "5 500", "6 600"]);
-    tk.must_query(lookup).check(["1 100", "1 600", "2 200", "2 700", "3 301", "5 500"]);
-    tk.must_query(global).check(["1 100", "1 600", "2 200", "2 700", "3 300", "5 500"]);
+    tk.must_query(table)
+        .check(["1 100", "2 200", "3 301", "5 500", "6 600"]);
+    tk.must_query(lookup)
+        .check(["1 100", "1 600", "2 200", "2 700", "3 301", "5 500"]);
+    tk.must_query(global)
+        .check(["1 100", "1 600", "2 200", "2 700", "3 300", "5 500"]);
     tk.must_exec("rollback");
 }
 
@@ -562,7 +642,8 @@ fn union_scan_reads_both_parts_of_an_unsigned_clustered_handle() {
     tk.must_exec("CREATE TABLE repro_union_scan_hint (id BIGINT UNSIGNED NOT NULL, tenant VARCHAR(128) NOT NULL, payload VARCHAR(128) DEFAULT NULL, PRIMARY KEY (id) /*T![clustered_index] CLUSTERED */, KEY idx_tenant (tenant))");
     tk.must_exec("BEGIN");
     tk.must_exec("INSERT INTO repro_union_scan_hint (id, tenant, payload) VALUES (9, 'csong', 'uncommitted')");
-    tk.must_query("SELECT * FROM repro_union_scan_hint WHERE tenant = 'csong' ORDER BY id").check(["9 csong uncommitted"]);
+    tk.must_query("SELECT * FROM repro_union_scan_hint WHERE tenant = 'csong' ORDER BY id")
+        .check(["9 csong uncommitted"]);
     tk.must_query("SELECT /*+ USE_INDEX(repro_union_scan_hint) */ * FROM repro_union_scan_hint WHERE tenant = 'csong' ORDER BY id")
         .check(["9 csong uncommitted"]);
     tk.must_exec("INSERT INTO repro_union_scan_hint (id, tenant, payload) VALUES (9223372036854775807, 'csong', 'uncommitted'), (9223372036854775808, 'csong', 'uncommitted'), (18446744073709551615, 'csong', 'uncommitted')");

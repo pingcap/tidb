@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Physical readers through Go's planner, as the executor's in-memory tier
 //! used to check them (X11): index-join compare filters and prefix lookup keys,
 //! a prepared index join rebinding its parameter, a fresh and a cached
@@ -26,14 +25,19 @@ use super::*;
 fn index_join_compare_filters_intersect_on_go_one_column_range() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 870);
-    exec_all(&mut tk, &[
-        "CREATE TABLE ij_outer (a BIGINT, lo1 BIGINT, lo2 BIGINT)",
-        "CREATE TABLE ij_inner (a BIGINT, b BIGINT, KEY ab(a,b))",
-        "INSERT INTO ij_outer VALUES (1,10,12)",
-        "INSERT INTO ij_inner VALUES (1,9),(1,10),(1,11),(1,12),(1,13),(2,99)",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE ij_outer (a BIGINT, lo1 BIGINT, lo2 BIGINT)",
+            "CREATE TABLE ij_inner (a BIGINT, b BIGINT, KEY ab(a,b))",
+            "INSERT INTO ij_outer VALUES (1,10,12)",
+            "INSERT INTO ij_inner VALUES (1,9),(1,10),(1,11),(1,12),(1,13),(2,99)",
+        ],
+    );
     let sql = "SELECT /*+ TIDB_INLJ(i) */ i.b FROM ij_outer o JOIN ij_inner i ON i.a=o.a AND i.b>o.lo1 AND i.b>=o.lo2 ORDER BY i.b";
-    assert!(plan_lines(&mut tk, sql).iter().any(|line| line.contains("IndexJoin")));
+    assert!(plan_lines(&mut tk, sql)
+        .iter()
+        .any(|line| line.contains("IndexJoin")));
     assert_eq!(q(&mut tk, sql), [["12"], ["13"]]);
 }
 
@@ -41,13 +45,22 @@ fn index_join_compare_filters_intersect_on_go_one_column_range() {
 fn index_join_cuts_equality_probe_to_go_prefix_index_key() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 871);
-    exec_all(&mut tk, &[
-        "CREATE TABLE pij_outer (s VARCHAR(20))",
-        "CREATE TABLE pij_inner (s VARCHAR(20), KEY s3(s(3)))",
-        "INSERT INTO pij_outer VALUES ('abcdef')",
-        "INSERT INTO pij_inner VALUES ('abcdef'),('abcxyz'),('zzz')",
-    ]);
-    assert_eq!(q(&mut tk, "SELECT /*+ TIDB_INLJ(i) */ i.s FROM pij_outer o JOIN pij_inner i ON i.s=o.s"), [["abcdef"]]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE pij_outer (s VARCHAR(20))",
+            "CREATE TABLE pij_inner (s VARCHAR(20), KEY s3(s(3)))",
+            "INSERT INTO pij_outer VALUES ('abcdef')",
+            "INSERT INTO pij_inner VALUES ('abcdef'),('abcxyz'),('zzz')",
+        ],
+    );
+    assert_eq!(
+        q(
+            &mut tk,
+            "SELECT /*+ TIDB_INLJ(i) */ i.s FROM pij_outer o JOIN pij_inner i ON i.s=o.s"
+        ),
+        [["abcdef"]]
+    );
 }
 
 /// Go cuts `dLookUpKey` before `sortAndDedupLookUpContents`, so one prefix
@@ -56,12 +69,15 @@ fn index_join_cuts_equality_probe_to_go_prefix_index_key() {
 fn index_join_deduplicates_go_prefix_lookup_keys_before_reading() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 872);
-    exec_all(&mut tk, &[
-        "CREATE TABLE pdij_outer (s VARCHAR(20))",
-        "CREATE TABLE pdij_inner (s VARCHAR(20), KEY s3(s(3)))",
-        "INSERT INTO pdij_outer VALUES ('abcdef'),('abcxyz')",
-        "INSERT INTO pdij_inner VALUES ('abcdef'),('abcxyz')",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE pdij_outer (s VARCHAR(20))",
+            "CREATE TABLE pdij_inner (s VARCHAR(20), KEY s3(s(3)))",
+            "INSERT INTO pdij_outer VALUES ('abcdef'),('abcxyz')",
+            "INSERT INTO pdij_inner VALUES ('abcdef'),('abcxyz')",
+        ],
+    );
     assert_eq!(q(&mut tk, "SELECT /*+ TIDB_INLJ(i) */ i.s FROM pdij_outer o JOIN pdij_inner i ON i.s=o.s ORDER BY i.s"), [["abcdef"], ["abcxyz"]]);
 }
 
@@ -93,11 +109,21 @@ fn fresh_and_cached_physical_execution_returns_the_same_rows_and_metadata() {
         "PREPARE st FROM 'SELECT value FROM shared_physical_builder WHERE id BETWEEN ? AND ? ORDER BY id'",
         "SET @a = 1, @b = 2",
     ]);
-    let ordinary_sql = "SELECT value FROM shared_physical_builder WHERE id BETWEEN 1 AND 2 ORDER BY id";
-    assert_eq!(q(&mut tk, "SELECT COUNT(*) FROM shared_physical_builder"), [["3"]]);
+    let ordinary_sql =
+        "SELECT value FROM shared_physical_builder WHERE id BETWEEN 1 AND 2 ORDER BY id";
+    assert_eq!(
+        q(&mut tk, "SELECT COUNT(*) FROM shared_physical_builder"),
+        [["3"]]
+    );
     let ordinary = (field_names(&mut tk, ordinary_sql), q(&mut tk, ordinary_sql));
     for _ in 0..2 {
-        assert_eq!((field_names(&mut tk, "EXECUTE st USING @a, @b"), q(&mut tk, "EXECUTE st USING @a, @b")), ordinary);
+        assert_eq!(
+            (
+                field_names(&mut tk, "EXECUTE st USING @a, @b"),
+                q(&mut tk, "EXECUTE st USING @a, @b")
+            ),
+            ordinary
+        );
     }
 }
 
@@ -113,9 +139,14 @@ fn dirty_table_union_scan_plan_executes_conditions_and_index_order() {
         "INSERT INTO union_scan_build VALUES (3,30),(1,10),(2,20)",
     ]);
     let sql = "SELECT id, value FROM union_scan_build USE INDEX(value_idx) WHERE value >= 20 ORDER BY value";
-    assert!(plan_lines(&mut tk, sql).iter().any(|line| line.contains("UnionScan")));
+    assert!(plan_lines(&mut tk, sql)
+        .iter()
+        .any(|line| line.contains("UnionScan")));
     assert_eq!(q(&mut tk, sql), [["2", "20"], ["3", "30"]]);
-    assert_eq!(q(&mut tk, "SELECT value FROM union_scan_build WHERE id = 2"), [["20"]]);
+    assert_eq!(
+        q(&mut tk, "SELECT value FROM union_scan_build WHERE id = 2"),
+        [["20"]]
+    );
     rows(&mut tk, "ROLLBACK");
 }
 
@@ -132,8 +163,20 @@ fn edge_point_read_with_int_type_literal_returns_the_row() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 876);
     edges(&mut tk);
-    assert_eq!(q(&mut tk, "SELECT ts FROM t WHERE id1 = 848250056732 AND id2 = 1947761684552 AND type = 3"), [["1660627540589311589"]]);
-    assert_eq!(q(&mut tk, "SELECT ts FROM t WHERE id1 = 848250056732 AND id2 = 1947761684552"), [["1660627540589311589"]]);
+    assert_eq!(
+        q(
+            &mut tk,
+            "SELECT ts FROM t WHERE id1 = 848250056732 AND id2 = 1947761684552 AND type = 3"
+        ),
+        [["1660627540589311589"]]
+    );
+    assert_eq!(
+        q(
+            &mut tk,
+            "SELECT ts FROM t WHERE id1 = 848250056732 AND id2 = 1947761684552"
+        ),
+        [["1660627540589311589"]]
+    );
 }
 
 #[test]
@@ -141,8 +184,17 @@ fn bare_count_star_over_covering_primary_answers() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 877);
     edges(&mut tk);
-    assert_eq!(q(&mut tk, "SELECT COUNT(*) FROM t USE INDEX (PRIMARY) LIMIT 1"), [["1"]]);
-    assert_eq!(q(&mut tk, "SELECT COUNT(*) FROM t USE INDEX (PRIMARY)"), [["1"]]);
+    assert_eq!(
+        q(
+            &mut tk,
+            "SELECT COUNT(*) FROM t USE INDEX (PRIMARY) LIMIT 1"
+        ),
+        [["1"]]
+    );
+    assert_eq!(
+        q(&mut tk, "SELECT COUNT(*) FROM t USE INDEX (PRIMARY)"),
+        [["1"]]
+    );
     assert_eq!(q(&mut tk, "SELECT 1 FROM t LIMIT 1"), [["1"]]);
 }
 
@@ -153,8 +205,10 @@ fn bare_count_star_over_covering_primary_answers() {
 fn test_coprocessor_paging_req_key_range_sorted() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 872);
-    let _sorted =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/checkKeyRangeSortedForPaging", "return");
+    let _sorted = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/copr/checkKeyRangeSortedForPaging",
+        "return",
+    );
     exec_all(&mut tk, &[
         "CREATE TABLE `UK_COLLATION19523` (`COL1` binary(1) DEFAULT NULL,`COL2` varchar(20) COLLATE utf8_general_ci DEFAULT NULL,`COL4` datetime DEFAULT NULL,`COL3` bigint(20) DEFAULT NULL,`COL5` float DEFAULT NULL,UNIQUE KEY `U_COL1` (`COL1`)) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_general_ci",
         "prepare stmt from 'SELECT/*+ HASH_JOIN(t1, t2) */ * FROM UK_COLLATION19523 t1 JOIN UK_COLLATION19523 t2 ON t1.col1 > t2.col1 WHERE t1.col1 IN (?, ?, ?) AND t2.col1 < ?;';",
@@ -202,15 +256,39 @@ fn test_coprocessor_batch_by_store() {
     	partition p2 values less than (100000))",
     ]);
     for i in 0..10 {
-        exec_all(&mut tk, &[
-            &format!("insert into t values({}, {}, {})", i * 10000, i * 10000, i % 2),
-            &format!("insert into t1 values({}, {}, {})", i * 10000, i * 10000, i % 2),
-        ]);
+        exec_all(
+            &mut tk,
+            &[
+                &format!(
+                    "insert into t values({}, {}, {})",
+                    i * 10000,
+                    i * 10000,
+                    i % 2
+                ),
+                &format!(
+                    "insert into t1 values({}, {}, {})",
+                    i * 10000,
+                    i * 10000,
+                    i % 2
+                ),
+            ],
+        );
     }
-    assert_eq!(q(&mut tk, "split table t between (0) and (100000) regions 20"), [["20", "1"]]);
-    assert_eq!(q(&mut tk, "split table t1 between (0) and (100000) regions 20"), [["60", "1"]]);
-    let _ranges_per_task =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/setRangesPerTask", "return(1)");
+    assert_eq!(
+        q(&mut tk, "split table t between (0) and (100000) regions 20"),
+        [["20", "1"]]
+    );
+    assert_eq!(
+        q(
+            &mut tk,
+            "split table t1 between (0) and (100000) regions 20"
+        ),
+        [["60", "1"]]
+    );
+    let _ranges_per_task = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/copr/setRangesPerTask",
+        "return(1)",
+    );
     let ranges = [
         "(c1 >= 0 and c1 < 5000)",
         "(c1 >= 10000 and c1 < 15000)",
@@ -244,12 +322,17 @@ fn test_coprocessor_batch_by_store() {
         rows
     };
     for table in ["t", "t1"] {
-        let base_sql =
-            format!("select * from {table} force index(i) where id < 100000 and ({})", ranges.join(" or "));
+        let base_sql = format!(
+            "select * from {table} force index(i) where id < 100000 and ({})",
+            ranges.join(" or ")
+        );
         for paging in ["on", "off"] {
             rows(&mut tk, &format!("set session tidb_enable_paging={paging}"));
             for size in 0..10 {
-                rows(&mut tk, &format!("set session tidb_store_batch_size={size}"));
+                rows(
+                    &mut tk,
+                    &format!("set session tidb_store_batch_size={size}"),
+                );
                 for region_error in [false, true] {
                     // every batched task will get region error and fallback.
                     let _region_error = region_error.then(|| {
@@ -258,10 +341,23 @@ fn test_coprocessor_batch_by_store() {
                             "return",
                         )
                     });
-                    let context = format!("{table} paging={paging} size={size} region_error={region_error}");
-                    assert_eq!(sorted(q(&mut tk, &format!("{base_sql} and c2 = 0"))), even_rows, "{context}");
-                    assert_eq!(sorted(q(&mut tk, &format!("{base_sql} and c2 = 1"))), odd_rows, "{context}");
-                    assert_eq!(q(&mut tk, &format!("{base_sql} and c2 = 0 order by c1 asc")), even_rows, "{context}");
+                    let context =
+                        format!("{table} paging={paging} size={size} region_error={region_error}");
+                    assert_eq!(
+                        sorted(q(&mut tk, &format!("{base_sql} and c2 = 0"))),
+                        even_rows,
+                        "{context}"
+                    );
+                    assert_eq!(
+                        sorted(q(&mut tk, &format!("{base_sql} and c2 = 1"))),
+                        odd_rows,
+                        "{context}"
+                    );
+                    assert_eq!(
+                        q(&mut tk, &format!("{base_sql} and c2 = 0 order by c1 asc")),
+                        even_rows,
+                        "{context}"
+                    );
                     assert_eq!(
                         q(&mut tk, &format!("{base_sql} and c2 = 1 order by c1 desc")),
                         reverse_odd_rows,
@@ -279,20 +375,30 @@ fn test_coprocessor_batch_by_store() {
 fn test_coprocessor_block_issues_56916() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 872);
-    let _issue56916 = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/issue56916", "return");
-    exec_all(&mut tk, &[
-        "use test",
-        "drop table if exists t_cooldown",
-        "create table t_cooldown (id int auto_increment, k int, unique index(id));",
-        "insert into t_cooldown (k) values (1);",
-        "insert into t_cooldown (k) select id from t_cooldown;",
-        "insert into t_cooldown (k) select id from t_cooldown;",
-        "insert into t_cooldown (k) select id from t_cooldown;",
-        "insert into t_cooldown (k) select id from t_cooldown;",
-        "split table t_cooldown by (1),(2),(3),(4),(5),(6),(7),(8),(9),(10);",
-    ]);
-    let contains_one = |rows: Vec<Vec<String>>| rows.iter().flatten().any(|cell| cell.contains('1'));
-    assert!(contains_one(q(&mut tk, "select * from t_cooldown use index(id) where id > 0 and id < 10")));
+    let _issue56916 = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/copr/issue56916",
+        "return",
+    );
+    exec_all(
+        &mut tk,
+        &[
+            "use test",
+            "drop table if exists t_cooldown",
+            "create table t_cooldown (id int auto_increment, k int, unique index(id));",
+            "insert into t_cooldown (k) values (1);",
+            "insert into t_cooldown (k) select id from t_cooldown;",
+            "insert into t_cooldown (k) select id from t_cooldown;",
+            "insert into t_cooldown (k) select id from t_cooldown;",
+            "insert into t_cooldown (k) select id from t_cooldown;",
+            "split table t_cooldown by (1),(2),(3),(4),(5),(6),(7),(8),(9),(10);",
+        ],
+    );
+    let contains_one =
+        |rows: Vec<Vec<String>>| rows.iter().flatten().any(|cell| cell.contains('1'));
+    assert!(contains_one(q(
+        &mut tk,
+        "select * from t_cooldown use index(id) where id > 0 and id < 10"
+    )));
     assert!(contains_one(q(
         &mut tk,
         "select * from t_cooldown use index(id) where id between 1 and 10 or id between 124660 and 132790;"
@@ -306,27 +412,34 @@ fn test_coprocessor_block_issues_56916() {
 fn on_before_send_req_ctx_sees_every_coprocessor_request() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 873);
-    exec_all(&mut tk, &[
-        "create table t_before_send(id int primary key, a int, b int, index a(a))",
-        "insert into t_before_send values(1,10,100),(2,20,200),(3,30,300)",
-        "set @@tidb_session_alias='test_before_send_req_ctx'",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "create table t_before_send(id int primary key, a int, b int, index a(a))",
+            "insert into t_before_send values(1,10,100),(2,20,200),(3,30,300)",
+            "set @@tidb_session_alias='test_before_send_req_ctx'",
+        ],
+    );
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let hooked = Arc::clone(&seen);
     let _hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx",
         move |req: &mut dyn std::any::Any| {
-            let req = req.downcast_mut::<tidb_proto::CoprocessorRequest>().expect("a coprocessor request");
+            let req = req
+                .downcast_mut::<tidb_proto::CoprocessorRequest>()
+                .expect("a coprocessor request");
             if req.connection_alias == "test_before_send_req_ctx" {
                 hooked.lock().unwrap().push(req.tp);
             }
         },
     );
-    assert_eq!(q(&mut tk, "select * from t_before_send use index(a) where a > 0 order by id"), [
-        ["1", "10", "100"],
-        ["2", "20", "200"],
-        ["3", "30", "300"],
-    ]);
+    assert_eq!(
+        q(
+            &mut tk,
+            "select * from t_before_send use index(a) where a > 0 order by id"
+        ),
+        [["1", "10", "100"], ["2", "20", "200"], ["3", "30", "300"],]
+    );
     let seen = seen.lock().unwrap().clone();
     assert!(!seen.is_empty(), "no coprocessor request reached the hook");
 }
@@ -342,19 +455,27 @@ fn on_before_send_req_ctx_sees_every_coprocessor_request() {
 fn one_lookup_worker_drains_more_table_tasks_than_the_result_channel_holds() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 878);
-    exec_all(&mut tk, &[
-        "CREATE TABLE lookup_tasks (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, KEY ia(a))",
-        "SET tidb_index_lookup_size = 1, tidb_index_lookup_concurrency = 1",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE lookup_tasks (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT, KEY ia(a))",
+            "SET tidb_index_lookup_size = 1, tidb_index_lookup_concurrency = 1",
+        ],
+    );
     let query = "SELECT b FROM lookup_tasks FORCE INDEX (ia) WHERE a > 0 ORDER BY a";
-    assert!(plan_lines(&mut tk, query).iter().any(|line| line.contains("IndexLookUp")));
+    assert!(plan_lines(&mut tk, query)
+        .iter()
+        .any(|line| line.contains("IndexLookUp")));
     assert!(q(&mut tk, query).is_empty());
 
     let values = (1..=2000)
         .map(|i| format!("({i},{i},{i})"))
         .collect::<Vec<_>>()
         .join(",");
-    rows(&mut tk, &format!("INSERT INTO lookup_tasks VALUES {values}"));
+    rows(
+        &mut tk,
+        &format!("INSERT INTO lookup_tasks VALUES {values}"),
+    );
     let expected: Vec<_> = (1..=2000).map(|i| vec![i.to_string()]).collect();
     assert_eq!(q(&mut tk, query), expected);
     // More table tasks than the result channel's 50 slots.
@@ -363,7 +484,10 @@ fn one_lookup_worker_drains_more_table_tasks_than_the_result_channel_holds() {
         .iter()
         .find(|row| row[0].contains("IndexLookUp"))
         .unwrap_or_else(|| panic!("no IndexLookUp: {analyzed:?}"));
-    let info = lookup.iter().find(|cell| cell.contains("table_task:")).expect("table_task stats");
+    let info = lookup
+        .iter()
+        .find(|cell| cell.contains("table_task:"))
+        .expect("table_task stats");
     let num: usize = info
         .split("table_task: {")
         .nth(1)
@@ -387,28 +511,44 @@ fn skip_scan_reaches_the_coprocessor_request() {
     let mut tk = session(&stack, 879);
     let index_values = (0..40)
         .flat_map(|i| {
-            let n = if i % 2 == 0 { "null".to_string() } else { i.to_string() };
-            [format!("(null, 1, {n})"), "(1, 1, null)".to_string(), format!("(2, null, {i})")]
+            let n = if i % 2 == 0 {
+                "null".to_string()
+            } else {
+                i.to_string()
+            };
+            [
+                format!("(null, 1, {n})"),
+                "(1, 1, null)".to_string(),
+                format!("(2, null, {i})"),
+            ]
         })
         .collect::<Vec<_>>()
         .join(",");
-    let table_values = (0..120).map(|i| format!("({}, {i})", i % 3)).collect::<Vec<_>>().join(",");
-    exec_all(&mut tk, &[
-        "set session sql_mode = 'ONLY_FULL_GROUP_BY'",
-        "create table skip_idx (a int, b int, n int, key idx(a, b, n))",
-        "create table skip_pk (g int, n int, primary key(g, n) clustered)",
-        &format!("insert into skip_idx values {index_values}"),
-        &format!("insert into skip_pk values {table_values}"),
-        "analyze table skip_idx, skip_pk",
-        &format!("set session tidb_session_alias = '{ALIAS}'"),
-    ]);
+    let table_values = (0..120)
+        .map(|i| format!("({}, {i})", i % 3))
+        .collect::<Vec<_>>()
+        .join(",");
+    exec_all(
+        &mut tk,
+        &[
+            "set session sql_mode = 'ONLY_FULL_GROUP_BY'",
+            "create table skip_idx (a int, b int, n int, key idx(a, b, n))",
+            "create table skip_pk (g int, n int, primary key(g, n) clustered)",
+            &format!("insert into skip_idx values {index_values}"),
+            &format!("insert into skip_pk values {table_values}"),
+            "analyze table skip_idx, skip_pk",
+            &format!("set session tidb_session_alias = '{ALIAS}'"),
+        ],
+    );
     let query_and_capture = |tk: &mut _, sql: &str, want: &[&str]| -> Vec<Vec<u8>> {
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let hooked = Arc::clone(&requests);
         let _hook = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx",
             move |req: &mut dyn std::any::Any| {
-                let req = req.downcast_mut::<tidb_proto::CoprocessorRequest>().expect("a coprocessor request");
+                let req = req
+                    .downcast_mut::<tidb_proto::CoprocessorRequest>()
+                    .expect("a coprocessor request");
                 if req.connection_alias == ALIAS && req.tp == tidb_kv::REQ_TYPE_DAG {
                     hooked.lock().unwrap().push(req.data.to_vec());
                 }
@@ -452,21 +592,30 @@ fn skip_scan_reaches_the_coprocessor_request() {
         ),
     ];
     for enabled in [1, 0] {
-        exec_all(&mut tk, &[&format!("set session tidb_opt_enable_skip_scan = {enabled}")]);
+        exec_all(
+            &mut tk,
+            &[&format!(
+                "set session tidb_opt_enable_skip_scan = {enabled}"
+            )],
+        );
         for (sql, want, scan_type, prefix_cols, desc) in cases {
             let requests = query_and_capture(&mut tk, sql, want);
             assert!(!requests.is_empty(), "expected a scan request for {sql}");
             for data in requests {
                 let dag = tidb_proto::tipb::DagRequest::decode(data.as_slice()).expect(sql);
-                let scan = dag.executors.first().unwrap_or_else(|| panic!("{sql}: no executors"));
+                let scan = dag
+                    .executors
+                    .first()
+                    .unwrap_or_else(|| panic!("{sql}: no executors"));
                 assert_eq!(scan.tp, Some(scan_type as i32), "{sql}");
-                let (skip_scan, scan_desc) = if scan_type == tidb_proto::tipb::ExecType::TypeIndexScan {
-                    let s = scan.idx_scan.as_ref().expect(sql);
-                    (s.skip_scan.clone(), s.desc.unwrap_or_default())
-                } else {
-                    let s = scan.tbl_scan.as_ref().expect(sql);
-                    (s.skip_scan.clone(), s.desc.unwrap_or_default())
-                };
+                let (skip_scan, scan_desc) =
+                    if scan_type == tidb_proto::tipb::ExecType::TypeIndexScan {
+                        let s = scan.idx_scan.as_ref().expect(sql);
+                        (s.skip_scan.clone(), s.desc.unwrap_or_default())
+                    } else {
+                        let s = scan.tbl_scan.as_ref().expect(sql);
+                        (s.skip_scan.clone(), s.desc.unwrap_or_default())
+                    };
                 if enabled == 0 {
                     assert!(skip_scan.is_none(), "{sql}");
                     continue;

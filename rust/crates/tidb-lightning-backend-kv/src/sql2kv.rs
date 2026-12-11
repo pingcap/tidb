@@ -1,7 +1,7 @@
 //! Go `sql2kv.go`: `tableKVEncoder.Encode` and the encoded rows.
 
 use tidb_datatype::Datum;
-use tidb_lightning_backend_encode::{EncodingConfig, Encoder};
+use tidb_lightning_backend_encode::{Encoder, EncodingConfig};
 use tidb_lightning_verification::{KvChecksum, KvPair};
 
 use crate::allocator::{AllocatorType, PanickingAllocators};
@@ -54,7 +54,10 @@ impl tidb_lightning_backend_encode::Row for Pairs {
 
     /// Go `Pairs.Size`.
     fn size(&self) -> u64 {
-        self.pairs.iter().map(|kv| (kv.key.len() + kv.val.len()) as u64).sum()
+        self.pairs
+            .iter()
+            .map(|kv| (kv.key.len() + kv.val.len()) as u64)
+            .sum()
     }
 }
 
@@ -66,8 +69,13 @@ pub struct TableKVEncoder {
 impl TableKVEncoder {
     /// Go `NewTableKVEncoder`; `allocators` are the table's
     /// (`NewPanickingAllocators` for a fresh import).
-    pub fn new(config: &EncodingConfig, allocators: PanickingAllocators) -> Result<Self, EncodeError> {
-        Ok(Self { base: BaseKVEncoder::new(config, allocators)? })
+    pub fn new(
+        config: &EncodingConfig,
+        allocators: PanickingAllocators,
+    ) -> Result<Self, EncodeError> {
+        Ok(Self {
+            base: BaseKVEncoder::new(config, allocators)?,
+        })
     }
 
     /// The embedded `BaseKVEncoder`.
@@ -82,12 +90,22 @@ impl TableKVEncoder {
     }
 
     /// Go `GetActualDatum`.
-    pub fn actual_datum(&mut self, column: usize, row_id: i64, input: Option<&Datum>) -> Result<Datum, EncodeError> {
+    pub fn actual_datum(
+        &mut self,
+        column: usize,
+        row_id: i64,
+        input: Option<&Datum>,
+    ) -> Result<Datum, EncodeError> {
         let col = self.base.columns[column].clone();
         self.base.get_actual_datum(&col, row_id, input, true)
     }
 
-    fn encode_row(&mut self, row: &[Datum], row_id: i64, perm: &[isize]) -> Result<Pairs, EncodeError> {
+    fn encode_row(
+        &mut self,
+        row: &[Datum],
+        row_id: i64,
+        perm: &[isize],
+    ) -> Result<Pairs, EncodeError> {
         let base = &mut self.base;
         let mut record = Vec::with_capacity(base.columns.len() + 1);
         let columns = base.columns.clone();
@@ -135,7 +153,13 @@ impl Encoder for TableKVEncoder {
     /// input (or its auto id, default or NULL handling), the hidden row id,
     /// the generated columns, then the table layer's KV pairs. Warnings are
     /// dropped afterwards, as Go truncates them.
-    fn encode(&mut self, row: &[Datum], row_id: i64, column_permutation: &[isize], _offset: i64) -> Result<Pairs, EncodeError> {
+    fn encode(
+        &mut self,
+        row: &[Datum],
+        row_id: i64,
+        column_permutation: &[isize],
+        _offset: i64,
+    ) -> Result<Pairs, EncodeError> {
         let result = self.encode_row(row, row_id, column_permutation);
         self.base.truncate_warns();
         result

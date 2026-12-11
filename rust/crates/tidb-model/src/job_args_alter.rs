@@ -1186,7 +1186,11 @@ pub struct AlterTableAffinityArgs {
     pub affinity: Option<GoShared<crate::table::TableAffinityInfo>>,
     /// The affinity the table had before the job, set when the job finishes
     /// so the old level's groups can be deleted after the job commits.
-    #[serde(rename = "old_affinity", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "old_affinity",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub old_affinity: Option<GoShared<crate::table::TableAffinityInfo>>,
 }
 
@@ -1228,7 +1232,11 @@ pub struct AlterTableAffinityPolicyArgs {
     pub policy: String,
     /// Go `PartitionNames`: empty for all the groups of the table; resolved
     /// to partition IDs when the job runs, after the jobs queued before it.
-    #[serde(rename = "partition_names", default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "partition_names",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub partition_names: Vec<CiString>,
 }
 

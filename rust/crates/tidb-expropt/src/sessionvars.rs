@@ -94,7 +94,10 @@ pub trait SessionVars: Any + Send + Sync {
     /// Go `SessionVars.CurrInsertValues` as `VALUES(col)` reads it: `None`
     /// for an empty row (outside `INSERT ... ON DUPLICATE KEY UPDATE`), else
     /// the row's length and its value at `offset` when the row has one.
-    fn curr_insert_values_at(&self, offset: usize) -> Option<(usize, Option<tidb_datatype::Datum>)> {
+    fn curr_insert_values_at(
+        &self,
+        offset: usize,
+    ) -> Option<(usize, Option<tidb_datatype::Datum>)> {
         let _ = offset;
         None
     }
@@ -125,9 +128,9 @@ pub trait SessionVars: Any + Send + Sync {
     /// without the accessor cannot answer.
     fn get_global_sys_var(&self, name: &str) -> Result<String, crate::ExprOptError> {
         let _ = name;
-        Err(crate::ExprOptError::from_eval(tidb_exprctx::EvalError::Unsupported(
-            "validate_password globals require a session",
-        )))
+        Err(crate::ExprOptError::from_eval(
+            tidb_exprctx::EvalError::Unsupported("validate_password globals require a session"),
+        ))
     }
 }
 

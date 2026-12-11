@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use tidb_sqlkiller::memory_exceed_for_query;
-use tidb_vardef::OomAction;
-use tidb_variable::mem_quota::*;
 use std::sync::Arc;
 use tidb_memory::Tracker;
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
+use tidb_sqlkiller::memory_exceed_for_query;
+use tidb_vardef::OomAction;
 use tidb_variable::mem_quota::KillStop;
+use tidb_variable::mem_quota::*;
 
 #[derive(Default)]
 struct NoopMemStateRecorder;
@@ -34,8 +34,7 @@ impl tidb_memory::RecordMemState for NoopMemStateRecorder {
 }
 
 fn test_mem_arbitrator() -> Arc<tidb_memory::MemArbitrator> {
-    let arbitrator =
-        tidb_memory::MemArbitrator::new(1024, 4, 3, 0, Box::new(NoopMemStateRecorder));
+    let arbitrator = tidb_memory::MemArbitrator::new(1024, 4, 3, 0, Box::new(NoopMemStateRecorder));
     assert!(arbitrator.auto_run(
         tidb_memory::MemArbitratorActions::default(),
         tidb_memory::DEF_AWAIT_FREE_POOL_ALLOC_ALIGN_SIZE,
@@ -111,7 +110,10 @@ fn a_reserved_statement_accounts_its_arbitration_wait() {
     let session = SessionMemory::new(4096, OomAction::Cancel, 99)
         .with_mem_arbitrator(Arc::clone(&arbitrator));
     let bypass = session.statement_with_arbitration(None, 0, "");
-    assert_eq!(bypass.stmt_tracker().mem_arbitration(), std::time::Duration::ZERO);
+    assert_eq!(
+        bypass.stmt_tracker().mem_arbitration(),
+        std::time::Duration::ZERO
+    );
     bypass.finish_statement();
 
     let reserved = session.statement_with_arbitration(Some(true), 64, "");
@@ -314,8 +316,8 @@ fn a_non_positive_quota_is_go_s_no_limit() {
 #[test]
 fn statement_disk_usage_reaches_the_one_startup_global_tracker() {
     let storage = test_spill_storage("global-hierarchy");
-    let mem = StatementMemory::new(4096, OomAction::Cancel, 7)
-        .with_spill_storage(Arc::clone(&storage));
+    let mem =
+        StatementMemory::new(4096, OomAction::Cancel, 7).with_spill_storage(Arc::clone(&storage));
     let operator = mem.operator_disk_tracker(42);
 
     let _ = operator.consume(64);

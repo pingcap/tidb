@@ -7,8 +7,8 @@ use std::sync::Arc;
 use tikv_client::PdClient as _;
 
 use tidb_domain_core::domain::Domain;
-use tidb_lightning_backend_kv::AllocatorType;
 use tidb_kv::driver::tikv_store::TikvStore;
+use tidb_lightning_backend_kv::AllocatorType;
 
 /// [`tidb_dxf_importinto::ImportStore`] over the node's TiKV store.
 pub(crate) struct TikvImportStore {
@@ -23,15 +23,24 @@ impl TikvImportStore {
 }
 
 impl tidb_dxf_importinto::ImportStore for TikvImportStore {
-    fn import_client(&self) -> Result<Arc<dyn tidb_ingestor_ingestctrl::region_job::ImportClient>, String> {
-        let security = tidb_config::config_tree::config::get_global_config().security.clone();
+    fn import_client(
+        &self,
+    ) -> Result<Arc<dyn tidb_ingestor_ingestctrl::region_job::ImportClient>, String> {
+        let security = tidb_config::config_tree::config::get_global_config()
+            .security
+            .clone();
         let security = tidb_pd_client::ClusterSecurity::new(
             security.cluster_ssl_ca,
             security.cluster_ssl_cert,
             security.cluster_ssl_key,
             security.cluster_verify_cn,
         );
-        Ok(Arc::new(tidb_ingestor_ingestctrl::region_job::RemoteImportClient::new(self.store.clone(), security)))
+        Ok(Arc::new(
+            tidb_ingestor_ingestctrl::region_job::RemoteImportClient::new(
+                self.store.clone(),
+                security,
+            ),
+        ))
     }
 
     /// Go `codecV2.GetKeyspace`: `'x'` and the 3-byte keyspace ID; empty
@@ -63,9 +72,10 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
     }
 
     fn etcd(&self) -> Option<Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>> {
-        self.domain
-            .etcd_client()
-            .map(|client| Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(client)) as Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>)
+        self.domain.etcd_client().map(|client| {
+            Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(client))
+                as Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdOps>
+        })
     }
 
     fn local_server_info(&self) -> Option<serde_json::Value> {
@@ -79,27 +89,44 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
 
     fn table_is_empty(&self, table: &tidb_model::TableInfo) -> Result<bool, String> {
         let mut mocked = None;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/checkImportIntoTableIsEmpty", |val| {
-            mocked = match val.as_string().as_deref() {
-                Some("error") => Some(Err("check is empty get error".to_owned())),
-                Some("notEmpty") => Some(Ok(false)),
-                _ => None,
-            };
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/ddl/checkImportIntoTableIsEmpty",
+            |val| {
+                mocked = match val.as_string().as_deref() {
+                    Some("error") => Some(Err("check is empty get error".to_owned())),
+                    Some("notEmpty") => Some(Ok(false)),
+                    _ => None,
+                };
+            },
+        );
         if let Some(mocked) = mocked {
             return mocked;
         }
         let mut ids = vec![table.id];
         if let Some(partition) = &table.partition {
-            ids = partition.read().definitions.snapshot().iter().map(|d| d.id).collect();
+            ids = partition
+                .read()
+                .definitions
+                .snapshot()
+                .iter()
+                .map(|d| d.id)
+                .collect();
         }
         let storage = self.domain.transactions.kv_storage();
         let mut snapshot = storage.begin_read_only().map_err(|e| e.to_string())?;
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), std::time::Duration::from_secs(60)).0;
+        let call = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            std::time::Duration::from_secs(60),
+        )
+        .0;
         for id in ids {
             let start = tidb_tablecodec::table_key::gen_table_record_prefix(id);
             let end = tidb_kv::Key::from(start.clone()).prefix_next().into_bytes();
-            if !snapshot.scan(&start, &end, Some(1), &call).map_err(|e| e.to_string())?.is_empty() {
+            if !snapshot
+                .scan(&start, &end, Some(1), &call)
+                .map_err(|e| e.to_string())?
+                .is_empty()
+            {
                 return Ok(false);
             }
         }
@@ -111,11 +138,16 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
     /// store with a status address that answers `GET /config`.
     fn region_split_size_keys(&self) -> Result<(i64, i64), String> {
         let pd = self.store.store().pd_client();
-        let stores = self.store.block_on(async move { pd.get_all_stores().await }).map_err(|e| e.to_string())?;
+        let stores = self
+            .store
+            .block_on(async move { pd.get_all_stores().await })
+            .map_err(|e| e.to_string())?;
         let security = &tidb_config::config_tree::config::get_global_config().security;
         let tls = !security.cluster_ssl_ca.is_empty();
         for store in stores {
-            let tiflash = store.labels.iter().any(|l| l.key == "engine" && (l.value == "tiflash" || l.value == "tiflash_compute"));
+            let tiflash = store.labels.iter().any(|l| {
+                l.key == "engine" && (l.value == "tiflash" || l.value == "tiflash_compute")
+            });
             if store.status_address.is_empty()
                 || tiflash
                 || store.state == tidb_proto::metapb::StoreState::Tombstone as i32
@@ -128,7 +160,10 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
                     "get region split size and keys failed",
                     &[
                         tidb_log::Field::new("error", tidb_log::Value::Str(error)),
-                        tidb_log::Field::new("store", tidb_log::Value::Str(store.status_address.clone())),
+                        tidb_log::Field::new(
+                            "store",
+                            tidb_log::Value::Str(store.status_address.clone()),
+                        ),
                     ],
                 ),
             }
@@ -142,12 +177,18 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
 
     fn max_node_count_by_stores(&self) -> usize {
         let pd = self.store.store().pd_client();
-        match self.store.block_on(async move { pd.get_all_stores().await }) {
+        match self
+            .store
+            .block_on(async move { pd.get_all_stores().await })
+        {
             Ok(stores) => (stores.len() / 3).max(3),
             Err(error) => {
                 tidb_logutil::bg_logger().warn(
                     "failed to get all stores for calculating max node count",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                    &[tidb_log::Field::new(
+                        "error",
+                        tidb_log::Value::Str(error.to_string()),
+                    )],
                 );
                 0
             }
@@ -171,6 +212,15 @@ fn get_split_conf_from_store(host: &str, tls: bool) -> Result<(i64, i64), String
         .json()
         .map_err(|e| e.to_string())?;
     let coprocessor = &body["coprocessor"];
-    let size = tidb_config_configtypes::from_human_size(coprocessor["region-split-size"].as_str().unwrap_or_default())?;
-    Ok((size, coprocessor["region-split-keys"].as_i64().unwrap_or_default()))
+    let size = tidb_config_configtypes::from_human_size(
+        coprocessor["region-split-size"]
+            .as_str()
+            .unwrap_or_default(),
+    )?;
+    Ok((
+        size,
+        coprocessor["region-split-keys"]
+            .as_i64()
+            .unwrap_or_default(),
+    ))
 }

@@ -37,9 +37,14 @@ fn test_exchange_partition_auto_id() {
     tk.must_exec("insert into pt values (0), (4)");
     tk.must_exec("insert into nt values (1)");
 
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/exchangePartitionAutoID", "return(true)");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/exchangePartitionAutoID",
+        "return(true)",
+    );
     tk.must_exec("alter table pt exchange partition p0 with table nt");
     tk.must_exec("insert into nt values (NULL)");
-    tk.must_query("select count(*) from nt where a >= 4000000").check(["1"]);
-    tk.must_query("select count(*) from pt where a >= 4000000").check(["1"]);
+    tk.must_query("select count(*) from nt where a >= 4000000")
+        .check(["1"]);
+    tk.must_query("select count(*) from pt where a >= 4000000")
+        .check(["1"]);
 }

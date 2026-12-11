@@ -135,7 +135,10 @@ pub(super) fn value_text(value: &Datum) -> String {
         Datum::UInt(value) => ("uint", value.to_string()),
         Datum::Real(value) => ("real", value.to_string()),
         Datum::Decimal(value) => ("decimal", value.to_string()),
-        Datum::String(value) => ("string", String::from_utf8_lossy(value.bytes()).into_owned()),
+        Datum::String(value) => (
+            "string",
+            String::from_utf8_lossy(value.bytes()).into_owned(),
+        ),
         // Go `types.KindMysqlDuration`, which the probe has no name for.
         Datum::Duration(value) => ("kind9", value.to_string()),
         // Rust's `Bytes` is Go's `KindString` datum under the binary
@@ -173,10 +176,17 @@ fn get_function_matches_go_for_every_ported_class() {
         let args: Vec<Expression> = shape
             .chars()
             .enumerate()
-            .map(|(index, label)| argument(index, label, letters[label.to_string().as_str()].clone()))
+            .map(|(index, label)| {
+                argument(index, label, letters[label.to_string().as_str()].clone())
+            })
             .collect();
         let given: Vec<String> = args.iter().map(|arg| format!("{arg:?}")).collect();
-        let built = new_function(&MockContext, name, FieldType::new(FieldTypeCode::Unspecified), args);
+        let built = new_function(
+            &MockContext,
+            name,
+            FieldType::new(FieldTypeCode::Unspecified),
+            args,
+        );
         let got = match &built {
             Ok(Expression::ScalarFunction(f)) => {
                 let slots: Vec<String> = f
@@ -210,19 +220,30 @@ fn get_function_matches_go_for_every_ported_class() {
             .filter(|slot| !slot.is_empty())
             .map(|slot| {
                 let (mark, rest) = slot.split_at(1);
-                let (number, value) = rest.split_once(':').map_or((rest, None), |(n, v)| (n, Some(v)));
+                let (number, value) = rest
+                    .split_once(':')
+                    .map_or((rest, None), |(n, v)| (n, Some(v)));
                 let value = value.map(|value| format!(":{value}")).unwrap_or_default();
                 format!("{mark}{}{value}", types[number])
             })
             .collect();
-        let want = format!("{sig}\t{}\t{collation}\t{}", types[ret_type], want_slots.join(";"));
+        let want = format!(
+            "{sig}\t{}\t{collation}\t{}",
+            types[ret_type],
+            want_slots.join(";")
+        );
         checked += 1;
         if got != want {
             wrong.push(format!("{name}({shape})\n  go   {want}\n  rust {got}"));
         }
     }
     assert!(checked > 1000, "{checked} rows");
-    assert!(wrong.is_empty(), "{} of {checked} differ:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(
+        wrong.is_empty(),
+        "{} of {checked} differ:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }
 
 /// Go `ScalarFunction.Function.PbCode()` reads the signature the class set,
@@ -236,7 +257,10 @@ fn pb_code_is_the_signature_of_the_built_function() {
     };
     let f = funcs("minus")
         .expect("minus has a class")
-        .get_function(&crate::builtin::ColumnsBuildContext(&MockContext), vec![int(), int()])
+        .get_function(
+            &crate::builtin::ColumnsBuildContext(&MockContext),
+            vec![int(), int()],
+        )
         .expect("builds");
     let node = crate::new_function::scalar_function_of(
         "plus",
@@ -267,10 +291,7 @@ fn a_signature_without_a_pb_decoder_keeps_its_pb_code() {
         FieldType::new(FieldTypeCode::Unspecified),
         f,
     );
-    assert_eq!(
-        node.pb_code().as_str_name(),
-        "GroupingSig"
-    );
+    assert_eq!(node.pb_code().as_str_name(), "GroupingSig");
 }
 
 /// Go `SetFTSMysqlMatchAgainstModifier` asserts the node's function is
@@ -330,12 +351,17 @@ fn a_like_escape_is_as_wide_as_its_digits() {
         let tidb_ast::SelectField::Expr { expr, .. } = &select.fields[0] else {
             panic!("{text}: no expression")
         };
-        let built = crate::column_resolver::rewrite_expr_resolved(expr, &NoneResolver).expect("rewrite");
+        let built =
+            crate::column_resolver::rewrite_expr_resolved(expr, &NoneResolver).expect("rewrite");
         let Expression::ScalarFunction(like) = &built else {
             panic!("{text}: {built:?}");
         };
         let escape = type_of(&like.args[2]);
-        assert_eq!(type_text(&escape), format!("8,129,{flen},0,binary,binary"), "{text}");
+        assert_eq!(
+            type_text(&escape),
+            format!("8,129,{flen},0,binary,binary"),
+            "{text}"
+        );
     }
 }
 
@@ -358,7 +384,10 @@ fn from_unixtime_widens_the_cast_of_a_string_argument() {
         panic!("{built:?}");
     };
     let cast = type_of(&function.args[0]);
-    assert_eq!((cast.code(), cast.flen(), cast.decimal()), (FieldTypeCode::NewDecimal, 65, 6));
+    assert_eq!(
+        (cast.code(), cast.flen(), cast.decimal()),
+        (FieldTypeCode::NewDecimal, 65, 6)
+    );
 }
 
 /// Go's `funcs` map gives every registered name a class.
@@ -376,10 +405,18 @@ fn every_registered_name_has_a_function_class() {
 #[test]
 fn registered_but_unavailable_functions_keep_source_names() {
     let build = |name: &str, args: Vec<Expression>| {
-        new_function(&MockContext, name, FieldType::new(FieldTypeCode::Unspecified), args)
-            .expect_err("the class refuses the build")
+        new_function(
+            &MockContext,
+            name,
+            FieldType::new(FieldTypeCode::Unspecified),
+            args,
+        )
+        .expect_err("the class refuses the build")
     };
-    let one = Expression::Constant(Constant::new(Datum::Int(1), FieldType::new(FieldTypeCode::LongLong)));
+    let one = Expression::Constant(Constant::new(
+        Datum::Int(1),
+        FieldType::new(FieldTypeCode::LongLong),
+    ));
     assert_eq!(
         build("uuid_short", vec![]),
         crate::EvalError::FunctionNotExists("UUID_SHORT".to_owned())
@@ -394,7 +431,12 @@ fn registered_but_unavailable_functions_keep_source_names() {
 /// whole `GenWithStack` text, not the catalog's "doesn't yet support".
 #[test]
 fn tidb_row_checksum_refuses_to_build_with_gos_1235() {
-    let built = new_function(&MockContext, "tidb_row_checksum", FieldType::new(FieldTypeCode::Unspecified), vec![]);
+    let built = new_function(
+        &MockContext,
+        "tidb_row_checksum",
+        FieldType::new(FieldTypeCode::Unspecified),
+        vec![],
+    );
     let Err(crate::EvalError::Conversion(error)) = built else {
         panic!("TIDB_ROW_CHECKSUM keeps its registered 1235 identity");
     };

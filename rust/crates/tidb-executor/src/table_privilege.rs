@@ -16,8 +16,8 @@
 //! ([`tidb_planner::privilege_check`]); this keeps the tables a statement
 //! reads by name.
 
-pub use tidb_planner::privilege_check::*;
 use tidb_ast::Stmt;
+pub use tidb_planner::privilege_check::*;
 
 /// Every `TableRef` reachable from `node`, in traversal order -- the row
 /// sources Go's `buildDataSource` visits, and therefore the tables it

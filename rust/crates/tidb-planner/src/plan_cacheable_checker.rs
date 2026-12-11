@@ -26,7 +26,8 @@
 use std::any::Any;
 
 use tidb_ast::{
-    Expr, GroupByItem, IsTarget, JoinNode, OrderItem, QueryStmt, SelectField, SelectStmt, Stmt, Visitable, Visitor,
+    Expr, GroupByItem, IsTarget, JoinNode, OrderItem, QueryStmt, SelectField, SelectStmt, Stmt,
+    Visitable, Visitor,
 };
 use tidb_charset::Collation;
 use tidb_datatype::{Datum, Decimal, StringDatum};
@@ -561,7 +562,9 @@ impl Walk<'_> {
         let admitted: Vec<bool> = update
             .assignments
             .iter()
-            .map(|assignment| self.tables.len() == 1 && self.supported_coalesce_assignment(assignment))
+            .map(|assignment| {
+                self.tables.len() == 1 && self.supported_coalesce_assignment(assignment)
+            })
             .collect();
         for (assignment, &admitted) in update.assignments.iter().zip(&admitted) {
             self.admit_coalesce = admitted;
@@ -588,7 +591,8 @@ impl Walk<'_> {
             // Go `GeneratePlanCacheStmtWithAST`: every marker of an admitted
             // assignment sits inside its COALESCE.
             if admitted {
-                self.exact_decimal_param_offsets.extend(first..self.params.len());
+                self.exact_decimal_param_offsets
+                    .extend(first..self.params.len());
             }
         }
         if let Some(where_clause) = update.where_clause.as_mut() {
@@ -982,7 +986,8 @@ impl Walk<'_> {
             }
             Expr::Func { name, args, .. } | Expr::GenericFuncCall { name, args, .. } => {
                 let admitted = self.admit_coalesce && name.eq_ignore_ascii_case("coalesce");
-                if !admitted && UNCACHEABLE_FUNCTIONS.contains(&name.to_ascii_lowercase().as_str()) {
+                if !admitted && UNCACHEABLE_FUNCTIONS.contains(&name.to_ascii_lowercase().as_str())
+                {
                     return Err(Refusal::walk("query has un-cacheable functions"));
                 }
                 for arg in args {
@@ -1167,7 +1172,11 @@ impl Walk<'_> {
                 _ => None,
             }
         }
-        fn check(expr: &Expr, target: &tidb_datatype::FieldType, columns: &[(String, tidb_datatype::FieldType)]) -> bool {
+        fn check(
+            expr: &Expr,
+            target: &tidb_datatype::FieldType,
+            columns: &[(String, tidb_datatype::FieldType)],
+        ) -> bool {
             let Some([first, second]) = coalesce_args(expr) else {
                 return false;
             };
@@ -1187,7 +1196,9 @@ impl Walk<'_> {
                     // Equal covers precision, signedness, charset and
                     // collation. Keep scale and value-related flags identical
                     // at every fallback leaf.
-                    let flags = (tidb_mysql::NotNullFlag | tidb_mysql::UnsignedFlag | tidb_mysql::ZerofillFlag) as u32;
+                    let flags = (tidb_mysql::NotNullFlag
+                        | tidb_mysql::UnsignedFlag
+                        | tidb_mysql::ZerofillFlag) as u32;
                     fallback.is_some_and(|fallback| {
                         target.equal(fallback)
                             && target.decimal() == fallback.decimal()
@@ -1333,7 +1344,9 @@ fn is_unparameterizable_type(field_type: &tidb_datatype::FieldType) -> bool {
 /// # Errors
 ///
 /// Why the statement is not cacheable.
-pub fn prepared_statement_cacheable<S: crate::plan_cache_utils::PlanCacheSessionContext + ?Sized>(
+pub fn prepared_statement_cacheable<
+    S: crate::plan_cache_utils::PlanCacheSessionContext + ?Sized,
+>(
     session: &S,
     stmt: &mut tidb_ast::Stmt,
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
@@ -1362,7 +1375,8 @@ pub fn prepared_statement_cacheable<S: crate::plan_cache_utils::PlanCacheSession
             ),
             dynamic_partition_prune: session
                 .get_session_vars()
-                .partition_prune_mode().eq_ignore_ascii_case("dynamic"),
+                .partition_prune_mode()
+                .eq_ignore_ascii_case("dynamic"),
             disable_partition_cache: session
                 .get_session_vars()
                 .optimizer_fix_control()

@@ -228,7 +228,6 @@ pub enum NodeConfigError {
     },
     /// Only the real TiKV store is supported by this executable.
     UnsupportedStore(String),
-
 }
 
 impl fmt::Display for NodeConfigError {
@@ -289,7 +288,9 @@ fn parse_lease_duration(key: &str, value: &str) -> Result<Duration, NodeConfigEr
     let nanos = tidb_config_configtypes::parse_duration(value)
         .or_else(|_| tidb_config_configtypes::parse_duration(&format!("{value}s")))
         .map_err(|reason| invalid(key, &reason))?;
-    u64::try_from(nanos).map(Duration::from_nanos).map_err(|_| invalid(key, "value must not be negative"))
+    u64::try_from(nanos)
+        .map(Duration::from_nanos)
+        .map_err(|_| invalid(key, "value must not be negative"))
 }
 
 fn parse_stats_lease(value: &str) -> Result<StatsLease, NodeConfigError> {
@@ -550,9 +551,15 @@ mod tests {
     #[test]
     fn plan_replayer_gc_lease_follows_gos_main_parse_duration() {
         let key = "performance.plan-replayer-gc-lease";
-        assert_eq!(parse_lease_duration(key, "10m").unwrap(), std::time::Duration::from_secs(600));
+        assert_eq!(
+            parse_lease_duration(key, "10m").unwrap(),
+            std::time::Duration::from_secs(600)
+        );
         // A bare number is seconds, Go's retry with an `s` suffix.
-        assert_eq!(parse_lease_duration(key, "30").unwrap(), std::time::Duration::from_secs(30));
+        assert_eq!(
+            parse_lease_duration(key, "30").unwrap(),
+            std::time::Duration::from_secs(30)
+        );
         assert!(parse_lease_duration(key, "-1s").is_err());
         assert!(parse_lease_duration(key, "soon").is_err());
     }

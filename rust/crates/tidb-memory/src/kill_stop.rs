@@ -35,9 +35,11 @@ impl KillStop {
     #[must_use]
     pub fn from_killer(killer: &tidb_sqlkiller::SqlKiller) -> Option<Self> {
         match killer.get_kill_signal() {
-            tidb_sqlkiller::KillSignal::QueryMemoryExceeded => Some(KillStop::MemoryExceedForQuery {
-                conn_id: killer.conn_id.load(std::sync::atomic::Ordering::SeqCst),
-            }),
+            tidb_sqlkiller::KillSignal::QueryMemoryExceeded => {
+                Some(KillStop::MemoryExceedForQuery {
+                    conn_id: killer.conn_id.load(std::sync::atomic::Ordering::SeqCst),
+                })
+            }
             tidb_sqlkiller::KillSignal::UnspecifiedKillSignal => None,
             _ => killer
                 .handle_signal()

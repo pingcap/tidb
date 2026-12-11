@@ -18,9 +18,16 @@ use super::*;
 
 #[test]
 fn test_default_weights() {
-    assert!(default_weights().valid(), "default statement weights should be valid");
     assert!(
-        !StmtWeights { cpu_work: -1.0, ..StmtWeights::default() }.valid(),
+        default_weights().valid(),
+        "default statement weights should be valid"
+    );
+    assert!(
+        !StmtWeights {
+            cpu_work: -1.0,
+            ..StmtWeights::default()
+        }
+        .valid(),
         "negative statement weights should be invalid"
     );
     let want = StmtWeights {
@@ -41,22 +48,37 @@ fn test_default_weights() {
 
 #[test]
 fn test_default_ddl_weights() {
-    assert_eq!(default_ddl_weights(), DdlWeights { txn_kv_bytes: 1.0, ingest_kv_bytes: 1.0 });
+    assert_eq!(
+        default_ddl_weights(),
+        DdlWeights {
+            txn_kv_bytes: 1.0,
+            ingest_kv_bytes: 1.0
+        }
+    );
     assert_eq!(default_ddl_weights().validate(), Ok(()));
     for (name, weights, want) in [
         (
             "negative txn KV bytes",
-            DdlWeights { txn_kv_bytes: -1.0, ..DdlWeights::default() },
+            DdlWeights {
+                txn_kv_bytes: -1.0,
+                ..DdlWeights::default()
+            },
             "txn-kv-bytes must be finite and non-negative, got -1",
         ),
         (
             "NaN ingest KV bytes",
-            DdlWeights { ingest_kv_bytes: f64::NAN, ..DdlWeights::default() },
+            DdlWeights {
+                ingest_kv_bytes: f64::NAN,
+                ..DdlWeights::default()
+            },
             "ingest-kv-bytes must be finite and non-negative, got NaN",
         ),
         (
             "infinite ingest KV bytes",
-            DdlWeights { ingest_kv_bytes: f64::INFINITY, ..DdlWeights::default() },
+            DdlWeights {
+                ingest_kv_bytes: f64::INFINITY,
+                ..DdlWeights::default()
+            },
             "ingest-kv-bytes must be finite and non-negative, got +Inf",
         ),
     ] {
@@ -92,22 +114,73 @@ fn test_calculate() {
         write_byte: 11.0,
         ..StmtWeights::default()
     };
-    assert_eq!(calculate(units, weights), Some(StmtResult { total_ru: 440.0 }));
+    assert_eq!(
+        calculate(units, weights),
+        Some(StmtResult { total_ru: 440.0 })
+    );
 }
 
 #[test]
 fn test_calculate_rejects_invalid_input() {
     for (name, units, weights) in [
-        ("negative unit", StmtUnits { cpu_work: -1.0, ..StmtUnits::default() }, default_weights()),
-        ("NaN unit", StmtUnits { scan_bytes: f64::NAN, ..StmtUnits::default() }, default_weights()),
-        ("infinite unit", StmtUnits { write_bytes: f64::INFINITY, ..StmtUnits::default() }, default_weights()),
-        ("negative weight", StmtUnits::default(), StmtWeights { cpu_work: -1.0, ..StmtWeights::default() }),
-        ("NaN weight", StmtUnits::default(), StmtWeights { scan_byte: f64::NAN, ..StmtWeights::default() }),
-        ("infinite weight", StmtUnits::default(), StmtWeights { write_byte: f64::INFINITY, ..StmtWeights::default() }),
+        (
+            "negative unit",
+            StmtUnits {
+                cpu_work: -1.0,
+                ..StmtUnits::default()
+            },
+            default_weights(),
+        ),
+        (
+            "NaN unit",
+            StmtUnits {
+                scan_bytes: f64::NAN,
+                ..StmtUnits::default()
+            },
+            default_weights(),
+        ),
+        (
+            "infinite unit",
+            StmtUnits {
+                write_bytes: f64::INFINITY,
+                ..StmtUnits::default()
+            },
+            default_weights(),
+        ),
+        (
+            "negative weight",
+            StmtUnits::default(),
+            StmtWeights {
+                cpu_work: -1.0,
+                ..StmtWeights::default()
+            },
+        ),
+        (
+            "NaN weight",
+            StmtUnits::default(),
+            StmtWeights {
+                scan_byte: f64::NAN,
+                ..StmtWeights::default()
+            },
+        ),
+        (
+            "infinite weight",
+            StmtUnits::default(),
+            StmtWeights {
+                write_byte: f64::INFINITY,
+                ..StmtWeights::default()
+            },
+        ),
         (
             "infinite result",
-            StmtUnits { cpu_work: f64::MAX, ..StmtUnits::default() },
-            StmtWeights { cpu_work: 2.0, ..StmtWeights::default() },
+            StmtUnits {
+                cpu_work: f64::MAX,
+                ..StmtUnits::default()
+            },
+            StmtWeights {
+                cpu_work: 2.0,
+                ..StmtWeights::default()
+            },
         ),
     ] {
         assert_eq!(calculate(units, weights), None, "{name}");
@@ -116,11 +189,32 @@ fn test_calculate_rejects_invalid_input() {
 
 #[test]
 fn test_stmt_units_valid() {
-    assert!(StmtUnits::default().valid(), "zero StmtUnits should be valid");
+    assert!(
+        StmtUnits::default().valid(),
+        "zero StmtUnits should be valid"
+    );
     for (name, units) in [
-        ("negative", StmtUnits { operator_num: -1.0, ..StmtUnits::default() }),
-        ("NaN", StmtUnits { hash_state_rows: f64::NAN, ..StmtUnits::default() }),
-        ("infinite", StmtUnits { join_output_rows: f64::NEG_INFINITY, ..StmtUnits::default() }),
+        (
+            "negative",
+            StmtUnits {
+                operator_num: -1.0,
+                ..StmtUnits::default()
+            },
+        ),
+        (
+            "NaN",
+            StmtUnits {
+                hash_state_rows: f64::NAN,
+                ..StmtUnits::default()
+            },
+        ),
+        (
+            "infinite",
+            StmtUnits {
+                join_output_rows: f64::NEG_INFINITY,
+                ..StmtUnits::default()
+            },
+        ),
     ] {
         assert!(!units.valid(), "{name}: {units:?}");
     }
@@ -175,14 +269,36 @@ fn test_stmt_units_arithmetic() {
 
 #[test]
 fn test_cross_az_network() {
-    let mut units = StmtUnits { net_bytes: 150.0, cross_az_net_bytes: 50.0, ..StmtUnits::default() };
+    let mut units = StmtUnits {
+        net_bytes: 150.0,
+        cross_az_net_bytes: 50.0,
+        ..StmtUnits::default()
+    };
     let mut weights = default_weights();
-    assert_eq!(calculate(units, weights), Some(StmtResult { total_ru: 150.0 }), "default");
+    assert_eq!(
+        calculate(units, weights),
+        Some(StmtResult { total_ru: 150.0 }),
+        "default"
+    );
     weights.cross_az_net_byte = 2.0;
-    assert_eq!(calculate(units, weights), Some(StmtResult { total_ru: 250.0 }), "cross-AZ");
-    assert!(units.add(units).sub(units).valid() && units.add(units).sub(units) == units, "network unit arithmetic");
+    assert_eq!(
+        calculate(units, weights),
+        Some(StmtResult { total_ru: 250.0 }),
+        "cross-AZ"
+    );
+    assert!(
+        units.add(units).sub(units).valid() && units.add(units).sub(units) == units,
+        "network unit arithmetic"
+    );
     units.cross_az_net_bytes = 151.0;
-    assert!(!units.valid(), "cross-AZ is a subset of total network bytes");
+    assert!(
+        !units.valid(),
+        "cross-AZ is a subset of total network bytes"
+    );
     weights.cross_az_net_byte = -1.0;
-    assert_eq!(calculate(StmtUnits::default(), weights), None, "negative cross-AZ weight");
+    assert_eq!(
+        calculate(StmtUnits::default(), weights),
+        None,
+        "negative cross-AZ weight"
+    );
 }

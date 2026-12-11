@@ -27,5 +27,8 @@ fn replace_refuses_generated_column_target() {
     );
 
     // The refused REPLACE stored nothing.
-    assert_eq!(rows(&mut session, "select id, a, b from t order by id"), "i:1|i:5|i:10");
+    assert_eq!(
+        rows(&mut session, "select id, a, b from t order by id"),
+        "i:1|i:5|i:10"
+    );
 }

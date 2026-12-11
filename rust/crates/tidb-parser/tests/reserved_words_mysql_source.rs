@@ -31,8 +31,7 @@ const TIDB_ONLY_RESERVED: &[&str] = &[
     "UNTIL",
 ];
 
-const MYSQL_ONLY_RESERVED: &[&str] =
-    &["DECLARE", "FUNCTION", "PURGE", "SEPARATOR", "SYSTEM"];
+const MYSQL_ONLY_RESERVED: &[&str] = &["DECLARE", "FUNCTION", "PURGE", "SEPARATOR", "SYSTEM"];
 
 const WINDOW_FUNCTION_KEYWORDS: &[&str] = &[
     "CUME_DIST",

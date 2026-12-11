@@ -150,7 +150,9 @@ fn parse_masking_policy_type(tp: &str) -> MaskingPolicyType {
 }
 
 /// Go `parseMaskingPolicyRestrictOps`.
-fn parse_masking_policy_restrict_ops(restrict_on: &str) -> Result<MaskingPolicyRestrictOps, String> {
+fn parse_masking_policy_restrict_ops(
+    restrict_on: &str,
+) -> Result<MaskingPolicyRestrictOps, String> {
     let restrict_on = restrict_on.to_uppercase();
     let restrict_on = restrict_on.trim();
     let mut ops = MaskingPolicyRestrictOps::default();

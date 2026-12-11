@@ -20,6 +20,6 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod sync_load;
-pub mod stats_watch;
 pub mod real_tikv_stats;
+pub mod stats_watch;
+pub mod sync_load;

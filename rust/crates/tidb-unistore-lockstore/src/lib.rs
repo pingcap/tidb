@@ -183,7 +183,11 @@ impl Nodes<'_> {
         let header = self.header(addr);
         let (block, offset) = self.block(addr);
         out.clear();
-        block.read_bytes(offset + header.node_len() + header.key_len, header.val_len, out);
+        block.read_bytes(
+            offset + header.node_len() + header.key_len,
+            header.val_len,
+            out,
+        );
     }
 }
 
@@ -398,13 +402,23 @@ impl MemStore {
     }
 
     /// Go `getNext`.
-    pub(crate) fn get_next(&self, view: &mut ReadView<'_>, n: ArenaAddr, level: usize) -> ArenaAddr {
+    pub(crate) fn get_next(
+        &self,
+        view: &mut ReadView<'_>,
+        n: ArenaAddr,
+        level: usize,
+    ) -> ArenaAddr {
         view.nodes(n).next(n, level)
     }
 
     /// Go `findGreater`: the first entry `> key`, or `>= key` when
     /// `allow_equal`. The bool reports an exact match.
-    pub(crate) fn find_greater(&self, view: &mut ReadView<'_>, key: &[u8], allow_equal: bool) -> (ArenaAddr, bool) {
+    pub(crate) fn find_greater(
+        &self,
+        view: &mut ReadView<'_>,
+        key: &[u8],
+        allow_equal: bool,
+    ) -> (ArenaAddr, bool) {
         let mut prev = self.head;
         let mut level = self.get_height() - 1;
         loop {
@@ -437,7 +451,12 @@ impl MemStore {
 
     /// Go `findLess`: the last entry `< key`, or `<= key` when `allow_equal`.
     /// The bool reports an exact match.
-    pub(crate) fn find_less(&self, view: &mut ReadView<'_>, key: &[u8], allow_equal: bool) -> (ArenaAddr, bool) {
+    pub(crate) fn find_less(
+        &self,
+        view: &mut ReadView<'_>,
+        key: &[u8],
+        allow_equal: bool,
+    ) -> (ArenaAddr, bool) {
         let mut prev = self.head;
         let mut level = self.get_height() - 1;
         loop {
@@ -500,7 +519,13 @@ impl MemStore {
         self.writer().put_with_hint(key, v, hint)
     }
 
-    fn put_with_hint_locked(&self, writer: &mut Writer, key: &[u8], v: &[u8], hint: &mut Hint) -> bool {
+    fn put_with_hint_locked(
+        &self,
+        writer: &mut Writer,
+        key: &[u8],
+        v: &[u8],
+        hint: &mut Hint,
+    ) -> bool {
         let ls_height = self.get_height();
         let recompute_height = {
             let nodes = Nodes(&writer.arena.blocks);
@@ -512,14 +537,16 @@ impl MemStore {
             if recompute_height > 0 {
                 for i in (0..recompute_height).rev() {
                     // Use higher level to speed up for current level.
-                    let (prev, next, exists) = find_splice_for_level(&nodes, key, hint.prev[i + 1], i);
+                    let (prev, next, exists) =
+                        find_splice_for_level(&nodes, key, hint.prev[i + 1], i);
                     hint.prev[i] = prev;
                     hint.next[i] = next;
                     if exists {
                         old = next;
                     }
                 }
-            } else if !hint.next[0].is_null() && nodes.cmp_key(hint.next[0], key) == Ordering::Equal {
+            } else if !hint.next[0].is_null() && nodes.cmp_key(hint.next[0], key) == Ordering::Equal
+            {
                 old = hint.next[0];
             }
         }
@@ -591,7 +618,13 @@ impl MemStore {
 
     /// Go `calculateRecomputeHeight`: how much of the hint's splice is stale
     /// for `key` and must be searched again.
-    fn calculate_recompute_height(&self, nodes: &Nodes<'_>, key: &[u8], hint: &mut Hint, list_height: usize) -> usize {
+    fn calculate_recompute_height(
+        &self,
+        nodes: &Nodes<'_>,
+        key: &[u8],
+        hint: &mut Hint,
+        list_height: usize,
+    ) -> usize {
         let mut recompute_height = 0;
         if hint.height < list_height {
             // Either splice is never used or list height has grown, we
@@ -622,7 +655,8 @@ impl MemStore {
                     }
                     continue;
                 }
-                let key_after_next = !next_node.is_null() && nodes.cmp_key(next_node, key) == Ordering::Less;
+                let key_after_next =
+                    !next_node.is_null() && nodes.cmp_key(next_node, key) == Ordering::Less;
                 if key_after_next {
                     while next_node == hint.next[recompute_height] {
                         recompute_height += 1;
@@ -974,7 +1008,10 @@ mod tests {
         for r in readers {
             r.join().expect("reader panicked");
         }
-        assert!(ls.block_count() > 1, "the writer grew the arena under the readers");
+        assert!(
+            ls.block_count() > 1,
+            "the writer grew the arena under the readers"
+        );
     }
 
     /// Not a Go test: Go's `Put`/`Delete` without a hint are only exercised
@@ -1000,4 +1037,3 @@ mod tests {
         assert!(ls.max_entry_size() < 1 << 10);
     }
 }
-

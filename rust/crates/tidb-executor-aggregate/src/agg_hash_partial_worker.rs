@@ -25,7 +25,9 @@ use crossbeam_channel::{select, Receiver, Sender};
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_in_disk::DataInDiskByChunks;
 use tidb_driver_error::ExecError;
-use tidb_executor_aggfuncs::agg_func::{new_agg_partial_result_mapper, AggFunc, AggPartialResultMapper, PartialResult};
+use tidb_executor_aggfuncs::agg_func::{
+    new_agg_partial_result_mapper, AggFunc, AggPartialResultMapper, PartialResult,
+};
 use tidb_executor_aggfuncs::spill_serialize_helper::SerializeHelper;
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
@@ -34,7 +36,9 @@ use tidb_memory::Tracker;
 
 use crate::agg_hash_base_worker::BaseHashAggWorker;
 use crate::agg_spill::{ParallelHashAggSpillHelper, SPILLED_PARTITION_NUM};
-use crate::agg_util::{get_group_key, get_group_key_mem_usage, recover_hash_agg, AfFinalResult, GroupKeys, WaitGroup};
+use crate::agg_util::{
+    get_group_key, get_group_key_mem_usage, recover_hash_agg, AfFinalResult, GroupKeys, WaitGroup,
+};
 
 /// Go `HashAggInput`: a chunk for the data fetcher to fill, and the partial
 /// worker it is bound to.
@@ -80,11 +84,19 @@ impl PartialWorkerSpillState {
         if self.is_spill_prepared {
             return;
         }
-        let disk_tracker = spill_helper.disk_tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let disk_tracker = spill_helper
+            .disk_tracker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         self.tmp_chk_for_spill = Some(spill_helper.get_new_spill_chunk());
         self.partitioned_keys_buf = (0..SPILLED_PARTITION_NUM).map(|_| Vec::new()).collect();
         for _ in 0..SPILLED_PARTITION_NUM {
-            let io = DataInDiskByChunks::new(spill_helper.spill_chunk_field_types.clone(), "", Arc::clone(&spill_helper.storage));
+            let io = DataInDiskByChunks::new(
+                spill_helper.spill_chunk_field_types.clone(),
+                "",
+                Arc::clone(&spill_helper.storage),
+            );
             if let Some(disk_tracker) = &disk_tracker {
                 io.disk_tracker().attach_to(disk_tracker);
             }
@@ -95,7 +107,12 @@ impl PartialWorkerSpillState {
 
     /// Go `spillDataToDisk` / `spillDataToDiskImpl`: every group to its
     /// partition (`murmur3(key) % 256`), the mappers then cleared.
-    pub(crate) fn spill_data_to_disk(&mut self, agg_funcs: &[Box<dyn AggFunc>], spill_helper: &ParallelHashAggSpillHelper, mem_tracker: &Arc<Tracker>) -> Result<(), ExecError> {
+    pub(crate) fn spill_data_to_disk(
+        &mut self,
+        agg_funcs: &[Box<dyn AggFunc>],
+        spill_helper: &ParallelHashAggSpillHelper,
+        mem_tracker: &Arc<Tracker>,
+    ) -> Result<(), ExecError> {
         if self.partial_results_map.is_empty() {
             return crate::agg_util::failpoint_error();
         }
@@ -109,7 +126,11 @@ impl PartialWorkerSpillState {
         crate::agg_util::failpoint_error()
     }
 
-    fn spill_data_to_disk_impl(&mut self, agg_funcs: &[Box<dyn AggFunc>], spill_helper: &ParallelHashAggSpillHelper) -> Result<(), ExecError> {
+    fn spill_data_to_disk_impl(
+        &mut self,
+        agg_funcs: &[Box<dyn AggFunc>],
+        spill_helper: &ParallelHashAggSpillHelper,
+    ) -> Result<(), ExecError> {
         self.prepare_for_spill(spill_helper);
         let result = self.spill_partitions(agg_funcs);
         // Go's deferred cleanup of `partitionedKeysBuf`.
@@ -124,32 +145,42 @@ impl PartialWorkerSpillState {
     /// through the shared tmp chunk, which is spilled when full or past
     /// [`SPILL_CHUNK_SIZE_THRESHOLD`] and flushed before the next partition.
     fn spill_partitions(&mut self, agg_funcs: &[Box<dyn AggFunc>]) -> Result<(), ExecError> {
-        let to_exec = |error: tidb_chunk::chunk_in_disk::DiskError| ExecError::internal(error.to_string());
+        let to_exec =
+            |error: tidb_chunk::chunk_in_disk::DiskError| ExecError::internal(error.to_string());
         let maps = std::mem::take(&mut self.partial_results_map);
         let tmp_chk = self.tmp_chk_for_spill.as_mut().expect("prepared for spill");
         for map in maps {
             for (key, partial_results) in map.into_iter() {
-                let partition_num = tidb_murmur3::sum32(key.as_bytes()) as usize % SPILLED_PARTITION_NUM;
+                let partition_num =
+                    tidb_murmur3::sum32(key.as_bytes()) as usize % SPILLED_PARTITION_NUM;
                 self.partitioned_keys_buf[partition_num].push((key, partial_results));
             }
             for (partition_num, keys) in self.partitioned_keys_buf.iter_mut().enumerate() {
                 for (key, mut partial_results) in keys.drain(..) {
                     // Serialize agg meta data to the tmp chunk.
                     for (i, agg_func) in agg_funcs.iter().enumerate() {
-                        agg_func.serialize_partial_result(&mut partial_results[i], tmp_chk, &mut self.serialize_helpers);
+                        agg_func.serialize_partial_result(
+                            &mut partial_results[i],
+                            tmp_chk,
+                            &mut self.serialize_helpers,
+                        );
                     }
                     // Append key.
                     tmp_chk.append_bytes(agg_funcs.len(), key.as_bytes());
                     // Spill data when the tmp chunk is full or its memory usage exceeds the threshold.
                     if check_chunk_spill(tmp_chk) {
-                        self.spilled_chunks_io[partition_num].add(tmp_chk).map_err(to_exec)?;
+                        self.spilled_chunks_io[partition_num]
+                            .add(tmp_chk)
+                            .map_err(to_exec)?;
                         tmp_chk.reset();
                     }
                 }
                 // Go `spillRemainingDataToDisk`: flush before reusing the tmp
                 // chunk for another partition.
                 if tmp_chk.num_rows() > 0 {
-                    self.spilled_chunks_io[partition_num].add(tmp_chk).map_err(to_exec)?;
+                    self.spilled_chunks_io[partition_num]
+                        .add(tmp_chk)
+                        .map_err(to_exec)?;
                     tmp_chk.reset();
                 }
             }
@@ -216,7 +247,9 @@ fn intest_before_partial_worker_run() {
 
 impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
     fn state(&self) -> MutexGuard<'_, PartialWorkerSpillState> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Go `getChildInput`.
@@ -249,7 +282,10 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
         self.intest_during_partial_worker_run();
 
         self.chk.swap_columns(&mut chk);
-        let _ = self.give_back_ch.send(HashAggInput { chk, give_back_ch: self.input_ch_sender.clone() });
+        let _ = self.give_back_ch.send(HashAggInput {
+            chk,
+            give_back_ch: self.input_ch_sender.clone(),
+        });
 
         let exec_start = Instant::now();
         let chk = std::mem::replace(&mut self.chk, Chunk::new_chunk_with_capacity(&[], 0));
@@ -344,7 +380,9 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
             self.holding_inflight = false;
             self.inflight_chunk_sync.done();
         }
-        recover_hash_agg(&global_output_ch, || self.finalize_worker_process(need_shuffle, has_error));
+        recover_hash_agg(&global_output_ch, || {
+            self.finalize_worker_process(need_shuffle, has_error)
+        });
         let _ = self.base.mem_tracker.consume(-self.chk.memory_usage());
         self.base.update_worker_time(start);
     }
@@ -355,13 +393,22 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
     /// partial results in the same lookup.
     fn update_partial_result(&mut self, chk: &Chunk) -> Result<(), ExecError> {
         let mem_size = get_group_key_mem_usage(&self.group_key_buf);
-        let result = get_group_key(&*self.ctx, chk, &mut self.group_key_buf, &self.group_by_items);
+        let result = get_group_key(
+            &*self.ctx,
+            chk,
+            &mut self.group_key_buf,
+            &self.group_by_items,
+        );
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
-        self.base.mem_tracker.consume(get_group_key_mem_usage(&self.group_key_buf) - mem_size)?;
+        self.base
+            .mem_tracker
+            .consume(get_group_key_mem_usage(&self.group_key_buf) - mem_size)?;
         result?;
 
         let state = Arc::clone(&self.state);
-        let mut state_guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state_guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
         let final_concurrency = state.partial_results_map.len();
         let num_rows = self.group_key_buf.len();
@@ -387,8 +434,9 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
                 },
             );
             if inserted {
-                new_groups_mem_delta +=
-                    alloc_delta + self.partial_result_num_in_row as i64 * 8 + key_bytes.len() as i64;
+                new_groups_mem_delta += alloc_delta
+                    + self.partial_result_num_in_row as i64 * 8
+                    + key_bytes.len() as i64;
                 if map_delta > 0 {
                     state.partial_results_map_mem += map_delta;
                     if let Err(err) = self.base.mem_tracker.consume(map_delta) {
@@ -435,7 +483,11 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
 
     /// Go `processError`.
     fn process_error(&self, error: ExecError) {
-        let _ = self.global_output_ch.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
+        let _ = self.global_output_ch.send(AfFinalResult {
+            chk: None,
+            err: Some(error),
+            give_back_ch: None,
+        });
         self.spill_helper.set_error();
     }
 }

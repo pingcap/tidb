@@ -37,8 +37,8 @@
 
 use std::borrow::Cow;
 
-use tidb_datatype::Datum;
 use tidb_charset::Collation;
+use tidb_datatype::Datum;
 use tidb_goruntime::decode_go_utf8_lossy;
 
 use crate::coerce::coerce_str_bytes;
@@ -112,7 +112,8 @@ impl<'a> StrUnits<'a> {
         Self::Text(match bytes {
             Cow::Borrowed(bytes) => go_utf8_text(bytes),
             Cow::Owned(bytes) => Cow::Owned(
-                String::from_utf8(bytes).unwrap_or_else(|error| decode_go_utf8_lossy(error.as_bytes())),
+                String::from_utf8(bytes)
+                    .unwrap_or_else(|error| decode_go_utf8_lossy(error.as_bytes())),
             ),
         })
     }
@@ -214,8 +215,8 @@ fn byte_offset(text: &str, units: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{is_binary_str, StrUnits};
+    use tidb_charset::Collation;
     use tidb_datatype::{Datum, StringDatum};
-use tidb_charset::Collation;
 
     #[test]
     fn binary_charset_selects_the_byte_signature() {

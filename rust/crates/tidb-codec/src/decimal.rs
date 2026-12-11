@@ -105,8 +105,9 @@ pub(crate) fn decimal_encoded_len(
 pub fn decode_decimal(input: &[u8]) -> Result<(&[u8], Decimal, u8, u8), CodecError> {
     let (payload, precision, scale) = decimal_header(input)?;
     // The datum API keeps the value when the decoder reports a soft warning.
-    let (value, consumed, _) = Decimal::from_bin(payload, i32::from(precision), i32::from(scale))
-        .map_err(|_| CodecError::InvalidEncoding("invalid decimal payload"))?;
+    let (value, consumed, _) =
+        Decimal::from_bin(payload, i32::from(precision), i32::from(scale))
+            .map_err(|_| CodecError::InvalidEncoding("invalid decimal payload"))?;
     Ok((&payload[consumed..], value, precision, scale))
 }
 
@@ -117,7 +118,9 @@ pub(crate) fn decode_packed_decimal(input: &[u8]) -> Result<(&[u8], MyDecimal, u
     let (value, consumed, warning) =
         MyDecimal::from_bin(payload, i32::from(precision), i32::from(scale))
             .map_err(|_| CodecError::InvalidEncoding("invalid decimal payload"))?;
-    let remain = payload.get(consumed..).ok_or(CodecError::InsufficientBytes)?;
+    let remain = payload
+        .get(consumed..)
+        .ok_or(CodecError::InsufficientBytes)?;
     match warning {
         None => Ok((remain, value, scale)),
         Some(DecimalCodecWarning::Truncated) => Err(CodecError::DecimalTruncated),
@@ -128,7 +131,9 @@ pub(crate) fn decode_packed_decimal(input: &[u8]) -> Result<(&[u8], MyDecimal, u
 /// The prologue of Go `DecodeDecimal`, which both decoders share.
 #[inline]
 fn decimal_header(input: &[u8]) -> Result<(&[u8], u8, u8), CodecError> {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/codec/errorInDecodeDecimal").is_some_and(|value| value.bool()) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/codec/errorInDecodeDecimal")
+        .is_some_and(|value| value.bool())
+    {
         return Err(CodecError::InvalidEncoding("gofail error"));
     }
     if input.len() < 3 {

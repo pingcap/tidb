@@ -128,11 +128,9 @@ where
         let service = self.clone();
         if request.uri().path().ends_with("/QueryRegion") {
             return Box::pin(async move {
-                Ok(
-                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
-                        .streaming(service, request)
-                        .await,
-                )
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                    .streaming(service, request)
+                    .await)
             });
         }
         Box::pin(async move {

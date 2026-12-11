@@ -15,9 +15,9 @@
 //! family's `mod.rs` purely for file size; every assertion, Go citation, and
 //! doc comment is unchanged from its prior home inside `mod tests` there.
 
-use crate::ToTerror;
 use super::modify::parse_json_path as parse_path;
 use crate::Datum;
+use crate::ToTerror;
 use serde_json::json;
 
 /// Go's builtin test door over a context-free session.
@@ -84,7 +84,9 @@ fn json_scalar_source_wave_boundaries() {
     // function (`verifyJSONArgsType`, see `verify_json_function_args`).
     assert!(matches!(
         call_result("JSON_TYPE", &[Datum::Int(3)]),
-        Err(crate::EvalError::Json(crate::JsonError::InvalidTypeForJson { argument: 1, .. }))
+        Err(crate::EvalError::Json(
+            crate::JsonError::InvalidTypeForJson { argument: 1, .. }
+        ))
     ));
     assert!(call_result("JSON_TYPE", &[s("a")]).is_err());
     assert!(eval_builtin_func("JSON_TYPE", &[]).is_none());
@@ -110,7 +112,9 @@ fn json_scalar_source_wave_boundaries() {
         crate::expression::Expression::Constant(crate::constant::Constant::new(bytes, binary));
     assert!(matches!(
         crate::tests::eval_builtin_func_over("json_unquote", vec![argument], &crate::NoColumns),
-        Some(Err(crate::EvalError::Json(crate::JsonError::InvalidCharset)))
+        Some(Err(crate::EvalError::Json(
+            crate::JsonError::InvalidCharset
+        )))
     ));
 
     assert_eq!(
@@ -170,7 +174,10 @@ fn json_array_object_go_vectors() {
     );
     assert!(call_result("JSON_OBJECT", &[Datum::Null, Datum::Int(2)]).is_err());
     assert_eq!(
-        call("JSON_OBJECT", &[Datum::new_bytes_datum(b"k"), Datum::Int(2)]),
+        call(
+            "JSON_OBJECT",
+            &[Datum::new_bytes_datum(b"k"), Datum::Int(2)]
+        ),
         j(r#"{"k": 2}"#),
     );
 }
@@ -298,12 +305,14 @@ fn json_schema_valid_go_vectors() {
     // function: 3141 names the argument (zzprobe door).
     assert!(matches!(
         call_result("JSON_SCHEMA_VALID", &[s("{}"), s("")]),
-        Err(crate::EvalError::Json(crate::JsonError::InvalidTextInParam {
-            argument: 2,
-            function: "json_schema_valid",
-            reason: "The document is empty.",
-            position: 0,
-        }))
+        Err(crate::EvalError::Json(
+            crate::JsonError::InvalidTextInParam {
+                argument: 2,
+                function: "json_schema_valid",
+                reason: "The document is empty.",
+                position: 0,
+            }
+        ))
     ));
 }
 
@@ -548,10 +557,7 @@ fn json_member_of_go_vectors() {
             "JSON_MEMBER_OF(1, {document:?})"
         );
     }
-    assert_eq!(
-        call("json_memberof", &[Datum::Null, s("[1]")]),
-        Datum::Null
-    );
+    assert_eq!(call("json_memberof", &[Datum::Null, s("[1]")]), Datum::Null);
     assert!(call_result("json_memberof", &[s("1"), s("a:1")]).is_err());
     assert_eq!(
         call("json_memberof", &[Datum::Int(1), s("[1]")]),
@@ -1434,7 +1440,9 @@ fn json_merge_go_vectors() {
         assert!(
             matches!(
                 call_result(name, &[s("[1]"), Datum::Int(3)]),
-                Err(crate::EvalError::Json(crate::JsonError::InvalidTypeForJson { argument: 2, .. }))
+                Err(crate::EvalError::Json(
+                    crate::JsonError::InvalidTypeForJson { argument: 2, .. }
+                ))
             ),
             "{name}"
         );
@@ -1686,10 +1694,7 @@ fn json_sum_crc32_go_vectors() {
     );
     assert!(eval(r#"[1.1, "1.1", 3.3]"#, &double).is_err());
     assert_eq!(eval("[]", &bigint), Ok(Datum::Int(0)));
-    assert_eq!(
-        node(Datum::Null, &bigint),
-        Ok(Datum::Null)
-    );
+    assert_eq!(node(Datum::Null, &bigint), Ok(Datum::Null));
     // A non-array document is `ErrInvalidTypeForJSON`.
     assert!(eval("1", &bigint).is_err());
 }
@@ -1928,7 +1933,10 @@ fn string_literals_agree_between_the_row_and_chunk_evaluators() {
     // Go's test door types a `KindBytes` datum as a binary string, which is
     // an opaque JSON value (zzprobe door: `json_type(NewBytesDatum(..))`).
     assert_eq!(
-        call("JSON_TYPE", &[Datum::new_bytes_datum(br#"{"a":1}"#.to_vec())]),
+        call(
+            "JSON_TYPE",
+            &[Datum::new_bytes_datum(br#"{"a":1}"#.to_vec())]
+        ),
         s("BLOB")
     );
 }
@@ -1941,8 +1949,8 @@ fn string_literals_agree_between_the_row_and_chunk_evaluators() {
 #[test]
 fn dispatch_typed_renders_binary_charset_arguments_as_opaque() {
     use super::dispatch_typed;
+    use tidb_charset::Collation;
     use tidb_datatype::{FieldType, FieldTypeCode};
-use tidb_charset::Collation;
 
     let varbinary = FieldType::new(FieldTypeCode::Varchar).with_collation(Collation::Binary);
     let mut binary = FieldType::new(FieldTypeCode::String).with_collation(Collation::Binary);
@@ -2016,8 +2024,8 @@ use tidb_charset::Collation;
 #[test]
 fn cast_as_json_typed_renders_binary_charset_argument_as_opaque() {
     use super::cast_as_json_typed;
+    use tidb_charset::Collation;
     use tidb_datatype::{FieldType, FieldTypeCode};
-use tidb_charset::Collation;
 
     let varbinary = FieldType::new(FieldTypeCode::Varchar).with_collation(Collation::Binary);
     let got =

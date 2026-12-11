@@ -18,7 +18,9 @@ fn composite_pk_and_conflict_free_replace() {
         .run("insert into t values (1, 'x', 99)")
         .expect_err("the composite duplicate must fail");
     assert!(
-        error.to_string().contains("Duplicate entry '1-x' for key 't.PRIMARY'"),
+        error
+            .to_string()
+            .contains("Duplicate entry '1-x' for key 't.PRIMARY'"),
         "{error}"
     );
 

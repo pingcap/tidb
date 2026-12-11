@@ -48,7 +48,10 @@ fn test_modify_column_with_skip_reorg() {
         let _check = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/ddl/afterDoModifyColumnSkipReorgCheck",
             move |_| {
-                let err = tk2.lock().unwrap().exec_to_err("insert into test.t values (2147483648, 2147483648)");
+                let err = tk2
+                    .lock()
+                    .unwrap()
+                    .exec_to_err("insert into test.t values (2147483648, 2147483648)");
                 inserted.lock().unwrap().push(err.is_some());
             },
         );
@@ -65,7 +68,9 @@ fn test_modify_column_with_skip_reorg() {
         let _before = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/ddl/beforeDoModifyColumnSkipReorgCheck",
             move |_| {
-                tk2.lock().unwrap().must_exec("insert into test.t values (512, 512)");
+                tk2.lock()
+                    .unwrap()
+                    .must_exec("insert into test.t values (512, 512)");
                 inserted.lock().unwrap().push(true);
             },
         );
@@ -76,20 +81,24 @@ fn test_modify_column_with_skip_reorg() {
     // VARCHAR -> CHAR
     let got_tp = Arc::new(Mutex::new(None::<u8>));
     let seen = got_tp.clone();
-    let _tp = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/getModifyColumnType", move |tp| {
-        *seen.lock().unwrap() = Some(*tp.downcast_mut::<u8>().expect("the modify column type"));
-    });
+    let _tp = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/getModifyColumnType",
+        move |tp| {
+            *seen.lock().unwrap() = Some(*tp.downcast_mut::<u8>().expect("the modify column type"));
+        },
+    );
 
     tk.must_exec("drop table if exists t");
     tk.must_exec("create table t (a varchar(10))");
     tk.must_exec("insert into t values ('a '), ('b ')");
     {
         let tk2 = tk2.clone();
-        let with_data: Arc<tidb_ddl::cluster_ddl::ModifyColumnTypeWithData> = Arc::new(move |_, _| {
-            let mut tk2 = tk2.lock().unwrap();
-            tk2.must_exec("use test");
-            tk2.must_exec("insert into t values ('a ')");
-        });
+        let with_data: Arc<tidb_ddl::cluster_ddl::ModifyColumnTypeWithData> =
+            Arc::new(move |_, _| {
+                let mut tk2 = tk2.lock().unwrap();
+                tk2.must_exec("use test");
+                tk2.must_exec("insert into t values ('a ')");
+            });
         let _data = tidb_failpoint::enable_call_ref_for_test(
             "github.com/pingcap/tidb/pkg/ddl/modifyColumnTypeWithData",
             with_data,
@@ -97,7 +106,10 @@ fn test_modify_column_with_skip_reorg() {
         tk.must_exec("alter table t modify column a char(5)");
     }
     tk.must_exec("admin check table t");
-    assert_eq!(*got_tp.lock().unwrap(), Some(tidb_model::job_enums::modify_type::REORG));
+    assert_eq!(
+        *got_tp.lock().unwrap(),
+        Some(tidb_model::job_enums::modify_type::REORG)
+    );
 
     tk.must_exec("drop table if exists t;");
     tk.must_exec("create table t (a varchar(10))");
@@ -118,7 +130,10 @@ fn test_modify_column_with_skip_reorg() {
     }
     assert_eq!(*inserted.lock().unwrap(), [true]);
     tk.must_exec("admin check table t");
-    assert_eq!(*got_tp.lock().unwrap(), Some(tidb_model::job_enums::modify_type::NO_REORG_WITH_CHECK));
+    assert_eq!(
+        *got_tp.lock().unwrap(),
+        Some(tidb_model::job_enums::modify_type::NO_REORG_WITH_CHECK)
+    );
 }
 
 /// Go `TestModifyColumnIndexReorgAllowsNull`: a MODIFY COLUMN that only
@@ -128,7 +143,9 @@ fn test_modify_column_with_skip_reorg() {
 fn test_modify_column_index_reorg_allows_null() {
     let mut tk = TestKit::new();
     tk.must_exec("use test");
-    tk.must_exec("create table t (id int primary key, c char(20) collate utf8mb4_bin, index idx(c))");
+    tk.must_exec(
+        "create table t (id int primary key, c char(20) collate utf8mb4_bin, index idx(c))",
+    );
     tk.must_exec("insert into t values (1, 'a')");
     let TableEntry::Kv(table) = tk.get_table_by_name("test", "t") else {
         panic!("t is not a KV table");
@@ -137,46 +154,63 @@ fn test_modify_column_index_reorg_allows_null() {
 
     let got_tp = Arc::new(Mutex::new(None::<u8>));
     let seen = got_tp.clone();
-    let _tp = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/getModifyColumnType", move |tp| {
-        *seen.lock().unwrap() = Some(*tp.downcast_mut::<u8>().expect("the modify column type"));
-    });
+    let _tp = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/getModifyColumnType",
+        move |tp| {
+            *seen.lock().unwrap() = Some(*tp.downcast_mut::<u8>().expect("the modify column type"));
+        },
+    );
     let observed = Arc::new(Mutex::new(None::<(bool, Option<String>)>));
     let record = observed.clone();
     let tk2 = Mutex::new(tk.new_tk());
-    let _step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
-        let job = job.downcast_mut::<tidb_model::Job>().unwrap();
-        if job.table_id != table_id
-            || job.type_ != tidb_model::ActionType::ACTION_MODIFY_COLUMN
-            || job.schema_state != tidb_model::SchemaState::DELETE_ONLY
-        {
-            return;
-        }
-        let mut record = record.lock().unwrap();
-        if record.is_some() {
-            return;
-        }
-        let mut tk2 = tk2.lock().unwrap();
-        let TableEntry::Kv(table) = tk2.get_table_by_name("test", "t") else {
-            panic!("t is not a KV table");
-        };
-        let prevent_null_insert = table
-            .columns()
-            .iter()
-            .map(|column| column.read())
-            .find(|column| {
-                column.state == tidb_model::SchemaState::PUBLIC && column.name.original().eq_ignore_ascii_case("c")
-            })
-            .is_some_and(|column| {
-                column.get_flag() & u64::from(tidb_parser_types::field_type::FieldTypeFlags::PREVENT_NULL_INSERT) != 0
-            });
-        let insert_err = tk2.exec_to_err("insert into test.t values (2, null)").map(|error| error.to_string());
-        *record = Some((prevent_null_insert, insert_err));
-    });
+    let _step = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        move |job| {
+            let job = job.downcast_mut::<tidb_model::Job>().unwrap();
+            if job.table_id != table_id
+                || job.type_ != tidb_model::ActionType::ACTION_MODIFY_COLUMN
+                || job.schema_state != tidb_model::SchemaState::DELETE_ONLY
+            {
+                return;
+            }
+            let mut record = record.lock().unwrap();
+            if record.is_some() {
+                return;
+            }
+            let mut tk2 = tk2.lock().unwrap();
+            let TableEntry::Kv(table) = tk2.get_table_by_name("test", "t") else {
+                panic!("t is not a KV table");
+            };
+            let prevent_null_insert = table
+                .columns()
+                .iter()
+                .map(|column| column.read())
+                .find(|column| {
+                    column.state == tidb_model::SchemaState::PUBLIC
+                        && column.name.original().eq_ignore_ascii_case("c")
+                })
+                .is_some_and(|column| {
+                    column.get_flag()
+                        & u64::from(
+                            tidb_parser_types::field_type::FieldTypeFlags::PREVENT_NULL_INSERT,
+                        )
+                        != 0
+                });
+            let insert_err = tk2
+                .exec_to_err("insert into test.t values (2, null)")
+                .map(|error| error.to_string());
+            *record = Some((prevent_null_insert, insert_err));
+        },
+    );
 
     tk.must_exec("alter table t modify column c varchar(10) collate utf8mb4_bin");
-    assert_eq!(*got_tp.lock().unwrap(), Some(tidb_model::job_enums::modify_type::INDEX_REORG));
+    assert_eq!(
+        *got_tp.lock().unwrap(),
+        Some(tidb_model::job_enums::modify_type::INDEX_REORG)
+    );
     assert_eq!(*observed.lock().unwrap(), Some((false, None)));
-    tk.must_query("select * from t order by id").check(["1 a", "2 <nil>"]);
+    tk.must_query("select * from t order by id")
+        .check(["1 a", "2 <nil>"]);
     tk.must_exec("admin check table t");
 }
 
@@ -187,7 +221,10 @@ fn test_modify_column_index_reorg_allows_null() {
 #[test]
 fn test_modify_column_with_indexes_write_conflict() {
     use std::sync::{Arc, Mutex, Once};
-    let _lossy = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/disableLossyDDLOptimization", "return(true)");
+    let _lossy = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/disableLossyDDLOptimization",
+        "return(true)",
+    );
 
     let mut tk = TestKit::new();
     tk.must_exec("use test");
@@ -202,7 +239,9 @@ fn test_modify_column_with_indexes_write_conflict() {
         );",
     );
     tk.must_exec("CREATE INDEX val0_idx ON t (val0)");
-    tk.must_exec("insert into t (val0, val1, padding) values ('1', 1, 'a'), ('2', 2, 'b'), ('3', 3, 'c')");
+    tk.must_exec(
+        "insert into t (val0, val1, padding) values ('1', 1, 'a'), ('2', 2, 'b'), ('3', 3, 'c')",
+    );
 
     let conflict_once = Arc::new(Once::new());
     let (conflict_tx, conflict_rx) = std::sync::mpsc::channel::<()>();
@@ -233,30 +272,36 @@ fn test_modify_column_with_indexes_write_conflict() {
     let deleter = Arc::new(Mutex::new(None));
     let load_diffs = Arc::new(Mutex::new(None));
     let (spawned, enabled) = (Arc::clone(&deleter), Arc::clone(&load_diffs));
-    let _reorg = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn", move |_| {
-        delete_once.call_once(|| {
-            let mut tk2 = tk2.lock().unwrap().take().expect("one delete");
-            *spawned.lock().unwrap() = Some(std::thread::spawn(move || {
-                tk2.must_exec("use test");
-                tk2.must_exec("delete from t where id = 1;");
-            }));
-            let (tk3, insert_once) = (Arc::clone(&tk3), Arc::clone(&insert_once));
-            *enabled.lock().unwrap() = Some(tidb_failpoint::enable_call_for_test(
-                "github.com/pingcap/tidb/pkg/infoschema/issyncer/afterLoadSchemaDiffs",
-                move |_| {
-                    insert_once.call_once(|| {
-                        let mut tk3 = tk3.lock().unwrap();
-                        tk3.must_exec("use test");
-                        tk3.must_exec("insert into t (val0, val1, padding) values ('4', 4, 'd');");
-                    });
-                },
-            ));
-            let _ = conflict_rx.lock().unwrap().recv();
-        });
-    });
+    let _reorg = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn",
+        move |_| {
+            delete_once.call_once(|| {
+                let mut tk2 = tk2.lock().unwrap().take().expect("one delete");
+                *spawned.lock().unwrap() = Some(std::thread::spawn(move || {
+                    tk2.must_exec("use test");
+                    tk2.must_exec("delete from t where id = 1;");
+                }));
+                let (tk3, insert_once) = (Arc::clone(&tk3), Arc::clone(&insert_once));
+                *enabled.lock().unwrap() = Some(tidb_failpoint::enable_call_for_test(
+                    "github.com/pingcap/tidb/pkg/infoschema/issyncer/afterLoadSchemaDiffs",
+                    move |_| {
+                        insert_once.call_once(|| {
+                            let mut tk3 = tk3.lock().unwrap();
+                            tk3.must_exec("use test");
+                            tk3.must_exec(
+                                "insert into t (val0, val1, padding) values ('4', 4, 'd');",
+                            );
+                        });
+                    },
+                ));
+                let _ = conflict_rx.lock().unwrap().recv();
+            });
+        },
+    );
     tk.must_exec("alter table t modify column val0 varchar(8) not null;");
     tk.must_exec("admin check table t;");
-    tk.must_query("select * from t order by id;").check(["2 2 2 b", "3 3 3 c", "4 4 4 d"]);
+    tk.must_query("select * from t order by id;")
+        .check(["2 2 2 b", "3 3 3 c", "4 4 4 d"]);
     if let Some(deleter) = deleter.lock().unwrap().take() {
         deleter.join().expect("the delete");
     }
@@ -272,7 +317,10 @@ fn test_modify_column_with_indexes_write_conflict() {
 #[test]
 fn test_dml_point_reads_keep_their_select_lock_during_modify_column_reorg() {
     use std::sync::{Arc, Mutex};
-    let _lossy = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/disableLossyDDLOptimization", "return(true)");
+    let _lossy = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/disableLossyDDLOptimization",
+        "return(true)",
+    );
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("create table t (id int primary key, val0 varchar(16) not null, b int, unique key ub(b), key(val0))");
@@ -280,24 +328,33 @@ fn test_dml_point_reads_keep_their_select_lock_during_modify_column_reorg() {
     let tk2 = Mutex::new(Some(tk.new_tk()));
     let plans = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&plans);
-    let _reorg = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn", move |_| {
-        let Some(mut tk2) = tk2.lock().unwrap().take() else {
-            return;
-        };
-        tk2.must_exec("use test");
-        tk2.must_exec("begin pessimistic");
-        for sql in [
-            "explain format='brief' delete from t where id = 1",
-            "explain format='brief' update t set b = 5 where id = 1",
-            "explain format='brief' delete from t where b = 1",
-            "explain format='brief' delete from t where id in (1, 2)",
-            "explain format='brief' select * from t where id = 1 for update",
-        ] {
-            let result = tk2.must_query(sql);
-            seen.lock().unwrap().push(result.rows().iter().map(|row| row.join(" ")).collect::<Vec<_>>());
-        }
-        tk2.must_exec("rollback");
-    });
+    let _reorg = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn",
+        move |_| {
+            let Some(mut tk2) = tk2.lock().unwrap().take() else {
+                return;
+            };
+            tk2.must_exec("use test");
+            tk2.must_exec("begin pessimistic");
+            for sql in [
+                "explain format='brief' delete from t where id = 1",
+                "explain format='brief' update t set b = 5 where id = 1",
+                "explain format='brief' delete from t where b = 1",
+                "explain format='brief' delete from t where id in (1, 2)",
+                "explain format='brief' select * from t where id = 1 for update",
+            ] {
+                let result = tk2.must_query(sql);
+                seen.lock().unwrap().push(
+                    result
+                        .rows()
+                        .iter()
+                        .map(|row| row.join(" "))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            tk2.must_exec("rollback");
+        },
+    );
     tk.must_exec("alter table t modify column val0 varchar(8) not null");
     let plans = plans.lock().unwrap();
     assert_eq!(
@@ -349,45 +406,73 @@ fn test_dml_point_reads_follow_the_columns_they_read_during_drop_column() {
     let tk2 = Mutex::new(tk.new_tk());
     let plans = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&plans);
-    let _step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
-        let job = job.downcast_mut::<tidb_model::Job>().unwrap();
-        if job.type_ != tidb_model::ActionType::ACTION_DROP_COLUMN {
-            return;
-        }
-        let state = job.schema_state;
-        let mut seen = seen.lock().unwrap();
-        if seen.iter().any(|(seen_state, _)| *seen_state == state) {
-            return;
-        }
-        let mut tk2 = tk2.lock().unwrap();
-        tk2.must_exec("use test");
-        tk2.must_exec("begin pessimistic");
-        let rows = ["delete from t where id = 1", "update t set b = 5 where id = 1"]
+    let _step = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        move |job| {
+            let job = job.downcast_mut::<tidb_model::Job>().unwrap();
+            if job.type_ != tidb_model::ActionType::ACTION_DROP_COLUMN {
+                return;
+            }
+            let state = job.schema_state;
+            let mut seen = seen.lock().unwrap();
+            if seen.iter().any(|(seen_state, _)| *seen_state == state) {
+                return;
+            }
+            let mut tk2 = tk2.lock().unwrap();
+            tk2.must_exec("use test");
+            tk2.must_exec("begin pessimistic");
+            let rows = [
+                "delete from t where id = 1",
+                "update t set b = 5 where id = 1",
+            ]
             .into_iter()
             .map(|sql| {
                 let result = tk2.must_query(&format!("explain format='brief' {sql}"));
-                result.rows().iter().map(|row| row.join(" ")).collect::<Vec<_>>()
+                result
+                    .rows()
+                    .iter()
+                    .map(|row| row.join(" "))
+                    .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
-        tk2.must_exec("rollback");
-        seen.push((state, rows));
-    });
+            tk2.must_exec("rollback");
+            seen.push((state, rows));
+        },
+    );
     tk.must_exec("alter table t drop column c");
-    let point = |root: &str| vec![format!("{root} N/A root  N/A"), "└─Point_Get 1.00 root table:t handle:1, lock".to_owned()];
+    let point = |root: &str| {
+        vec![
+            format!("{root} N/A root  N/A"),
+            "└─Point_Get 1.00 root table:t handle:1, lock".to_owned(),
+        ]
+    };
     let scan = vec![
         "Update N/A root  N/A".to_owned(),
         "└─SelectLock 1.00 root  for update 0".to_owned(),
         "  └─TableReader 1.00 root  data:TableRangeScan".to_owned(),
-        "    └─TableRangeScan 1.00 cop[tikv] table:t range:[1,1], keep order:false, stats:pseudo".to_owned(),
+        "    └─TableRangeScan 1.00 cop[tikv] table:t range:[1,1], keep order:false, stats:pseudo"
+            .to_owned(),
     ];
     let plans = plans.lock().unwrap();
     assert_eq!(
         *plans,
         [
-            (tidb_model::SchemaState::PUBLIC, vec![point("Delete"), point("Update")]),
-            (tidb_model::SchemaState::WRITE_ONLY, vec![point("Delete"), scan]),
-            (tidb_model::SchemaState::DELETE_ONLY, vec![point("Delete"), point("Update")]),
-            (tidb_model::SchemaState::DELETE_REORGANIZATION, vec![point("Delete"), point("Update")]),
+            (
+                tidb_model::SchemaState::PUBLIC,
+                vec![point("Delete"), point("Update")]
+            ),
+            (
+                tidb_model::SchemaState::WRITE_ONLY,
+                vec![point("Delete"), scan]
+            ),
+            (
+                tidb_model::SchemaState::DELETE_ONLY,
+                vec![point("Delete"), point("Update")]
+            ),
+            (
+                tidb_model::SchemaState::DELETE_REORGANIZATION,
+                vec![point("Delete"), point("Update")]
+            ),
         ]
     );
 }
@@ -405,15 +490,25 @@ fn test_modify_column_type_when_interception() {
 
     let count = 1024 * 4;
     // Add some rows.
-    let values = (1..=count).map(|i| format!("({i}, {:.6})", 11.22)).collect::<Vec<_>>().join(",");
+    let values = (1..=count)
+        .map(|i| format!("({i}, {:.6})", 11.22))
+        .collect::<Vec<_>>()
+        .join(",");
     tk.must_exec(&format!("insert into t values{values}"));
     // Make the regions scale like: [1, 1024), [1024, 2048), [2048, 3072), [3072, 4096]
     tk.must_query("split table t between(0) and (4096) regions 4");
 
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/MockReorgTimeoutInOneRegion", "return(true)");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/MockReorgTimeoutInOneRegion",
+        "return(true)",
+    );
     tk.must_exec("alter table t modify column b decimal(3,1)");
     tk.must_query("show warnings").check([
         "Warning 1292 4096 warnings with this error code, first warning: Truncated incorrect DECIMAL value: '11.22'",
     ]);
-    assert_eq!(tidb_ddl_build::table_backfill::TEST_CHECK_REORG_TIMEOUT.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        tidb_ddl_build::table_backfill::TEST_CHECK_REORG_TIMEOUT
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
 }

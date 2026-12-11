@@ -12,7 +12,9 @@ fn rows(session: &mut Session, sql: &str) -> String {
                 row.iter()
                     .map(|d| match d {
                         tidb_datatype::Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-                        tidb_datatype::Datum::String(string) => String::from_utf8_lossy(string.bytes()).into_owned(),
+                        tidb_datatype::Datum::String(string) => {
+                            String::from_utf8_lossy(string.bytes()).into_owned()
+                        }
                         tidb_datatype::Datum::Int(i) => format!("{i}"),
                         other => format!("{other:?}"),
                     })
@@ -47,7 +49,9 @@ fn string_typed_partition_columns_route() {
              (partition px values in ('x'), partition py values in ('y'))",
         )
         .unwrap();
-    session.run("insert into lc values (1, 'x'), (2, 'y')").unwrap();
+    session
+        .run("insert into lc values (1, 'x'), (2, 'y')")
+        .unwrap();
     assert_eq!(rows(&mut session, "select id from lc partition (px)"), "1");
     assert_eq!(rows(&mut session, "select id from lc partition (py)"), "2");
 }

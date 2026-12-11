@@ -23,10 +23,10 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::StatsHandle;
 use tidb_sessionctx::{StmtContext, StmtContextData};
 use tidb_stats::Table;
 use tidb_stats_handle_syncload::sync_load::SyncLoadOutcome;
-use crate::StatsHandle;
 
 /// Go `StmtCtx.StatsLoad`: the synchronous statistics loads one statement
 /// waits for.

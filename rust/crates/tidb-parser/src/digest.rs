@@ -21,7 +21,7 @@
 
 use crate::auth::sha256_hash;
 use std::borrow::Cow;
-use tidb_lexer::{BorrowedToken, Lexer, TokenKind, decode_quoted_string};
+use tidb_lexer::{decode_quoted_string, BorrowedToken, Lexer, TokenKind};
 
 /// Literal-redaction behavior accepted by [`normalize`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

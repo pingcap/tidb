@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use tidb_datatype::{Datum, SessionTimeZone};
 use tidb_kv::storage::{MemTableStorage, StorageError, StorageIterator, TableStorage};
+use tidb_kv::{AssertionOp, Key};
 use tidb_lightning_backend_encode::SessionOptions;
 use tidb_lightning_verification::KvPair;
 use tidb_tblctx::{ImportSessionVars, RowEncodingConfig, StaticMutateContext};
-use tidb_kv::{AssertionOp, Key};
 
 /// Go `MemBuf`: the KV pairs one `AddRecord` set.
 #[derive(Clone, Debug, Default)]
@@ -78,7 +78,11 @@ impl TableStorage for MemBuf {
         Err(StorageError::Backend("unsupported operation".into()))
     }
 
-    fn delete_with_assertion(&mut self, _key: Key, _assertion: AssertionOp) -> Result<(), StorageError> {
+    fn delete_with_assertion(
+        &mut self,
+        _key: Key,
+        _assertion: AssertionOp,
+    ) -> Result<(), StorageError> {
         Err(StorageError::Backend("unsupported operation".into()))
     }
 
@@ -92,7 +96,10 @@ impl TableStorage for MemBuf {
     }
 
     fn key_count(&self) -> usize {
-        self.pairs.lock().unwrap_or_else(PoisonError::into_inner).len()
+        self.pairs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     fn clear(&mut self) {

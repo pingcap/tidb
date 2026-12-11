@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/executor/copr_cache_test.go`.
 
 use crate::support::testkit::*;
@@ -40,14 +39,21 @@ fn test_integration_cop_cache() {
     let rows = result.rows();
     assert_eq!(rows[0][2], "9");
     assert!(rows[0][5].contains("cop_task: {num: 5"), "{}", rows[0][5]);
-    assert!(rows[0][5].contains("copr_cache_hit_ratio: 0.00"), "{}", rows[0][5]);
+    assert!(
+        rows[0][5].contains("copr_cache_hit_ratio: 0.00"),
+        "{}",
+        rows[0][5]
+    );
 
     let result = tk.must_query("explain analyze select * from t");
     let rows = result.rows();
     assert_eq!(rows[0][2], "12");
     assert!(rows[0][5].contains("cop_task: {num: 6"), "{}", rows[0][5]);
     let execution_info = &rows[0][5];
-    let at = execution_info.find("copr_cache_hit_ratio: ").expect("copr_cache_hit_ratio") + "copr_cache_hit_ratio: ".len();
+    let at = execution_info
+        .find("copr_cache_hit_ratio: ")
+        .expect("copr_cache_hit_ratio")
+        + "copr_cache_hit_ratio: ".len();
     let hit_ratio: f64 = execution_info[at..at + 4].parse().expect("a ratio");
     assert!(hit_ratio > 0.0, "{execution_info}");
 
@@ -58,6 +64,10 @@ fn test_integration_cop_cache() {
     let result = tk.must_query("explain analyze select * from t where t.a < 10");
     let rows = result.rows();
     assert_eq!(rows[0][2], "9");
-    assert!(rows[0][5].contains("copr_cache: disabled"), "{}", rows[0][5]);
+    assert!(
+        rows[0][5].contains("copr_cache: disabled"),
+        "{}",
+        rows[0][5]
+    );
     restore();
 }

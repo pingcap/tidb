@@ -12,7 +12,9 @@ fn modify_without_default_clears_it() {
     session
         .run("create table t (id int primary key, v int not null default 5)")
         .unwrap();
-    session.run("alter table t modify column v int not null").unwrap();
+    session
+        .run("alter table t modify column v int not null")
+        .unwrap();
 
     // The DEFAULT clause is gone from the column's DDL line.
     let shown = strings(&mut session, "show create table t");

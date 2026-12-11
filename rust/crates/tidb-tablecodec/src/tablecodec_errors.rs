@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `tablecodec.errInvalidKey` (`pkg/tablecodec/tablecodec.go:44`).
 pub static ERR_INVALID_KEY: LazyLock<TerrorError> =

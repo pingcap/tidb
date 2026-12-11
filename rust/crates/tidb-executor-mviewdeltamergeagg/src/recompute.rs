@@ -123,7 +123,9 @@ pub(crate) fn validate_min_max_recompute(
     let Some(meta) = meta else {
         for (mapping_idx, agg) in agg_mappings.iter().enumerate() {
             if agg.min_max_recompute.is_some() {
-                return Err(err(format!("AggMappings[{mapping_idx}].MinMaxRecompute is set but MinMaxRecompute is nil")));
+                return Err(err(format!(
+                    "AggMappings[{mapping_idx}].MinMaxRecompute is set but MinMaxRecompute is nil"
+                )));
             }
         }
         return Ok(Vec::new());
@@ -135,10 +137,15 @@ pub(crate) fn validate_min_max_recompute(
     let mut seen_key = HashSet::new();
     for &key_col_id in &meta.key_input_col_ids {
         if key_col_id < 0 || key_col_id >= child_types.len() as i64 {
-            return Err(err(format!("MinMaxRecompute key col {key_col_id} out of range [0,{})", child_types.len())));
+            return Err(err(format!(
+                "MinMaxRecompute key col {key_col_id} out of range [0,{})",
+                child_types.len()
+            )));
         }
         if !seen_key.insert(key_col_id) {
-            return Err(err(format!("duplicate MinMaxRecompute key col {key_col_id}")));
+            return Err(err(format!(
+                "duplicate MinMaxRecompute key col {key_col_id}"
+            )));
         }
         key_types.push(child_types[key_col_id as usize].clone());
     }
@@ -152,16 +159,22 @@ pub(crate) fn validate_min_max_recompute(
     let mut seen_key_result = HashSet::new();
     for &result_col_idx in &meta.key_result_col_idxes {
         if result_col_idx < 0 {
-            return Err(err(format!("MinMaxRecompute key result col idx {result_col_idx} must be non-negative")));
+            return Err(err(format!(
+                "MinMaxRecompute key result col idx {result_col_idx} must be non-negative"
+            )));
         }
         if !seen_key_result.insert(result_col_idx) {
-            return Err(err(format!("duplicate MinMaxRecompute key result col idx {result_col_idx}")));
+            return Err(err(format!(
+                "duplicate MinMaxRecompute key result col idx {result_col_idx}"
+            )));
         }
     }
     let mut has_batch = false;
     for (mapping_idx, agg) in agg_mappings.iter().enumerate() {
         let Some(agg_func) = &agg.agg_func else {
-            return Err(err(format!("MinMaxRecompute validation requires AggMappings[{mapping_idx}].AggFunc")));
+            return Err(err(format!(
+                "MinMaxRecompute validation requires AggMappings[{mapping_idx}].AggFunc"
+            )));
         };
         let agg_name = agg_func.base.name.as_str();
         if !is_min_max_agg(agg_name) {
@@ -171,7 +184,9 @@ pub(crate) fn validate_min_max_recompute(
             continue;
         }
         let Some(recompute) = &agg.min_max_recompute else {
-            return Err(err(format!("missing AggMappings[{mapping_idx}].MinMaxRecompute for agg={agg_name}")));
+            return Err(err(format!(
+                "missing AggMappings[{mapping_idx}].MinMaxRecompute for agg={agg_name}"
+            )));
         };
         match recompute.strategy {
             MinMaxRecomputeStrategy::SingleRow => {
@@ -243,7 +258,9 @@ pub(crate) fn validate_min_max_recompute(
                 }
             }
             MinMaxRecomputeStrategy::Unknown => {
-                return Err(err(format!("MinMaxRecompute mapping {mapping_idx} has unknown strategy 0")));
+                return Err(err(format!(
+                    "MinMaxRecompute mapping {mapping_idx} has unknown strategy 0"
+                )));
             }
         }
     }
@@ -251,7 +268,9 @@ pub(crate) fn validate_min_max_recompute(
         return Err(err("MinMaxRecompute batch strategy requires BatchBuilder"));
     }
     if !has_batch && meta.batch_builder.is_some() {
-        return Err(err("MinMaxRecompute BatchBuilder is set but no batch strategy mapping exists"));
+        return Err(err(
+            "MinMaxRecompute BatchBuilder is set but no batch strategy mapping exists",
+        ));
     }
     Ok(key_types)
 }
@@ -311,7 +330,12 @@ fn append_datum_to_column(col: &mut Column, datum: &Datum, ft: &FieldType) {
 }
 
 /// Go `rebuildColumnWithOverrides`.
-fn rebuild_column_with_overrides(old_col: &Column, ft: &FieldType, row_idxes: &[usize], values: &[Datum]) -> Result<Column, ExecError> {
+fn rebuild_column_with_overrides(
+    old_col: &Column,
+    ft: &FieldType,
+    row_idxes: &[usize],
+    values: &[Datum],
+) -> Result<Column, ExecError> {
     if row_idxes.len() != values.len() {
         return Err(err(format!(
             "override row/value count mismatch: rows={} values={}",
@@ -332,7 +356,10 @@ fn rebuild_column_with_overrides(old_col: &Column, ft: &FieldType, row_idxes: &[
         }
     }
     if new_col.rows() != row_cnt {
-        return Err(err(format!("override row apply row count mismatch: expected={row_cnt} actual={}", new_col.rows())));
+        return Err(err(format!(
+            "override row apply row count mismatch: expected={row_cnt} actual={}",
+            new_col.rows()
+        )));
     }
     Ok(new_col)
 }
@@ -349,7 +376,8 @@ impl RecomputeCtx<'_> {
         let Some(meta) = self.meta else {
             return Ok(());
         };
-        let mut overrides: Vec<Option<MappingRecomputeOverride>> = (0..self.agg_mappings.len()).map(|_| None).collect();
+        let mut overrides: Vec<Option<MappingRecomputeOverride>> =
+            (0..self.agg_mappings.len()).map(|_| None).collect();
         let mut batch_mappings = Vec::new();
         for (mapping_idx, rows) in min_max_rows.iter().enumerate() {
             if rows.is_empty() {
@@ -362,21 +390,36 @@ impl RecomputeCtx<'_> {
                 )));
             }
             let Some(recompute_meta) = &self.agg_mappings[mapping_idx].min_max_recompute else {
-                return Err(err(format!("missing AggMappings[{mapping_idx}].MinMaxRecompute")));
+                return Err(err(format!(
+                    "missing AggMappings[{mapping_idx}].MinMaxRecompute"
+                )));
             };
             match recompute_meta.strategy {
                 MinMaxRecomputeStrategy::SingleRow => {
-                    overrides[mapping_idx] =
-                        Some(self.recompute_min_max_single_row(input, meta, worker_idx, mapping_idx, rows)?);
+                    overrides[mapping_idx] = Some(self.recompute_min_max_single_row(
+                        input,
+                        meta,
+                        worker_idx,
+                        mapping_idx,
+                        rows,
+                    )?);
                 }
                 MinMaxRecomputeStrategy::Batch => batch_mappings.push(mapping_idx),
                 MinMaxRecomputeStrategy::Unknown => {
-                    return Err(err(format!("unknown MinMaxRecompute strategy 0 for mapping {mapping_idx}")));
+                    return Err(err(format!(
+                        "unknown MinMaxRecompute strategy 0 for mapping {mapping_idx}"
+                    )));
                 }
             }
         }
         if !batch_mappings.is_empty() {
-            self.recompute_min_max_batch(input, meta, &batch_mappings, min_max_rows, &mut overrides)?;
+            self.recompute_min_max_batch(
+                input,
+                meta,
+                &batch_mappings,
+                min_max_rows,
+                &mut overrides,
+            )?;
         }
         self.apply_min_max_recompute_overrides(computed_by_col_id, &overrides)
     }
@@ -391,8 +434,14 @@ impl RecomputeCtx<'_> {
         recompute_rows: &[usize],
     ) -> Result<MappingRecomputeOverride, ExecError> {
         let mapping = &self.agg_mappings[mapping_idx];
-        let Some(single_row) = mapping.min_max_recompute.as_ref().and_then(|spec| spec.single_row.as_ref()) else {
-            return Err(err(format!("single-row MinMaxRecompute metadata is missing for mapping {mapping_idx}")));
+        let Some(single_row) = mapping
+            .min_max_recompute
+            .as_ref()
+            .and_then(|spec| spec.single_row.as_ref())
+        else {
+            return Err(err(format!(
+                "single-row MinMaxRecompute metadata is missing for mapping {mapping_idx}"
+            )));
         };
         let Some(worker) = single_row.workers.get(worker_idx) else {
             return Err(err(format!(
@@ -405,15 +454,21 @@ impl RecomputeCtx<'_> {
             values_by_output: vec![Vec::with_capacity(recompute_rows.len()); mapping.col_id.len()],
         };
         let row_cnt = input.num_rows();
-        let mut exec = worker.exec.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut exec = worker
+            .exec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut result_chk = exec.new_first_chunk();
         for &row_idx in recompute_rows {
             if row_idx >= row_cnt {
-                return Err(err(format!("min/max single-row recompute row idx {row_idx} out of range [0,{row_cnt})")));
+                return Err(err(format!(
+                    "min/max single-row recompute row idx {row_idx} out of range [0,{row_cnt})"
+                )));
             }
             let input_row = input.get_row(row_idx);
             for (key_pos, &key_col_id) in meta.key_input_col_ids.iter().enumerate() {
-                worker.key_cols[key_pos].bind(input_row.get_datum(key_col_id as usize, &self.key_types[key_pos]));
+                worker.key_cols[key_pos]
+                    .bind(input_row.get_datum(key_col_id as usize, &self.key_types[key_pos]));
             }
             exec.open()?;
             result_chk.reset();
@@ -432,8 +487,9 @@ impl RecomputeCtx<'_> {
             if ret.is_ok() {
                 let result_row = result_chk.get_row(0);
                 for (col_pos, &output_col_id) in mapping.col_id.iter().enumerate() {
-                    over.values_by_output[col_pos]
-                        .push(result_row.get_datum(col_pos, &self.child_types[output_col_id as usize]));
+                    over.values_by_output[col_pos].push(
+                        result_row.get_datum(col_pos, &self.child_types[output_col_id as usize]),
+                    );
                 }
                 result_chk.reset();
                 ret = exec.next(&mut result_chk);
@@ -472,7 +528,9 @@ impl RecomputeCtx<'_> {
             }
             for &row_idx in rows {
                 if row_idx >= row_cnt {
-                    return Err(err(format!("min/max batch recompute row idx {row_idx} out of range [0,{row_cnt})")));
+                    return Err(err(format!(
+                        "min/max batch recompute row idx {row_idx} out of range [0,{row_cnt})"
+                    )));
                 }
                 if !seen[row_idx] {
                     unique_rows.push(row_idx);
@@ -490,14 +548,18 @@ impl RecomputeCtx<'_> {
             return Ok(());
         }
 
-        let encoded_input_keys = encode_chunk_key_rows(input, &meta.key_input_col_ids, self.key_types, &unique_rows)?;
-        let mut encoded_key_to_lookup_key_pos: HashMap<Vec<u8>, usize> = HashMap::with_capacity(unique_rows.len());
+        let encoded_input_keys =
+            encode_chunk_key_rows(input, &meta.key_input_col_ids, self.key_types, &unique_rows)?;
+        let mut encoded_key_to_lookup_key_pos: HashMap<Vec<u8>, usize> =
+            HashMap::with_capacity(unique_rows.len());
         let mut row_idx_to_lookup_key_pos = vec![0_usize; row_cnt];
         let mut lookup_key_contents = Vec::with_capacity(unique_rows.len());
         for (row_pos, &row_idx) in unique_rows.iter().enumerate() {
             let encoded_key = &encoded_input_keys[row_pos];
             if encoded_key_to_lookup_key_pos.contains_key(encoded_key) {
-                return Err(err("duplicate lookup key for min/max batch recompute at input"));
+                return Err(err(
+                    "duplicate lookup key for min/max batch recompute at input",
+                ));
             }
             encoded_key_to_lookup_key_pos.insert(encoded_key.clone(), row_pos);
             row_idx_to_lookup_key_pos[row_idx] = row_pos;
@@ -506,16 +568,20 @@ impl RecomputeCtx<'_> {
                 .key_input_col_ids
                 .iter()
                 .enumerate()
-                .map(|(key_pos, &key_col_id)| input_row.get_datum(key_col_id as usize, &self.key_types[key_pos]))
+                .map(|(key_pos, &key_col_id)| {
+                    input_row.get_datum(key_col_id as usize, &self.key_types[key_pos])
+                })
                 .collect();
             lookup_key_contents.push(MinMaxBatchLookupContent { keys });
         }
         // Go `lookupKeyPosToRowRefs`: (mapping, row position) per lookup key.
-        let mut lookup_key_pos_to_row_refs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); unique_rows.len()];
+        let mut lookup_key_pos_to_row_refs: Vec<Vec<(usize, usize)>> =
+            vec![Vec::new(); unique_rows.len()];
         for &mapping_idx in batch_mappings {
             if let Some(over) = &overrides[mapping_idx] {
                 for (row_pos, &row_idx) in over.row_idxes.iter().enumerate() {
-                    lookup_key_pos_to_row_refs[row_idx_to_lookup_key_pos[row_idx]].push((mapping_idx, row_pos));
+                    lookup_key_pos_to_row_refs[row_idx_to_lookup_key_pos[row_idx]]
+                        .push((mapping_idx, row_pos));
                 }
             }
         }
@@ -523,7 +589,9 @@ impl RecomputeCtx<'_> {
         let mut seen_lookup = vec![false; lookup_key_contents.len()];
         let mut seen_result_key_cnt = 0;
         let lookup_key_cnt = lookup_key_contents.len();
-        let mut batch_exec = batch_builder.build(&MinMaxBatchBuildRequest { lookup_keys: lookup_key_contents })?;
+        let mut batch_exec = batch_builder.build(&MinMaxBatchBuildRequest {
+            lookup_keys: lookup_key_contents,
+        })?;
         let result = (|| -> Result<(), ExecError> {
             let batch_types = batch_exec.ret_field_types().to_vec();
             self.validate_min_max_batch_schema_types(meta, batch_mappings, &batch_types)?;
@@ -536,16 +604,24 @@ impl RecomputeCtx<'_> {
                     break;
                 }
                 let result_rows: Vec<usize> = (0..result_row_cnt).collect();
-                let encoded_result_keys =
-                    encode_chunk_key_rows(&result_chk, &meta.key_result_col_idxes, self.key_types, &result_rows)?;
+                let encoded_result_keys = encode_chunk_key_rows(
+                    &result_chk,
+                    &meta.key_result_col_idxes,
+                    self.key_types,
+                    &result_rows,
+                )?;
                 for row_idx in 0..result_row_cnt {
-                    let Some(&lookup_key_pos) = encoded_key_to_lookup_key_pos.get(&encoded_result_keys[row_idx]) else {
+                    let Some(&lookup_key_pos) =
+                        encoded_key_to_lookup_key_pos.get(&encoded_result_keys[row_idx])
+                    else {
                         return Err(err(format!(
                             "min/max batch recompute returns a key outside lookup set at result row {row_idx}"
                         )));
                     };
                     if seen_lookup[lookup_key_pos] {
-                        return Err(err(format!("min/max batch recompute returns duplicate key at result row {row_idx}")));
+                        return Err(err(format!(
+                            "min/max batch recompute returns duplicate key at result row {row_idx}"
+                        )));
                     }
                     seen_lookup[lookup_key_pos] = true;
                     seen_result_key_cnt += 1;
@@ -556,8 +632,10 @@ impl RecomputeCtx<'_> {
                         let over = overrides[mapping_idx].as_mut().expect("set above");
                         for (col_pos, &output_col_id) in mapping.col_id.iter().enumerate() {
                             let result_col_idx = spec.batch_result_col_idxes[col_pos] as usize;
-                            over.values_by_output[col_pos][row_pos] =
-                                result_row.get_datum(result_col_idx, &self.child_types[output_col_id as usize]);
+                            over.values_by_output[col_pos][row_pos] = result_row.get_datum(
+                                result_col_idx,
+                                &self.child_types[output_col_id as usize],
+                            );
                         }
                     }
                 }
@@ -600,7 +678,9 @@ impl RecomputeCtx<'_> {
                 )));
             }
             if !key_result_set.insert(result_col_idx) {
-                return Err(err(format!("duplicate min/max batch result key col idx {result_col_idx}")));
+                return Err(err(format!(
+                    "duplicate min/max batch result key col idx {result_col_idx}"
+                )));
             }
             let result_tp = &batch_types[result_col_idx as usize];
             if !key_tp.equal(result_tp) {
@@ -612,7 +692,9 @@ impl RecomputeCtx<'_> {
         for &mapping_idx in batch_mappings {
             let mapping = &self.agg_mappings[mapping_idx];
             let Some(spec) = &mapping.min_max_recompute else {
-                return Err(err(format!("min/max batch recompute metadata is missing for mapping {mapping_idx}")));
+                return Err(err(format!(
+                    "min/max batch recompute metadata is missing for mapping {mapping_idx}"
+                )));
             };
             if spec.batch_result_col_idxes.len() != mapping.col_id.len() {
                 return Err(err(format!(
@@ -678,7 +760,11 @@ impl RecomputeCtx<'_> {
                     )));
                 }
                 let slot = &mut computed_by_col_id[output_col_id as usize];
-                let old_col = slot.as_ref().ok_or_else(|| err(format!("min/max override output col {output_col_id} is nil")))?;
+                let old_col = slot.as_ref().ok_or_else(|| {
+                    err(format!(
+                        "min/max override output col {output_col_id} is nil"
+                    ))
+                })?;
                 let new_col = rebuild_column_with_overrides(
                     old_col,
                     &self.child_types[output_col_id as usize],

@@ -130,7 +130,11 @@ fn mem_comparable_floats_match_go() {
     for (name, value) in float_cases() {
         let mut ascending = Vec::new();
         encode_float(&mut ascending, value);
-        assert_eq!(ascending, fixture(&format!("float_{name}")), "EncodeFloat({name})");
+        assert_eq!(
+            ascending,
+            fixture(&format!("float_{name}")),
+            "EncodeFloat({name})"
+        );
 
         let mut descending = Vec::new();
         encode_float_desc(&mut descending, value);

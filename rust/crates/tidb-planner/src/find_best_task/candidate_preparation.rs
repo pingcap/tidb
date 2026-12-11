@@ -16,9 +16,9 @@ use super::dispatch::{
     index_path_matches_order, match_partial_order_property, table_path_matches_order,
     DispatchContext,
 };
-use tidb_planner_util::path::AccessPath;
 use tidb_planner_core_operator_logicalop::{data_source::index_path_is_single_scan, DataSource};
 use tidb_planner_property::{PhysicalProperty, TaskType};
+use tidb_planner_util::path::AccessPath;
 
 pub(super) struct PreparedOrdinaryPaths<'a> {
     pub paths: Vec<&'a AccessPath>,
@@ -154,7 +154,9 @@ pub(super) fn prepare_ordinary_paths<'a>(
         candidates.push((path, metrics, flags));
     }
     // Go `skylinePruning` reads `GetAllowPreferRangeScan`.
-    crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_PREFER_RANGE_SCAN);
+    crate::plan_cost_ver2::record_relevant_opt_var(
+        tidb_vardef::tidb_vars::TIDB_OPT_PREFER_RANGE_SCAN,
+    );
     let mut skyline = Vec::new();
     let mut idx_missing_stats = false;
     for candidate in candidates {
@@ -166,7 +168,9 @@ pub(super) fn prepare_ordinary_paths<'a>(
             prop.expected_cnt,
             ctx.index_join_skyline_threshold,
             ctx.range_max_count,
-            ds.table_stats.as_ref().map_or(0.0, |stats| stats.row_count()),
+            ds.table_stats
+                .as_ref()
+                .map_or(0.0, |stats| stats.row_count()),
         );
         idx_missing_stats |= missing;
     }
@@ -204,7 +208,8 @@ fn range_scan_flags(
             // A table path is always a single scan; like an index path it is
             // a preferred range scan only when it serves the required order.
             (
-                (prop.is_sort_item_empty() || metrics.is_some_and(|metrics| metrics.matches_property))
+                (prop.is_sort_item_empty()
+                    || metrics.is_some_and(|metrics| metrics.matches_property))
                     && !tidb_ranger::types::has_full_range(
                         &table.ranges,
                         ds.table_scan_penalty_input().unsigned_int_handle,
@@ -271,18 +276,14 @@ pub(super) fn prepare_access_paths<'a>(
     if matches!(prop.task_tp, TaskType::Root | TaskType::CopMultiRead)
         && prop.index_join_prop.is_none()
         && prop.skip_scan_info.is_none()
-        && !ordinary
-            .as_ref()
-            .is_some_and(|paths| paths.empty_range)
+        && !ordinary.as_ref().is_some_and(|paths| paths.empty_range)
     {
         if let Some(paths) = ds.possible_paths() {
             for (position, path) in paths.into_iter().enumerate() {
                 if !path.partial_alternative_index_paths.is_empty() {
-                    if let Some(path) =
-                        super::index_merge_union::converge_union_index_merge_path(
-                            ds, path, prop, ctx,
-                        )
-                    {
+                    if let Some(path) = super::index_merge_union::converge_union_index_merge_path(
+                        ds, path, prop, ctx,
+                    ) {
                         merges.push(PreparedMerge::Union(path));
                         merge_positions.push(position);
                     }
@@ -292,7 +293,9 @@ pub(super) fn prepare_access_paths<'a>(
                     // `getIndexMergeCandidate` matches it.
                     if !path.index_merge_is_intersection {
                         if let Some(path) =
-                            super::index_merge_union::converge_finished_index_merge_path(ds, path, prop)
+                            super::index_merge_union::converge_finished_index_merge_path(
+                                ds, path, prop,
+                            )
                         {
                             merges.push(PreparedMerge::Union(path));
                             merge_positions.push(position);
@@ -337,14 +340,23 @@ pub(super) fn prepare_access_paths<'a>(
             && has_range_scan_path
             && !prepared.empty_range
         {
-            let mut keep = prepared.range_flags.iter().map(|(preferred, kept)| *preferred || *kept);
+            let mut keep = prepared
+                .range_flags
+                .iter()
+                .map(|(preferred, kept)| *preferred || *kept);
             prepared.paths.retain(|_| keep.next().unwrap_or(true));
-            prepared.range_flags.retain(|(preferred, kept)| *preferred || *kept);
+            prepared
+                .range_flags
+                .retain(|(preferred, kept)| *preferred || *kept);
             if !prefer_merge {
                 merges.clear();
                 merge_positions.clear();
             }
         }
     }
-    PreparedDataSourcePaths { ordinary, merges, merge_positions }
+    PreparedDataSourcePaths {
+        ordinary,
+        merges,
+        merge_positions,
+    }
 }

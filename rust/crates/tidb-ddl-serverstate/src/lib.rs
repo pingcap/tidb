@@ -25,12 +25,12 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use prometheus::{exponential_buckets, HistogramOpts, HistogramVec};
-use tidb_metrics::ddl::RETRYABLE_ERROR_COUNT;
 use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserializer, Serialize};
-use tidb_log::{Field, Value};
-use tidb_pd_client::{EtcdClient, EtcdError, EtcdLeaseSession, EtcdWatcher};
 use tidb_gocontext::{Context, CtxError};
+use tidb_log::{Field, Value};
+use tidb_metrics::ddl::RETRYABLE_ERROR_COUNT;
+use tidb_pd_client::{EtcdClient, EtcdError, EtcdLeaseSession, EtcdWatcher};
 
 /// Go `util.ServerGlobalState`.
 pub use tidb_ddl_util::SERVER_GLOBAL_STATE;
@@ -82,7 +82,6 @@ static NEW_SESSION_HISTOGRAM: LazyLock<HistogramVec> = LazyLock::new(|| {
     histogram
 });
 
-
 fn register_histogram(name: &str, help: &str, start: f64, count: usize) -> HistogramVec {
     let histogram = HistogramVec::new(
         HistogramOpts::new(name, help)
@@ -108,9 +107,11 @@ fn child_timeout(context: &Context, maximum: Duration) -> Result<Duration, Error
     if let Some(error) = context.err() {
         return Err(error.into());
     }
-    Ok(context
-        .deadline()
-        .map_or(maximum, |deadline| deadline.saturating_duration_since(Instant::now()).min(maximum)))
+    Ok(context.deadline().map_or(maximum, |deadline| {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .min(maximum)
+    }))
 }
 
 /// Go `StateInfo`'s exact JSON payload.
@@ -340,9 +341,10 @@ fn create_session(
         if let Some(error) = context.err() {
             return Err(error.into());
         }
-        let timeout = context
-            .deadline()
-            .map_or_else(|| client.timeout(), |deadline| deadline.saturating_duration_since(Instant::now()));
+        let timeout = context.deadline().map_or_else(
+            || client.timeout(),
+            |deadline| deadline.saturating_duration_since(Instant::now()),
+        );
         let session_context = context.clone();
         let started = Instant::now();
         let result = client.lease_session(SESSION_TTL_SECONDS, timeout, move || {
@@ -676,7 +678,9 @@ impl Syncer for MemSyncer {
 
     fn update_global_state(&self, _context: &Context, state: &StateInfo) -> Result<(), Error> {
         #[cfg(feature = "failpoints")]
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/serverstate/mockUpgradingState").is_some_and(|value| value.bool()) {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/serverstate/mockUpgradingState")
+            .is_some_and(|value| value.bool())
+        {
             *memory_cluster_state()
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state.clone());
@@ -811,7 +815,8 @@ mod tests {
             child_timeout(&Context::background(), GET_KEY_TIMEOUT).unwrap(),
             GET_KEY_TIMEOUT
         );
-        let (context, cancel) = Context::with_timeout(&Context::background(), Duration::from_millis(100));
+        let (context, cancel) =
+            Context::with_timeout(&Context::background(), Duration::from_millis(100));
         assert!(child_timeout(&context, GET_KEY_TIMEOUT).unwrap() <= Duration::from_millis(100));
         cancel.cancel();
         assert!(matches!(
@@ -908,7 +913,11 @@ mod tests {
         let context = Context::background();
         let syncer = MemSyncer::new();
         syncer.init(&context).unwrap();
-        tidb_failpoint::enable("github.com/pingcap/tidb/pkg/ddl/serverstate/mockUpgradingState", "return(true)").unwrap();
+        tidb_failpoint::enable(
+            "github.com/pingcap/tidb/pkg/ddl/serverstate/mockUpgradingState",
+            "return(true)",
+        )
+        .unwrap();
         syncer
             .update_global_state(&context, &StateInfo::new(STATE_UPGRADING))
             .unwrap();

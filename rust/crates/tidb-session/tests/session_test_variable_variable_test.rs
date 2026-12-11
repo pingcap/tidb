@@ -21,7 +21,10 @@ use crate::support::testkit::*;
 /// original SQL length as its RU consumption.
 #[test]
 fn test_last_query_info() {
-    let _ru = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockRUConsumption", "return()");
+    let _ru = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/mockRUConsumption",
+        "return()",
+    );
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists t");
@@ -49,12 +52,15 @@ fn setup_coprocessor_oom_tables(tk: &mut TestKit) -> Vec<String> {
     // create table for non keep-order case
     tk.must_exec("drop table if exists t5");
     tk.must_exec("create table t5(id int)");
-    tk.must_query("split table t5 between (0) and (10000) regions 10").check(["9 1"]);
+    tk.must_query("split table t5 between (0) and (10000) regions 10")
+        .check(["9 1"]);
     // create table for keep-order case
     tk.must_exec("drop table if exists t6");
     tk.must_exec("create table t6(id int, index(id))");
-    tk.must_query("split table t6 between (0) and (10000) regions 10").check(["10 1"]);
-    tk.must_query("split table t6 INDEX id between (0) and (10000) regions 10;").check(["10 1"]);
+    tk.must_query("split table t6 between (0) and (10000) regions 10")
+        .check(["10 1"]);
+    tk.must_query("split table t6 INDEX id between (0) and (10000) regions 10;")
+        .check(["10 1"]);
     let count = 10;
     for i in 0..count {
         tk.must_exec(&format!("insert into t5 (id) values ({i})"));
@@ -77,7 +83,10 @@ fn test_coprocessor_oom_action() {
     tk.must_exec("set @@tidb_enable_rate_limit_action=true");
     tk.must_exec("create database testoom");
     let expect = setup_coprocessor_oom_tables(&mut tk);
-    let testcases = [("keep Order", "select id from t6 order by id"), ("non keep Order", "select id from t5")];
+    let testcases = [
+        ("keep Order", "select id from t6 order by id"),
+        ("non keep Order", "select id from t5"),
+    ];
 
     let _distsql = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/distsql/testRateLimitActionMockConsumeAndAssert",
@@ -99,8 +108,15 @@ fn test_coprocessor_oom_action() {
         tk.must_exec(&format!("set @@tidb_mem_quota_query={quota};"));
         tk.must_query(sql).sort().check(&expect);
         // assert oom action worked by max consumed > memory quota
-        let (memory, _) = tk.session().stmt_ctx_trackers().expect("the statement's trackers");
-        assert!(memory.max_consumed() > quota, "{name}: {} <= {quota}", memory.max_consumed());
+        let (memory, _) = tk
+            .session()
+            .stmt_ctx_trackers()
+            .expect("the statement's trackers");
+        assert!(
+            memory.max_consumed() > quota,
+            "{name}: {} <= {quota}",
+            memory.max_consumed()
+        );
         tk.must_exec("SET GLOBAL tidb_mem_oom_action = DEFAULT");
     };
     let disable_oom = |tk: &mut TestKit, name: &str, sql: &str| {
@@ -112,14 +128,21 @@ fn test_coprocessor_oom_action() {
         tk.must_exec(&format!("set @@tidb_mem_quota_query={quota};"));
         let error = tk.exec_to_err(sql).unwrap_or_else(|| {
             let (memory, _) = tk.session().stmt_ctx_trackers().expect("trackers");
-            panic!("{name}: the query must exceed its quota: max {} limit {} quota {quota}", memory.max_consumed(), memory.get_bytes_limit())
+            panic!(
+                "{name}: the query must exceed its quota: max {} limit {} quota {quota}",
+                memory.max_consumed(),
+                memory.get_bytes_limit()
+            )
         });
         assert_eq!(error.code, ERR_MEMORY_EXCEED_FOR_QUERY, "{name}: {error:?}");
         tk.must_exec("SET GLOBAL tidb_mem_oom_action = DEFAULT");
     };
 
     {
-        let _wait = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/testRateLimitActionMockWaitMax", "return(true)");
+        let _wait = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/store/copr/testRateLimitActionMockWaitMax",
+            "return(true)",
+        );
         // assert oom action and switch
         for (name, sql) in testcases {
             let mut se = tk.new_tk();
@@ -152,7 +175,11 @@ fn test_coprocessor_oom_action() {
         se.must_exec("SET GLOBAL tidb_mem_oom_action='CANCEL'");
         let error = se.exec_to_err(sql).unwrap_or_else(|| {
             let (memory, _) = se.session().stmt_ctx_trackers().expect("trackers");
-            panic!("{name}: the query must exceed its quota: max {} limit {}", memory.max_consumed(), memory.get_bytes_limit())
+            panic!(
+                "{name}: the query must exceed its quota: max {} limit {}",
+                memory.max_consumed(),
+                memory.get_bytes_limit()
+            )
         });
         assert_eq!(error.code, ERR_MEMORY_EXCEED_FOR_QUERY, "{name}: {error:?}");
         se.must_exec("SET GLOBAL tidb_mem_oom_action = DEFAULT");

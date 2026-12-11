@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `streamhelper/client.go`: the log backup metadata in PD's etcd, the
 //! parts TiDB reads and writes. Go pages prefix scans (`prefixScanner`);
 //! the etcd client here reads a prefix in one range request.
@@ -46,7 +45,8 @@ pub trait MetaStore: Send + Sync {
     ///
     /// # Errors
     /// The request error; a timeout is a [`RetryableMetaError`].
-    fn get_with_timeout(&self, key: &[u8], timeout: std::time::Duration) -> Result<Option<Vec<u8>>>;
+    fn get_with_timeout(&self, key: &[u8], timeout: std::time::Duration)
+        -> Result<Option<Vec<u8>>>;
     /// Go `Get(prefix, WithPrefix())`: the pairs in key order and the
     /// response header revision.
     ///
@@ -58,7 +58,8 @@ pub trait MetaStore: Send + Sync {
     ///
     /// # Errors
     /// The request error.
-    fn scan(&self, from: &[u8], to: &[u8], limit: usize) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool)>;
+    fn scan(&self, from: &[u8], to: &[u8], limit: usize)
+        -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool)>;
     /// Go `Put`.
     ///
     /// # Errors
@@ -68,7 +69,12 @@ pub trait MetaStore: Send + Sync {
     ///
     /// # Errors
     /// The request error; a timeout is a [`RetryableMetaError`].
-    fn put_with_timeout(&self, key: &[u8], value: &[u8], timeout: std::time::Duration) -> Result<()>;
+    fn put_with_timeout(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        timeout: std::time::Duration,
+    ) -> Result<()>;
     /// Go `Delete`.
     ///
     /// # Errors
@@ -118,16 +124,30 @@ impl MetaStore for tidb_pd_client::EtcdClient {
         Self::get(self, key).map_err(etcd_error)
     }
 
-    fn get_with_timeout(&self, key: &[u8], timeout: std::time::Duration) -> Result<Option<Vec<u8>>> {
+    fn get_with_timeout(
+        &self,
+        key: &[u8],
+        timeout: std::time::Duration,
+    ) -> Result<Option<Vec<u8>>> {
         Self::get_with_timeout(self, key, timeout).map_err(etcd_error)
     }
 
     fn get_prefix(&self, prefix: &[u8]) -> Result<PrefixRead> {
-        let (kvs, revision) = self.get_prefix_metadata_with_revision(prefix).map_err(etcd_error)?;
-        Ok((kvs.into_iter().map(|kv| (kv.key, kv.value)).collect(), revision))
+        let (kvs, revision) = self
+            .get_prefix_metadata_with_revision(prefix)
+            .map_err(etcd_error)?;
+        Ok((
+            kvs.into_iter().map(|kv| (kv.key, kv.value)).collect(),
+            revision,
+        ))
     }
 
-    fn scan(&self, from: &[u8], to: &[u8], limit: usize) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
+    fn scan(
+        &self,
+        from: &[u8],
+        to: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
         Self::scan(self, from, to, i64::try_from(limit).unwrap_or(i64::MAX)).map_err(etcd_error)
     }
 
@@ -135,7 +155,12 @@ impl MetaStore for tidb_pd_client::EtcdClient {
         Self::put(self, key, value).map_err(etcd_error)
     }
 
-    fn put_with_timeout(&self, key: &[u8], value: &[u8], timeout: std::time::Duration) -> Result<()> {
+    fn put_with_timeout(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        timeout: std::time::Duration,
+    ) -> Result<()> {
         Self::put_with_timeout(self, key, value, timeout).map_err(etcd_error)
     }
 
@@ -192,14 +217,17 @@ mod base64_bytes {
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         let v: Option<String> = Option::deserialize(d)?;
         v.map_or(Ok(Vec::new()), |s| {
-            base64::engine::general_purpose::STANDARD.decode(s).map_err(serde::de::Error::custom)
+            base64::engine::general_purpose::STANDARD
+                .decode(s)
+                .map_err(serde::de::Error::custom)
         })
     }
 }
 
 /// Go `os.Hostname`, with Go's `[err: ...]` text on failure.
 fn hostname() -> String {
-    tidb_sem::operating_system_hostname().unwrap_or_else(|| "[err: hostname unavailable]".to_owned())
+    tidb_sem::operating_system_hostname()
+        .unwrap_or_else(|| "[err: hostname unavailable]".to_owned())
 }
 
 /// Go `RFC3339Time.String` of `time.Now()` in the local zone.
@@ -280,7 +308,10 @@ impl MetaDataClient {
     /// Go `TaskByInfo`.
     #[must_use]
     pub fn task_by_info(&self, info: StreamBackupTaskInfo) -> Task {
-        Task { cli: self.clone(), info }
+        Task {
+            cli: self.clone(),
+            info,
+        }
     }
 
     /// Go `GetAllTasksWithRevision`.
@@ -318,10 +349,18 @@ impl Task {
         let prefix = ranges_of(&self.info.name);
         let kvs = scan_etcd_prefix(&*self.cli.client, &prefix)
             .all_pages(64)
-            .map_err(|e| errors::annotate(e, format!("failed to fetch ranges of task {}", self.info.name)))?;
+            .map_err(|e| {
+                errors::annotate(
+                    e,
+                    format!("failed to fetch ranges of task {}", self.info.name),
+                )
+            })?;
         Ok(kvs
             .into_iter()
-            .map(|(k, v)| Range { start_key: k[prefix.len()..].to_vec(), end_key: v })
+            .map(|(k, v)| Range {
+                start_key: k[prefix.len()..].to_vec(),
+                end_key: v,
+            })
             .collect())
     }
 }

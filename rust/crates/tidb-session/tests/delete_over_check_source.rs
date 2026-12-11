@@ -28,7 +28,10 @@ fn delete_bypasses_check_reads_do_not_recheck() {
     assert!(error.contains("is violated"), "{error}");
 
     // Deleting the would-violate row is allowed: DELETE has no CHECK pass.
-    assert_eq!(try_sql(&mut session, "delete from t where id = 2"), "affected 1");
+    assert_eq!(
+        try_sql(&mut session, "delete from t where id = 2"),
+        "affected 1"
+    );
     assert_eq!(rows(&mut session, "select id, a from t"), "i:1|i:5");
 
     // Reads over the remaining (valid) rows are unaffected.

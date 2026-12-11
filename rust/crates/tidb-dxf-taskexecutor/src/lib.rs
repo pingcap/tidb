@@ -32,8 +32,16 @@ mod task_executor;
 #[cfg(test)]
 mod task_executor_tests;
 
-pub use interface::{BaseStepExecutor, Error, Extension, TaskExecutor, TaskExecutorError, TaskTable};
-pub use manager::{Manager, MAX_SUBTASK_CHECK_INTERVAL, SUBTASK_CHECK_INTERVAL, TASK_CHECK_INTERVAL};
-pub use register::{clear_task_executors, get_task_executor_factory, register_task_type, FactoryFn};
+pub use interface::{
+    BaseStepExecutor, Error, Extension, TaskExecutor, TaskExecutorError, TaskTable,
+};
+pub use manager::{
+    Manager, MAX_SUBTASK_CHECK_INTERVAL, SUBTASK_CHECK_INTERVAL, TASK_CHECK_INTERVAL,
+};
+pub use register::{
+    clear_task_executors, get_task_executor_factory, register_task_type, FactoryFn,
+};
 pub use slot::SlotManager;
-pub use task_executor::{AfterRunSubtask, BaseTaskExecutor, MockTiDBShutdown, Param, DETECT_PARAM_MODIFY_INTERVAL};
+pub use task_executor::{
+    AfterRunSubtask, BaseTaskExecutor, MockTiDBShutdown, Param, DETECT_PARAM_MODIFY_INTERVAL,
+};

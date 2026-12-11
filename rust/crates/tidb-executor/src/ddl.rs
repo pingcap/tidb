@@ -36,14 +36,13 @@ mod tests_modify_column_type;
 mod tests_table_partition;
 
 pub use hypo_index::set_advisor_hypo_index;
-pub use indexes::{index_backfill_error};
-
+pub use indexes::index_backfill_error;
 
 use crate::driver::DriverError;
 #[cfg(any(test, feature = "test-util"))]
-use tidb_infoschema::SessionExtendedInfoSchema;
-#[cfg(any(test, feature = "test-util"))]
 use tidb_ast::{DdlStmt, Stmt};
+#[cfg(any(test, feature = "test-util"))]
+use tidb_infoschema::SessionExtendedInfoSchema;
 
 /// Go `CREATE TABLE` through its job, in one process: the table built from
 /// the statement (`BuildTableInfoWithStmt`), the ids the job draws
@@ -142,14 +141,17 @@ pub fn create_table_in_catalog(
         &create.columns,
     )
     .map_err(refused)?;
-    tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))
-        .map_err(DriverError::Mysql)?;
+    tidb_ddl_build::storage_class::check_storage_class_admission(
+        &info.engine_attribute,
+        Some(&info),
+    )
+    .map_err(DriverError::Mysql)?;
     tidb_ddl_build::table_info_build::set_create_table_split_policies(
         create,
         &mut info,
         &tidb_exprctx::Columns::time_zone(mb_ctx.get_expr_ctx().get_eval_ctx()),
     )
-        .map_err(refused)?;
+    .map_err(refused)?;
     tidb_ddl_build::table_info_build::check_table_info_valid_extra(
         &mut |warning| mb_ctx.append_warning(warning),
         None,
@@ -171,7 +173,12 @@ pub fn create_table_in_catalog(
     info.state = tidb_model::SchemaState::PUBLIC;
     let db_id = catalog.database_id(&database).unwrap_or_default();
     let auto_ids = tidb_table::table_from_meta::LocalTableAutoIds::default();
-    let table = tidb_table::table_from_meta::cluster_table(&info, &tidb_table::table_from_meta::AutoIdSource::In { db_id, ids: &auto_ids },
+    let table = tidb_table::table_from_meta::cluster_table(
+        &info,
+        &tidb_table::table_from_meta::AutoIdSource::In {
+            db_id,
+            ids: &auto_ids,
+        },
     )
     .map_err(DriverError::unsupported)?;
     catalog.register_kv_in(&database, &name, table)?;
@@ -192,7 +199,10 @@ fn fixture_global_id() -> i64 {
 /// registering a TiKV-byte-backed table in `catalog`. Returns whether a table
 /// was created (`false` only for `IF NOT EXISTS` over an existing name).
 #[cfg(any(test, feature = "test-util"))]
-pub fn run_create_table_on(sql: &str, catalog: &mut SessionExtendedInfoSchema) -> Result<bool, DriverError> {
+pub fn run_create_table_on(
+    sql: &str,
+    catalog: &mut SessionExtendedInfoSchema,
+) -> Result<bool, DriverError> {
     // A stock session's context: UTC, the SHIPPED strict `sql_mode` and
     // `tidb_enable_clustered_index` ON (`StmtContext`'s derived `Default`
     // is non-strict and leaves clustering at Go's zero value, OFF).
@@ -217,10 +227,14 @@ pub fn run_create_table_on_with(
     let stmt = tidb_parser::parse(sql)
         .map_err(|e| DriverError::from(tidb_util::misc::syntax_error(format!("{e:?}"))))?;
     let Stmt::Ddl(ddl) = &stmt else {
-        return Err(DriverError::unsupported("only CREATE TABLE is supported here"));
+        return Err(DriverError::unsupported(
+            "only CREATE TABLE is supported here",
+        ));
     };
     let DdlStmt::CreateTable(create) = &**ddl else {
-        return Err(DriverError::unsupported("only CREATE TABLE is supported here"));
+        return Err(DriverError::unsupported(
+            "only CREATE TABLE is supported here",
+        ));
     };
     // Go's statement path: `Compile`'s preprocessor (`checkCreateTableGrammar`)
     // before the DDL executor.

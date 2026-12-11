@@ -256,7 +256,11 @@ pub(crate) fn create_table_with_info_job<S: MetaSnapshot>(
         let existing = existing.read();
         // Go `ast.Ident{Schema: schema.Name, Name: tbInfo.Name}`: the stored
         // schema's name.
-        let ident = format!("{}.{}", database.read().name.original(), info.name.original());
+        let ident = format!(
+            "{}.{}",
+            database.read().name.original(),
+            info.name.original()
+        );
         let exists = || {
             DdlPlanError::from(
                 tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS
@@ -393,7 +397,9 @@ pub fn batch_create_table_with_info<S: MetaSnapshot>(
         |value| entry_too_large = infos.len() as i64 > value.int(),
     );
     if entry_too_large {
-        return Err(DdlPlanError::from(tidb_kv::kv_errors::ERR_ENTRY_TOO_LARGE.fast_gen_by_args(&[])));
+        return Err(DdlPlanError::from(
+            tidb_kv::kv_errors::ERR_ENTRY_TOO_LARGE.fast_gen_by_args(&[]),
+        ));
     }
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
     let mut warnings = Vec::new();
@@ -449,7 +455,9 @@ pub fn batch_create_table_with_info<S: MetaSnapshot>(
                 involving.extend(shared);
             }
             // Go: a nil job (the table exists under OnExistIgnore) is skipped.
-            Some(AddIndexSubmission::AlreadySatisfied { warnings: notes, .. }) => {
+            Some(AddIndexSubmission::AlreadySatisfied {
+                warnings: notes, ..
+            }) => {
                 warnings.extend(notes);
             }
             None => {}
@@ -522,8 +530,15 @@ fn build_create_table_like_info(
     )
     .map_err(DdlPlanError::Admission)?;
     // Go `checkStorageClassAdmission` on the built metadata covers LIKE.
-    tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))
-        .map_err(|error| DdlPlanError::Admission(tidb_ddl_build::table_info_build::DdlAdmissionError::from_mysql_error(error)))?;
+    tidb_ddl_build::storage_class::check_storage_class_admission(
+        &info.engine_attribute,
+        Some(&info),
+    )
+    .map_err(|error| {
+        DdlPlanError::Admission(
+            tidb_ddl_build::table_info_build::DdlAdmissionError::from_mysql_error(error),
+        )
+    })?;
     if let Some(existing) = find_table(&catalog, &database.read(), table) {
         let existing = existing.read();
         if if_not_exists {
@@ -613,8 +628,15 @@ pub fn build_session_temporary_table_info(
         &create.columns,
     )
     .map_err(DdlPlanError::Admission)?;
-    tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))
-        .map_err(|error| DdlPlanError::Admission(tidb_ddl_build::table_info_build::DdlAdmissionError::from_mysql_error(error)))?;
+    tidb_ddl_build::storage_class::check_storage_class_admission(
+        &info.engine_attribute,
+        Some(&info),
+    )
+    .map_err(|error| {
+        DdlPlanError::Admission(
+            tidb_ddl_build::table_info_build::DdlAdmissionError::from_mysql_error(error),
+        )
+    })?;
     // Go hands `e.store` over; `isTableTiFlashSupported` refuses a temporary
     // table before the store is read.
     check_table_info_valid_extra(&|| Ok(0), database.name.original(), &mut info, warnings)?;
@@ -708,11 +730,15 @@ pub(super) fn on_create_view(
     let mut info = handle.read().clone_like_go();
     info.state = SchemaState::NONE;
     let old = database
-        .read().deprecated_tables
+        .read()
+        .deprecated_tables
         .iter_deref()
         .find(|table| table.read().name.lowercase() == info.name.lowercase())
         .map(|table| table.read().id);
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onDDLCreateView", &mut active.job);
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/ddl/onDDLCreateView",
+        &mut active.job,
+    );
     if old.is_some() && !or_replace {
         return Err(cancel_ddl_job(
             active,
@@ -725,12 +751,16 @@ pub(super) fn on_create_view(
     let meta_error = |error| job_meta_error(&meta, error);
     if let Some(old) = old.filter(|_| or_replace) {
         // Go `DropTableOrView` and `GetAutoIDAccessors(...).Del()`.
-        meta.drop_table_or_view(database_id, old).map_err(meta_error)?;
-        meta.auto_ids(database_id, old).delete().map_err(meta_error)?;
+        meta.drop_table_or_view(database_id, old)
+            .map_err(meta_error)?;
+        meta.auto_ids(database_id, old)
+            .delete()
+            .map_err(meta_error)?;
     }
     // Go `createTableOrViewWithCheck`.
     check_table_info_valid(&info).map_err(|error| cancel_ddl_job(active, error))?;
-    meta.create_table_or_view(database_id, &info).map_err(meta_error)?;
+    meta.create_table_or_view(database_id, &info)
+        .map_err(meta_error)?;
     *handle.write() = info.clone_like_go();
     // Go `SetSchemaDiffForCreateView`.
     let diff = SchemaDiff {
@@ -799,7 +829,8 @@ pub(super) fn on_create_sequence(
     let mut info = handle.read().clone_like_go();
     // Go `checkTableNotExists`.
     if database
-        .read().deprecated_tables
+        .read()
+        .deprecated_tables
         .iter_deref()
         .any(|table| table.read().name.lowercase() == info.name.lowercase())
     {
@@ -912,7 +943,9 @@ pub(super) fn on_alter_sequence(
             .collect();
         (args.ident.clone(), options)
     };
-    let mut info = checked_job_table(txn, active, false)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, false)?
+        .read()
+        .clone_like_go();
     let database_id = active.job.schema_id;
     let Some(old) = info.sequence.as_ref().map(|shared| shared.read().clone()) else {
         return Err(cancel_ddl_job(

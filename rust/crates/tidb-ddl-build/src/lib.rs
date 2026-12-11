@@ -23,44 +23,44 @@ use tidb_jemalloc as _;
 
 use tidb_terror::MysqlError;
 
-pub mod plan_error;
+pub mod auto_random;
+pub mod backfilling;
+pub mod check_constraint;
+pub mod cluster;
+pub mod column_changes;
 pub mod column_defaults;
 pub mod column_field_type;
-pub mod foreign_key;
-pub mod index;
-pub mod check_constraint;
+pub mod column_types;
 pub mod constraint_names;
+pub mod ddl_executor;
+pub mod expression_index;
+pub mod foreign_key;
+pub mod generated_column;
+pub mod index;
+pub mod label_rules;
+pub mod materialized_view;
+pub mod metabuild;
+pub mod modify_column_change;
+pub mod modify_column_type;
+pub mod multi_schema_change;
+pub mod partition_ddl;
+pub mod partition_interval;
+pub mod partition_reorg;
+pub mod plan_error;
+pub mod reorg_errors;
+pub mod sequence;
+pub mod session_context;
+pub mod session_pool;
 pub mod split_region;
 pub mod storage_class;
 pub mod storage_class_interval;
-pub mod modify_column_change;
-pub mod modify_column_type;
-pub mod partition_interval;
-pub mod table_partition_range;
-pub mod table_partition_list;
-pub mod table_info_build;
-pub mod materialized_view;
-pub mod table_partition;
-pub mod table_lock;
-pub mod column_changes;
-pub mod table_lifecycle;
-pub mod label_rules;
-pub mod partition_ddl;
-pub mod multi_schema_change;
-pub mod cluster;
-pub mod ddl_executor;
-pub mod sequence;
-pub mod metabuild;
-pub mod session_context;
-pub mod session_pool;
-pub mod backfilling;
-pub mod partition_reorg;
-pub mod reorg_errors;
 pub mod table_backfill;
-pub mod column_types;
-pub mod auto_random;
-pub mod expression_index;
-pub mod generated_column;
+pub mod table_info_build;
+pub mod table_lifecycle;
+pub mod table_lock;
+pub mod table_partition;
+pub mod table_partition_list;
+pub mod table_partition_range;
 
 /// What a comment is attached to, for Go `validateCommentLength`'s error.
 #[derive(Clone, Copy)]
@@ -177,9 +177,7 @@ pub fn create_table_ttl_info(
         {
             return Err(tidb_terror::MysqlError::from_terror(
                 &tidb_dbterror::ERR_SET_TTL_OPTION_FOR_NON_TTL_TABLE
-                    .gen_with_stack_by_args(&[("TTL_JOB_INTERVAL".to_owned())
-                        .to_string()
-                        .into()]),
+                    .gen_with_stack_by_args(&[("TTL_JOB_INTERVAL".to_owned()).to_string().into()]),
             ));
         }
     }
@@ -200,8 +198,7 @@ pub fn set_temporary_type(
                 Ok(tidb_model::TempTableType::GLOBAL)
             } else {
                 Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_UNSUPPORTED_ON_COMMIT_PRESERVE
-                        .gen_with_stack_by_args(&[]),
+                    &tidb_dbterror::ERR_UNSUPPORTED_ON_COMMIT_PRESERVE.gen_with_stack_by_args(&[]),
                 ))
             }
         }
@@ -219,8 +216,7 @@ pub const MAX_IDENTIFIER_LENGTH: usize = 64;
 pub fn check_too_long_identifier(name: &str) -> Result<(), MysqlError> {
     if name.chars().count() > MAX_IDENTIFIER_LENGTH {
         return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_TOO_LONG_IDENT
-                .gen_with_stack_by_args(&[name.to_owned().into()]),
+            &tidb_dbterror::ERR_TOO_LONG_IDENT.gen_with_stack_by_args(&[name.to_owned().into()]),
         ));
     }
     Ok(())
@@ -266,9 +262,7 @@ pub fn ttl_info_from_options(
         {
             let interval_time_unit =
                 tidb_model::time_unit_type_from_keyword(unit).ok_or_else(|| {
-                    tidb_terror::MysqlError::unknown(format!(
-                        "`{unit}` is not a TTL interval unit"
-                    ))
+                    tidb_terror::MysqlError::unknown(format!("`{unit}` is not a TTL interval unit"))
                 })?;
             info = Some(tidb_model::TTLInfo {
                 column_name: tidb_ast::CiString::from(column.as_str()),

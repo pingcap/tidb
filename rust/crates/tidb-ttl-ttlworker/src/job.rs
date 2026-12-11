@@ -71,7 +71,12 @@ pub const FINISH_JOB_HISTORY_TEMPLATE: &str = "UPDATE mysql.tidb_ttl_job_history
 	WHERE job_id = %?";
 
 /// Go `finishJobSQL`.
-pub fn finish_job_sql(table_id: i64, finish_time: &GoTime, summary: &str, job_id: &str) -> (&'static str, Vec<Datum>) {
+pub fn finish_job_sql(
+    table_id: i64,
+    finish_time: &GoTime,
+    summary: &str,
+    job_id: &str,
+) -> (&'static str, Vec<Datum>) {
     (
         FINISH_JOB_TEMPLATE,
         vec![
@@ -117,7 +122,11 @@ pub fn create_job_history_sql(
 }
 
 /// Go `finishJobHistorySQL`.
-pub fn finish_job_history_sql(job_id: &str, finish_time: &GoTime, summary: &TtlSummary) -> (&'static str, Vec<Datum>) {
+pub fn finish_job_history_sql(
+    job_id: &str,
+    finish_time: &GoTime,
+    summary: &TtlSummary,
+) -> (&'static str, Vec<Datum>) {
     (
         FINISH_JOB_HISTORY_TEMPLATE,
         vec![
@@ -159,17 +168,26 @@ impl TtlJob {
         debug_assert_eq!(se.get_session_vars().location(), *now.location());
         // at this time, the job.ctx may have been canceled (to cancel this job)
         // even when it's canceled, we'll need to update the states, so use another context
-        se.run_in_txn(&tidb_gocontext::Context::background(), 
+        se.run_in_txn(
+            &tidb_gocontext::Context::background(),
             &mut || {
                 let execute = |(sql, args): (&str, Vec<Datum>)| {
                     se.execute_sql(&tidb_gocontext::Context::background(), sql, &args)
                         .map(drop)
                         .map_err(|err| SessionError(wrap_execute_sql(err, sql)))
                 };
-                execute(finish_job_sql(self.table_id, now, &summary.summary_text, &self.id))?;
+                execute(finish_job_sql(
+                    self.table_id,
+                    now,
+                    &summary.summary_text,
+                    &self.id,
+                ))?;
                 execute(remove_task_for_job(&self.id))?;
                 let mut result = execute(finish_job_history_sql(&self.id, now, summary));
-                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ttl/ttlworker/ttl-finish", &mut result);
+                tidb_failpoint::inject_call(
+                    "github.com/pingcap/tidb/pkg/ttl/ttlworker/ttl-finish",
+                    &mut result,
+                );
                 result
             },
             TxnMode::PESSIMISTIC,

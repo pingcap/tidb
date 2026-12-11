@@ -22,10 +22,20 @@ fn mview_test_kit() -> (UnistoreClusterStack, Arc<ConfiguredUserStore>, Session)
     (stack, users, tk)
 }
 
-fn user_session(stack: &UnistoreClusterStack, users: &ConfiguredUserStore, connection_id: u64, user: &str) -> Session {
+fn user_session(
+    stack: &UnistoreClusterStack,
+    users: &ConfiguredUserStore,
+    connection_id: u64,
+    user: &str,
+) -> Session {
     let mut session = stack
         .factory
-        .open_session(super::super::super::node_fixture::session_context_with_identity(connection_id, log_in(users, user)))
+        .open_session(
+            super::super::super::node_fixture::session_context_with_identity(
+                connection_id,
+                log_in(users, user),
+            ),
+        )
         .unwrap();
     must_exec_all(&mut session, &["set tidb_mview_enable = on"]);
     session
@@ -38,7 +48,11 @@ fn must_exec_mview_maintenance(tk: &mut Session, sql: &str) {
 
 fn rows_of(tk: &mut Session, sql: &str) -> Vec<Vec<Option<String>>> {
     let rows = answer(tk, sql);
-    serde_json::from_str(rows.strip_prefix("RS:").unwrap_or_else(|| panic!("{sql}: {rows}"))).unwrap()
+    serde_json::from_str(
+        rows.strip_prefix("RS:")
+            .unwrap_or_else(|| panic!("{sql}: {rows}")),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -83,7 +97,14 @@ fn test_alter_materialized_view_log_purge_updates_next_unix_seconds_with_mlog_al
         "ALTER command denied",
     );
     let mlog = latest_table(&stack, "$mlog$t_mlog_purge_priv");
-    assert_eq!(mlog.materialized_view_log.as_ref().unwrap().read().purge_next, "DATE_ADD(NOW(), INTERVAL 25 MINUTE)");
+    assert_eq!(
+        mlog.materialized_view_log
+            .as_ref()
+            .unwrap()
+            .read()
+            .purge_next,
+        "DATE_ADD(NOW(), INTERVAL 25 MINUTE)"
+    );
     assert_eq!(
         answer(
             &mut tk,
@@ -94,7 +115,13 @@ fn test_alter_materialized_view_log_purge_updates_next_unix_seconds_with_mlog_al
         ),
         r#"RS:[["1","1","1"]]"#
     );
-    must_exec_all(&mut tk, &["drop user 'mv_alter_purge_u'@'%'", "drop user 'mv_alter_purge_select_u'@'%'"]);
+    must_exec_all(
+        &mut tk,
+        &[
+            "drop user 'mv_alter_purge_u'@'%'",
+            "drop user 'mv_alter_purge_select_u'@'%'",
+        ],
+    );
 }
 
 #[test]
@@ -108,34 +135,88 @@ fn test_alter_materialized_view_log_add_column_basic() {
         "alter materialized view log on t_mlog_add_column add column (n, s, d, note)",
     ]);
     let mlog = latest_table(&stack, "$mlog$t_mlog_add_column");
-    let tracked: Vec<String> =
-        mlog.materialized_view_log.as_ref().unwrap().read().columns.iter().map(|column| column.original().to_owned()).collect();
+    let tracked: Vec<String> = mlog
+        .materialized_view_log
+        .as_ref()
+        .unwrap()
+        .read()
+        .columns
+        .iter()
+        .map(|column| column.original().to_owned())
+        .collect();
     assert_eq!(tracked, ["id", "n", "s", "d", "note"]);
-    let columns: Vec<tidb_model::ColumnInfo> = mlog.columns.iter_deref().map(|column| column.read().clone()).collect();
-    let names: Vec<&str> = columns.iter().map(|column| column.name.original()).collect();
-    assert_eq!(names, ["id", "n", "s", "d", "note", "_MLOG$_DML_TYPE", "_MLOG$_OLD_NEW"]);
-    let column = |name: &str| columns.iter().find(|column| column.name.lowercase() == name).unwrap().clone();
+    let columns: Vec<tidb_model::ColumnInfo> = mlog
+        .columns
+        .iter_deref()
+        .map(|column| column.read().clone())
+        .collect();
+    let names: Vec<&str> = columns
+        .iter()
+        .map(|column| column.name.original())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "id",
+            "n",
+            "s",
+            "d",
+            "note",
+            "_MLOG$_DML_TYPE",
+            "_MLOG$_OLD_NEW"
+        ]
+    );
+    let column = |name: &str| {
+        columns
+            .iter()
+            .find(|column| column.name.lowercase() == name)
+            .unwrap()
+            .clone()
+    };
     for name in ["n", "s", "d", "note"] {
-        assert!(tidb_mysql::has_not_null_flag(column(name).field_type.flags() as usize), "{name}");
+        assert!(
+            tidb_mysql::has_not_null_flag(column(name).field_type.flags() as usize),
+            "{name}"
+        );
     }
     let origin_default = |name: &str| format!("{}", column(name).get_origin_default_value());
     assert_eq!(origin_default("n"), "0");
     assert_eq!(origin_default("s"), " ");
     assert_eq!(origin_default("d"), "0000-00-00");
     assert_eq!(origin_default("note"), " ");
-    assert_eq!(column("note").field_type.code(), tidb_datatype::FieldTypeCode::Blob);
+    assert_eq!(
+        column("note").field_type.code(),
+        tidb_datatype::FieldTypeCode::Blob
+    );
     assert_eq!(
         answer(&mut tk, "select n, hex(s), cast(d as char), hex(note), `_MLOG$_DML_TYPE`, `_MLOG$_OLD_NEW` from `$mlog$t_mlog_add_column`"),
         r#"RS:[["0","20","0000-00-00","20","I","1"]]"#
     );
-    let show = rows_of(&mut tk, "show create materialized view log on t_mlog_add_column");
+    let show = rows_of(
+        &mut tk,
+        "show create materialized view log on t_mlog_add_column",
+    );
     let show = show[0][1].clone().unwrap();
-    assert!(show.contains("CREATE MATERIALIZED VIEW LOG ON `t_mlog_add_column` (`id`, `n`, `s`, `d`, `note`)"), "{show}");
+    assert!(
+        show.contains(
+            "CREATE MATERIALIZED VIEW LOG ON `t_mlog_add_column` (`id`, `n`, `s`, `d`, `note`)"
+        ),
+        "{show}"
+    );
 
     must_exec_mview_maintenance(&mut tk, "delete from `$mlog$t_mlog_add_column`");
-    must_exec_all(&mut tk, &["update t_mlog_add_column set untouched = 101 where id = 1"]);
-    assert_eq!(answer(&mut tk, "select * from `$mlog$t_mlog_add_column`"), "RS:[]");
-    must_exec_all(&mut tk, &["update t_mlog_add_column set s = 'new' where id = 1"]);
+    must_exec_all(
+        &mut tk,
+        &["update t_mlog_add_column set untouched = 101 where id = 1"],
+    );
+    assert_eq!(
+        answer(&mut tk, "select * from `$mlog$t_mlog_add_column`"),
+        "RS:[]"
+    );
+    must_exec_all(
+        &mut tk,
+        &["update t_mlog_add_column set s = 'new' where id = 1"],
+    );
     let mut changed = rows_of(&mut tk, "select id, n, s, cast(d as char), note, `_MLOG$_DML_TYPE`, `_MLOG$_OLD_NEW` from `$mlog$t_mlog_add_column`");
     changed.sort();
     let want: Vec<Vec<Option<String>>> = [
@@ -147,49 +228,91 @@ fn test_alter_materialized_view_log_add_column_basic() {
     .collect();
     assert_eq!(changed, want);
 
-    must_exec_all(&mut tk, &[
-        "create table t_mlog_add_column_atomic (id int, b int, c int)",
-        "create materialized view log on t_mlog_add_column_atomic (id)",
-    ]);
-    let cancel_tk = Arc::new(std::sync::Mutex::new(stack.factory.open_session(session_context(3003)).unwrap()));
+    must_exec_all(
+        &mut tk,
+        &[
+            "create table t_mlog_add_column_atomic (id int, b int, c int)",
+            "create materialized view log on t_mlog_add_column_atomic (id)",
+        ],
+    );
+    let cancel_tk = Arc::new(std::sync::Mutex::new(
+        stack.factory.open_session(session_context(3003)).unwrap(),
+    ));
     let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel_done = Arc::new(std::sync::Mutex::new(None::<String>));
     {
-        let _after_sync = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-            let (cancel_tk, triggered, cancel_done) = (Arc::clone(&cancel_tk), Arc::clone(&triggered), Arc::clone(&cancel_done));
-            move |job| {
-                let job = job.downcast_mut::<tidb_model::Job>().unwrap();
-                if triggered.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    return;
+        let _after_sync = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+            {
+                let (cancel_tk, triggered, cancel_done) = (
+                    Arc::clone(&cancel_tk),
+                    Arc::clone(&triggered),
+                    Arc::clone(&cancel_done),
+                );
+                move |job| {
+                    let job = job.downcast_mut::<tidb_model::Job>().unwrap();
+                    if triggered.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    let matches = job.type_ == tidb_model::ActionType::ACTION_MULTI_SCHEMA_CHANGE
+                        && job.schema_name.to_string() == "test"
+                        && job.table_name.to_string() == "$mlog$t_mlog_add_column_atomic"
+                        && job.multi_schema_info.as_ref().is_some_and(|info| {
+                            let info = info.read();
+                            info.sub_jobs.len() == 2
+                                && info.sub_jobs.iter_deref().nth(1).is_some_and(|sub| {
+                                    sub.read().schema_state
+                                        == tidb_model::SchemaState::WRITE_REORGANIZATION
+                                })
+                        });
+                    if !matches {
+                        triggered.store(false, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
+                    let result = answer(
+                        &mut cancel_tk.lock().unwrap(),
+                        &format!("admin cancel ddl jobs {}", job.id),
+                    );
+                    *cancel_done.lock().unwrap() = Some(result);
                 }
-                let matches = job.type_ == tidb_model::ActionType::ACTION_MULTI_SCHEMA_CHANGE
-                    && job.schema_name.to_string() == "test"
-                    && job.table_name.to_string() == "$mlog$t_mlog_add_column_atomic"
-                    && job.multi_schema_info.as_ref().is_some_and(|info| {
-                        let info = info.read();
-                        info.sub_jobs.len() == 2
-                            && info.sub_jobs.iter_deref().nth(1).is_some_and(|sub| sub.read().schema_state == tidb_model::SchemaState::WRITE_REORGANIZATION)
-                    });
-                if !matches {
-                    triggered.store(false, std::sync::atomic::Ordering::SeqCst);
-                    return;
-                }
-                let result = answer(&mut cancel_tk.lock().unwrap(), &format!("admin cancel ddl jobs {}", job.id));
-                *cancel_done.lock().unwrap() = Some(result);
-            }
-        });
-        exec_err_contains(&mut tk, "alter materialized view log on t_mlog_add_column_atomic add column (b, c)", "Cancelled DDL job");
+            },
+        );
+        exec_err_contains(
+            &mut tk,
+            "alter materialized view log on t_mlog_add_column_atomic add column (b, c)",
+            "Cancelled DDL job",
+        );
     }
-    let cancelled = cancel_done.lock().unwrap().clone().expect("expected mlog multi-column add cancellation");
+    let cancelled = cancel_done
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("expected mlog multi-column add cancellation");
     assert!(cancelled.contains("successful"), "{cancelled}");
     let atomic = latest_table(&stack, "$mlog$t_mlog_add_column_atomic");
-    let tracked: Vec<String> =
-        atomic.materialized_view_log.as_ref().unwrap().read().columns.iter().map(|column| column.original().to_owned()).collect();
+    let tracked: Vec<String> = atomic
+        .materialized_view_log
+        .as_ref()
+        .unwrap()
+        .read()
+        .columns
+        .iter()
+        .map(|column| column.original().to_owned())
+        .collect();
     assert_eq!(tracked, ["id"]);
-    assert!(!atomic.columns.iter_deref().any(|column| matches!(column.read().name.lowercase(), "b" | "c")));
-    let show = rows_of(&mut tk, "show create materialized view log on t_mlog_add_column_atomic");
+    assert!(!atomic
+        .columns
+        .iter_deref()
+        .any(|column| matches!(column.read().name.lowercase(), "b" | "c")));
+    let show = rows_of(
+        &mut tk,
+        "show create materialized view log on t_mlog_add_column_atomic",
+    );
     let show = show[0][1].clone().unwrap();
-    assert!(show.contains("CREATE MATERIALIZED VIEW LOG ON `t_mlog_add_column_atomic` (`id`)"), "{show}");
+    assert!(
+        show.contains("CREATE MATERIALIZED VIEW LOG ON `t_mlog_add_column_atomic` (`id`)"),
+        "{show}"
+    );
     assert!(!show.contains("`b`") && !show.contains("`c`"), "{show}");
 }
 
@@ -240,7 +363,14 @@ fn test_alter_materialized_view_log_purge_best_effort_info_update_warning() {
         "{warnings}"
     );
     let mlog = latest_table(&stack, "$mlog$t_mlog_info_lock");
-    assert_eq!(mlog.materialized_view_log.as_ref().unwrap().read().purge_next, "DATE_ADD(NOW(), INTERVAL 25 MINUTE)");
+    assert_eq!(
+        mlog.materialized_view_log
+            .as_ref()
+            .unwrap()
+            .read()
+            .purge_next,
+        "DATE_ADD(NOW(), INTERVAL 25 MINUTE)"
+    );
     assert_eq!(
         single_value(&mut tk, &format!("select NEXT_PURGE_UNIX_SECONDS = {EXPECTED_NEXT_UNIX_SECONDS} from mysql.tidb_mlog_purge_info where MLOG_ID = {id}")),
         "1"
@@ -252,35 +382,53 @@ fn test_alter_materialized_view_log_purge_best_effort_info_update_warning() {
 fn test_alter_materialized_view_log_add_column_privilege() {
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (stack, users, mut tk) = mview_test_kit();
-    must_exec_all(&mut tk, &[
-        "create table t_add_mlog_priv (a int, b int)",
-        "create materialized view log on t_add_mlog_priv (a)",
-        "create user 'u_add_mlog_no_select'@'%' identified by 'abc'",
-        "create user 'u_add_mlog_ok'@'%' identified by 'abc'",
-        "grant alter on test.`$mlog$t_add_mlog_priv` to 'u_add_mlog_no_select'@'%'",
-    ]);
+    must_exec_all(
+        &mut tk,
+        &[
+            "create table t_add_mlog_priv (a int, b int)",
+            "create materialized view log on t_add_mlog_priv (a)",
+            "create user 'u_add_mlog_no_select'@'%' identified by 'abc'",
+            "create user 'u_add_mlog_ok'@'%' identified by 'abc'",
+            "grant alter on test.`$mlog$t_add_mlog_priv` to 'u_add_mlog_no_select'@'%'",
+        ],
+    );
     exec_err_contains(
         &mut user_session(&stack, &users, 3005, "u_add_mlog_no_select"),
         "alter materialized view log on test.t_add_mlog_priv add column (b)",
         "SELECT command denied",
     );
-    must_exec_all(&mut tk, &[
-        "grant alter on test.`$mlog$t_add_mlog_priv` to 'u_add_mlog_ok'@'%'",
-        "grant select on test.t_add_mlog_priv to 'u_add_mlog_ok'@'%'",
-    ]);
-    must_exec_all(&mut user_session(&stack, &users, 3006, "u_add_mlog_ok"), &["alter materialized view log on test.t_add_mlog_priv add column (b)"]);
-    must_exec_all(&mut tk, &["drop user 'u_add_mlog_no_select'@'%'", "drop user 'u_add_mlog_ok'@'%'"]);
+    must_exec_all(
+        &mut tk,
+        &[
+            "grant alter on test.`$mlog$t_add_mlog_priv` to 'u_add_mlog_ok'@'%'",
+            "grant select on test.t_add_mlog_priv to 'u_add_mlog_ok'@'%'",
+        ],
+    );
+    must_exec_all(
+        &mut user_session(&stack, &users, 3006, "u_add_mlog_ok"),
+        &["alter materialized view log on test.t_add_mlog_priv add column (b)"],
+    );
+    must_exec_all(
+        &mut tk,
+        &[
+            "drop user 'u_add_mlog_no_select'@'%'",
+            "drop user 'u_add_mlog_ok'@'%'",
+        ],
+    );
 }
 
 #[test]
 fn test_alter_materialized_view_log_add_column_supports_new_materialized_view() {
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let (_stack, _users, mut tk) = mview_test_kit();
-    must_exec_all(&mut tk, &[
-        "create table t_add_mlog_mv (a int not null, b int not null, c int not null)",
-        "insert into t_add_mlog_mv values (1, 10, 100), (1, 20, 200), (2, 30, 300)",
-        "create materialized view log on t_add_mlog_mv (a, b)",
-    ]);
+    must_exec_all(
+        &mut tk,
+        &[
+            "create table t_add_mlog_mv (a int not null, b int not null, c int not null)",
+            "insert into t_add_mlog_mv values (1, 10, 100), (1, 20, 200), (2, 30, 300)",
+            "create materialized view log on t_add_mlog_mv (a, b)",
+        ],
+    );
     exec_err_contains(
         &mut tk,
         "create materialized view mv_add_mlog_col_before (a, s, cnt) refresh fast as select a, sum(c), count(1) from t_add_mlog_mv group by a",
@@ -290,11 +438,26 @@ fn test_alter_materialized_view_log_add_column_supports_new_materialized_view() 
         "alter materialized view log on t_add_mlog_mv add column (c)",
         "create materialized view mv_add_mlog_col_after (a, s, cnt) refresh fast as select a, sum(c), count(1) from t_add_mlog_mv group by a",
     ]);
-    assert_eq!(answer(&mut tk, "select a, s, cnt from mv_add_mlog_col_after order by a"), r#"RS:[["1","300","2"],["2","300","1"]]"#);
-    must_exec_all(&mut tk, &[
-        "update t_add_mlog_mv set c = 150 where a = 1 and b = 10",
-        "insert into t_add_mlog_mv values (2, 40, 400)",
-        "refresh materialized view mv_add_mlog_col_after fast",
-    ]);
-    assert_eq!(answer(&mut tk, "select a, s, cnt from mv_add_mlog_col_after order by a"), r#"RS:[["1","350","2"],["2","700","2"]]"#);
+    assert_eq!(
+        answer(
+            &mut tk,
+            "select a, s, cnt from mv_add_mlog_col_after order by a"
+        ),
+        r#"RS:[["1","300","2"],["2","300","1"]]"#
+    );
+    must_exec_all(
+        &mut tk,
+        &[
+            "update t_add_mlog_mv set c = 150 where a = 1 and b = 10",
+            "insert into t_add_mlog_mv values (2, 40, 400)",
+            "refresh materialized view mv_add_mlog_col_after fast",
+        ],
+    );
+    assert_eq!(
+        answer(
+            &mut tk,
+            "select a, s, cnt from mv_add_mlog_col_after order by a"
+        ),
+        r#"RS:[["1","350","2"],["2","700","2"]]"#
+    );
 }

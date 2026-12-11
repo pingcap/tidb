@@ -36,9 +36,15 @@ fn test_set_ddl_reorg_max_write_speed() {
 
     // valid values
     for val in [1_i64, 0, 100, 1024 * 1024, 2_147_483_647, PIB] {
-        tk.must_exec(&format!("set @@global.tidb_ddl_reorg_max_write_speed = {val}"));
-        assert_eq!(val, tidb_vardef::DDL_REORG_MAX_WRITE_SPEED.load(Ordering::SeqCst));
-        tk.must_query("select @@global.tidb_ddl_reorg_max_write_speed").check([val.to_string()]);
+        tk.must_exec(&format!(
+            "set @@global.tidb_ddl_reorg_max_write_speed = {val}"
+        ));
+        assert_eq!(
+            val,
+            tidb_vardef::DDL_REORG_MAX_WRITE_SPEED.load(Ordering::SeqCst)
+        );
+        tk.must_query("select @@global.tidb_ddl_reorg_max_write_speed")
+            .check([val.to_string()]);
     }
     // Go computes each expectation with `units.RAMInBytes`.
     for (val, expected) in [
@@ -51,13 +57,22 @@ fn test_set_ddl_reorg_max_write_speed() {
         ("2147483647", 2_147_483_647),
         ("1125899906842624" /* 1PiB */, PIB),
     ] {
-        tk.must_exec(&format!("set @@global.tidb_ddl_reorg_max_write_speed = '{val}'"));
-        assert_eq!(expected, tidb_vardef::DDL_REORG_MAX_WRITE_SPEED.load(Ordering::SeqCst));
-        tk.must_query("select @@global.tidb_ddl_reorg_max_write_speed").check([expected.to_string()]);
+        tk.must_exec(&format!(
+            "set @@global.tidb_ddl_reorg_max_write_speed = '{val}'"
+        ));
+        assert_eq!(
+            expected,
+            tidb_vardef::DDL_REORG_MAX_WRITE_SPEED.load(Ordering::SeqCst)
+        );
+        tk.must_query("select @@global.tidb_ddl_reorg_max_write_speed")
+            .check([expected.to_string()]);
     }
 
     // invalid values
     tk.must_exec_to_err("set @@global.tidb_ddl_reorg_max_write_speed = -1");
     tk.must_exec_to_err("set @@global.tidb_ddl_reorg_max_write_speed = invalid_val");
-    tk.must_exec_to_err(&format!("set @@global.tidb_ddl_reorg_max_write_speed = {}", PIB + 1));
+    tk.must_exec_to_err(&format!(
+        "set @@global.tidb_ddl_reorg_max_write_speed = {}",
+        PIB + 1
+    ));
 }

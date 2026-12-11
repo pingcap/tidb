@@ -56,9 +56,13 @@ fn table_create_duplicate_drop_truncate_rename_round_trip() {
         let values: Vec<String> = (start..start + 500)
             .map(|i| format!("({i}, {i}, {i})"))
             .collect();
-        tk.must_exec(&format!("insert into test_table.t values {}", values.join(", ")));
+        tk.must_exec(&format!(
+            "insert into test_table.t values {}",
+            values.join(", ")
+        ));
     }
-    tk.must_query("select count(*) from test_table.t").check(["2000"]);
+    tk.must_query("select count(*) from test_table.t")
+        .check(["2000"]);
 
     // Go: testDropTable -- the table is gone afterwards.
     tk.must_exec("drop table test_table.t");
@@ -68,7 +72,8 @@ fn table_create_duplicate_drop_truncate_rename_round_trip() {
     tk.must_exec("create table tt (c1 int, c2 int, c3 int)");
     tk.must_exec("insert into test_table.tt values (1, 1, 1)");
     tk.must_exec("truncate table test_table.tt");
-    tk.must_query("select count(*) from test_table.tt").check(["0"]);
+    tk.must_query("select count(*) from test_table.tt")
+        .check(["0"]);
 
     // Go: rename across schemas (testRenameTable) -- the table moves with its
     // definition, empty after the truncate.
@@ -77,7 +82,8 @@ fn table_create_duplicate_drop_truncate_rename_round_trip() {
     let schema = tk.info_schema();
     assert!(schema.contains_in("test_rename_table", "tt"));
     assert!(!schema.contains_in("test_table", "tt"));
-    tk.must_query("select count(*) from test_rename_table.tt").check(["0"]);
+    tk.must_query("select count(*) from test_rename_table.tt")
+        .check(["0"]);
 
     // Go: ALTER CACHE / NO CACHE toggles the meta's cache status
     // (checkTableCacheTest / checkTableNoCacheTest read
@@ -157,7 +163,10 @@ fn rename_tables_moves_both_pairs_in_one_statement() {
     // MultipleTableInfos[0].Name.L == "tt1" and [1].Name.L == "tt2" -- the
     // meta records the new names in pair order. No job history exists here;
     // the schema contains exactly the new names, in the order it tracks.
-    assert_eq!(schema.table_names("test_table").unwrap(), vec!["tt1", "tt2"]);
+    assert_eq!(
+        schema.table_names("test_table").unwrap(),
+        vec!["tt1", "tt2"]
+    );
 }
 
 // --- TestAlterTTL (pkg/ddl/table_test.go:537), create half ---

@@ -2,7 +2,7 @@
 
 //! Go `builtin_compare_vec{,_generated}.go` and `builtin_other_vec_generated.go`.
 
-use super::{Kernel, ScalarFunction, vec_eval};
+use super::{vec_eval, Kernel, ScalarFunction};
 use crate::{Columns, EvalError};
 use std::cmp::Ordering;
 use tidb_ast::BinaryOp;
@@ -10,7 +10,7 @@ use tidb_chunk::{
     chunk::Chunk,
     column::{Column, RawCells},
 };
-use tidb_datatype::{Collator, Datum, EvalType, MYDECIMAL_STRUCT_SIZE, MyDecimal};
+use tidb_datatype::{Collator, Datum, EvalType, MyDecimal, MYDECIMAL_STRUCT_SIZE};
 use tidb_proto::tipb::ScalarFuncSig;
 
 /// Go `builtin{Greatest,Least,Interval}*Sig.vectorized`.
@@ -421,7 +421,7 @@ impl<'a> PackedValues<'a> {
 
     #[inline]
     fn compare(self, other: Self, left: usize, right: usize, collator: Collator) -> Ordering {
-        use crate::coerce::{Integer, integer_cmp};
+        use crate::coerce::{integer_cmp, Integer};
         let integer = |cell, unsigned| {
             if unsigned {
                 Integer::Unsigned(u64::from_ne_bytes(cell))

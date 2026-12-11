@@ -18,13 +18,13 @@
 
 use std::error::Error;
 
+/// Go `kv.ErrWriteConflictInTiDB` (the generator spells it `..._TI_DB`).
+pub use crate::kv_errors::ERR_WRITE_CONFLICT_IN_TI_DB as ERR_WRITE_CONFLICT_IN_TIDB;
 pub use crate::kv_errors::{
     ERR_ASSERTION_FAILED, ERR_CANNOT_SET_NIL_VALUE, ERR_ENTRY_TOO_LARGE, ERR_INVALID_TXN,
     ERR_KEY_EXISTS, ERR_KEY_TOO_LARGE, ERR_LOCK_EXPIRE, ERR_NOT_EXIST, ERR_NOT_IMPLEMENTED,
     ERR_SHARED_LOCK_LOST, ERR_TXN_RETRYABLE, ERR_TXN_TOO_LARGE, ERR_WRITE_CONFLICT,
 };
-/// Go `kv.ErrWriteConflictInTiDB` (the generator spells it `..._TI_DB`).
-pub use crate::kv_errors::ERR_WRITE_CONFLICT_IN_TI_DB as ERR_WRITE_CONFLICT_IN_TIDB;
 
 /// Go `kv.TxnRetryableMark`: changing it would change TiDB's external
 /// error-message contract.
@@ -48,8 +48,15 @@ pub fn is_err_not_found(error: Option<&(dyn Error + 'static)>) -> bool {
 /// Go `kv.GenKeyExistsErr`: the key columns joined by `-`; the message
 /// template's `%-.64s` / `%-.192s` bound them.
 #[must_use]
-pub fn gen_key_exists_err<S: AsRef<str>>(key_columns: &[S], key_name: &str) -> tidb_terror::TerrorError {
-    let columns = key_columns.iter().map(AsRef::as_ref).collect::<Vec<_>>().join("-");
+pub fn gen_key_exists_err<S: AsRef<str>>(
+    key_columns: &[S],
+    key_name: &str,
+) -> tidb_terror::TerrorError {
+    let columns = key_columns
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join("-");
     ERR_KEY_EXISTS.fast_gen_by_args(&[columns.as_str().into(), key_name.into()])
 }
 
@@ -80,7 +87,10 @@ mod tests {
         let generated = gen_key_exists_err(&["one", "two"], "primary");
         assert!(ERR_KEY_EXISTS.equal(Some(&generated)));
         assert!(!ERR_NOT_EXIST.equal(Some(&generated)));
-        assert_eq!(generated.message(), "Duplicate entry 'one-two' for key 'primary'");
+        assert_eq!(
+            generated.message(),
+            "Duplicate entry 'one-two' for key 'primary'"
+        );
     }
 
     /// Go's `%-.64s` precision counts runes, so a long multibyte key is cut
@@ -89,7 +99,10 @@ mod tests {
     fn key_exists_precision_counts_characters() {
         let long = "数".repeat(70);
         let generated = gen_key_exists_err(&[long.as_str()], "k");
-        assert_eq!(generated.message(), format!("Duplicate entry '{}' for key 'k'", "数".repeat(64)));
+        assert_eq!(
+            generated.message(),
+            format!("Duplicate entry '{}' for key 'k'", "数".repeat(64))
+        );
     }
 
     #[test]

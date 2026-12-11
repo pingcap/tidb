@@ -26,7 +26,9 @@
 
 use crate::chunk_util::MSG_ERR_SEL_NOT_NIL;
 use crate::column::{selection_order_for_bitmap, Column};
-use crate::column_slot::{ColumnHandle, ColumnRead, ColumnRef, ColumnSlot, ColumnWrite, SharedOwner};
+use crate::column_slot::{
+    ColumnHandle, ColumnRead, ColumnRef, ColumnSlot, ColumnWrite, SharedOwner,
+};
 use crate::compare::search_column_datum;
 use crate::row::Row;
 use tidb_datatype::{Datum, FieldType, MyDecimal, MySqlDuration, Time, VectorFloat32};
@@ -44,9 +46,14 @@ pub const ZERO_CAPACITY: usize = 0;
 impl Column {
     /// The cell at physical `row` as a datum of `field_type`, checked: Go's
     /// typed cell getters (`GetDecimal`, `GetTime`, ...) as one read.
-    pub fn try_datum(&self, row: usize, field_type: &FieldType) -> Result<Datum, crate::row::RowDatumError> {
+    pub fn try_datum(
+        &self,
+        row: usize,
+        field_type: &FieldType,
+    ) -> Result<Datum, crate::row::RowDatumError> {
         let mut datum = Datum::Null;
-        crate::row::DatumCell { column: self, row }.try_datum_with_buffer(0, field_type, &mut datum)?;
+        crate::row::DatumCell { column: self, row }
+            .try_datum_with_buffer(0, field_type, &mut datum)?;
         Ok(datum)
     }
 }
@@ -349,7 +356,10 @@ impl Chunk {
         self.columns[index].same_identity(&other.columns[other_index])
     }
 
-    pub(crate) fn shared_column_owner(&self, index: usize) -> Option<std::ptr::NonNull<SharedOwner>> {
+    pub(crate) fn shared_column_owner(
+        &self,
+        index: usize,
+    ) -> Option<std::ptr::NonNull<SharedOwner>> {
         self.columns.get(index).and_then(ColumnSlot::shared_owner)
     }
 
@@ -626,11 +636,7 @@ impl Chunk {
     }
 
     /// Initialize a new or recycled shell before appending the column slots.
-    pub(crate) fn prepare_allocator_shell(
-        &mut self,
-        capacity: usize,
-        required_rows: usize,
-    ) {
+    pub(crate) fn prepare_allocator_shell(&mut self, capacity: usize, required_rows: usize) {
         debug_assert!(self.columns.is_empty());
         self.columns_initialized = true;
         self.capacity = capacity;
@@ -801,7 +807,9 @@ impl Chunk {
     #[inline]
     pub fn append_checked_json_bytes(&mut self, col_idx: usize, encoded: &[u8]) -> bool {
         self.append_json_bytes_with_layout(
-            col_idx, encoded, tidb_datatype::BinaryJSON::check_encoded_layout(encoded),
+            col_idx,
+            encoded,
+            tidb_datatype::BinaryJSON::check_encoded_layout(encoded),
         )
     }
 
@@ -819,7 +827,8 @@ impl Chunk {
             return false;
         }
         self.append_sel(col_idx);
-        self.columns[col_idx].with_write(|column| column.append_checked_json_bytes(encoded, layout));
+        self.columns[col_idx]
+            .with_write(|column| column.append_checked_json_bytes(encoded, layout));
         true
     }
 
@@ -1175,7 +1184,8 @@ impl Chunk {
         }
         let rows = selection.iter().copied();
         let contiguous_start = selection.first().copied().filter(|&begin| {
-            rows.clone().eq(begin..begin.saturating_add(selection.len()))
+            rows.clone()
+                .eq(begin..begin.saturating_add(selection.len()))
         });
         for (destination, source) in copy.columns.iter_mut().zip(&self.columns) {
             destination.append_rows_from(source, rows.clone(), contiguous_start);
@@ -2057,7 +2067,10 @@ mod tests {
             source.column_mut(1).set_null(1, true);
             let bytes = bytes::Bytes::from(codec.encode(&source));
             let mut wire = Chunk::new_empty_chunk(&fields);
-            assert!(codec.try_decode_bytes_to_chunk(&bytes, &mut wire).unwrap().is_empty());
+            assert!(codec
+                .try_decode_bytes_to_chunk(&bytes, &mut wire)
+                .unwrap()
+                .is_empty());
 
             for mut chunk in [source, wire] {
                 let data_capacity = chunk.column(1).get_data_cap();
@@ -2283,7 +2296,9 @@ mod tests {
         let input = bytes::Bytes::from(aligned).slice(offset..);
 
         let mut decoded = Chunk::new_chunk_with_capacity(&fields, 2);
-        codec.try_decode_bytes_to_chunk(&input, &mut decoded).unwrap();
+        codec
+            .try_decode_bytes_to_chunk(&input, &mut decoded)
+            .unwrap();
         let snapshot = decoded.get_row(0).get_vector_float32(0);
         let mut second = decoded.get_row(0).get_vector_float32(0);
         assert_eq!(snapshot.elements().as_ptr(), second.elements().as_ptr());
@@ -2346,7 +2361,9 @@ mod tests {
         shifted.extend_from_slice(&encoded);
         let input = bytes::Bytes::from(shifted).slice(offset..);
         let mut decoded = Chunk::new_chunk_with_capacity(&fields, 1);
-        codec.try_decode_bytes_to_chunk(&input, &mut decoded).unwrap();
+        codec
+            .try_decode_bytes_to_chunk(&input, &mut decoded)
+            .unwrap();
         let row = decoded.get_row(0);
         let raw = row.get_bytes(0);
         assert_eq!(raw.as_ref(), &with_suffix);
@@ -2362,7 +2379,10 @@ mod tests {
         assert_eq!(checked.elements()[0], 1.0);
         // The suffix puts the second cell at a non-aligned offset even in
         // the cached buffer. Its decoded float bytes still match.
-        assert_eq!(decoded.get_row(1).get_vector_float32(0).serialize(), expected);
+        assert_eq!(
+            decoded.get_row(1).get_vector_float32(0).serialize(),
+            expected
+        );
 
         decoded.reset();
         decoded.append_vector_float32(0, &VectorFloat32::init(1536));
@@ -3061,7 +3081,10 @@ fn reused_packed_string_datum_can_select_another_row() {
     let mut field = fields[0].clone();
     field.set_collation_name("utf8mb4_bin");
     chunk.get_row(1).datum_with_buffer(0, &field, &mut datum);
-    assert_eq!(datum.go_bytes().as_ptr(), chunk.column(0).get_bytes(1).as_ptr());
+    assert_eq!(
+        datum.go_bytes().as_ptr(),
+        chunk.column(0).get_bytes(1).as_ptr()
+    );
     assert_eq!(datum.as_string().unwrap().collation().name(), "utf8mb4_bin");
 
     chunk.reset();
@@ -3099,13 +3122,22 @@ fn wide_cell_snapshot_survives_reusing_an_aliased_column() {
         let row = alias.get_row(0);
         assert!(row.try_borrow_var_bytes(0).is_none());
         let snapshot = row.try_retain_var_cell(0).unwrap();
-        let retained_string = row.try_snapshot_var_cell_view(0, None).unwrap()
-            .into_retained_string(1..payload.len(), fields[0].collation()).unwrap();
+        let retained_string = row
+            .try_snapshot_var_cell_view(0, None)
+            .unwrap()
+            .into_retained_string(1..payload.len(), fields[0].collation())
+            .unwrap();
         let bytes = row.get_bytes(0);
         let raw = row.get_raw(0);
         let string = row.get_string(0);
         let datum = row.get_datum(0, &fields[0]);
-        let views = [&snapshot[..], &bytes, &raw, string.as_bytes(), datum.go_bytes()];
+        let views = [
+            &snapshot[..],
+            &bytes,
+            &raw,
+            string.as_bytes(),
+            datum.go_bytes(),
+        ];
         let source_ptr = alias.column(0).get_bytes(0).as_ptr();
         assert_eq!(retained_string.bytes().as_ptr(), source_ptr.wrapping_add(1));
         for view in views {
@@ -3113,10 +3145,16 @@ fn wide_cell_snapshot_survives_reusing_an_aliased_column() {
         }
         assert_eq!(column_snapshot.get_bytes(0).as_ptr(), source_ptr);
         assert!(alias.get_row(1).try_retain_var_cell(0).is_none());
-        assert!(alias.get_row(1).try_snapshot_var_cell_view(0, None).is_none());
+        assert!(alias
+            .get_row(1)
+            .try_snapshot_var_cell_view(0, None)
+            .is_none());
         assert!(alias.get_row(1).get_string(0).is_empty());
         let short_string = alias.get_row(2).get_string(0);
-        let short_snapshot = alias.get_row(2).try_snapshot_var_cell_view(0, None).unwrap();
+        let short_snapshot = alias
+            .get_row(2)
+            .try_snapshot_var_cell_view(0, None)
+            .unwrap();
         assert_eq!(
             short_string.as_bytes().as_ptr(),
             alias.column(0).get_bytes(2).as_ptr(),
@@ -3125,7 +3163,10 @@ fn wide_cell_snapshot_survives_reusing_an_aliased_column() {
 
         source.reset();
         source.append_bytes(0, &replacement);
-        assert_eq!(alias.get_row(0).get_bytes(0).as_ref(), replacement.as_slice());
+        assert_eq!(
+            alias.get_row(0).get_bytes(0).as_ref(),
+            replacement.as_slice()
+        );
         assert_eq!(column_snapshot.get_bytes(0).as_ref(), payload.as_slice());
         assert!(column_snapshot.is_null(1));
         assert_eq!(short_string.as_bytes(), short);
@@ -3330,7 +3371,9 @@ fn row_to_string_preserves_raw_bytes_before_vector_text() {
     frame.extend(codec.encode(&source));
     let frame = bytes::Bytes::from(frame).slice(1..);
     let mut decoded = Chunk::new_empty_chunk(&fields);
-    codec.try_decode_bytes_to_chunk(&frame, &mut decoded).unwrap();
+    codec
+        .try_decode_bytes_to_chunk(&frame, &mut decoded)
+        .unwrap();
 
     let expected = b"\xff, [-0,1.25,+Inf,17,-2.5]\n\x80, NULL\n";
     assert_eq!(source.to_string(&fields).as_bytes(), expected);

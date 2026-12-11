@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 use crate::bad_null::*;
-use tidb_datatype::{BinaryJSON, BinaryJSONValue, BinaryLiteral, CoreTime, Datum, Decimal, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum, MysqlSet, StringDatum, Time, TimeType};
+use tidb_datatype::{
+    BinaryJSON, BinaryJSONValue, BinaryLiteral, CoreTime, Datum, Decimal, FieldType, FieldTypeCode,
+    MySqlDuration, MysqlEnum, MysqlSet, StringDatum, Time, TimeType,
+};
 
 use crate::DriverError;
 use tidb_datatype::{FieldTypeBuilder, FieldTypeFlags};

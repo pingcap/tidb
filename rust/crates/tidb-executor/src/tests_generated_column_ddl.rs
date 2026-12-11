@@ -14,19 +14,19 @@
 
 #[allow(unused_imports)]
 use std::cell::{Cell, RefCell};
+use tidb_datatype::FieldTypeCode;
 #[allow(unused_imports)]
 use tidb_datatype::{Datum, FieldType};
 #[allow(unused_imports)]
-use tidb_expr::expression::Expression;
+use tidb_ddl_build::generated_column::*;
 #[allow(unused_imports)]
 use tidb_expr::column_resolver::ColumnResolver;
 #[allow(unused_imports)]
+use tidb_expr::expression::Expression;
+#[allow(unused_imports)]
 use tidb_hack::GoCaseCompare;
 #[allow(unused_imports)]
-use tidb_ddl_build::generated_column::*;
-#[allow(unused_imports)]
 use tidb_table::generated_column::*;
-use tidb_datatype::FieldTypeCode;
 
 fn materialize<S: GeneratedColumnSlot>(
     columns: &[S],
@@ -106,7 +106,8 @@ fn chain(stored: bool) -> Vec<Slot> {
             build_like_default_escape: b'\\',
             zone_sensitive: resolver.zone_was_read(),
             like_default_escape_sensitive: resolver.like_default_escape_was_read(),
-        }.into()
+        }
+        .into()
     };
     vec![
         Slot {
@@ -179,8 +180,7 @@ fn only_virtual_recomputes_a_virtual_column() {
 fn an_unknown_dependency_is_reported_by_name() {
     let names = vec!["a".to_owned()];
     let types = vec![int_type()];
-    let resolver =
-        TableColumnResolver::new(&names, &types, tidb_datatype::SessionTimeZone::utc());
+    let resolver = TableColumnResolver::new(&names, &types, tidb_datatype::SessionTimeZone::utc());
     let expr = parse_generated_expr("zz + 1");
     assert!(tidb_expr::column_resolver::rewrite_expr_resolved(&expr, &resolver).is_err());
     assert_eq!(resolver.missing_name().as_deref(), Some("zz"));
@@ -190,8 +190,7 @@ fn an_unknown_dependency_is_reported_by_name() {
 fn dependencies_are_the_offsets_the_expression_reads() {
     let names = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
     let types = vec![int_type(), int_type(), int_type()];
-    let resolver =
-        TableColumnResolver::new(&names, &types, tidb_datatype::SessionTimeZone::utc());
+    let resolver = TableColumnResolver::new(&names, &types, tidb_datatype::SessionTimeZone::utc());
     let expr = parse_generated_expr("c + a");
     tidb_expr::column_resolver::rewrite_expr_resolved(&expr, &resolver).unwrap();
     assert_eq!(resolver.dependencies(), vec![2, 0]);

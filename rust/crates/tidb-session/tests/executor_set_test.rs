@@ -54,26 +54,64 @@ fn test_set_cluster_config() {
     tk.session()
         .set_test_set_config_server_info(Arc::new(move || Ok(servers_info.clone())));
 
-    let err = |tk: &mut TestKit, sql: &str| tk.exec_to_err(sql).expect("the statement fails").message;
-    assert_eq!(err(&mut tk, "set config xxx log.level='info'"), "unknown type xxx");
-    assert_eq!(err(&mut tk, "set config tidb log.level='info'"), "TiDB doesn't support to change configs online, please use SQL variables");
-    assert_eq!(err(&mut tk, "set config tso log.level='info'"), "tso doesn't support to change configs online");
-    assert_eq!(err(&mut tk, "set config scheduling log.level='info'"), "scheduling doesn't support to change configs online");
-    assert_eq!(err(&mut tk, "set config '127.0.0.1:1111' log.level='info'"), "TiDB doesn't support to change configs online, please use SQL variables");
-    assert_eq!(err(&mut tk, "set config '127.a.b.c:1234' log.level='info'"), "invalid instance 127.a.b.c:1234"); // name doesn't resolve.
-    assert_eq!(err(&mut tk, "set config 'example.com:1111' log.level='info'"), "instance example.com:1111 is not found in this cluster"); // name resolves.
-    assert_eq!(err(&mut tk, "set config tikv log.level=null"), "can't set config to null");
-    assert_eq!(err(&mut tk, "set config '1.1.1.1:1111' log.level='info'"), "instance 1.1.1.1:1111 is not found in this cluster");
-    assert_eq!(err(&mut tk, "set config tikv `raftstore.max-peer-down-duration`=DEFAULT"), "Unknown DEFAULT for SET CONFIG");
-    assert!(err(&mut tk, "set config tiflash `server.snap-max-write-bytes-per-sec`='500MB'")
-        .contains("This command can only change config items begin with 'raftstore-proxy'"));
+    let err =
+        |tk: &mut TestKit, sql: &str| tk.exec_to_err(sql).expect("the statement fails").message;
+    assert_eq!(
+        err(&mut tk, "set config xxx log.level='info'"),
+        "unknown type xxx"
+    );
+    assert_eq!(
+        err(&mut tk, "set config tidb log.level='info'"),
+        "TiDB doesn't support to change configs online, please use SQL variables"
+    );
+    assert_eq!(
+        err(&mut tk, "set config tso log.level='info'"),
+        "tso doesn't support to change configs online"
+    );
+    assert_eq!(
+        err(&mut tk, "set config scheduling log.level='info'"),
+        "scheduling doesn't support to change configs online"
+    );
+    assert_eq!(
+        err(&mut tk, "set config '127.0.0.1:1111' log.level='info'"),
+        "TiDB doesn't support to change configs online, please use SQL variables"
+    );
+    assert_eq!(
+        err(&mut tk, "set config '127.a.b.c:1234' log.level='info'"),
+        "invalid instance 127.a.b.c:1234"
+    ); // name doesn't resolve.
+    assert_eq!(
+        err(&mut tk, "set config 'example.com:1111' log.level='info'"),
+        "instance example.com:1111 is not found in this cluster"
+    ); // name resolves.
+    assert_eq!(
+        err(&mut tk, "set config tikv log.level=null"),
+        "can't set config to null"
+    );
+    assert_eq!(
+        err(&mut tk, "set config '1.1.1.1:1111' log.level='info'"),
+        "instance 1.1.1.1:1111 is not found in this cluster"
+    );
+    assert_eq!(
+        err(
+            &mut tk,
+            "set config tikv `raftstore.max-peer-down-duration`=DEFAULT"
+        ),
+        "Unknown DEFAULT for SET CONFIG"
+    );
+    assert!(err(
+        &mut tk,
+        "set config tiflash `server.snap-max-write-bytes-per-sec`='500MB'"
+    )
+    .contains("This command can only change config items begin with 'raftstore-proxy'"));
 
     let http_cnt = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&http_cnt);
-    tk.session().set_test_set_config_http_handler(Arc::new(move |_, _| {
-        counter.fetch_add(1, Ordering::SeqCst);
-        Ok((200, "200 OK".to_owned(), String::new()))
-    }));
+    tk.session()
+        .set_test_set_config_http_handler(Arc::new(move |_, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok((200, "200 OK".to_owned(), String::new()))
+        }));
     tk.must_exec("set config tikv log.level='info'");
     assert_eq!(http_cnt.load(Ordering::SeqCst), 2);
 
@@ -83,25 +121,35 @@ fn test_set_cluster_config() {
 
     http_cnt.store(0, Ordering::SeqCst);
     let counter = Arc::clone(&http_cnt);
-    tk.session().set_test_set_config_http_handler(Arc::new(move |_, body| {
-        counter.fetch_add(1, Ordering::SeqCst);
-        // The `raftstore.` prefix is stripped.
-        let got: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(got, serde_json::json!({"server.snap-max-write-bytes-per-sec": "500MB"}));
-        Ok((200, "200 OK".to_owned(), String::new()))
-    }));
-    tk.must_exec("set config tiflash `raftstore-proxy.server.snap-max-write-bytes-per-sec`='500MB'");
+    tk.session()
+        .set_test_set_config_http_handler(Arc::new(move |_, body| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            // The `raftstore.` prefix is stripped.
+            let got: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                got,
+                serde_json::json!({"server.snap-max-write-bytes-per-sec": "500MB"})
+            );
+            Ok((200, "200 OK".to_owned(), String::new()))
+        }));
+    tk.must_exec(
+        "set config tiflash `raftstore-proxy.server.snap-max-write-bytes-per-sec`='500MB'",
+    );
     assert_eq!(http_cnt.load(Ordering::SeqCst), 1);
 
     http_cnt.store(0, Ordering::SeqCst);
     tk.session()
         .set_test_set_config_http_handler(Arc::new(|_, _| Err("something wrong".to_owned())));
     tk.must_exec("set config tikv log.level='info'");
-    tk.must_query("show warnings").check(["Warning 1105 something wrong", "Warning 1105 something wrong"]);
+    tk.must_query("show warnings").check([
+        "Warning 1105 something wrong",
+        "Warning 1105 something wrong",
+    ]);
 
-    tk.session().set_test_set_config_http_handler(Arc::new(|_, _| {
-        Ok((400, "400 Bad Request".to_owned(), "WRONG".to_owned()))
-    }));
+    tk.session()
+        .set_test_set_config_http_handler(Arc::new(|_, _| {
+            Ok((400, "400 Bad Request".to_owned(), "WRONG".to_owned()))
+        }));
     tk.must_exec("set config tikv log.level='info'");
     tk.must_query("show warnings").check([
         "Warning 1105 bad request to http://127.0.0.1:5555/config: WRONG",
@@ -117,16 +165,25 @@ fn test_set_cluster_config() {
 fn show_variables_answers_get_session_hooks() {
     let mut tk = TestKit::new();
     tk.must_query("select 1/0").check(["<nil>"]);
-    tk.must_query("show variables like 'warning_count'").check(["warning_count 1"]);
+    tk.must_query("show variables like 'warning_count'")
+        .check(["warning_count 1"]);
     tk.must_query("select @@warning_count").check(["0"]);
-    tk.must_query("show variables like 'error_count'").check(["error_count 0"]);
-    tk.must_query("show variables like 'last_insert_id'").check(["last_insert_id 0"]);
-    tk.must_query("show variables like 'tidb_current_ts'").check(["tidb_current_ts 0"]);
-    tk.must_query("show variables like 'last_plan_from_cache'").check(["last_plan_from_cache OFF"]);
-    tk.must_query("show variables like 'rand_seed1'").check(["rand_seed1 0"]);
+    tk.must_query("show variables like 'error_count'")
+        .check(["error_count 0"]);
+    tk.must_query("show variables like 'last_insert_id'")
+        .check(["last_insert_id 0"]);
+    tk.must_query("show variables like 'tidb_current_ts'")
+        .check(["tidb_current_ts 0"]);
+    tk.must_query("show variables like 'last_plan_from_cache'")
+        .check(["last_plan_from_cache OFF"]);
+    tk.must_query("show variables like 'rand_seed1'")
+        .check(["rand_seed1 0"]);
     let timestamp = tk.must_query("show variables like 'timestamp'");
     let value: f64 = timestamp.rows()[0][1].parse().unwrap();
-    assert!(value > 1.0e9, "timestamp reads the statement's time: {value}");
+    assert!(
+        value > 1.0e9,
+        "timestamp reads the statement's time: {value}"
+    );
     tk.must_exec("set rand_seed1 = 7");
     tk.must_query("select @@rand_seed1").check(["0"]);
 }
@@ -147,7 +204,8 @@ fn authentication_ldap_variables_configure_the_ldap_impls() {
     )
     .check(["389 10 SCRAM-SHA-1 uid 0"]);
     tk.must_exec("set global authentication_ldap_simple_bind_root_pwd = 'pw'");
-    tk.must_query("select @@global.authentication_ldap_simple_bind_root_pwd").check(["******"]);
+    tk.must_query("select @@global.authentication_ldap_simple_bind_root_pwd")
+        .check(["******"]);
     tk.must_query("show global variables like 'authentication_ldap_simple_bind_root_pwd'")
         .check(["authentication_ldap_simple_bind_root_pwd ******"]);
     // The table keeps the password; only `GetGlobal` masks it.
@@ -155,15 +213,22 @@ fn authentication_ldap_variables_configure_the_ldap_impls() {
         "select variable_value from mysql.global_variables where variable_name = 'authentication_ldap_simple_bind_root_pwd'",
     )
     .check(["pw"]);
-    assert_eq!(tidb_privilege_ldap::LDAP_SIMPLE_AUTH_IMPL.get_bind_root_pw(), "pw");
+    assert_eq!(
+        tidb_privilege_ldap::LDAP_SIMPLE_AUTH_IMPL.get_bind_root_pw(),
+        "pw"
+    );
     tk.must_exec("set global authentication_ldap_simple_server_port = 1636");
-    assert_eq!(tidb_privilege_ldap::LDAP_SIMPLE_AUTH_IMPL.get_ldap_server_port(), 1636);
+    assert_eq!(
+        tidb_privilege_ldap::LDAP_SIMPLE_AUTH_IMPL.get_ldap_server_port(),
+        1636
+    );
     tk.must_get_err_msg(
         "set global authentication_ldap_simple_auth_method_name = 'x'",
         "auth method X is not supported",
     );
     tk.must_exec_to_err("set global authentication_ldap_sasl_ca_path = '/nonexistent/ca'");
-    tk.must_query("select @@global.authentication_ldap_sasl_ca_path").check(["/nonexistent/ca"]);
+    tk.must_query("select @@global.authentication_ldap_sasl_ca_path")
+        .check(["/nonexistent/ca"]);
     tk.must_exec("set global authentication_ldap_sasl_ca_path = ''");
     tk.must_exec("set global authentication_ldap_simple_bind_root_pwd = ''");
     tk.must_exec("set global authentication_ldap_simple_server_port = 389");
@@ -183,7 +248,8 @@ fn a_new_session_loads_each_variable_through_its_set_session() {
     tk2.must_query("select @@character_set_server, @@collation_server")
         .check(["latin1 latin1_bin"]);
     tk2.must_exec("set collation_connection = 'gbk_bin'");
-    tk2.must_query("select @@character_set_connection").check(["gbk"]);
+    tk2.must_query("select @@character_set_connection")
+        .check(["gbk"]);
     tk.must_exec("set global collation_server = default");
 }
 
@@ -198,9 +264,11 @@ fn global_reads_of_process_state_variables_answer_from_the_process() {
     let mut tk = TestKit::new();
     tk.must_exec("set global tidb_ttl_job_enable = OFF");
     assert!(!tidb_vardef::ENABLE_TTL_JOB.load(SeqCst));
-    tk.must_query("select @@global.tidb_ttl_job_enable").check(["0"]);
+    tk.must_query("select @@global.tidb_ttl_job_enable")
+        .check(["0"]);
     tidb_vardef::ENABLE_TTL_JOB.store(true, SeqCst);
-    tk.must_query("select @@global.tidb_ttl_job_enable").check(["1"]);
+    tk.must_query("select @@global.tidb_ttl_job_enable")
+        .check(["1"]);
     tk.must_exec("set global tidb_ttl_scan_worker_count = 7");
     assert_eq!(tidb_vardef::TTL_SCAN_WORKER_COUNT.load(SeqCst), 7);
     tk.must_query("show global variables like 'tidb_ttl_scan_worker_count'")
@@ -218,13 +286,17 @@ fn global_reads_of_process_state_use_gos_formatting() {
     let _serial = serial();
     let mut tk = TestKit::new();
     tk.must_exec("set global tidb_memory_usage_alarm_ratio = 0.00001");
-    tk.must_query("select @@global.tidb_memory_usage_alarm_ratio").check(["1e-05"]);
+    tk.must_query("select @@global.tidb_memory_usage_alarm_ratio")
+        .check(["1e-05"]);
     tk.must_exec("set global tidb_mem_oom_action = 'log'");
-    tk.must_query("select @@global.tidb_mem_oom_action").check(["LOG"]);
+    tk.must_query("select @@global.tidb_mem_oom_action")
+        .check(["LOG"]);
     tk.must_exec("set global tidb_instance_plan_cache_reserved_percentage = 0.25");
-    tk.must_query("select @@global.tidb_instance_plan_cache_reserved_percentage").check(["0.25"]);
+    tk.must_query("select @@global.tidb_instance_plan_cache_reserved_percentage")
+        .check(["0.25"]);
     tk.must_exec("set global tidb_ttl_job_schedule_window_start_time = '01:02 +0800'");
-    tk.must_query("select @@global.tidb_ttl_job_schedule_window_start_time").check(["01:02 +0800"]);
+    tk.must_query("select @@global.tidb_ttl_job_schedule_window_start_time")
+        .check(["01:02 +0800"]);
     for name in [
         "tidb_memory_usage_alarm_ratio",
         "tidb_mem_oom_action",
@@ -247,7 +319,8 @@ fn variables_carry_their_own_process_state_hooks() {
     tk.must_exec("set global tidb_analyze_default_num_buckets = 300");
     assert_eq!(tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS.load(SeqCst), 300);
     tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS.store(301, SeqCst);
-    tk.must_query("select @@global.tidb_analyze_default_num_buckets").check(["301"]);
+    tk.must_query("select @@global.tidb_analyze_default_num_buckets")
+        .check(["301"]);
     tk.must_exec("set global tidb_analyze_default_num_topn = 50");
     assert_eq!(tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.load(SeqCst), 50);
     tk.must_exec("set global tidb_enable_ts_validation = OFF");
@@ -257,11 +330,16 @@ fn variables_carry_their_own_process_state_hooks() {
     tk.must_exec("set global tidb_committer_concurrency = 64");
     assert_eq!(tidb_tikvutil::COMMITTER_CONCURRENCY.load(SeqCst), 64);
     tidb_tikvutil::COMMITTER_CONCURRENCY.store(65, SeqCst);
-    tk.must_query("select @@global.tidb_committer_concurrency").check(["65"]);
+    tk.must_query("select @@global.tidb_committer_concurrency")
+        .check(["65"]);
     tk.must_exec("set global tidb_schema_cache_size = '600MB'");
-    tk.must_query("select @@global.tidb_schema_cache_size").check(["600MB"]);
+    tk.must_query("select @@global.tidb_schema_cache_size")
+        .check(["600MB"]);
     tk.must_exec("set global tidb_redact_log = MARKER");
-    assert!(matches!(tidb_mysql::errors::redaction_mode(), tidb_mysql::errors::RedactionMode::Marker));
+    assert!(matches!(
+        tidb_mysql::errors::redaction_mode(),
+        tidb_mysql::errors::RedactionMode::Marker
+    ));
     for name in [
         "tidb_analyze_default_num_buckets",
         "tidb_analyze_default_num_topn",
@@ -283,12 +361,20 @@ fn pd_client_options_store_and_read_their_process_state() {
     let _serial = serial();
     let mut tk = TestKit::new();
     tk.must_exec("set global tidb_enable_tso_follower_proxy = ON");
-    tk.must_query("select @@global.tidb_enable_tso_follower_proxy").check(["1"]);
+    tk.must_query("select @@global.tidb_enable_tso_follower_proxy")
+        .check(["1"]);
     tk.must_exec("set global tidb_tso_client_batch_max_wait_time = 1.5");
-    assert_eq!(f64::from_bits(tidb_vardef::MAX_TSO_BATCH_WAIT_INTERVAL.load(SeqCst)), 1.5);
-    tk.must_query("select @@global.tidb_tso_client_batch_max_wait_time").check(["1.5"]);
+    assert_eq!(
+        f64::from_bits(tidb_vardef::MAX_TSO_BATCH_WAIT_INTERVAL.load(SeqCst)),
+        1.5
+    );
+    tk.must_query("select @@global.tidb_tso_client_batch_max_wait_time")
+        .check(["1.5"]);
     tk.must_exec("set global tidb_low_resolution_tso_update_interval = 100");
-    assert_eq!(tidb_vardef::LOW_RESOLUTION_TSO_UPDATE_INTERVAL.load(SeqCst), 100);
+    assert_eq!(
+        tidb_vardef::LOW_RESOLUTION_TSO_UPDATE_INTERVAL.load(SeqCst),
+        100
+    );
     for name in [
         "tidb_enable_tso_follower_proxy",
         "tidb_tso_client_batch_max_wait_time",

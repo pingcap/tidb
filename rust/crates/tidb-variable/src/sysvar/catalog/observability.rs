@@ -56,9 +56,13 @@ pub(super) static ENTRIES: [SysVarDef; 27] = [
         possible_values: &[],
         auto_convert_negative_bool: false,
         validation: None,
-        set_session: Some(crate::vars::SessionVars::set_session_tidb_enable_plan_replayer_continuous_capture),
+        set_session: Some(
+            crate::vars::SessionVars::set_session_tidb_enable_plan_replayer_continuous_capture,
+        ),
         set_global: None,
-        get_session: Some(crate::vars::SessionVars::get_session_tidb_enable_plan_replayer_continuous_capture),
+        get_session: Some(
+            crate::vars::SessionVars::get_session_tidb_enable_plan_replayer_continuous_capture,
+        ),
         get_global: None,
         get_state_value: None,
     },

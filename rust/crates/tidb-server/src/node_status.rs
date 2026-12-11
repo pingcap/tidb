@@ -16,8 +16,8 @@
 //! service and the HTTP GLOBAL settings, assembled from what the domain's
 //! session factory supplies.
 
-use tidb_session::domain::cluster_session_node::DomainSessionSettings as _;
 use std::sync::Arc;
+use tidb_session::domain::cluster_session_node::DomainSessionSettings as _;
 
 use tidb_domain_core::domain::Domain;
 
@@ -31,7 +31,9 @@ pub(crate) fn peer_service(factory: &Arc<Domain>) -> crate::peer_rpc::PeerServic
         factory.server_info(),
     )
     .with_cluster_peer_client(
-        tidb_session::domain::cluster_session_node::node_services(factory).cluster_peer.clone(),
+        tidb_session::domain::cluster_session_node::node_services(factory)
+            .cluster_peer
+            .clone(),
     )
     .with_broadcast_query_runner(factory.broadcast_query_runner())
 }
@@ -79,16 +81,20 @@ pub(crate) fn status_settings(factory: &Arc<Domain>) -> crate::http_settings::Se
 /// (`is.TableByName`) through `DumpStatsToJSON`.
 pub(crate) fn stats_dump(factory: &Arc<Domain>) -> crate::http_status::StatsDump {
     let factory = Arc::clone(factory);
-    Arc::new(move |database: &str, table: &str, request: crate::http_status::StatsDumpRequest| {
-        let catalog = factory.catalog_snapshot();
-        let (_, info) = catalog
-            .table_info_by_name(database, table)
-            .ok_or_else(|| format!("[schema:1146]Table '{database}.{table}' doesn't exist"))?;
-        let info = info.read().clone();
-        let crate::http_status::StatsDumpRequest::Latest { dump_partition_stats } = request;
-        let json = factory.dump_stats_to_json(database, &info, dump_partition_stats)?;
-        serde_json::to_string(&json).map_err(|error| error.to_string())
-    })
+    Arc::new(
+        move |database: &str, table: &str, request: crate::http_status::StatsDumpRequest| {
+            let catalog = factory.catalog_snapshot();
+            let (_, info) = catalog
+                .table_info_by_name(database, table)
+                .ok_or_else(|| format!("[schema:1146]Table '{database}.{table}' doesn't exist"))?;
+            let info = info.read().clone();
+            let crate::http_status::StatsDumpRequest::Latest {
+                dump_partition_stats,
+            } = request;
+            let json = factory.dump_stats_to_json(database, &info, dump_partition_stats)?;
+            serde_json::to_string(&json).map_err(|error| error.to_string())
+        },
+    )
 }
 
 /// Go `SchemaTableStorage`.
@@ -126,7 +132,10 @@ pub(crate) fn schema_storage(factory: &Arc<Domain>) -> crate::http_status::Schem
             if let Some(table) = table {
                 let (_, info) = catalog.table_info_by_name(database, table).ok_or_else(|| {
                     tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[database.to_owned().into(), table.to_owned().into()])
+                        .gen_with_stack_by_args(&[
+                            database.to_owned().into(),
+                            table.to_owned().into(),
+                        ])
                         .to_string()
                 })?;
                 conditions.push("TABLE_NAME = %?");
@@ -139,14 +148,21 @@ pub(crate) fn schema_storage(factory: &Arc<Domain>) -> crate::http_status::Schem
             sql.push_str(" WHERE ");
             sql.push_str(&conditions.join(" AND "));
         }
-        let args: Vec<tidb_sqlescape::SqlArg<'_>> =
-            params.iter().map(|param| tidb_sqlescape::SqlArg::String(param.as_bytes())).collect();
+        let args: Vec<tidb_sqlescape::SqlArg<'_>> = params
+            .iter()
+            .map(|param| tidb_sqlescape::SqlArg::String(param.as_bytes()))
+            .collect();
         let rows = factory
             .advanced_sys_session_pool()
             .with_session(|session| {
                 session.with_session_context(|context| {
-                    tidb_domain_core::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_OTHERS, &sql, &args)
-                        .map_err(tidb_syssession::SysSessionError::new)
+                    tidb_domain_core::sys_session::exec_sql(
+                        context,
+                        tidb_kv::INTERNAL_TXN_OTHERS,
+                        &sql,
+                        &args,
+                    )
+                    .map_err(tidb_syssession::SysSessionError::new)
                 })
             })
             .map_err(|error| error.to_string())?;
@@ -174,7 +190,9 @@ pub(crate) fn schema_storage(factory: &Arc<Domain>) -> crate::http_status::Schem
             })
             .collect();
         if is_single {
-            let first = messages.first().ok_or_else(|| "the table has no storage row".to_owned())?;
+            let first = messages
+                .first()
+                .ok_or_else(|| "the table has no storage row".to_owned())?;
             return serde_json::to_string(first).map_err(|error| error.to_string());
         }
         serde_json::to_string(&messages).map_err(|error| error.to_string())
@@ -196,18 +214,27 @@ mod tests {
             "",
         ])
         .unwrap();
-        let users = Arc::new(tidb_session::domain::configured_user_store::ConfiguredUserStore::parse(&format!(
-            "root\t%\tmysql_native_password\t{}\n",
-            crate::domain_test_support::ABC_HASH
-        ))
-        .unwrap());
-        let keyspace=tidb_config_kerneltype::is_next_gen().then(|| {
-            config.global_config.keyspace_name="SYSTEM".into();
+        let users = Arc::new(
+            tidb_session::domain::configured_user_store::ConfiguredUserStore::parse(&format!(
+                "root\t%\tmysql_native_password\t{}\n",
+                crate::domain_test_support::ABC_HASH
+            ))
+            .unwrap(),
+        );
+        let keyspace = tidb_config_kerneltype::is_next_gen().then(|| {
+            config.global_config.keyspace_name = "SYSTEM".into();
             tikv_client::proto::keyspacepb::KeyspaceMeta {
-                name:"SYSTEM".into(),keyspace:Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(0x00ff_fffe)),..Default::default()
+                name: "SYSTEM".into(),
+                keyspace: Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(
+                    0x00ff_fffe,
+                )),
+                ..Default::default()
             }
         });
-        tidb_session::domain::unistore_node::unistore_cluster_session_stack_from_for_keyspace(&config, &users, None, None,None,0,keyspace).unwrap()
+        tidb_session::domain::unistore_node::unistore_cluster_session_stack_from_for_keyspace(
+            &config, &users, None, None, None, 0, keyspace,
+        )
+        .unwrap()
     }
 
     /// [`stack`] whose status port is served, as a running tidb-server's is.
@@ -228,14 +255,17 @@ mod tests {
             "",
         ])
         .unwrap();
-        let users = Arc::new(tidb_session::domain::configured_user_store::ConfiguredUserStore::parse(&format!(
-            "root\t%\tmysql_native_password\t{}\n",
-            crate::domain_test_support::ABC_HASH
-        ))
-        .unwrap());
-        let stack =
-            tidb_session::domain::unistore_node::unistore_cluster_session_stack(&config, &users, None, None)
-                .unwrap();
+        let users = Arc::new(
+            tidb_session::domain::configured_user_store::ConfiguredUserStore::parse(&format!(
+                "root\t%\tmysql_native_password\t{}\n",
+                crate::domain_test_support::ABC_HASH
+            ))
+            .unwrap(),
+        );
+        let stack = tidb_session::domain::unistore_node::unistore_cluster_session_stack(
+            &config, &users, None, None,
+        )
+        .unwrap();
         let status = serve_status_for_test(&config, &stack.factory);
         (stack, status)
     }
@@ -247,10 +277,16 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let call = |method: &str| {
             let request = format!("{method} /variables/global HTTP/1.1\r\n\r\n");
-            let response = crate::global_variables_handler::serve("/variables/global", &request, Some(&stack.factory))?;
+            let response = crate::global_variables_handler::serve(
+                "/variables/global",
+                &request,
+                Some(&stack.factory),
+            )?;
             let status = response.status().as_u16();
             let headers = response.headers().clone();
-            let body = runtime.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
+            let body = runtime
+                .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+                .unwrap();
             Some((status, headers, String::from_utf8(body.to_vec()).unwrap()))
         };
         if !tidb_config_kerneltype::is_next_gen() {
@@ -303,15 +339,32 @@ mod tests {
             client_common_name: "tidb-client".to_owned(),
         };
         let call = |method: &str, path: &str, body: &str| {
-            let request = format!("{method} {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
-            let response = crate::user_admin_handler::serve(path, &request, Some(&stack.factory), &peer).expect("routed");
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let response =
+                crate::user_admin_handler::serve(path, &request, Some(&stack.factory), &peer)
+                    .expect("routed");
             let status = response.status().as_u16();
-            let body = runtime.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
+            let body = runtime
+                .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+                .unwrap();
             (status, String::from_utf8(body.to_vec()).unwrap())
         };
         // forbidden without client cert verification configured
-        let refused = call("POST", "/internal/v1/users/testuser/reset-password", r#"{"new_password":"KXMF*ivNaLWd*oNhKC+REY2+"}"#);
-        assert_eq!(refused, (403, "client certificate invalid or missing (mTLS failure)".to_owned()));
+        let refused = call(
+            "POST",
+            "/internal/v1/users/testuser/reset-password",
+            r#"{"new_password":"KXMF*ivNaLWd*oNhKC+REY2+"}"#,
+        );
+        assert_eq!(
+            refused,
+            (
+                403,
+                "client certificate invalid or missing (mTLS failure)".to_owned()
+            )
+        );
 
         let original = tidb_config::config_tree::config::get_global_config();
         tidb_config::config_tree::config::update_global(|config| {
@@ -326,62 +379,136 @@ mod tests {
         }
         let _restore = Restore(original);
 
-        assert_eq!(call("GET", "/internal/v1/users", ""), (405, "only POST is supported".to_owned()));
+        assert_eq!(
+            call("GET", "/internal/v1/users", ""),
+            (405, "only POST is supported".to_owned())
+        );
         assert_eq!(
             call("POST", "/internal/v1/users", r#"{"password":"Passw0rd!"}"#),
             (400, "missing username or password".to_owned())
         );
-        let (status, body) = call("POST", "/internal/v1/users", r#"{"username":"testuser","password":"Passw0rd!"}"#);
+        let (status, body) = call(
+            "POST",
+            "/internal/v1/users",
+            r#"{"username":"testuser","password":"Passw0rd!"}"#,
+        );
         assert_eq!(status, 201, "{body}");
         let created: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!((created["status"].as_str(), created["username"].as_str()), (Some("success"), Some("testuser")));
-        assert!(body.starts_with("{\n \"status\": \"success\",\n \"username\": \"testuser\",\n \"created_at\": \""), "{body}");
         assert_eq!(
-            call("POST", "/internal/v1/users", r#"{"username":"testuser","password":"Passw0rd!"}"#),
+            (created["status"].as_str(), created["username"].as_str()),
+            (Some("success"), Some("testuser"))
+        );
+        assert!(
+            body.starts_with(
+                "{\n \"status\": \"success\",\n \"username\": \"testuser\",\n \"created_at\": \""
+            ),
+            "{body}"
+        );
+        assert_eq!(
+            call(
+                "POST",
+                "/internal/v1/users",
+                r#"{"username":"testuser","password":"Passw0rd!"}"#
+            ),
             (409, "user already exists".to_owned())
         );
         assert_eq!(
-            call("POST", "/internal/v1/users/testuser/reset-password", r#"{"new_password":"KXMF*ivNaLWd*oNhKC+REY2+"}"#),
-            (200, "{\n \"status\": \"success\",\n \"message\": \"Password reset done.\"\n}".to_owned())
+            call(
+                "POST",
+                "/internal/v1/users/testuser/reset-password",
+                r#"{"new_password":"KXMF*ivNaLWd*oNhKC+REY2+"}"#
+            ),
+            (
+                200,
+                "{\n \"status\": \"success\",\n \"message\": \"Password reset done.\"\n}"
+                    .to_owned()
+            )
         );
         assert_eq!(
-            call("POST", "/internal/v1/users/nobody/reset-password", r#"{"new_password":"x"}"#),
+            call(
+                "POST",
+                "/internal/v1/users/nobody/reset-password",
+                r#"{"new_password":"x"}"#
+            ),
             (404, "user not found".to_owned())
         );
         query(&stack.factory, "CREATE ROLE diagnoser_role");
         assert_eq!(
-            call("POST", "/internal/v1/users/testuser/roles", r#"{"roles":["a@b@c"]}"#),
+            call(
+                "POST",
+                "/internal/v1/users/testuser/roles",
+                r#"{"roles":["a@b@c"]}"#
+            ),
             (400, "invalid role format \"a@b@c\"".to_owned())
         );
-        assert_eq!(call("POST", "/internal/v1/users/testuser/roles", r#"{"roles":[" "]}"#), (400, "roles must not be empty".to_owned()));
-        let (status, body) = call("POST", "/internal/v1/users/testuser/roles", r#"{"roles":["diagnoser_role"]}"#);
+        assert_eq!(
+            call(
+                "POST",
+                "/internal/v1/users/testuser/roles",
+                r#"{"roles":[" "]}"#
+            ),
+            (400, "roles must not be empty".to_owned())
+        );
+        let (status, body) = call(
+            "POST",
+            "/internal/v1/users/testuser/roles",
+            r#"{"roles":["diagnoser_role"]}"#,
+        );
         assert_eq!(status, 200, "{body}");
-        let edges: Vec<Vec<String>> = query(&stack.factory, "SELECT FROM_USER, TO_USER FROM mysql.role_edges")
-            .iter()
-            .map(|row| row.iter().map(|datum| String::from_utf8_lossy(datum.go_bytes()).into_owned()).collect())
-            .collect();
+        let edges: Vec<Vec<String>> = query(
+            &stack.factory,
+            "SELECT FROM_USER, TO_USER FROM mysql.role_edges",
+        )
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|datum| String::from_utf8_lossy(datum.go_bytes()).into_owned())
+                .collect()
+        })
+        .collect();
         assert_eq!(edges, [["diagnoser_role", "testuser"]]);
-        assert_eq!(call("POST", "/internal/v1/users/testuser", ""), (405, "only DELETE is supported".to_owned()));
-        assert_eq!(call("DELETE", "/internal/v1/users/testuser", ""), (204, String::new()));
-        assert!(query(&stack.factory, "SELECT 1 FROM mysql.user WHERE User = 'testuser'").is_empty());
+        assert_eq!(
+            call("POST", "/internal/v1/users/testuser", ""),
+            (405, "only DELETE is supported".to_owned())
+        );
+        assert_eq!(
+            call("DELETE", "/internal/v1/users/testuser", ""),
+            (204, String::new())
+        );
+        assert!(query(
+            &stack.factory,
+            "SELECT 1 FROM mysql.user WHERE User = 'testuser'"
+        )
+        .is_empty());
         // Deleting a user that does not exist is idempotent.
-        assert_eq!(call("DELETE", "/internal/v1/users/testuser", ""), (204, String::new()));
+        assert_eq!(
+            call("DELETE", "/internal/v1/users/testuser", ""),
+            (204, String::new())
+        );
     }
 
     /// Go `TestDDLCheckHandler` (`handler/tests/http_handler_test.go`).
     #[test]
     fn test_ddl_check_handler() {
-        if !tidb_config_kerneltype::is_next_gen() { return; }
+        if !tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         let stack = stack();
         run(&stack.factory, "CREATE DATABASE tidb");
-        run(&stack.factory, "CREATE TABLE tidb.test (id int, index idx1(id))");
+        run(
+            &stack.factory,
+            "CREATE TABLE tidb.test (id int, index idx1(id))",
+        );
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let call = |method, index| {
             let path = format!("/ddl/check/tidb/test/{index}");
             let request = format!("{method} {path} HTTP/1.1\r\n\r\n");
-            let response = crate::ddl_check_handler::serve(&path, &request, Some(&stack.factory)).unwrap();
+            let response =
+                crate::ddl_check_handler::serve(&path, &request, Some(&stack.factory)).unwrap();
             let status = response.status();
-            let body = runtime.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
+            let body = runtime
+                .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+                .unwrap();
             (status.as_u16(), String::from_utf8(body.to_vec()).unwrap())
         };
         let (code, body) = call("GET", "idx1");
@@ -398,54 +525,94 @@ mod tests {
         assert_eq!(result["db"], "tidb");
         assert_eq!(result["table"], "test");
         assert_eq!(result["index"], "idx1");
-        assert_eq!(result["check_sql"], "admin check index `tidb`.`test` `idx1`");
+        assert_eq!(
+            result["check_sql"],
+            "admin check index `tidb`.`test` `idx1`"
+        );
         assert_eq!(result["result"], "success", "{result}");
     }
 
     /// Go `zzprobe/o15_dxf_context.TestDXFHistoryRequestCanceled`.
     #[test]
     fn test_dxf_history_request_canceled() {
-        if !tidb_config_kerneltype::is_next_gen() {return;}
-        let store=tidb_session::domain::mock_store::MockStoreDomain::create_for_keyspace("SYSTEM").unwrap();
-        let factory=store.factory();
-        let manager=Arc::new(tidb_dxf_storage::TaskManager::new(factory.dxf_session_pool()));
+        if !tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
+        let store =
+            tidb_session::domain::mock_store::MockStoreDomain::create_for_keyspace("SYSTEM")
+                .unwrap();
+        let factory = store.factory();
+        let manager = Arc::new(tidb_dxf_storage::TaskManager::new(
+            factory.dxf_session_pool(),
+        ));
         tidb_dxf_storage::set_task_manager(Some(manager.clone()));
         tidb_dxf_storage::set_dxf_svc_task_mgr(manager);
-        let (ctx,cancel)=tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let (ctx, cancel) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         cancel.cancel();
-        let response=crate::dxf_handler::serve_with_context("/dxf/task/history","GET /dxf/task/history HTTP/1.1\r\n\r\n",Some(&factory),&ctx).unwrap();
-        assert_eq!(response.status().as_u16(),500);
-        let body=tokio::runtime::Runtime::new().unwrap().block_on(axum::body::to_bytes(response.into_body(),usize::MAX)).unwrap();
-        assert!(String::from_utf8(body.to_vec()).unwrap().contains("context canceled"));
+        let response = crate::dxf_handler::serve_with_context(
+            "/dxf/task/history",
+            "GET /dxf/task/history HTTP/1.1\r\n\r\n",
+            Some(&factory),
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(response.status().as_u16(), 500);
+        let body = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+            .unwrap();
+        assert!(String::from_utf8(body.to_vec())
+            .unwrap()
+            .contains("context canceled"));
     }
 
     /// Go `TestDXFAPI` and `TestDDLCheckHandler`, over real named TiKV stores.
     #[test]
     #[ignore = "requires O15_LIVE_CONFIG and the isolated SYSTEM/tenant SQL servers"]
     fn test_dxf_api_live_named_keyspace() {
-        let fixture=std::fs::read(std::env::var("O15_LIVE_CONFIG").expect("live fixture configuration")).unwrap();
-        let fixture:serde_json::Value=serde_json::from_slice(&fixture).unwrap();
-        let runtime=tokio::runtime::Runtime::new().unwrap();
+        let fixture =
+            std::fs::read(std::env::var("O15_LIVE_CONFIG").expect("live fixture configuration"))
+                .unwrap();
+        let fixture: serde_json::Value = serde_json::from_slice(&fixture).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let client=reqwest::Client::new();
-            for role in ["system","tenant"] {
-                let base=format!("http://127.0.0.1:{}",fixture[format!("{role}_status")].as_u64().unwrap());
-                for path in ["/dxf/schedule/status","/dxf/task/history"] {
-                    let response=client.get(format!("{base}{path}")).send().await.unwrap();
-                    let code=response.status().as_u16();
-                    let body=response.text().await.unwrap();
-                    if role=="tenant" {assert_eq!(code,404);continue;}
-                    assert_eq!(code,200,"{path}: {body}");
-                    let data:serde_json::Value=serde_json::from_str(&body).unwrap();
-                    if path=="/dxf/schedule/status" {
-                        assert_eq!(data["tidb_worker"]["required_count"],1);
-                        assert!(data["tidb_worker"]["busy_nodes"].as_array().unwrap().iter().any(|node|node["is_owner"]==true));
-                    } else {assert_eq!(data["Items"],serde_json::json!([]));}
+            let client = reqwest::Client::new();
+            for role in ["system", "tenant"] {
+                let base = format!(
+                    "http://127.0.0.1:{}",
+                    fixture[format!("{role}_status")].as_u64().unwrap()
+                );
+                for path in ["/dxf/schedule/status", "/dxf/task/history"] {
+                    let response = client.get(format!("{base}{path}")).send().await.unwrap();
+                    let code = response.status().as_u16();
+                    let body = response.text().await.unwrap();
+                    if role == "tenant" {
+                        assert_eq!(code, 404);
+                        continue;
+                    }
+                    assert_eq!(code, 200, "{path}: {body}");
+                    let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    if path == "/dxf/schedule/status" {
+                        assert_eq!(data["tidb_worker"]["required_count"], 1);
+                        assert!(data["tidb_worker"]["busy_nodes"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|node| node["is_owner"] == true));
+                    } else {
+                        assert_eq!(data["Items"], serde_json::json!([]));
+                    }
                 }
-                let response=client.post(format!("{base}/ddl/check/test/t_named/iv")).send().await.unwrap();
-                assert_eq!(response.status().as_u16(),200);
-                let data:serde_json::Value=serde_json::from_str(&response.text().await.unwrap()).unwrap();
-                assert_eq!(data["result"],"success");
+                let response = client
+                    .post(format!("{base}/ddl/check/test/t_named/iv"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), 200);
+                let data: serde_json::Value =
+                    serde_json::from_str(&response.text().await.unwrap()).unwrap();
+                assert_eq!(data["result"], "success");
             }
         });
     }
@@ -453,9 +620,13 @@ mod tests {
     /// Go `TestDXFAPI`: status, flags, active tasks, and in-memory limits.
     #[test]
     fn test_dxf_api() {
-        if !tidb_config_kerneltype::is_next_gen() { return; }
+        if !tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         let stack = stack();
-        let manager = Arc::new(tidb_dxf_storage::TaskManager::new(stack.factory.dxf_session_pool()));
+        let manager = Arc::new(tidb_dxf_storage::TaskManager::new(
+            stack.factory.dxf_session_pool(),
+        ));
         tidb_dxf_storage::set_task_manager(Some(Arc::clone(&manager)));
         tidb_dxf_storage::set_dxf_svc_task_mgr(Arc::clone(&manager));
         let ctx = tidb_gocontext::Context::background();
@@ -465,18 +636,34 @@ mod tests {
             let request = format!("{method} {path} HTTP/1.1\r\n\r\n");
             let response = crate::dxf_handler::serve(path, &request, Some(&stack.factory)).unwrap();
             let code = response.status().as_u16();
-            let body = runtime.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
+            let body = runtime
+                .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+                .unwrap();
             (code, String::from_utf8(body.to_vec()).unwrap())
         };
-        for path in ["/dxf/schedule/status", "/dxf/task/active", "/dxf/nodes", "/dxf/task/history"] {
+        for path in [
+            "/dxf/schedule/status",
+            "/dxf/task/active",
+            "/dxf/nodes",
+            "/dxf/task/history",
+        ] {
             let (code, body) = call("POST", path);
             assert_eq!(code, 400);
             assert!(body.contains("This api only support GET method"));
         }
         // Go TestDXFAPI "nodes api" (e63714fd000).
-        manager.execute_sql_with_new_session(&ctx, "delete from mysql.dist_framework_meta", &[]).unwrap();
+        manager
+            .execute_sql_with_new_session(&ctx, "delete from mysql.dist_framework_meta", &[])
+            .unwrap();
         let (code, body) = call("GET", "/dxf/nodes");
-        assert_eq!((code, serde_json::from_str::<serde_json::Value>(&body).unwrap()), (200, serde_json::json!([])), "{body}");
+        assert_eq!(
+            (
+                code,
+                serde_json::from_str::<serde_json::Value>(&body).unwrap()
+            ),
+            (200, serde_json::json!([])),
+            "{body}"
+        );
         manager
             .execute_sql_with_new_session(
                 &ctx,
@@ -493,7 +680,9 @@ mod tests {
                 {"host": ":4002", "role": "background", "cpu_count": 8},
             ])
         );
-        manager.execute_sql_with_new_session(&ctx, "delete from mysql.dist_framework_meta", &[]).unwrap();
+        manager
+            .execute_sql_with_new_session(&ctx, "delete from mysql.dist_framework_meta", &[])
+            .unwrap();
         manager.init_meta(&ctx, ":4000", "").unwrap();
         let (code, body) = call("GET", "/dxf/schedule/status");
         assert_eq!(code, 200, "{body}");
@@ -505,10 +694,28 @@ mod tests {
             assert_eq!(code, 200, "{body}");
             let flag: tidb_dxf::schstatus::TtlFlag = serde_json::from_str(&body).unwrap();
             assert_eq!(flag.enabled, enabled);
-            if enabled { assert_eq!(flag.ttl_info.ttl_nanoseconds, 3_600_000_000_000); }
+            if enabled {
+                assert_eq!(flag.ttl_info.ttl_nanoseconds, 3_600_000_000_000);
+            }
         }
-        for (key, ks) in [("active-key-1", "SYSTEM"), ("active-key-2", "ks1"), ("active-key-3", "ks1")] {
-            manager.create_task(&ctx, key, &tidb_dxf::IMPORT_INTO, ks, 1, "", 0, &tidb_dxf::ExtraParams::default(), b"test").unwrap();
+        for (key, ks) in [
+            ("active-key-1", "SYSTEM"),
+            ("active-key-2", "ks1"),
+            ("active-key-3", "ks1"),
+        ] {
+            manager
+                .create_task(
+                    &ctx,
+                    key,
+                    &tidb_dxf::IMPORT_INTO,
+                    ks,
+                    1,
+                    "",
+                    0,
+                    &tidb_dxf::ExtraParams::default(),
+                    b"test",
+                )
+                .unwrap();
         }
         let (code, body) = call("GET", "/dxf/task/active");
         assert_eq!(code, 200, "{body}");
@@ -516,8 +723,10 @@ mod tests {
         assert_eq!(value["total"], 3);
         assert_eq!(value["per_keyspace"]["SYSTEM"], 1);
         assert_eq!(value["per_keyspace"]["ks1"], 2);
-        let restore_concurrent = tidb_dxf::set_max_concurrent_task_for_test(tidb_dxf::get_max_concurrent_task());
-        let restore_batch = tidb_dxf::set_task_cleanup_batch_size_for_test(tidb_dxf::get_task_cleanup_batch_size());
+        let restore_concurrent =
+            tidb_dxf::set_max_concurrent_task_for_test(tidb_dxf::get_max_concurrent_task());
+        let restore_batch =
+            tidb_dxf::set_task_cleanup_batch_size_for_test(tidb_dxf::get_task_cleanup_batch_size());
         for key in ["max_concurrent_task", "task_cleanup_batch_size"] {
             let path = format!("/dxf/schedule/{key}");
             assert_eq!(call("DELETE", &path).0, 400);
@@ -533,21 +742,59 @@ mod tests {
             let value: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(value[key], 128);
         }
-        restore_concurrent(); restore_batch();
+        restore_concurrent();
+        restore_batch();
         // Go TestDXFAPI's history pagination, keyspace filter and error redaction.
-        for query in ["page_size=0", "page_size=201", "page_size=aa", "page_token=0", "page_token=aa", "keyspace=ks.1"] {
+        for query in [
+            "page_size=0",
+            "page_size=201",
+            "page_size=aa",
+            "page_token=0",
+            "page_token=aa",
+            "keyspace=ks.1",
+        ] {
             assert_eq!(call("GET", &format!("/dxf/task/history?{query}")).0, 400);
         }
-        let mut ids = Vec::new(); let mut tasks = Vec::new();
+        let mut ids = Vec::new();
+        let mut tasks = Vec::new();
         for (i, keyspace) in ["ks1", "ks2", "ks1", "ks3", "ks1"].iter().enumerate() {
-            let id = manager.create_task(&ctx, &format!("history-key-{}", i + 1), &tidb_dxf::IMPORT_INTO, keyspace, 8, "", 0, &tidb_dxf::ExtraParams::default(), b"test").unwrap();
+            let id = manager
+                .create_task(
+                    &ctx,
+                    &format!("history-key-{}", i + 1),
+                    &tidb_dxf::IMPORT_INTO,
+                    keyspace,
+                    8,
+                    "",
+                    0,
+                    &tidb_dxf::ExtraParams::default(),
+                    b"test",
+                )
+                .unwrap();
             let task = manager.get_task_by_id(&ctx, id).unwrap();
-            manager.switch_task_step(&ctx, &task, &tidb_dxf::TASK_STATE_RUNNING, tidb_dxf::STEP_ONE, &[]).unwrap();
+            manager
+                .switch_task_step(
+                    &ctx,
+                    &task,
+                    &tidb_dxf::TASK_STATE_RUNNING,
+                    tidb_dxf::STEP_ONE,
+                    &[],
+                )
+                .unwrap();
             if i == 4 {
-                let error = tidb_terror::TerrorError::normalize("sensitive history task failure", "DXF:History:Named", tidb_terror::TerrorCode::new(0));
-                manager.fail_task(&ctx, id, &tidb_dxf::TASK_STATE_RUNNING, Some(&error)).unwrap();
-            } else { manager.succeed_task(&ctx, id).unwrap(); }
-            ids.push(id); tasks.push(manager.get_task_by_id(&ctx, id).unwrap());
+                let error = tidb_terror::TerrorError::normalize(
+                    "sensitive history task failure",
+                    "DXF:History:Named",
+                    tidb_terror::TerrorCode::new(0),
+                );
+                manager
+                    .fail_task(&ctx, id, &tidb_dxf::TASK_STATE_RUNNING, Some(&error))
+                    .unwrap();
+            } else {
+                manager.succeed_task(&ctx, id).unwrap();
+            }
+            ids.push(id);
+            tasks.push(manager.get_task_by_id(&ctx, id).unwrap());
         }
         manager.transfer_tasks2_history(&ctx, &tasks).unwrap();
         let history = |query: &str| {
@@ -559,20 +806,38 @@ mod tests {
         };
         let first = history("page_size=2");
         assert_eq!(first["Items"].as_array().unwrap().len(), 2);
-        assert_eq!(first["ApproxTotalCount"], 5); assert_eq!(first["HasMore"], true);
-        assert_eq!(first["Items"][0]["ID"], ids[4]); assert_eq!(first["Items"][1]["ID"], ids[3]);
+        assert_eq!(first["ApproxTotalCount"], 5);
+        assert_eq!(first["HasMore"], true);
+        assert_eq!(first["Items"][0]["ID"], ids[4]);
+        assert_eq!(first["Items"][1]["ID"], ids[3]);
         assert_eq!(first["Items"][0]["ErrorCode"], "DXF:History:Named");
         assert_eq!(first["Items"][0]["ErrorCategory"], "failed");
-        let second = history(&format!("page_size=2&page_token={}", first["NextPageToken"]));
-        assert_eq!(second["Items"][0]["ID"], ids[2]); assert_eq!(second["Items"][1]["ID"], ids[1]);
-        let last = history(&format!("page_size=2&page_token={}", second["NextPageToken"]));
-        assert_eq!(last["Items"].as_array().unwrap().len(), 1); assert_eq!(last["Items"][0]["ID"], ids[0]);
-        assert_eq!(last["HasMore"], false); assert_eq!(last["NextPageToken"], 0);
+        let second = history(&format!(
+            "page_size=2&page_token={}",
+            first["NextPageToken"]
+        ));
+        assert_eq!(second["Items"][0]["ID"], ids[2]);
+        assert_eq!(second["Items"][1]["ID"], ids[1]);
+        let last = history(&format!(
+            "page_size=2&page_token={}",
+            second["NextPageToken"]
+        ));
+        assert_eq!(last["Items"].as_array().unwrap().len(), 1);
+        assert_eq!(last["Items"][0]["ID"], ids[0]);
+        assert_eq!(last["HasMore"], false);
+        assert_eq!(last["NextPageToken"], 0);
         let filtered = history("page_size=2&keyspace=ks1");
-        assert_eq!(filtered["ApproxTotalCount"], 3); assert_eq!(filtered["HasMore"], true);
-        for item in filtered["Items"].as_array().unwrap() {assert_eq!(item["Keyspace"], "ks1");}
-        let filtered_last = history(&format!("page_size=2&keyspace=ks1&page_token={}",filtered["NextPageToken"]));
-        assert_eq!(filtered_last["Items"].as_array().unwrap().len(),1); assert_eq!(filtered_last["HasMore"],false);
+        assert_eq!(filtered["ApproxTotalCount"], 3);
+        assert_eq!(filtered["HasMore"], true);
+        for item in filtered["Items"].as_array().unwrap() {
+            assert_eq!(item["Keyspace"], "ks1");
+        }
+        let filtered_last = history(&format!(
+            "page_size=2&keyspace=ks1&page_token={}",
+            filtered["NextPageToken"]
+        ));
+        assert_eq!(filtered_last["Items"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered_last["HasMore"], false);
         // Go TestDXFAPI: import history route validation and not-found status.
         for (method, path, code) in [
             ("POST", "/dxf/import-into/history/job/ks1/1", 400),
@@ -585,19 +850,46 @@ mod tests {
             assert_eq!(got, code, "{path}: {body}");
         }
         // Go TestDXFAPI's max_runtime_slots cases, including repeated target_step.
-        let task_id = manager.create_task(&ctx, "runtime-slots", &tidb_dxf::IMPORT_INTO, "", 8, "", 0, &tidb_dxf::ExtraParams::default(), b"test").unwrap();
+        let task_id = manager
+            .create_task(
+                &ctx,
+                "runtime-slots",
+                &tidb_dxf::IMPORT_INTO,
+                "",
+                8,
+                "",
+                0,
+                &tidb_dxf::ExtraParams::default(),
+                b"test",
+            )
+            .unwrap();
         let path = format!("/dxf/task/{task_id}/max_runtime_slots");
         assert_eq!(call("GET", &path).0, 400);
         for (request, expected) in [
-            ("/dxf/task/0/max_runtime_slots".to_owned(), "invalid task ID"),
+            (
+                "/dxf/task/0/max_runtime_slots".to_owned(),
+                "invalid task ID",
+            ),
             ("/dxf/task/aa/max_runtime_slots".into(), "invalid task ID"),
             (path.clone(), "invalid value"),
             (format!("{path}?value=aa"), "invalid value"),
             (format!("{path}?value=0"), "invalid value"),
-            (format!("{path}?value=1&target_step=a"), "invalid target step"),
-            (format!("{path}?value=1&target_step=1&target_step=aa"), "invalid target step"),
-            (format!("{path}?value=10"), "max runtime slots should be less than required slots(8)"),
-            (format!("{path}?value=6&target_step=100"), "invalid target step 100 for task type ImportInto"),
+            (
+                format!("{path}?value=1&target_step=a"),
+                "invalid target step",
+            ),
+            (
+                format!("{path}?value=1&target_step=1&target_step=aa"),
+                "invalid target step",
+            ),
+            (
+                format!("{path}?value=10"),
+                "max runtime slots should be less than required slots(8)",
+            ),
+            (
+                format!("{path}?value=6&target_step=100"),
+                "invalid target step 100 for task type ImportInto",
+            ),
         ] {
             let (code, body) = call("POST", &request);
             assert_eq!(code, 400, "{request}: {body}");
@@ -609,19 +901,33 @@ mod tests {
             let value: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(value["required_slots"], 8);
             assert_eq!(value["max_runtime_slots"], 6);
-            assert_eq!(value["target_steps"], if suffix.is_empty() { serde_json::json!([]) } else { serde_json::json!(["encode"]) });
+            assert_eq!(
+                value["target_steps"],
+                if suffix.is_empty() {
+                    serde_json::json!([])
+                } else {
+                    serde_json::json!(["encode"])
+                }
+            );
             let task = manager.get_task_by_id(&ctx, task_id).unwrap();
             assert_eq!(task.base.extra_params.max_runtime_slots, 6);
-            assert_eq!(task.base.extra_params.target_steps.len(), usize::from(!suffix.is_empty()));
+            assert_eq!(
+                task.base.extra_params.target_steps.len(),
+                usize::from(!suffix.is_empty())
+            );
         }
     }
 
     /// Go `TestDXFScheduleTuneAPI`.
     #[test]
     fn test_dxf_schedule_tune_api() {
-        if !tidb_config_kerneltype::is_next_gen() { return; }
+        if !tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         let stack = stack();
-        let manager = Arc::new(tidb_dxf_storage::TaskManager::new(stack.factory.dxf_session_pool()));
+        let manager = Arc::new(tidb_dxf_storage::TaskManager::new(
+            stack.factory.dxf_session_pool(),
+        ));
         tidb_dxf_storage::set_task_manager(Some(Arc::clone(&manager)));
         tidb_dxf_storage::set_dxf_svc_task_mgr(manager);
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -629,27 +935,47 @@ mod tests {
             let request = format!("{method} {path} HTTP/1.1\r\n\r\n");
             let response = crate::dxf_handler::serve(path, &request, Some(&stack.factory)).unwrap();
             let code = response.status().as_u16();
-            let body = runtime.block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
+            let body = runtime
+                .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+                .unwrap();
             (code, String::from_utf8(body.to_vec()).unwrap())
         };
         // Go TestDXFScheduleTuneAPI: tuning metadata survives another HTTP request.
         assert_eq!(call("GET", "/dxf/schedule/tune").0, 400);
-        assert!(call("GET", "/dxf/schedule/tune?keyspace=aaa").1.contains("failed to load keyspace"));
+        assert!(call("GET", "/dxf/schedule/tune?keyspace=aaa")
+            .1
+            .contains("failed to load keyspace"));
         assert_eq!(call("PUT", "/dxf/schedule/tune?keyspace=SYSTEM").0, 400);
         let (code, body) = call("GET", "/dxf/schedule/tune?keyspace=SYSTEM");
         assert_eq!(code, 200, "{body}");
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["amplify_factor"], 1.0);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["amplify_factor"],
+            1.0
+        );
         for factor in [0.9, 10.1] {
-            assert_eq!(call("POST", &format!("/dxf/schedule/tune?keyspace=SYSTEM&amplify_factor={factor}")).0, 400);
+            assert_eq!(
+                call(
+                    "POST",
+                    &format!("/dxf/schedule/tune?keyspace=SYSTEM&amplify_factor={factor}")
+                )
+                .0,
+                400
+            );
         }
-        let (code, body) = call("POST", "/dxf/schedule/tune?keyspace=SYSTEM&amplify_factor=2&ttl=10h");
+        let (code, body) = call(
+            "POST",
+            "/dxf/schedule/tune?keyspace=SYSTEM&amplify_factor=2&ttl=10h",
+        );
         assert_eq!(code, 200, "{body}");
         let factors: tidb_dxf::schstatus::TtlTuneFactors = serde_json::from_str(&body).unwrap();
         assert_eq!(factors.tune_factors.amplify_factor, 2.0);
         assert_eq!(factors.ttl_info.ttl_nanoseconds, 36_000_000_000_000);
         let (code, body) = call("GET", "/dxf/schedule/tune?keyspace=SYSTEM");
         assert_eq!(code, 200, "{body}");
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["amplify_factor"], 2.0);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["amplify_factor"],
+            2.0
+        );
     }
 
     /// A result's rows as the text the wire carries.
@@ -688,7 +1014,9 @@ mod tests {
             .factory
             .open_session(crate::domain_test_support::session_context(1134))
             .unwrap();
-        session.run("SET NAMES utf8mb4 COLLATE utf8mb4_general_ci").unwrap();
+        session
+            .run("SET NAMES utf8mb4 COLLATE utf8mb4_general_ci")
+            .unwrap();
         session.run("CREATE DATABASE IF NOT EXISTS bh1").unwrap();
         session.run("USE bh1").unwrap();
         for ddl in [
@@ -717,14 +1045,20 @@ mod tests {
                      WHERE schema_name = 'bh1' AND digest_text LIKE '{pattern}' LIMIT 1)"
                 )).unwrap();
         }
-        session.run("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST @pd1").unwrap();
+        session
+            .run("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST @pd1")
+            .unwrap();
         // The second spelling covers the same statement, so Go skips it with a note.
-        session.run("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST @pd2, @pd2").unwrap();
+        session
+            .run("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST @pd2, @pd2")
+            .unwrap();
         assert_eq!(
             text_rows(session.run( "SHOW WARNINGS")),
             [["Warning", "1105", "37da0e4188d56394b943d77850b13c70ea2c8b962a72de5ce6700ff3a5d34d9f is ignored because it corresponds to the same SQL digest as another Plan Digest"]]
         );
-        session.run("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST @pd3").unwrap();
+        session
+            .run("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST @pd3")
+            .unwrap();
         assert_eq!(
             text_rows(session.run(
                 "SELECT original_sql, bind_sql, default_db, status, charset, collation, source, \
@@ -756,16 +1090,24 @@ mod tests {
             ]
         );
         assert_eq!(
-            session.run("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST 'nosuchdigest'").unwrap_err().to_mysql_error().message,
+            session
+                .run("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST 'nosuchdigest'")
+                .unwrap_err()
+                .to_mysql_error()
+                .message,
             "can't find any plans for 'nosuchdigest'"
         );
         assert_eq!(
-            session.run("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST ' , '").unwrap_err().to_mysql_error().message,
+            session
+                .run("CREATE GLOBAL BINDING FROM HISTORY USING PLAN DIGEST ' , '")
+                .unwrap_err()
+                .to_mysql_error()
+                .message,
             "plan digest is empty"
         );
         session.run("SELECT * FROM t WHERE b = 2").unwrap();
         assert_eq!(
-            text_rows(session.run( "SELECT @@last_plan_from_binding")),
+            text_rows(session.run("SELECT @@last_plan_from_binding")),
             [["1"]]
         );
     }
@@ -790,7 +1132,9 @@ mod tests {
             "INSERT INTO t VALUES (1,1),(2,2),(3,3)",
             "ANALYZE TABLE t ALL COLUMNS WITH 1 TOPN, 2 BUCKETS",
         ] {
-            session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+            session
+                .run(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
         }
         let id: i64 = text_rows(session.run(
             "SELECT TIDB_TABLE_ID FROM information_schema.tables WHERE table_schema = 'bc' AND table_name = 't'",
@@ -798,10 +1142,18 @@ mod tests {
             .parse()
             .unwrap();
         let index_loaded = |session: &tidb_session::Session| {
-            session.stats_table_for_test(id).unwrap().hist_coll.get_index(1).is_some()
+            session
+                .stats_table_for_test(id)
+                .unwrap()
+                .hist_coll
+                .get_index(1)
+                .is_some()
         };
         session.run("REFRESH STATS t LITE CLUSTER").unwrap();
-        assert!(!index_loaded(&session), "a lite refresh leaves the index unloaded");
+        assert!(
+            !index_loaded(&session),
+            "a lite refresh leaves the index unloaded"
+        );
         session.run("REFRESH STATS t FULL CLUSTER").unwrap();
         assert!(index_loaded(&session), "a full refresh loads the index");
         session.run("FLUSH STATS_DELTA t CLUSTER").unwrap();
@@ -813,7 +1165,13 @@ mod tests {
             .advanced_sys_session_pool()
             .with_session(|session| {
                 session.with_session_context(|context| {
-                    tidb_domain_core::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_OTHERS, sql, &[]).map_err(tidb_syssession::SysSessionError::new)
+                    tidb_domain_core::sys_session::exec_sql(
+                        context,
+                        tidb_kv::INTERNAL_TXN_OTHERS,
+                        sql,
+                        &[],
+                    )
+                    .map_err(tidb_syssession::SysSessionError::new)
                 })
             })
             .unwrap()
@@ -824,7 +1182,13 @@ mod tests {
             .advanced_sys_session_pool()
             .with_session(|session| {
                 session.with_session_context(|context| {
-                    tidb_domain_core::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_OTHERS, sql, &[]).map_err(tidb_syssession::SysSessionError::new)
+                    tidb_domain_core::sys_session::exec_sql(
+                        context,
+                        tidb_kv::INTERNAL_TXN_OTHERS,
+                        sql,
+                        &[],
+                    )
+                    .map_err(tidb_syssession::SysSessionError::new)
                 })
             })
             .unwrap();
@@ -836,23 +1200,35 @@ mod tests {
     fn hot_regions_name_their_tables_like_go() {
         let stack = stack();
         let factory = &stack.factory;
-        run(factory, "CREATE TABLE test.hot (id INT PRIMARY KEY, b INT, KEY ib (b))");
+        run(
+            factory,
+            "CREATE TABLE test.hot (id INT PRIMARY KEY, b INT, KEY ib (b))",
+        );
         let catalog_factory = Arc::clone(factory);
         let schema = move || catalog_factory.catalog_snapshot();
         let (table_id, index_id) = {
-            let (_, table) = factory.catalog_snapshot().table_info_by_name("test", "hot").unwrap();
+            let (_, table) = factory
+                .catalog_snapshot()
+                .table_info_by_name("test", "hot")
+                .unwrap();
             let table = table.read();
             let index_id = table.indices.iter_deref().next().unwrap().read().id;
             (table.id, index_id)
         };
         let (address, requests) = crate::region_routes::hot_scatter_tests::pd_fixture(|_, path| {
-            let (region, rate, degree) = if path.ends_with("/read") { (7, 10.0, 3) } else { (8, 20.0, 4) };
+            let (region, rate, degree) = if path.ends_with("/read") {
+                (7, 10.0, 3)
+            } else {
+                (8, 20.0, 4)
+            };
             format!(
                 r#"{{"as_peer":{{}},"as_leader":{{"1":{{"total_flow_bytes":0,"regions_count":1,"statistics":[{{"store_id":1,"region_id":{region},"hot_degree":{degree},"flow_bytes":{rate},"byte_rate":{rate},"key_rate":1,"query_rate":1,"anti_count":0,"last_update_time":"2026-01-01T00:00:00Z"}}]}}}}}}"#
             )
         });
-        let (record_start, record_end) = tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
-        let (index_start, index_end) = tidb_tablecodec::get_table_index_key_range(table_id, index_id);
+        let (record_start, record_end) =
+            tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
+        let (index_start, index_end) =
+            tidb_tablecodec::get_table_index_key_range(table_id, index_id);
         let store = crate::region_routes::hot_scatter_tests::Store {
             pd_http: Some(
                 tidb_kv::driver::tikv_store::new_pd_http_client_with_mock_service_discovery(
@@ -885,8 +1261,19 @@ mod tests {
         assert_eq!(hot["write"][0]["region_id"], 8);
         assert_eq!(hot["write"][0]["index_name"], "ib");
         assert_eq!(hot["write"][0]["index_id"], index_id);
-        let paths: Vec<String> = requests.lock().unwrap().iter().map(|(_, path, _)| path.clone()).collect();
-        assert_eq!(paths, ["/pd/api/v1/hotspot/regions/read", "/pd/api/v1/hotspot/regions/write"]);
+        let paths: Vec<String> = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, path, _)| path.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/pd/api/v1/hotspot/regions/read",
+                "/pd/api/v1/hotspot/regions/write"
+            ]
+        );
     }
 
     /// Go `TestUpgrade` (`pkg/server/handler/tests`): `/upgrade/start`
@@ -896,7 +1283,8 @@ mod tests {
     #[test]
     fn upgrade_routes_answer_like_go() {
         let stack = stack();
-        let upgrade = crate::node_status::cluster_upgrade(&stack.factory).expect("the DDL is started");
+        let upgrade =
+            crate::node_status::cluster_upgrade(&stack.factory).expect("the DDL is started");
         let answer = |path: &str, method: &str| {
             crate::upgrade_handler::cluster_upgrade_response(
                 path,
@@ -906,7 +1294,8 @@ mod tests {
             .expect(path)
         };
         let is_upgrading = || {
-            tidb_session::sync_upgrade::is_upgrading_cluster_state(upgrade.state_syncer.as_ref()).unwrap()
+            tidb_session::sync_upgrade::is_upgrading_cluster_state(upgrade.state_syncer.as_ref())
+                .unwrap()
         };
 
         assert_eq!(
@@ -926,7 +1315,9 @@ mod tests {
         // A user DDL submitted while upgrading is paused by the system
         // (`processJobDuringUpgrade`) until `/upgrade/finish` resumes it.
         let ddl_factory = Arc::clone(&stack.factory);
-        let ddl = std::thread::spawn(move || run(&ddl_factory, "CREATE TABLE test.during_upgrade (a INT)"));
+        let ddl = std::thread::spawn(move || {
+            run(&ddl_factory, "CREATE TABLE test.during_upgrade (a INT)")
+        });
         let job_state = || -> Option<String> {
             let mut state = None;
             stack
@@ -934,8 +1325,13 @@ mod tests {
                 .advanced_sys_session_pool()
                 .with_session(|session| {
                     session.with_session_context(|context| {
-                        let rows = tidb_domain_core::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_OTHERS, "SELECT job_meta FROM mysql.tidb_ddl_job", &[])
-                            .map_err(tidb_syssession::SysSessionError::new)?;
+                        let rows = tidb_domain_core::sys_session::exec_sql(
+                            context,
+                            tidb_kv::INTERNAL_TXN_OTHERS,
+                            "SELECT job_meta FROM mysql.tidb_ddl_job",
+                            &[],
+                        )
+                        .map_err(tidb_syssession::SysSessionError::new)?;
                         state = rows.first().map(|row| {
                             let mut job = tidb_model::Job::default();
                             job.decode(row[0].go_bytes()).unwrap();
@@ -949,7 +1345,11 @@ mod tests {
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while job_state().as_deref() != Some("paused") {
-            assert!(std::time::Instant::now() < deadline, "the job is not paused: {:?}", job_state());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the job is not paused: {:?}",
+                job_state()
+            );
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert!(!ddl.is_finished());
@@ -992,7 +1392,10 @@ mod tests {
             ["\"It's a duplicated operation and the cluster is already in normal state.\""]
         );
         assert!(!is_upgrading());
-        assert_eq!(answer("/upgrade/stop", "POST").unwrap_err(), "wrong operation:stop");
+        assert_eq!(
+            answer("/upgrade/stop", "POST").unwrap_err(),
+            "wrong operation:stop"
+        );
     }
 
     /// Go `TestTiFlashReplica` (`pkg/server/handler/tests`): the replica
@@ -1002,7 +1405,13 @@ mod tests {
     #[test]
     fn tiflash_replica_deprecated_answers_like_go() {
         let config = crate::parse_node_config([
-            "tidb-server", "--store", "unistore", "-P", "0", "--socket", "",
+            "tidb-server",
+            "--store",
+            "unistore",
+            "-P",
+            "0",
+            "--socket",
+            "",
         ])
         .unwrap();
         let users = Arc::new(
@@ -1013,9 +1422,10 @@ mod tests {
             .unwrap(),
         );
         // Go `mockstore.WithMockTiFlash(2)`.
-        let stack =
-            tidb_session::domain::unistore_node::unistore_cluster_session_stack_from(&config, &users, None, None, None, 2)
-                .unwrap();
+        let stack = tidb_session::domain::unistore_node::unistore_cluster_session_stack_from(
+            &config, &users, None, None, None, 2,
+        )
+        .unwrap();
         let factory = &stack.factory;
         let handler = crate::node_status::flash_replica_deprecated(factory);
         #[derive(serde::Deserialize, Debug)]
@@ -1047,14 +1457,18 @@ mod tests {
             .map(|answer| assert!(answer.is_none()))
         };
         run(factory, "create database tidb");
-        run(factory, "create table tidb.test (a int auto_increment primary key, b varchar(20))");
+        run(
+            factory,
+            "create table tidb.test (a int auto_increment primary key, b varchar(20))",
+        );
         run(
             factory,
             "create table tidb.pt (a int primary key, b varchar(20), key idx(a, b)) partition by range (a) \
              (partition p0 values less than (256), partition p1 values less than (512), partition p2 values less than (1024))",
         );
         // Set GC safe point and enable GC.
-        let time_before_drop = (chrono::Local::now() - chrono::Duration::hours(48)).format("%Y%m%d-%H:%M:%S %z");
+        let time_before_drop =
+            (chrono::Local::now() - chrono::Duration::hours(48)).format("%Y%m%d-%H:%M:%S %z");
         run(
             factory,
             &format!(
@@ -1064,11 +1478,17 @@ mod tests {
         );
         assert!(fetch().is_empty());
 
-        run(factory, "alter table tidb.test set tiflash replica 2 location labels 'a','b'");
+        run(
+            factory,
+            "alter table tidb.test set tiflash replica 2 location labels 'a','b'",
+        );
         let data = fetch();
         assert_eq!(data.len(), 1, "{data:?}");
         assert_eq!(data[0].replica_count, 2);
-        assert_eq!(data[0].location_labels.as_deref(), Some(&["a".to_owned(), "b".to_owned()][..]));
+        assert_eq!(
+            data[0].location_labels.as_deref(),
+            Some(&["a".to_owned(), "b".to_owned()][..])
+        );
         assert!(!data[0].available);
         assert!(!data[0].high_priority);
 
@@ -1076,30 +1496,48 @@ mod tests {
             post(r#"{"id":184,"region_count":3,"flash_region_count":3}"#).unwrap_err(),
             "[schema:1146]Table which ID = 184 does not exist."
         );
-        let table_id = factory.catalog_snapshot().table_info_by_name("tidb", "test").unwrap().1.read().id;
+        let table_id = factory
+            .catalog_snapshot()
+            .table_info_by_name("tidb", "test")
+            .unwrap()
+            .1
+            .read()
+            .id;
         assert_eq!(data[0].id, table_id);
         // A partial report records the progress instead of the cache's
         // availability.
-        post(&format!(r#"{{"id":{table_id},"region_count":4,"flash_region_count":1}}"#)).unwrap();
+        post(&format!(
+            r#"{{"id":{table_id},"region_count":4,"flash_region_count":1}}"#
+        ))
+        .unwrap();
         assert_eq!(
             tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(table_id),
             Some(0.25)
         );
         assert!(!fetch()[0].available);
         assert!(post("not json").is_err());
-        post(&format!(r#"{{"id":{table_id},"region_count":3,"flash_region_count":3}}"#)).unwrap();
+        post(&format!(
+            r#"{{"id":{table_id},"region_count":3,"flash_region_count":3}}"#
+        ))
+        .unwrap();
         let check = || {
             let data = fetch();
             assert_eq!(data.len(), 1, "{data:?}");
             assert_eq!(data[0].id, table_id);
             assert_eq!(data[0].replica_count, 2);
-            assert_eq!(data[0].location_labels.as_deref(), Some(&["a".to_owned(), "b".to_owned()][..]));
+            assert_eq!(
+                data[0].location_labels.as_deref(),
+                Some(&["a".to_owned(), "b".to_owned()][..])
+            );
             assert!(data[0].available);
         };
         check();
 
         // Should not take effect.
-        run(factory, "alter table tidb.test set tiflash replica 2 location labels 'a','b'");
+        run(
+            factory,
+            "alter table tidb.test set tiflash replica 2 location labels 'a','b'",
+        );
         // Test for get dropped table tiflash replica info.
         run(factory, "drop table tidb.test");
         check();
@@ -1112,7 +1550,10 @@ mod tests {
         check();
 
         // Test for partition table.
-        run(factory, "alter table tidb.pt set tiflash replica 2 location labels 'a','b'");
+        run(
+            factory,
+            "alter table tidb.pt set tiflash replica 2 location labels 'a','b'",
+        );
         run(factory, "alter table tidb.test set tiflash replica 0");
         let data = fetch();
         assert_eq!(data.len(), 3, "{data:?}");
@@ -1121,16 +1562,27 @@ mod tests {
         let pids: Vec<i64> = data.iter().map(|info| info.id).collect();
 
         // Mock for partition 1 replica was available.
-        post(&format!(r#"{{"id":{},"region_count":3,"flash_region_count":3}}"#, pids[1])).unwrap();
+        post(&format!(
+            r#"{{"id":{},"region_count":3,"flash_region_count":3}}"#,
+            pids[1]
+        ))
+        .unwrap();
         let available: Vec<bool> = fetch().iter().map(|info| info.available).collect();
         assert_eq!(available, [false, true, false]);
 
         // Mock for partition 0,2 replica was available.
-        post(&format!(r#"{{"id":{},"region_count":3,"flash_region_count":3}}"#, pids[0])).unwrap();
-        post(&format!(r#"{{"id":{},"region_count":3,"flash_region_count":3}}"#, pids[2])).unwrap();
+        post(&format!(
+            r#"{{"id":{},"region_count":3,"flash_region_count":3}}"#,
+            pids[0]
+        ))
+        .unwrap();
+        post(&format!(
+            r#"{{"id":{},"region_count":3,"flash_region_count":3}}"#,
+            pids[2]
+        ))
+        .unwrap();
         let available: Vec<bool> = fetch().iter().map(|info| info.available).collect();
         assert_eq!(available, [true, true, true]);
-
 
         // Test for get truncated table tiflash replica info.
         run(factory, "truncate table tidb.pt");
@@ -1153,7 +1605,9 @@ mod tests {
         tidb_session::domain::cluster_session_node::setup_extract_handle(&stack.factory);
         let handle = stack.factory.get_extract_handle();
         let answer = |path: &str| {
-            let response = crate::extractor_handler::extract_task_serve_response(path, handle.as_ref()).expect(path);
+            let response =
+                crate::extractor_handler::extract_task_serve_response(path, handle.as_ref())
+                    .expect(path);
             let status = response.status().as_u16();
             let headers = response.headers().clone();
             let body = tokio::runtime::Builder::new_current_thread()
@@ -1164,15 +1618,25 @@ mod tests {
                 .to_vec();
             (status, headers, body)
         };
-        assert!(crate::extractor_handler::extract_task_serve_response("/extract_task", handle.as_ref()).is_none());
+        assert!(crate::extractor_handler::extract_task_serve_response(
+            "/extract_task",
+            handle.as_ref()
+        )
+        .is_none());
 
         let (status, _, body) = answer("/extract_task/dump?type=other");
-        assert_eq!((status, String::from_utf8(body).unwrap().as_str()), (400, "unknown extract task type"));
+        assert_eq!(
+            (status, String::from_utf8(body).unwrap().as_str()),
+            (400, "unknown extract task type")
+        );
         // The history view needs persisted statement summaries.
         let (status, _, body) = answer("/extract_task/dump?type=plan");
         assert_eq!(
             (status, String::from_utf8(body).unwrap().as_str()),
-            (400, "tidb_stmt_summary_enable_persistent should be enabled for extract task")
+            (
+                400,
+                "tidb_stmt_summary_enable_persistent should be enabled for extract task"
+            )
         );
         let (status, _, body) = answer("/extract_task/dump?type=plan&begin=2024-13-01%2000:00:00");
         assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
@@ -1182,21 +1646,40 @@ mod tests {
         let name = String::from_utf8(body).unwrap();
         assert_eq!(status, 200, "{name}");
         assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
-        assert!(name.starts_with("extract_") && name.ends_with(".zip"), "{name}");
+        assert!(
+            name.starts_with("extract_") && name.ends_with(".zip"),
+            "{name}"
+        );
         let on_disk = std::fs::read(base.join("extract").join(&name)).unwrap();
         let files: std::collections::BTreeMap<String, Vec<u8>> =
-            tidb_replayer::zip::read_zip(&on_disk).unwrap().into_iter().collect();
-        assert_eq!(String::from_utf8(files["extract_meta.txt"].clone()).unwrap(), "SkipStats = \"false\"\ntaskType = \"Plan\"\n");
+            tidb_replayer::zip::read_zip(&on_disk)
+                .unwrap()
+                .into_iter()
+                .collect();
+        assert_eq!(
+            String::from_utf8(files["extract_meta.txt"].clone()).unwrap(),
+            "SkipStats = \"false\"\ntaskType = \"Plan\"\n"
+        );
 
         let (status, headers, body) =
             answer("/extract_task/dump?type=plan&isHistoryView=0&isDump=true&isSkipStats=1");
         assert_eq!(status, 200);
         assert_eq!(headers["content-type"], "application/zip");
         let disposition = headers["content-disposition"].to_str().unwrap().to_owned();
-        assert!(disposition.starts_with("attachment; filename=\"extract_") && disposition.ends_with(".zip.zip\""), "{disposition}");
+        assert!(
+            disposition.starts_with("attachment; filename=\"extract_")
+                && disposition.ends_with(".zip.zip\""),
+            "{disposition}"
+        );
         let files: std::collections::BTreeMap<String, Vec<u8>> =
-            tidb_replayer::zip::read_zip(&body).unwrap().into_iter().collect();
-        assert_eq!(String::from_utf8(files["extract_meta.txt"].clone()).unwrap(), "SkipStats = \"true\"\ntaskType = \"Plan\"\n");
+            tidb_replayer::zip::read_zip(&body)
+                .unwrap()
+                .into_iter()
+                .collect();
+        assert_eq!(
+            String::from_utf8(files["extract_meta.txt"].clone()).unwrap(),
+            "SkipStats = \"true\"\ntaskType = \"Plan\"\n"
+        );
 
         tidb_planner_extstore::set_global_ext_storage_for_test(None);
         std::fs::remove_dir_all(&base).unwrap();
@@ -1210,11 +1693,18 @@ mod tests {
         let factory = &stack.factory;
         run(factory, "CREATE TABLE test.mv (id INT PRIMARY KEY, v INT)");
         run(factory, "INSERT INTO test.mv VALUES (1, 10)");
-        let store = factory.region_store.clone().expect("the embedded store has a region cache");
+        let store = factory
+            .region_store
+            .clone()
+            .expect("the embedded store has a region cache");
         let catalog_factory = Arc::clone(factory);
         let schema = move || catalog_factory.catalog_snapshot();
-        let answer = |path: &str| crate::mvcc_routes::mvcc_response(path, store.as_ref(), &schema).expect(path);
-        let json = |path: &str| -> serde_json::Value { serde_json::from_str(&answer(path).unwrap()).unwrap() };
+        let answer = |path: &str| {
+            crate::mvcc_routes::mvcc_response(path, store.as_ref(), &schema).expect(path)
+        };
+        let json = |path: &str| -> serde_json::Value {
+            serde_json::from_str(&answer(path).unwrap()).unwrap()
+        };
         let table_id = factory
             .catalog_snapshot()
             .table_info_by_name("test", "mv")
@@ -1242,24 +1732,47 @@ mod tests {
         assert_eq!(json(&format!("/mvcc/hex/{}", key.to_lowercase())), by_key);
         let by_txn = json(&format!("/mvcc/txn/{start_ts}/test/mv"));
         assert_eq!(by_txn["key"], key);
-        assert_eq!(by_txn["value"]["info"]["writes"], by_key["value"]["info"]["writes"]);
+        assert_eq!(
+            by_txn["value"]["info"]["writes"],
+            by_key["value"]["info"]["writes"]
+        );
         // Go walks region by region from the table's start: a write in a
         // later region is found too.
-        run(factory, "SPLIT TABLE test.mv BETWEEN (0) AND (100000) REGIONS 2");
+        run(
+            factory,
+            "SPLIT TABLE test.mv BETWEEN (0) AND (100000) REGIONS 2",
+        );
         run(factory, "INSERT INTO test.mv VALUES (60000, 20)");
         let later = json("/mvcc/key/test/mv/60000");
-        let later_start_ts = later["value"]["info"]["writes"][0]["start_ts"].as_u64().unwrap();
+        let later_start_ts = later["value"]["info"]["writes"][0]["start_ts"]
+            .as_u64()
+            .unwrap();
         let later_by_txn = json(&format!("/mvcc/txn/{later_start_ts}/test/mv"));
         assert_eq!(later_by_txn["key"], later["key"]);
         assert_ne!(later_by_txn["region_id"], by_txn["region_id"]);
         // A start ts that wrote nothing: Go `WriteData(nil)`.
         assert_eq!(answer("/mvcc/txn/1/test/mv").unwrap(), "null");
 
-        assert_eq!(answer("/mvcc/key/test/mv/abc").unwrap_err(), "strconv.ParseInt: parsing \"abc\": invalid syntax");
-        assert_eq!(answer("/mvcc/hex/zz").unwrap_err(), "encoding/hex: invalid byte: U+007A 'z'");
-        assert_eq!(answer("/mvcc/hex/abc").unwrap_err(), "encoding/hex: odd length hex string");
-        assert_eq!(answer("/mvcc/key/test/nope/1").unwrap_err(), "[schema:1146]Table 'test.nope' doesn't exist");
-        assert_eq!(answer("/mvcc/key/test/mv(p0)/1").unwrap_err(), "mv is not a partitionted table");
+        assert_eq!(
+            answer("/mvcc/key/test/mv/abc").unwrap_err(),
+            "strconv.ParseInt: parsing \"abc\": invalid syntax"
+        );
+        assert_eq!(
+            answer("/mvcc/hex/zz").unwrap_err(),
+            "encoding/hex: invalid byte: U+007A 'z'"
+        );
+        assert_eq!(
+            answer("/mvcc/hex/abc").unwrap_err(),
+            "encoding/hex: odd length hex string"
+        );
+        assert_eq!(
+            answer("/mvcc/key/test/nope/1").unwrap_err(),
+            "[schema:1146]Table 'test.nope' doesn't exist"
+        );
+        assert_eq!(
+            answer("/mvcc/key/test/mv(p0)/1").unwrap_err(),
+            "mv is not a partitionted table"
+        );
     }
 
     /// Go `TestDeleteKeyHandler`: behind `enableTestAPI`, POST deletes an
@@ -1273,7 +1786,12 @@ mod tests {
         let catalog_factory = Arc::clone(factory);
         let schema = move || catalog_factory.catalog_snapshot();
         let answer = |method: &str, path: &str| {
-            crate::mvcc_routes::delete_key_response(path, &format!("{method} {path} HTTP/1.1"), &schema, &factory.transactions)
+            crate::mvcc_routes::delete_key_response(
+                path,
+                &format!("{method} {path} HTTP/1.1"),
+                &schema,
+                &factory.transactions,
+            )
         };
         // Go `FastCheckTableExec` (`tidb_enable_fast_table_check`, the
         // default) or, with `fast` off, `CheckTableExec`.
@@ -1282,10 +1800,23 @@ mod tests {
                 .advanced_sys_session_pool()
                 .with_session(|session| {
                     session.with_session_context(|context| {
-                        let fast = format!("set @@tidb_enable_fast_table_check = {}", u8::from(fast));
-                        tidb_domain_core::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_OTHERS, &fast, &[])
-                            .and_then(|_| tidb_domain_core::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_OTHERS, sql, &[]))
-                            .map_err(tidb_syssession::SysSessionError::new)
+                        let fast =
+                            format!("set @@tidb_enable_fast_table_check = {}", u8::from(fast));
+                        tidb_domain_core::sys_session::exec_sql(
+                            context,
+                            tidb_kv::INTERNAL_TXN_OTHERS,
+                            &fast,
+                            &[],
+                        )
+                        .and_then(|_| {
+                            tidb_domain_core::sys_session::exec_sql(
+                                context,
+                                tidb_kv::INTERNAL_TXN_OTHERS,
+                                sql,
+                                &[],
+                            )
+                        })
+                        .map_err(tidb_syssession::SysSessionError::new)
                     })
                 })
                 .map(|_| ())
@@ -1293,19 +1824,36 @@ mod tests {
         };
         let check = |sql: &str| check_with(false, sql);
         run(factory, "create database tidb");
-        run(factory, "create table tidb.delete_idx (a int primary key, b int, key idx_ab(a, b))");
+        run(
+            factory,
+            "create table tidb.delete_idx (a int primary key, b int, key idx_ab(a, b))",
+        );
         run(factory, "insert into tidb.delete_idx values (1, 2)");
-        run(factory, "create table tidb.delete_row (a int primary key, b int, key idx_b(b))");
+        run(
+            factory,
+            "create table tidb.delete_row (a int primary key, b int, key idx_b(b))",
+        );
         run(factory, "insert into tidb.delete_row values (1, 2)");
 
-        assert!(answer("POST", "/test/delete/rowkey/tidb/delete_row?handle=1").is_none(), "no test API without enableTestAPI");
-        tidb_failpoint::enable("github.com/pingcap/tidb/pkg/server/enableTestAPI", "return").unwrap();
+        assert!(
+            answer("POST", "/test/delete/rowkey/tidb/delete_row?handle=1").is_none(),
+            "no test API without enableTestAPI"
+        );
+        tidb_failpoint::enable("github.com/pingcap/tidb/pkg/server/enableTestAPI", "return")
+            .unwrap();
         assert_eq!(
-            answer("GET", "/test/delete/rowkey/tidb/delete_row?handle=1").unwrap().unwrap_err(),
+            answer("GET", "/test/delete/rowkey/tidb/delete_row?handle=1")
+                .unwrap()
+                .unwrap_err(),
             "This api only support POST method"
         );
         assert_eq!(
-            answer("POST", "/test/delete/indexkey/tidb/delete_idx/nope?handle=1&a=1&b=2").unwrap().unwrap_err(),
+            answer(
+                "POST",
+                "/test/delete/indexkey/tidb/delete_idx/nope?handle=1&a=1&b=2"
+            )
+            .unwrap()
+            .unwrap_err(),
             "Index nope not found! not found"
         );
 
@@ -1313,25 +1861,38 @@ mod tests {
         // Go `HandleTask`'s `kv.WithInternalSourceType(ctx, kv.InternalTxnAdmin)`
         // on every read of the checked table (background workers read their
         // own tables meanwhile).
-        let (_, delete_idx) = factory.catalog_snapshot().table_info_by_name("tidb", "delete_idx").unwrap();
+        let (_, delete_idx) = factory
+            .catalog_snapshot()
+            .table_info_by_name("tidb", "delete_idx")
+            .unwrap();
         let table_prefix = tidb_tablecodec::table_key::gen_table_prefix(delete_idx.read().id);
         let sources: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let recorded = Arc::clone(&sources);
         stack.rpc.set_send_hook(Some(Arc::new(move |request| {
             use tikv_client::proto::coprocessor;
             if let Some(request) = request.as_any().downcast_ref::<coprocessor::Request>() {
-                if request.ranges.iter().any(|range| range.start.starts_with(&table_prefix)) {
-                    recorded
-                        .lock()
-                        .unwrap()
-                        .push(request.context.as_ref().map(|context| context.request_source.clone()).unwrap_or_default());
+                if request
+                    .ranges
+                    .iter()
+                    .any(|range| range.start.starts_with(&table_prefix))
+                {
+                    recorded.lock().unwrap().push(
+                        request
+                            .context
+                            .as_ref()
+                            .map(|context| context.request_source.clone())
+                            .unwrap_or_default(),
+                    );
                 }
             }
         })));
         check_with(true, "admin check table tidb.delete_idx").unwrap();
         stack.rpc.set_send_hook(None);
         let sources = std::mem::take(&mut *sources.lock().unwrap());
-        assert!(!sources.is_empty() && sources.iter().all(|source| source == "internal_admin"), "{sources:?}");
+        assert!(
+            !sources.is_empty() && sources.iter().all(|source| source == "internal_admin"),
+            "{sources:?}"
+        );
         // Go `kv.WithInternalSourceType(ctx, kv.InternalTxnTools)`.
         let prewrites: Arc<std::sync::Mutex<Vec<(String, Vec<Vec<u8>>)>>> = Arc::default();
         let recorded = Arc::clone(&prewrites);
@@ -1339,13 +1900,26 @@ mod tests {
             use tikv_client::proto::kvrpcpb;
             if let Some(request) = request.as_any().downcast_ref::<kvrpcpb::PrewriteRequest>() {
                 recorded.lock().unwrap().push((
-                    request.context.as_ref().map(|context| context.request_source.clone()).unwrap_or_default(),
-                    request.mutations.iter().map(|mutation| mutation.key.clone()).collect(),
+                    request
+                        .context
+                        .as_ref()
+                        .map(|context| context.request_source.clone())
+                        .unwrap_or_default(),
+                    request
+                        .mutations
+                        .iter()
+                        .map(|mutation| mutation.key.clone())
+                        .collect(),
                 ));
             }
         })));
         let deleted: serde_json::Value = serde_json::from_str(
-            &answer("POST", "/test/delete/indexkey/tidb/delete_idx/idx_ab?handle=1&a=1&b=2").unwrap().unwrap(),
+            &answer(
+                "POST",
+                "/test/delete/indexkey/tidb/delete_idx/idx_ab?handle=1&a=1&b=2",
+            )
+            .unwrap()
+            .unwrap(),
         )
         .unwrap();
         stack.rpc.set_send_hook(None);
@@ -1362,7 +1936,10 @@ mod tests {
         // Go `admin.CheckIndicesCount`'s error is `CheckTableExec`'s for
         // `ADMIN CHECK INDEX`.
         let error = check("admin check index tidb.delete_idx idx_ab").unwrap_err();
-        assert!(error.contains("table count 1 != index(idx_ab) count 0"), "{error}");
+        assert!(
+            error.contains("table count 1 != index(idx_ab) count 0"),
+            "{error}"
+        );
         // `FastCheckTableExec` names the row whose entry is gone.
         let error = check_with(true, "admin check index tidb.delete_idx idx_ab").unwrap_err();
         assert!(
@@ -1372,19 +1949,34 @@ mod tests {
             ),
             "{error}"
         );
-        let (_, table) = factory.catalog_snapshot().table_info_by_name("tidb", "delete_idx").unwrap();
+        let (_, table) = factory
+            .catalog_snapshot()
+            .table_info_by_name("tidb", "delete_idx")
+            .unwrap();
         let table_id = table.read().id;
-        let index_id = table.read().indices.iter_deref().find(|index| index.read().name.original() == "idx_ab").unwrap().read().id;
+        let index_id = table
+            .read()
+            .indices
+            .iter_deref()
+            .find(|index| index.read().name.original() == "idx_ab")
+            .unwrap()
+            .read()
+            .id;
         let key = deleted["key"].as_str().unwrap();
-        let prefix: String = tidb_tablecodec::table_key::encode_table_index_prefix(table_id, index_id)
-            .iter()
-            .map(|byte| format!("{byte:02X}"))
-            .collect();
+        let prefix: String =
+            tidb_tablecodec::table_key::encode_table_index_prefix(table_id, index_id)
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect();
         assert!(key.starts_with(&prefix), "{key}");
 
         check("admin check table tidb.delete_row").unwrap();
-        let deleted: serde_json::Value =
-            serde_json::from_str(&answer("POST", "/test/delete/rowkey/tidb/delete_row?handle=1").unwrap().unwrap()).unwrap();
+        let deleted: serde_json::Value = serde_json::from_str(
+            &answer("POST", "/test/delete/rowkey/tidb/delete_row?handle=1")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         let error = check("admin check table tidb.delete_row").unwrap_err();
         assert!(error.contains("data inconsistency"), "{error}");
         let error = check_with(true, "admin check table tidb.delete_row").unwrap_err();
@@ -1396,7 +1988,10 @@ mod tests {
             "{error}"
         );
         check_with(true, "admin check table tidb.delete_idx").unwrap_err();
-        let (_, table) = factory.catalog_snapshot().table_info_by_name("tidb", "delete_row").unwrap();
+        let (_, table) = factory
+            .catalog_snapshot()
+            .table_info_by_name("tidb", "delete_row")
+            .unwrap();
         let key: String = tidb_tablecodec::table_key::encode_row_key_with_handle(
             table.read().id,
             &tidb_tablecodec::table_key::RecordHandle::Int(1),
@@ -1411,8 +2006,13 @@ mod tests {
         // (`consistency.Reporter.ReportLookupInconsistent`); a read by the
         // handle itself finds no row.
         run(factory, "create table tidb.delete_uk (a int primary key, b int, c varchar(10), unique key ub(b), unique key uc(c))");
-        run(factory, "insert into tidb.delete_uk values (1, 2, 'x'), (3, 4, 'y')");
-        answer("POST", "/test/delete/rowkey/tidb/delete_uk?handle=1").unwrap().unwrap();
+        run(
+            factory,
+            "insert into tidb.delete_uk values (1, 2, 'x'), (3, 4, 'y')",
+        );
+        answer("POST", "/test/delete/rowkey/tidb/delete_uk?handle=1")
+            .unwrap()
+            .unwrap();
         for (sql, index) in [
             ("select * from tidb.delete_uk where b = 2", "ub"),
             ("select * from tidb.delete_uk where b in (2, 4)", "ub"),
@@ -1440,16 +2040,28 @@ mod tests {
         let handler = Arc::clone(stack.rpc.handler());
         let codec = match stack.opener.store().store().keyspace() {
             tikv_client::request::Keyspace::Enable { keyspace_id } => Some(
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id).unwrap()),
+                tikv_client::request::ApiV2Codec::new(
+                    tikv_client::request::KeyMode::Txn,
+                    keyspace_id,
+                )
+                .unwrap(),
+            ),
             _ => None,
         };
         let prewrite = |key: &[u8], start: u64| {
             // Go mockstore's RPC codec prefixes mutations before MVCC storage.
-            let key = codec.as_ref().map_or_else(|| key.to_vec(), |codec| codec.encode_key(key));
+            let key = codec
+                .as_ref()
+                .map_or_else(|| key.to_vec(), |codec| codec.encode_key(key));
             handler
                 .store
                 .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
-                    mutations: vec![KvrpcMutation { op: KvrpcOp::Put as i32, key: key.to_vec(), value: b"v".to_vec(), ..KvrpcMutation::default() }],
+                    mutations: vec![KvrpcMutation {
+                        op: KvrpcOp::Put as i32,
+                        key: key.to_vec(),
+                        value: b"v".to_vec(),
+                        ..KvrpcMutation::default()
+                    }],
                     primary_lock: key.to_vec(),
                     start_version: start,
                     lock_ttl: 1,
@@ -1462,7 +2074,12 @@ mod tests {
                 .store
                 .scan_lock(&[], &[], u64::MAX, 16)
                 .into_iter()
-                .map(|lock| codec.as_ref().map_or_else(|| lock.key.clone(), |codec| codec.decode_key(&lock.key).unwrap()))
+                .map(|lock| {
+                    codec.as_ref().map_or_else(
+                        || lock.key.clone(),
+                        |codec| codec.decode_key(&lock.key).unwrap(),
+                    )
+                })
                 .collect();
             keys.sort();
             keys
@@ -1472,8 +2089,15 @@ mod tests {
         prewrite(b"x_gc_new", ts());
         std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(locks(), [b"x_gc_new".to_vec(), b"x_gc_old".to_vec()]);
-        let deps = tidb_gcworker::node::gc_worker_deps(&stack.factory, stack.opener.store(), Arc::new(stack.opener.clone()));
-        assert_eq!(deps.store.keyspace_meta().as_ref(), stack.opener.store().store().keyspace_meta());
+        let deps = tidb_gcworker::node::gc_worker_deps(
+            &stack.factory,
+            stack.opener.store(),
+            Arc::new(stack.opener.clone()),
+        );
+        assert_eq!(
+            deps.store.keyspace_meta().as_ref(),
+            stack.opener.store().store().keyspace_meta()
+        );
         tidb_gcworker::run_resolve_locks(deps, safe_point, "testGCWorker", 3).unwrap();
         assert_eq!(locks(), [b"x_gc_new".to_vec()]);
     }
@@ -1497,14 +2121,31 @@ mod tests {
         };
         run(factory, "create table test.hooked (a int)");
         run(factory, "insert into test.hooked values (1)");
-        assert_eq!(hook("GET", "ddl_hook=ctc_hook").unwrap_err(), "This api only support POST method");
+        assert_eq!(
+            hook("GET", "ddl_hook=ctc_hook").unwrap_err(),
+            "This api only support POST method"
+        );
         assert_eq!(hook("POST", "ddl_hook=ctc_hook").unwrap(), "\"success!\"");
-        assert!(tidb_failpoint::list().iter().any(|(name, _)| name == "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"));
+        assert!(tidb_failpoint::list()
+            .iter()
+            .any(|(name, _)| name == "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"));
         let start = std::time::Instant::now();
-        run(factory, "alter table test.hooked modify column a varchar(10)");
-        assert!(start.elapsed() >= std::time::Duration::from_millis(1500), "{:?}", start.elapsed());
-        assert_eq!(hook("POST", "ddl_hook=default_hook").unwrap(), "\"success!\"");
-        assert!(!tidb_failpoint::list().iter().any(|(name, _)| name == "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"));
+        run(
+            factory,
+            "alter table test.hooked modify column a varchar(10)",
+        );
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(1500),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            hook("POST", "ddl_hook=default_hook").unwrap(),
+            "\"success!\""
+        );
+        assert!(!tidb_failpoint::list()
+            .iter()
+            .any(|(name, _)| name == "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep"));
     }
 
     /// Go `TestGetIndexMVCC` and `TestGetTableMVCC`'s query-string forms:
@@ -1517,7 +2158,10 @@ mod tests {
         let factory = &stack.factory;
         // Go `prepareData`.
         run(factory, "create database tidb");
-        run(factory, "create table tidb.test (a int auto_increment primary key, b varchar(20))");
+        run(
+            factory,
+            "create table tidb.test (a int auto_increment primary key, b varchar(20))",
+        );
         run(factory, "insert tidb.test values (1, 1)");
         run(factory, "update tidb.test set b = b + 1 where a = 1");
         run(factory, "insert tidb.test values (2, 2)");
@@ -1526,24 +2170,39 @@ mod tests {
         run(factory, "alter table tidb.test add index idx1 (a, b)");
         run(factory, "alter table tidb.test drop index idx1");
         run(factory, "alter table tidb.test add index idx1 (a, b)");
-        run(factory, "alter table tidb.test add unique index idx2 (a, b)");
+        run(
+            factory,
+            "alter table tidb.test add unique index idx2 (a, b)",
+        );
         run(
             factory,
             "create table tidb.pt (a int primary key, b varchar(20), key idx(a, b)) partition by range (a) \
              (partition p0 values less than (256), partition p1 values less than (512), partition p2 values less than (1024))",
         );
-        run(factory, "insert into tidb.pt values (42, '123'), (256, 'b'), (666, 'def')");
+        run(
+            factory,
+            "insert into tidb.pt values (42, '123'), (256, 'b'), (666, 'def')",
+        );
         run(factory, "create table tidb.t (a double, b varchar(20), c int, primary key(a,b) clustered, key idx(c))");
-        run(factory, "insert into tidb.t values(1.1,'111',1),(2.2,'222',2)");
+        run(
+            factory,
+            "insert into tidb.t values(1.1,'111',1),(2.2,'222',2)",
+        );
         // A trailing space the new collation's PAD SPACE key drops.
         run(factory, "insert into tidb.t values(3.3,'ab ',3)");
 
-        let store = factory.region_store.clone().expect("the embedded store has a region cache");
+        let store = factory
+            .region_store
+            .clone()
+            .expect("the embedded store has a region cache");
         let catalog_factory = Arc::clone(factory);
         let schema = move || catalog_factory.catalog_snapshot();
-        let answer = |path: &str| crate::mvcc_routes::mvcc_response(path, store.as_ref(), &schema).expect(path);
+        let answer = |path: &str| {
+            crate::mvcc_routes::mvcc_response(path, store.as_ref(), &schema).expect(path)
+        };
         let json = |path: &str| -> serde_json::Value {
-            serde_json::from_str(&answer(path).unwrap_or_else(|error| panic!("{path}: {error}"))).unwrap()
+            serde_json::from_str(&answer(path).unwrap_or_else(|error| panic!("{path}: {error}")))
+                .unwrap()
         };
         // Go `decodeKeyMvcc`.
         let decode_key_mvcc = |path: &str, valid: bool| {
@@ -1552,10 +2211,17 @@ mod tests {
             assert_eq!(data.len(), 2, "{path}");
             let info = &data[0]["value"]["info"];
             if valid {
-                assert!(!info["writes"].as_array().unwrap_or_else(|| panic!("{path}: {info}")).is_empty());
+                assert!(!info["writes"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{path}: {info}"))
+                    .is_empty());
             } else {
                 assert!(info.is_object(), "{path}: {info}");
-                assert!(info.get("lock").is_none() && info.get("writes").is_none() && info.get("values").is_none());
+                assert!(
+                    info.get("lock").is_none()
+                        && info.get("writes").is_none()
+                        && info.get("values").is_none()
+                );
             }
             data[0]["key"].as_str().unwrap().to_owned()
         };
@@ -1586,9 +2252,16 @@ mod tests {
         // The index key is Go's: the table's idx1 entry for (1, '2') and
         // handle 1, then its temporary index key.
         let (table_id, idx1_id) = {
-            let (_, table) = factory.catalog_snapshot().table_info_by_name("tidb", "test").unwrap();
+            let (_, table) = factory
+                .catalog_snapshot()
+                .table_info_by_name("tidb", "test")
+                .unwrap();
             let table = table.read();
-            let idx1 = table.indices.iter_deref().find(|index| index.read().name.lowercase() == "idx1").unwrap();
+            let idx1 = table
+                .indices
+                .iter_deref()
+                .find(|index| index.read().name.lowercase() == "idx1")
+                .unwrap();
             let id = idx1.read().id;
             (table.id, id)
         };
@@ -1603,35 +2276,77 @@ mod tests {
         );
         expected.push(tidb_codec::INT_FLAG);
         tidb_codec::encode_int(&mut expected, 1);
-        assert_eq!(idx1_key, expected.iter().map(|byte| format!("{byte:02X}")).collect::<String>());
+        assert_eq!(
+            idx1_key,
+            expected
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<String>()
+        );
         let both = json("/mvcc/index/tidb/test/idx1/1?a=1&b=2");
         tidb_tablecodec::index_key_to_temp_index_key(&mut expected).unwrap();
-        assert_eq!(both[1]["key"], expected.iter().map(|byte| format!("{byte:02X}")).collect::<String>());
+        assert_eq!(
+            both[1]["key"],
+            expected
+                .iter()
+                .map(|byte| format!("{byte:02X}"))
+                .collect::<String>()
+        );
 
         // Go `TestGetTableMVCC`'s decode and clustered forms.
         let decoded = json("/mvcc/key/tidb/test/1?decode=true");
-        assert!(decoded["key"].is_string() && decoded["info"].is_object(), "{decoded}");
+        assert!(
+            decoded["key"].is_string() && decoded["info"].is_object(),
+            "{decoded}"
+        );
         assert!(decoded.get("decode_error").is_none(), "{decoded}");
         // Both versions of the row, keyed by their start ts; the int handle
         // `a` is the key, not a stored column.
         let data = decoded["data"].as_object().unwrap();
         let mut rows: Vec<_> = data.values().cloned().collect();
         rows.sort_by_key(|row| row["b"].to_string());
-        assert_eq!(rows, [serde_json::json!({"b": "1"}), serde_json::json!({"b": "2"})], "{decoded}");
+        assert_eq!(
+            rows,
+            [serde_json::json!({"b": "1"}), serde_json::json!({"b": "2"})],
+            "{decoded}"
+        );
         let decoded = json("/mvcc/key/tidb/pt(p0)/42?decode=true");
-        assert_eq!(decoded["data"].as_object().unwrap().values().next().unwrap()["b"], "123");
+        assert_eq!(
+            decoded["data"]
+                .as_object()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap()["b"],
+            "123"
+        );
         assert_eq!(
             answer("/mvcc/key/tidb/t/42").unwrap_err(),
             "For clustered index tables, please use query strings to specify the column values. bad request"
         );
-        assert_eq!(answer("/mvcc/key/tidb/t?a=1.1").unwrap_err(), "Missing value for index column b. bad request");
+        assert_eq!(
+            answer("/mvcc/key/tidb/t?a=1.1").unwrap_err(),
+            "Missing value for index column b. bad request"
+        );
         let decoded = json("/mvcc/key/tidb/t?a=1.1&b=111&decode=1");
-        let row = decoded["data"].as_object().unwrap().values().next().unwrap().clone();
+        let row = decoded["data"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
         assert_eq!(row["c"], "1", "{decoded}");
         // The clustered key is encoded under the new collation, as the row's
         // key is.
         let padded = json("/mvcc/key/tidb/t?a=3.3&b=ab%20&decode=1");
-        let row = padded["data"].as_object().unwrap_or_else(|| panic!("{padded}")).values().next().unwrap().clone();
+        let row = padded["data"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{padded}"))
+            .values()
+            .next()
+            .unwrap()
+            .clone();
         assert_eq!(row["c"], "3", "{padded}");
         // Without `decode`, the plain record.
         let plain = json("/mvcc/key/tidb/t?a=1.1&b=111");
@@ -1649,7 +2364,10 @@ mod tests {
             answer("/mvcc/index/tidb/test/idx1/1?a=1&a=2&b=2").unwrap_err(),
             "Invalid query form for column 'a', it's values are [1 2]. Column value should be unique for one index record. bad request"
         );
-        assert_eq!(answer("/mvcc/index/tidb/test/idx1/1?a=%zz").unwrap_err(), "invalid URL escape \"%zz\"");
+        assert_eq!(
+            answer("/mvcc/index/tidb/test/idx1/1?a=%zz").unwrap_err(),
+            "invalid URL escape \"%zz\""
+        );
     }
 
     /// Go `RegionHandler` and `TableHandler`'s `regions` / `ranges` over the
@@ -1659,16 +2377,28 @@ mod tests {
     fn region_routes_answer_like_go() {
         let stack = stack();
         let factory = &stack.factory;
-        run(factory, "CREATE TABLE test.rt (id INT PRIMARY KEY, b INT, KEY ib (b))");
-        run(factory, "SPLIT TABLE test.rt BETWEEN (0) AND (100000) REGIONS 2");
-        let store = factory.region_store.clone().expect("the embedded store has a region cache");
+        run(
+            factory,
+            "CREATE TABLE test.rt (id INT PRIMARY KEY, b INT, KEY ib (b))",
+        );
+        run(
+            factory,
+            "SPLIT TABLE test.rt BETWEEN (0) AND (100000) REGIONS 2",
+        );
+        let store = factory
+            .region_store
+            .clone()
+            .expect("the embedded store has a region cache");
         let catalog_factory = Arc::clone(factory);
         let schema = move || catalog_factory.catalog_snapshot();
         let security = tidb_pd_client::ClusterSecurity::plaintext();
         let answer = |path: &str| {
-            crate::region_routes::region_response(path, store.as_ref(), &schema, &security).expect(path)
+            crate::region_routes::region_response(path, store.as_ref(), &schema, &security)
+                .expect(path)
         };
-        let json = |path: &str| -> serde_json::Value { serde_json::from_str(&answer(path).unwrap()).unwrap() };
+        let json = |path: &str| -> serde_json::Value {
+            serde_json::from_str(&answer(path).unwrap()).unwrap()
+        };
 
         let table_id = factory
             .catalog_snapshot()
@@ -1681,7 +2411,12 @@ mod tests {
         let record_regions = regions["record_regions"].as_array().unwrap();
         assert_eq!(record_regions.len(), 2, "{regions}");
         assert!(record_regions[0]["leader"]["store_id"].as_u64().unwrap() > 0);
-        assert!(record_regions[0]["region_epoch"]["version"].as_u64().unwrap() > 0);
+        assert!(
+            record_regions[0]["region_epoch"]["version"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
         assert_eq!(regions["indices"][0]["name"], "ib");
         assert_eq!(regions["indices"][0]["id"], 1);
         // The split is at a record key, so the index's range is in one
@@ -1704,20 +2439,39 @@ mod tests {
             "{detail}"
         );
         // Go `strconv.ParseInt(id, 0, 64)`: a hex region id is a region id.
-        assert_eq!(json(&format!("/regions/{region_id:#x}"))["region_id"], region_id);
+        assert_eq!(
+            json(&format!("/regions/{region_id:#x}"))["region_id"],
+            region_id
+        );
         assert_eq!(
             answer("/regions/abc").unwrap_err(),
             "strconv.ParseInt: parsing \"abc\": invalid syntax"
         );
-        assert!(json("/regions/meta").as_array().is_some_and(|metas| !metas.is_empty()));
+        assert!(json("/regions/meta")
+            .as_array()
+            .is_some_and(|metas| !metas.is_empty()));
 
         let ranges = json("/tables/test/rt/ranges");
-        let hex = |key: Vec<u8>| key.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-        assert_eq!(ranges["table"]["start_key_hex"], hex(tidb_tablecodec::table_key::encode_table_prefix(table_id)));
-        assert_eq!(ranges["record"]["end_key_hex"], hex(tidb_tablecodec::table_key::encode_table_prefix(table_id + 1)));
+        let hex = |key: Vec<u8>| {
+            key.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        assert_eq!(
+            ranges["table"]["start_key_hex"],
+            hex(tidb_tablecodec::table_key::encode_table_prefix(table_id))
+        );
+        assert_eq!(
+            ranges["record"]["end_key_hex"],
+            hex(tidb_tablecodec::table_key::encode_table_prefix(
+                table_id + 1
+            ))
+        );
         assert_eq!(
             ranges["indices"]["ib"]["start_key_hex"],
-            hex(tidb_tablecodec::table_key::encode_table_index_prefix(table_id, 1))
+            hex(tidb_tablecodec::table_key::encode_table_index_prefix(
+                table_id, 1
+            ))
         );
         assert_eq!(
             answer("/tables/test/nope/regions").unwrap_err(),
@@ -1725,7 +2479,10 @@ mod tests {
         );
         // Go `/regions/hot` needs the store's PD HTTP client, which the
         // embedded store has none of.
-        assert_eq!(answer("/regions/hot").unwrap_err(), tidb_store_helper::PD_HTTP_CLIENT_UNAVAILABLE);
+        assert_eq!(
+            answer("/regions/hot").unwrap_err(),
+            tidb_store_helper::PD_HTTP_CLIENT_UNAVAILABLE
+        );
         // Go `getPDAddr`: no PD addresses.
         assert_eq!(
             answer("/tables/test/rt/scatter").unwrap_err(),
@@ -1742,18 +2499,29 @@ mod tests {
         run(factory, "CREATE TABLE test.stored (a INT)");
         let storage = schema_storage(factory);
         let one = storage(Some("test"), Some("stored")).unwrap();
-        assert!(one.starts_with("{\"table_schema\":\"test\",\"table_name\":\"stored\",\"table_rows\":"), "{one}");
+        assert!(
+            one.starts_with("{\"table_schema\":\"test\",\"table_name\":\"stored\",\"table_rows\":"),
+            "{one}"
+        );
         assert!(storage(Some("test"), None).unwrap().starts_with('['));
-        assert_eq!(storage(Some("nodb"), None).unwrap_err(), "[schema:1049]Unknown database 'nodb'");
+        assert_eq!(
+            storage(Some("nodb"), None).unwrap_err(),
+            "[schema:1049]Unknown database 'nodb'"
+        );
         assert_eq!(
             storage(Some("test"), Some("nope")).unwrap_err(),
             "[schema:1146]Table 'test.nope' doesn't exist"
         );
 
         let dump = stats_dump(factory);
-        let latest = crate::http_status::StatsDumpRequest::Latest { dump_partition_stats: true };
+        let latest = crate::http_status::StatsDumpRequest::Latest {
+            dump_partition_stats: true,
+        };
         dump("test", "stored", latest).unwrap();
-        assert_eq!(dump("test", "nope", latest).unwrap_err(), "[schema:1146]Table 'test.nope' doesn't exist");
+        assert_eq!(
+            dump("test", "nope", latest).unwrap_err(),
+            "[schema:1146]Table 'test.nope' doesn't exist"
+        );
     }
 }
 
@@ -1779,7 +2547,9 @@ pub fn cluster_upgrade(factory: &Arc<Domain>) -> Option<crate::upgrade_handler::
 
 /// Go `FlashReplicaDeprecatedHandler{tikvHandler}`'s reach: the domain and
 /// sessions over it.
-pub fn flash_replica_deprecated(factory: &Arc<Domain>) -> crate::tikv_handler::FlashReplicaDeprecated {
+pub fn flash_replica_deprecated(
+    factory: &Arc<Domain>,
+) -> crate::tikv_handler::FlashReplicaDeprecated {
     let sess_pool = Arc::new(tidb_session::ddl_session_pool::NodeDdlSessionPool::default());
     sess_pool.bind(factory);
     crate::tikv_handler::FlashReplicaDeprecated {
@@ -1791,7 +2561,9 @@ pub fn flash_replica_deprecated(factory: &Arc<Domain>) -> crate::tikv_handler::F
 pub fn ttl_job_trigger(factory: &Arc<Domain>) -> crate::http_status::TtlJobTrigger {
     let domain = Arc::downgrade(factory);
     Arc::new(move |db_name: &str, table_name: &str| {
-        let domain = domain.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;
+        let domain = domain
+            .upgrade()
+            .ok_or_else(|| "the domain is closed".to_owned())?;
         let manager = domain
             .ttl_job_manager()
             .ok_or_else(|| "the TTL job manager is not started".to_owned())?;
@@ -1810,7 +2582,9 @@ pub fn ttl_job_trigger(factory: &Arc<Domain>) -> crate::http_status::TtlJobTrigg
 pub fn stats_priority_queue(factory: &Arc<Domain>) -> crate::http_status::StatsPriorityQueue {
     let domain = Arc::downgrade(factory);
     Arc::new(move || {
-        let domain = domain.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;
+        let domain = domain
+            .upgrade()
+            .ok_or_else(|| "the domain is closed".to_owned())?;
         let snapshot = domain.get_priority_queue_snapshot()?;
         serde_json::to_string(&snapshot).map_err(|error| error.to_string())
     })
@@ -1830,7 +2604,9 @@ impl tidb_topsql_collector::ProcessCpuTimeUpdater for ProcessCpuTimeUpdater {
 /// its resource-groups controller starts, so none is passed here.
 pub(crate) fn setup_top_profiling(factory: &Arc<Domain>) {
     tidb_topsql::setup_top_profiling(
-        tidb_keyspace::get_keyspace_name_bytes_by_settings().map(<[u8]>::to_vec).unwrap_or_default(),
+        tidb_keyspace::get_keyspace_name_bytes_by_settings()
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default(),
         Arc::new(ProcessCpuTimeUpdater(factory.processes())),
         None,
     );
@@ -1838,11 +2614,15 @@ pub(crate) fn setup_top_profiling(factory: &Arc<Domain>) {
 
 /// Go `ProfileHandler`'s `session.CreateSession(h.Store)`: one system session
 /// per request, its restricted SQL the metric profile's queries.
-pub(crate) fn metrics_profile_session(factory: &Arc<Domain>) -> crate::tikv_handler::MetricsProfileSession {
+pub(crate) fn metrics_profile_session(
+    factory: &Arc<Domain>,
+) -> crate::tikv_handler::MetricsProfileSession {
     use tidb_session::domain::cluster_session_node::DomainSessions as _;
     let factory = Arc::clone(factory);
     Arc::new(move |body| {
-        let mut session = factory.open_system_session().map_err(|error| error.message)?;
+        let mut session = factory
+            .open_system_session()
+            .map_err(|error| error.message)?;
         // Go `ProfileBuilder`'s `kv.WithInternalSourceType(...,
         // kv.InternalTxnOthers)`.
         session.set_internal_request_source(tidb_kv::INTERNAL_TXN_OTHERS);

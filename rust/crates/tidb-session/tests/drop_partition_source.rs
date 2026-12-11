@@ -19,13 +19,19 @@ fn dropping_a_partition_removes_its_rows_and_range() {
     session.run("insert into t values (1), (11), (12)").unwrap();
 
     session.run("alter table t drop partition p1").unwrap();
-    assert_eq!(rows(&mut session, "select a from t order by a"), "1", "p1's rows are gone");
+    assert_eq!(
+        rows(&mut session, "select a from t order by a"),
+        "1",
+        "p1's rows are gone"
+    );
 
     let error = session
         .run("insert into t values (15)")
         .expect_err("the range p1 covered no longer exists");
     assert!(
-        error.to_string().contains("Table has no partition for value 15"),
+        error
+            .to_string()
+            .contains("Table has no partition for value 15"),
         "{error}"
     );
     assert_eq!(rows(&mut session, "select a from t order by a"), "1");

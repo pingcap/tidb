@@ -59,14 +59,16 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 
-use tidb_infoschema::table_source::TableSource;
 use super::{snapshot_schema_and_names, BlockExpand, PlanBuilder};
-use tidb_expr::grouping_sets::{deduplicate_gby_expression, restore_gby_expression, rollup_grouping_sets};
+use tidb_expr::grouping_sets::{
+    deduplicate_gby_expression, restore_gby_expression, rollup_grouping_sets,
+};
+use tidb_infoschema::table_source::TableSource;
+use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::expand::{GroupingMode, LogicalExpand};
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
-use tidb_planner_core_rule::flags;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_core_base::PlanError;
+use tidb_planner_core_rule::flags;
 
 /// Go `buildExpandFieldName(ctx, expr, name, genName)`
 /// (`logical_plan_builder.go:1509`).
@@ -195,12 +197,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // items, the select fields, a view's column types) hold: they all
         // see the NULLABLE type, not just the Expand's own schema.
         let grouping_ids = grouping_sets.all_sets_col_ids();
-        let grouping_ids_slice: Vec<_> = grouping_sets.iter().map(|one| one.all_col_ids()).collect();
+        let grouping_ids_slice: Vec<_> =
+            grouping_sets.iter().map(|one| one.all_col_ids()).collect();
         let make_nullable = |column: &mut Column| {
             if !grouping_ids.has(column.unique_id) {
                 return;
             }
-            if grouping_ids_slice.iter().any(|one_set_ids| !one_set_ids.has(column.unique_id)) {
+            if grouping_ids_slice
+                .iter()
+                .any(|one_set_ids| !one_set_ids.has(column.unique_id))
+            {
                 if let Some(ret_type) = column.ret_type.as_mut() {
                     ret_type.set_flag(ret_type.flags() & !FieldTypeFlags::NOT_NULL);
                 }

@@ -25,22 +25,22 @@ use prost::Message;
 use tidb_chunk::chunk::Chunk as DecodedChunk;
 use tidb_chunk::codec::Codec as ChunkCodec;
 use tidb_codec::{encode_value, encode_value_in_timezone};
+use tidb_context::WarningCollector;
+use tidb_copr::query_transport::QueryOperation;
+use tidb_copr::query_transport::QueryTransport;
+use tidb_copr::response_channel::ResponseChannel;
 use tidb_datatype::{parse_datetime, Datum, FieldType, FieldTypeCode, SessionTimeZone, TimeType};
-use tidb_kv::QueryResponseError;
-use tidb_kv::QueryResultSubset;
 use tidb_distsql::select_response::SelectResult;
 use tidb_distsql::InjectedQueryRuntime;
 use tidb_distsql::KvRequestBuilder;
-use tidb_copr::query_transport::QueryOperation;
 use tidb_distsql::QueryResultContext;
-use tidb_copr::query_transport::QueryTransport;
-use tidb_copr::response_channel::ResponseChannel;
 use tidb_distsql::SelectInput;
 use tidb_distsql::DAG_RESULT_LABEL;
 use tidb_distsql::GENERAL_SQL_TYPE;
-use tidb_kv::TransportRequest;
-use tidb_context::WarningCollector;
+use tidb_kv::QueryResponseError;
+use tidb_kv::QueryResultSubset;
 use tidb_kv::StoreType;
+use tidb_kv::TransportRequest;
 use tidb_proto::{Chunk, EncodeType, IntermediateOutput, SelectResponse};
 
 fn longlong_type() -> FieldType {
@@ -141,7 +141,6 @@ impl tidb_kv::Response for MockSelectResponse {
     }
 }
 
-
 struct MockSelectTransport(Option<MockSelectResponse>);
 
 impl QueryTransport for MockSelectTransport {
@@ -183,13 +182,14 @@ fn mock_runtime(
 #[test]
 fn a_responses_close_error_is_the_select_results() {
     let iter = |total| {
-        let mut runtime = InjectedQueryRuntime::new(MockSelectTransport(Some(MockSelectResponse {
-            chunk_rpc: true,
-            batch: 1,
-            remaining: total,
-            closed: Arc::default(),
-            close_error: Some(QueryResponseError::Source("close".to_owned())),
-        })));
+        let mut runtime =
+            InjectedQueryRuntime::new(MockSelectTransport(Some(MockSelectResponse {
+                chunk_rpc: true,
+                batch: 1,
+                remaining: total,
+                closed: Arc::default(),
+                close_error: Some(QueryResponseError::Source("close".to_owned())),
+            })));
         runtime
             .select(
                 &transport_request(),

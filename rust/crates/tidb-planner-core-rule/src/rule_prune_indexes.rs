@@ -90,7 +90,11 @@ fn discounted_handle_prefix(source: &DataSource, interesting: &HashSet<i64>) -> 
             key.push(col.id);
         }
     } else if source.is_common_handle() {
-        let Some(primary) = source.table_indices().into_iter().find(|index| index.read().primary) else {
+        let Some(primary) = source
+            .table_indices()
+            .into_iter()
+            .find(|index| index.read().primary)
+        else {
             return HashSet::new();
         };
         for col in primary.read().columns.iter_deref() {
@@ -123,18 +127,21 @@ fn score_index_path(
         consecutive_column_ids: Vec::new(),
         covered_column_ids: Vec::new(),
         covers_non_discounted: false,
-        is_single_scan: path
-            .is_single_scan
-            .unwrap_or_else(|| {
-                declared.is_some()
-                    && tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(source, metadata, false)
-            }),
+        is_single_scan: path.is_single_scan.unwrap_or_else(|| {
+            declared.is_some()
+                && tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(
+                    source, metadata, false,
+                )
+        }),
         columns: declared.map_or(0, Vec::len),
         index_id: metadata.read().id,
         single_interesting_declared_column: None,
     };
     // Go `ds.TableInfo.Columns`, which `IndexColumn.Offset` addresses.
-    let table_columns = source.table_info.as_ref().map(|info| info.read().columns.clone());
+    let table_columns = source
+        .table_info
+        .as_ref()
+        .map(|info| info.read().columns.clone());
     // Go `ds.TableInfo.Columns[col.Offset].ID`.
     let table_column_id = |offset: i64| {
         table_columns
@@ -296,8 +303,7 @@ pub fn prune_indexes_by_where_and_order(
     let mut index_merge_paths = Vec::new();
     let mut preferred = Vec::new();
     let mut partial_indexes = Vec::new();
-    let prefer_merge =
-        !source.index_merge_hints.is_empty() || prefer_index_merge_by_fix_control;
+    let prefer_merge = !source.index_merge_hints.is_empty() || prefer_index_merge_by_fix_control;
     let has_specified_indexes = source
         .index_merge_hints
         .iter()
@@ -326,9 +332,7 @@ pub fn prune_indexes_by_where_and_order(
                         .index_merge_hints
                         .iter()
                         .flat_map(|hint| &hint.index_names)
-                        .any(|name| {
-                            tidb_mysql::equal_fold(metadata.read().name.lowercase(), name)
-                        })
+                        .any(|name| tidb_mysql::equal_fold(metadata.read().name.lowercase(), name))
                 {
                     index_merge_paths.push(path.clone());
                     continue;
@@ -370,13 +374,22 @@ pub fn prune_indexes_by_where_and_order(
             break;
         }
         let id = path.index_info().map(|index| index.read().id);
-        let kept = result.iter().any(|kept| kept.index_info().map(|index| index.read().id) == id);
-        if !kept && path.index_info().is_some_and(|index| source.has_matched_not_null_non_key_predicate(&index.read())) {
+        let kept = result
+            .iter()
+            .any(|kept| kept.index_info().map(|index| index.read().id) == id);
+        if !kept
+            && path
+                .index_info()
+                .is_some_and(|index| source.has_matched_not_null_non_key_predicate(&index.read()))
+        {
             result.push(path.clone());
         }
     }
 
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/planner/core/rule/InjectCheckForIndexPrune", &mut result);
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/planner/core/rule/InjectCheckForIndexPrune",
+        &mut result,
+    );
 
     // Go's two safety checks retain the original list when pruning would
     // leave nothing, or only table/MV paths because no regular index scored.
@@ -410,8 +423,11 @@ pub fn prune_data_source_with_options(
         let Some(index) = path.index.clone().filter(|_| path.full_idx_cols.is_some()) else {
             continue;
         };
-        let single =
-            tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(source, &index, prefix_single_scan);
+        let single = tidb_planner_core_operator_logicalop::data_source::index_path_is_single_scan(
+            source,
+            &index,
+            prefix_single_scan,
+        );
         source.all_possible_access_paths[position].is_single_scan = Some(single);
     }
     let effective_threshold = if threshold == 0 {
@@ -419,13 +435,12 @@ pub fn prune_data_source_with_options(
     } else {
         threshold
     };
-    let pruned =
-        prune_indexes_by_where_and_order(
-            source,
-            &source.all_possible_access_paths,
-            effective_threshold,
-            prefer_index_merge_by_fix_control,
-        );
+    let pruned = prune_indexes_by_where_and_order(
+        source,
+        &source.all_possible_access_paths,
+        effective_threshold,
+        prefer_index_merge_by_fix_control,
+    );
     if pruned.len() >= source.all_possible_access_paths.len() {
         return None;
     }
@@ -457,26 +472,33 @@ mod tests {
             table_columns: vec![column(1), column(2), column(3)],
             // Go `ds.TableInfo.Columns`, which index offsets address.
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo {
-                indices: tidb_model::GoSharedPointerSlice::from_handles((vec![
-                tidb_model::GoShared::new(tidb_model::IndexInfo {
-                    id: 11,
-                    name: tidb_ast::CiString::new("idx_a"),
-                    columns: vec![tidb_model::IndexColumn {
-                        offset: 0,
-                        ..tidb_model::IndexColumn::default()
-                    }].into(),
-                    ..tidb_model::IndexInfo::default()
-                }),
-                tidb_model::GoShared::new(tidb_model::IndexInfo {
-                    id: 12,
-                    name: tidb_ast::CiString::new("idx_b"),
-                    columns: vec![tidb_model::IndexColumn {
-                        offset: 1,
-                        ..tidb_model::IndexColumn::default()
-                    }].into(),
-                    ..tidb_model::IndexInfo::default()
-                }),
-            ]).into_iter().map(Some).collect()),
+                indices: tidb_model::GoSharedPointerSlice::from_handles(
+                    (vec![
+                        tidb_model::GoShared::new(tidb_model::IndexInfo {
+                            id: 11,
+                            name: tidb_ast::CiString::new("idx_a"),
+                            columns: vec![tidb_model::IndexColumn {
+                                offset: 0,
+                                ..tidb_model::IndexColumn::default()
+                            }]
+                            .into(),
+                            ..tidb_model::IndexInfo::default()
+                        }),
+                        tidb_model::GoShared::new(tidb_model::IndexInfo {
+                            id: 12,
+                            name: tidb_ast::CiString::new("idx_b"),
+                            columns: vec![tidb_model::IndexColumn {
+                                offset: 1,
+                                ..tidb_model::IndexColumn::default()
+                            }]
+                            .into(),
+                            ..tidb_model::IndexInfo::default()
+                        }),
+                    ])
+                    .into_iter()
+                    .map(Some)
+                    .collect(),
+                ),
                 columns: (1..=3)
                     .map(|id| tidb_model::ColumnInfo {
                         id,
@@ -535,10 +557,12 @@ mod tests {
     #[test]
     fn a_named_index_merge_path_survives_without_a_score() {
         let mut source = source();
-        source.index_merge_hints = vec![tidb_planner_core_operator_logicalop::data_source::DataSourceIndexMergeHint {
-            index_names: vec!["IDX_B".to_owned()],
-            ..Default::default()
-        }];
+        source.index_merge_hints = vec![
+            tidb_planner_core_operator_logicalop::data_source::DataSourceIndexMergeHint {
+                index_names: vec!["IDX_B".to_owned()],
+                ..Default::default()
+            },
+        ];
         assert_eq!(
             prune_indexes_by_where_and_order(&source, &source.all_possible_access_paths, 1, false),
             vec![
@@ -571,22 +595,37 @@ mod tests {
     #[test]
     fn positive_threshold_keeps_go_default_maximum() {
         let mut source = source();
-        source.set_table_indices((0..12)
-            .map(|offset| tidb_model::GoShared::new(tidb_model::IndexInfo {
-                id: 100 + offset,
-                name: tidb_ast::CiString::new(format!("i{offset}")),
-                columns: vec![tidb_model::IndexColumn {
-                    offset: 0,
-                    ..tidb_model::IndexColumn::default()
-                }].into(),
-                ..tidb_model::IndexInfo::default()
-            }))
-            .collect());
-        source.all_possible_access_paths = std::iter::once(AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None))
-        .chain(source.table_indices().iter().map(|index| tidb_planner_util::path::AccessPath::index_path(index.clone())))
+        source.set_table_indices(
+            (0..12)
+                .map(|offset| {
+                    tidb_model::GoShared::new(tidb_model::IndexInfo {
+                        id: 100 + offset,
+                        name: tidb_ast::CiString::new(format!("i{offset}")),
+                        columns: vec![tidb_model::IndexColumn {
+                            offset: 0,
+                            ..tidb_model::IndexColumn::default()
+                        }]
+                        .into(),
+                        ..tidb_model::IndexInfo::default()
+                    })
+                })
+                .collect(),
+        );
+        source.all_possible_access_paths = std::iter::once(AccessPath::table_path(
+            tidb_kv::store_type::StoreType::TiKv,
+            false,
+            None,
+        ))
+        .chain(
+            source
+                .table_indices()
+                .iter()
+                .map(|index| tidb_planner_util::path::AccessPath::index_path(index.clone())),
+        )
         .collect();
 
-        let pruned = prune_indexes_by_where_and_order(&source, &source.all_possible_access_paths, 1, false);
+        let pruned =
+            prune_indexes_by_where_and_order(&source, &source.all_possible_access_paths, 1, false);
         assert_eq!(pruned.len(), 11);
         assert_eq!(
             pruned[1..],
@@ -600,10 +639,13 @@ mod tests {
     fn initialized_keys_prune_dominated_coverage_before_stats_loading() {
         let mut source = source();
         source.interesting_columns = vec![column(1), column(2)];
-        source.table_indices()[0].write().columns.push_go(tidb_model::IndexColumn {
-            offset: 1,
-            ..tidb_model::IndexColumn::default()
-        });
+        source.table_indices()[0]
+            .write()
+            .columns
+            .push_go(tidb_model::IndexColumn {
+                offset: 1,
+                ..tidb_model::IndexColumn::default()
+            });
         let columns = source.table_indices()[0].read().columns.clone();
         source.table_indices()[1].write().columns = columns;
         for path in &mut source.all_possible_access_paths {
@@ -630,7 +672,8 @@ mod tests {
         let mut source = source();
         source.set_pk_is_handle(true);
         source.columns = (1..=3)
-            .map(|id| tidb_model::GoShared::new({
+            .map(|id| {
+                tidb_model::GoShared::new({
                     let mut info = tidb_model::ColumnInfo {
                         id: id,
                         name: tidb_ast::CiString::new(format!("c{id}")),
@@ -641,7 +684,8 @@ mod tests {
                         info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
                     }
                     info
-                }))
+                })
+            })
             .collect();
         source.table_columns[2]
             .ret_type
@@ -671,13 +715,16 @@ mod tests {
                     FieldType::new(FieldTypeCode::LongLong),
                 )),
             ],
-        ).unwrap()];
+        )
+        .unwrap()];
         let interesting = HashSet::from([1, 3]);
         let discounted = discounted_handle_prefix(&source, &interesting);
         assert_eq!(discounted, HashSet::from([3]));
         let a = score_index_path(
             &source,
-            source.path_by_index_id(source.table_indices()[0].read().id).unwrap(),
+            source
+                .path_by_index_id(source.table_indices()[0].read().id)
+                .unwrap(),
             &interesting,
             &discounted,
         )
@@ -691,7 +738,9 @@ mod tests {
         assert!(!a.droppable());
         let b = score_index_path(
             &source,
-            source.path_by_index_id(source.table_indices()[1].read().id).unwrap(),
+            source
+                .path_by_index_id(source.table_indices()[1].read().id)
+                .unwrap(),
             &interesting,
             &discounted,
         )
@@ -706,7 +755,9 @@ mod tests {
             .unwrap()[0] = None;
         let missing = score_index_path(
             &source,
-            source.path_by_index_id(source.table_indices()[0].read().id).unwrap(),
+            source
+                .path_by_index_id(source.table_indices()[0].read().id)
+                .unwrap(),
             &interesting,
             &discounted,
         )
@@ -724,7 +775,9 @@ mod tests {
         assert_eq!(
             score_index_path(
                 &source,
-                source.path_by_index_id(source.table_indices()[0].read().id).unwrap(),
+                source
+                    .path_by_index_id(source.table_indices()[0].read().id)
+                    .unwrap(),
                 &interesting,
                 &discounted
             )

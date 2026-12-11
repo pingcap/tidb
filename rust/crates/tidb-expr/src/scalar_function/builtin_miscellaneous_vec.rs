@@ -123,13 +123,24 @@ pub(super) fn eval(
         return Ok(());
     }
     let n = input.num_rows();
-    let arg_type = |index: usize| if index == 1 { EvalType::Int } else { EvalType::String };
+    let arg_type = |index: usize| {
+        if index == 1 {
+            EvalType::Int
+        } else {
+            EvalType::String
+        }
+    };
     let mut bufs = Vec::with_capacity(function.args.len());
     for (index, arg) in function.args.iter().enumerate() {
         bufs.push(vec_eval::argument(arg, arg_type(index), ctx, input)?);
     }
     let cell = |buf: usize, i: usize| {
-        vec_eval::value(&bufs[buf], i, arg_type(buf), function.args[buf].static_type())
+        vec_eval::value(
+            &bufs[buf],
+            i,
+            arg_type(buf),
+            function.args[buf].static_type(),
+        )
     };
     // Go's fixed-width results: the argument's NULLs merged into the result,
     // every other row computed in place.
@@ -140,7 +151,9 @@ pub(super) fn eval(
             if result.is_null(i) {
                 continue;
             }
-            let value = function.pb_builtin.eval_values(function, vec![cell(0, i)], ctx)?;
+            let value = function
+                .pb_builtin
+                .eval_values(function, vec![cell(0, i)], ctx)?;
             vec_eval::put(result, i, domain, &value)?;
         }
         return Ok(());
@@ -155,7 +168,11 @@ pub(super) fn eval(
         }
         let mut values = vec![cell(0, i)];
         if bufs.len() == 2 {
-            values.push(if bufs[1].is_null(i) { Datum::Int(0) } else { cell(1, i) });
+            values.push(if bufs[1].is_null(i) {
+                Datum::Int(0)
+            } else {
+                cell(1, i)
+            });
         }
         let value = function.pb_builtin.eval_values(function, values, ctx)?;
         vec_eval::put(result, i, EvalType::String, &value)?;
@@ -210,9 +227,8 @@ fn vitess_hash(
             let cells = column.raw_cells();
             let values = cells.fixed_cells::<8>();
             let hash = |row| {
-                (!cells.is_null(row)).then(|| {
-                    tidb_vitess::hash_uint64(u64::from_ne_bytes(values[row])) as i64
-                })
+                (!cells.is_null(row))
+                    .then(|| tidb_vitess::hash_uint64(u64::from_ne_bytes(values[row])) as i64)
             };
             if let Some(selection) = selection {
                 result.write_int64_rows(selection.iter().copied().map(hash));

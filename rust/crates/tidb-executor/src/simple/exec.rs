@@ -31,7 +31,9 @@ pub trait SimpleExec: crate::admin::AdminExec {
             tidb_ast::Stmt::Session(session_stmt) => match &**session_stmt {
                 tidb_ast::SessionStmt::Use(name) => {
                     let domain = self.domain_info_schema();
-                    let catalog = domain.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let catalog = domain
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     super::execute_use(self, &catalog, name)?;
                     Ok(Some(StmtOutput::Affected(0)))
                 }
@@ -42,7 +44,11 @@ pub trait SimpleExec: crate::admin::AdminExec {
                 tidb_ast::SessionStmt::SetDefaultRole(set_default) => {
                     self.set_default_role_stmt(set_default)?;
                     self.notify_update_privilege(
-                        set_default.users.iter().map(|user| user.user.clone()).collect(),
+                        set_default
+                            .users
+                            .iter()
+                            .map(|user| user.user.clone())
+                            .collect(),
                     )?;
                     Ok(Some(StmtOutput::Affected(0)))
                 }
@@ -58,7 +64,9 @@ pub trait SimpleExec: crate::admin::AdminExec {
                 }
                 tidb_ast::SessionStmt::SetResourceGroup(resource_group) => {
                     let domain = self.domain_info_schema();
-                    let catalog = domain.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let catalog = domain
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     super::execute_set_resource_group_name(self, &catalog, resource_group)?;
                     Ok(Some(StmtOutput::Affected(0)))
                 }
@@ -91,7 +99,9 @@ pub trait SimpleExec: crate::admin::AdminExec {
                     users,
                 } => {
                     self.drop_user_stmt(*is_role, *if_exists, users)?;
-                    self.notify_update_privilege(users.iter().map(|user| user.user.clone()).collect())?;
+                    self.notify_update_privilege(
+                        users.iter().map(|user| user.user.clone()).collect(),
+                    )?;
                     Ok(Some(StmtOutput::Affected(0)))
                 }
                 tidb_ast::AdminStmt::AlterInstance(alter) => {
@@ -101,7 +111,11 @@ pub trait SimpleExec: crate::admin::AdminExec {
                 tidb_ast::AdminStmt::AlterUser(alter) => {
                     self.alter_user_stmt(alter)?;
                     self.notify_update_privilege(
-                        alter.users.iter().map(|spec| spec.user.user.clone()).collect(),
+                        alter
+                            .users
+                            .iter()
+                            .map(|spec| spec.user.user.clone())
+                            .collect(),
                     )?;
                     Ok(Some(StmtOutput::Affected(0)))
                 }
@@ -110,7 +124,9 @@ pub trait SimpleExec: crate::admin::AdminExec {
                     self.notify_update_privilege(
                         pairs
                             .iter()
-                            .flat_map(|pair| [pair.old_user.user.clone(), pair.new_user.user.clone()])
+                            .flat_map(|pair| {
+                                [pair.old_user.user.clone(), pair.new_user.user.clone()]
+                            })
                             .collect(),
                     )?;
                     Ok(Some(StmtOutput::Affected(0)))

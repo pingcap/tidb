@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `streamhelper/collector.go`: collecting region checkpoints, one
 //! collector per leader store batching its regions into
 //! `GetLastFlushTSOfRegion` calls.
@@ -121,19 +120,23 @@ impl StoreCollector {
     /// Go `sendPendingRequests`.
     fn send_pending_requests(&mut self, ctx: &Context) -> Result<()> {
         let cli = self.service.get_log_backup_client(ctx, self.store_id)?;
-        let cps = match cli.get_last_flush_ts_of_region(ctx, std::mem::take(&mut self.current_request)) {
-            Ok(cps) => cps,
-            Err(err) => {
-                // Disable the connection cache after an error.
-                let _ = self.service.clear_cache(ctx, self.store_id);
-                return Err(err);
-            }
-        };
+        let cps =
+            match cli.get_last_flush_ts_of_region(ctx, std::mem::take(&mut self.current_request)) {
+                Ok(cps) => cps,
+                Err(err) => {
+                    // Disable the connection cache after an error.
+                    let _ = self.service.clear_cache(ctx, self.store_id);
+                    return Err(err);
+                }
+            };
         for checkpoint in cps.checkpoints {
             let id = checkpoint.region.as_ref().map_or(0, |r| r.id);
             let range = self.region_map.get(&id).cloned().unwrap_or_default();
             if let Some(err) = &checkpoint.err {
-                tidb_log::debug("failed to get region checkpoint", &[Field::new("err", Value::Str(format!("{err:?}")))]);
+                tidb_log::debug(
+                    "failed to get region checkpoint",
+                    &[Field::new("err", Value::Str(format!("{err:?}")))],
+                );
                 self.inconsistent.push(range);
             } else {
                 if let Some(hook) = &self.on_success {
@@ -165,7 +168,10 @@ impl RunningStoreCollector {
             recv(ctx.done()) -> _ => return Err(Arc::new(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled))),
             recv(self.done) -> _ => {}
         }
-        self.result.get().cloned().unwrap_or_else(|| Err(errors::errorf("store collector exited without a result")))
+        self.result
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Err(errors::errorf("store collector exited without a result")))
     }
 }
 
@@ -189,7 +195,10 @@ impl ClusterCollector {
     pub fn new(ctx: &Context, srv: Arc<dyn LogBackupService>) -> Self {
         let (master_ctx, cancel) = Context::with_cancel(ctx);
         Self {
-            inner: Mutex::new(ClusterCollectorInner { collectors: HashMap::new(), no_leaders: Vec::new() }),
+            inner: Mutex::new(ClusterCollectorInner {
+                collectors: HashMap::new(),
+                no_leaders: Vec::new(),
+            }),
             on_success: None,
             master_ctx,
             cancel,
@@ -219,9 +228,14 @@ impl ClusterCollector {
         let ctx = self.master_ctx.clone();
         let res = Arc::clone(&result);
         std::thread::spawn(move || {
-            let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| coll.recv_loop(&ctx, &rx))) {
+            let r = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                coll.recv_loop(&ctx, &rx)
+            })) {
                 Ok(r) => r,
-                Err(p) => Err(errors::errorf(format!("panicked: {}", tidb_goruntime::recovered::sprint(p.as_ref())))),
+                Err(p) => Err(errors::errorf(format!(
+                    "panicked: {}",
+                    tidb_goruntime::recovered::sprint(p.as_ref())
+                ))),
             };
             let r = r.map(|()| StoreCheckpoints {
                 has_checkpoint: coll.checkpoint != 0,
@@ -229,12 +243,19 @@ impl ClusterCollector {
                 failure_sub_ranges: std::mem::take(&mut coll.inconsistent),
             });
             if let Err(err) = &r {
-                tidb_log::warn("collector loop meet error", &[Field::new("error", Value::Str(err.to_string()))]);
+                tidb_log::warn(
+                    "collector loop meet error",
+                    &[Field::new("error", Value::Str(err.to_string()))],
+                );
             }
             let _ = res.set(r);
             drop(done_tx);
         });
-        RunningStoreCollector { input: Some(input), result, done }
+        RunningStoreCollector {
+            input: Some(input),
+            result,
+            done,
+        }
     }
 
     /// Go `CollectRegion`.
@@ -242,18 +263,33 @@ impl ClusterCollector {
     /// # Errors
     /// The leader's collector already failed.
     pub fn collect_region(&self, r: RegionWithLeader) -> Result<()> {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.master_ctx.err().is_some() {
             return Ok(());
         }
         if r.leader.store_id == 0 {
-            tidb_log::warn("there are regions without leader", &[Field::new("region", Value::U64(r.region.id))]);
-            inner.no_leaders.push(Range { start_key: r.region.start_key, end_key: r.region.end_key });
+            tidb_log::warn(
+                "there are regions without leader",
+                &[Field::new("region", Value::U64(r.region.id))],
+            );
+            inner.no_leaders.push(Range {
+                start_key: r.region.start_key,
+                end_key: r.region.end_key,
+            });
             return Ok(());
         }
         let leader = r.leader.store_id;
-        let sc = &*inner.collectors.entry(leader).or_insert_with(|| self.spawn(leader));
-        let input = sc.input.as_ref().expect("collector input is open while collecting");
+        let sc = &*inner
+            .collectors
+            .entry(leader)
+            .or_insert_with(|| self.spawn(leader));
+        let input = sc
+            .input
+            .as_ref()
+            .expect("collector input is open while collecting");
         crossbeam_channel::select! {
             send(input, r) -> _ => Ok(()),
             recv(sc.done) -> _ => {
@@ -274,12 +310,23 @@ impl ClusterCollector {
     /// # Errors
     /// A store collector's error.
     pub fn finish(&self, ctx: &Context) -> Result<StoreCheckpoints> {
-        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut result = StoreCheckpoints { failure_sub_ranges: std::mem::take(&mut inner.no_leaders), ..Default::default() };
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut result = StoreCheckpoints {
+            failure_sub_ranges: std::mem::take(&mut inner.no_leaders),
+            ..Default::default()
+        };
         let res = (|| {
             for (id, coll) in &mut inner.collectors {
-                let r = coll.wait(ctx).map_err(|e| errors::annotate(e, format!("store {id}")))?;
-                tidb_log::debug("get checkpoint", &[Field::new("checkpoint", Value::Str(r.to_string()))]);
+                let r = coll
+                    .wait(ctx)
+                    .map_err(|e| errors::annotate(e, format!("store {id}")))?;
+                tidb_log::debug(
+                    "get checkpoint",
+                    &[Field::new("checkpoint", Value::Str(r.to_string()))],
+                );
                 result.merge(r);
             }
             Ok(result)

@@ -25,8 +25,8 @@ fn coprocessor_cot_error_matches_go() {
         &tidb_datatype::types_errors::ERR_OVERFLOW
             .gen_with_stack("DOUBLE value is out of range in 'cot(0)'"),
     ));
-    let error = crate::DriverError::Exec(ExecError::from(KvTableError::from(storage)))
-        .to_mysql_error();
+    let error =
+        crate::DriverError::Exec(ExecError::from(KvTableError::from(storage))).to_mysql_error();
     assert_eq!(error.code, 1690);
     assert_eq!(error.state, *b"22003");
     assert_eq!(error.message, "DOUBLE value is out of range in 'cot(0)'");

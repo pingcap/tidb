@@ -25,10 +25,6 @@
 
 use tidb_planner_property::stats_info::RowSizeColumnStats;
 
-
-
-
-
 /// A requested planner column and the type-width fallback used for pseudo
 /// or missing statistics.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,7 +81,11 @@ fn go_max(x: f64, y: f64) -> f64 {
     if x == 0.0 && x == y {
         return if x.is_sign_negative() { y } else { x };
     }
-    if x > y { x } else { y }
+    if x > y {
+        x
+    } else {
+        y
+    }
 }
 
 fn round_two(value: f64) -> f64 {
@@ -288,11 +288,11 @@ pub fn get_avg_row_size_data_in_disk_by_rows(
 
 #[cfg(test)]
 mod tests {
-    use tidb_planner_property::stats_info::RowSizeType;
     use super::{
-        RowSizeColumnStats, avg_col_size, avg_col_size_chunk_format,
-        avg_col_size_data_in_disk_by_rows,
+        avg_col_size, avg_col_size_chunk_format, avg_col_size_data_in_disk_by_rows,
+        RowSizeColumnStats,
     };
+    use tidb_planner_property::stats_info::RowSizeType;
 
     /// Go `pkg/planner/cardinality.TestAvgColLen`: the same five column
     /// types are analyzed once, then analyzed after a second row is inserted.

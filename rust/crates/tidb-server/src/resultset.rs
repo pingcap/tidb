@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use tidb_server_internal_column::ColumnInfo;
 use tidb_server_internal_dump::append_length_encoded_int;
 use tidb_server_internal_dump::encode_text_row;
-use tidb_server_internal_column::ColumnInfo;
 
 /// MySQL's OK packet header.
 pub const OK_HEADER: u8 = 0x00;

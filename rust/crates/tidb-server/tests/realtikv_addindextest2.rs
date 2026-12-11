@@ -24,7 +24,10 @@ type Pipe = Arc<operator::AsyncPipeline>;
 /// Go `TestAlterJobOnDXF`.
 #[test]
 fn test_alter_job_on_dxf() {
-    let _cpu = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu", "return(16)");
+    let _cpu = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu",
+        "return(16)",
+    );
     let _restore = tidb_dxf_testutil::reduce_check_interval_for_test();
     let store = realtikv!();
     let mut tk = store.new_tk();
@@ -47,20 +50,33 @@ fn test_alter_job_on_dxf() {
     let pipe_sizes = Arc::new(Mutex::new(None::<(i32, i32)>));
     let _closed = {
         let pipe_sizes = Arc::clone(&pipe_sizes);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterPipeLineClose", move |pipe| {
-            let pipe = pipe.downcast_ref::<Pipe>().unwrap();
-            let (reader, writer) = pipe.get_reader_and_writer();
-            *pipe_sizes.lock().unwrap() =
-                Some((reader.unwrap().worker_pool_size(), writer.unwrap().worker_pool_size()));
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterPipeLineClose",
+            move |pipe| {
+                let pipe = pipe.downcast_ref::<Pipe>().unwrap();
+                let (reader, writer) = pipe.get_reader_and_writer();
+                *pipe_sizes.lock().unwrap() = Some((
+                    reader.unwrap().worker_pool_size(),
+                    writer.unwrap().worker_pool_size(),
+                ));
+            },
+        )
     };
     let finished_subtasks = Arc::new(Mutex::new(Vec::<i64>::new()));
     let _finish = {
         let finished_subtasks = Arc::clone(&finished_subtasks);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/mockDMLExecutionAddIndexSubTaskFinish", move |be| {
-            let be = be.downcast_ref::<Option<Arc<tidb_ingestor_ingestctrl::local::Backend>>>().unwrap();
-            finished_subtasks.lock().unwrap().push(be.as_ref().unwrap().get_write_speed_limit());
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/mockDMLExecutionAddIndexSubTaskFinish",
+            move |be| {
+                let be = be
+                    .downcast_ref::<Option<Arc<tidb_ingestor_ingestctrl::local::Backend>>>()
+                    .unwrap();
+                finished_subtasks
+                    .lock()
+                    .unwrap()
+                    .push(be.as_ref().unwrap().get_write_speed_limit());
+            },
+        )
     };
     let modified = Arc::new(AtomicBool::new(false));
     let _modify = {
@@ -74,10 +90,16 @@ fn test_alter_job_on_dxf() {
     let batch_size_after_alter = Arc::new(Mutex::new(None::<i64>));
     let tk1 = Mutex::new(store.new_tk());
     let _scan = {
-        let (modified, batch_size_after_alter) = (Arc::clone(&modified), Arc::clone(&batch_size_after_alter));
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/scanRecordExec", move |reorg_meta| {
-            let reorg_meta = reorg_meta.downcast_ref::<tidb_model::GoShared<tidb_model::DDLReorgMeta>>().unwrap().clone();
-            once.call_once(|| {
+        let (modified, batch_size_after_alter) =
+            (Arc::clone(&modified), Arc::clone(&batch_size_after_alter));
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/scanRecordExec",
+            move |reorg_meta| {
+                let reorg_meta = reorg_meta
+                    .downcast_ref::<tidb_model::GoShared<tidb_model::DDLReorgMeta>>()
+                    .unwrap()
+                    .clone();
+                once.call_once(|| {
                 let mut tk1 = tk1.lock().unwrap();
                 let rows = tk1.must_query("select job_id from mysql.tidb_ddl_job");
                 assert_eq!(rows.len(), 1);
@@ -90,7 +112,8 @@ fn test_alter_job_on_dxf() {
                 *batch_size_after_alter.lock().unwrap() =
                     Some(reorg_meta.read().get_batch_size(tidb_ddl::index::reorg_defaults()));
             });
-        })
+            },
+        )
     };
     tk.must_exec("alter table t1 add index idx(a);");
     assert_eq!(*pipe_sizes.lock().unwrap(), Some((4, 6)));
@@ -115,35 +138,46 @@ fn test_alter_thread_right_after_job_finish() {
     let tk2 = Mutex::new(store.new_tk());
     let _cancelled = {
         let updated = Arc::clone(&updated);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/checkJobCancelled", move |job| {
-            let job = job.downcast_ref::<tidb_model::Job>().unwrap();
-            if !updated.load(Ordering::SeqCst)
-                && job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX
-                && job.schema_state == tidb_model::SchemaState::WRITE_REORGANIZATION
-            {
-                updated.store(true, Ordering::SeqCst);
-                tk2.lock().unwrap().must_exec(&format!("admin alter ddl jobs {} thread = 1", job.id));
-            }
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/checkJobCancelled",
+            move |job| {
+                let job = job.downcast_ref::<tidb_model::Job>().unwrap();
+                if !updated.load(Ordering::SeqCst)
+                    && job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX
+                    && job.schema_state == tidb_model::SchemaState::WRITE_REORGANIZATION
+                {
+                    updated.store(true, Ordering::SeqCst);
+                    tk2.lock()
+                        .unwrap()
+                        .must_exec(&format!("admin alter ddl jobs {} thread = 1", job.id));
+                }
+            },
+        )
     };
     let pipe_closed = Arc::new(AtomicBool::new(false));
     let _closed = {
         let pipe_closed = Arc::clone(&pipe_closed);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterPipeLineClose", move |_| {
-            pipe_closed.store(true, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_secs(5));
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterPipeLineClose",
+            move |_| {
+                pipe_closed.store(true, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            },
+        )
     };
     let on_update_job_param = AtomicUsize::new(0);
     let _update = {
         let pipe_closed = Arc::clone(&pipe_closed);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/onUpdateJobParam", move |_| {
-            if on_update_job_param.fetch_add(1, Ordering::SeqCst) == 0 {
-                while !pipe_closed.load(Ordering::SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/onUpdateJobParam",
+            move |_| {
+                if on_update_job_param.fetch_add(1, Ordering::SeqCst) == 0 {
+                    while !pipe_closed.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
                 }
-            }
-        })
+            },
+        )
     };
     tk.must_exec("alter table t add index idx(c2)");
     assert!(updated.load(Ordering::SeqCst));
@@ -175,7 +209,8 @@ fn cluster_cloud_storage_uri() -> String {
 }
 
 fn ext_store(sort_storage_uri: &str) -> std::sync::Arc<dyn tidb_objstore::storeapi::Storage> {
-    tidb_dxf_handle::new_obj_store(&tidb_gocontext::Context::background(), sort_storage_uri).unwrap()
+    tidb_dxf_handle::new_obj_store(&tidb_gocontext::Context::background(), sort_storage_uri)
+        .unwrap()
 }
 
 /// Go `checkFileCleaned`.
@@ -198,10 +233,16 @@ fn check_file_cleaned(job_id: i64, task_id: i64, sort_storage_uri: &str) {
 /// `keyword` in its name.
 fn check_file_exist(sort_storage_uri: &str, dir: &str, keyword: &str) {
     let store = ext_store(sort_storage_uri);
-    let files =
-        tidb_ingestor_simplesst::get_all_file_names(&tidb_gocontext::Context::background(), store.as_ref(), &[dir])
-            .unwrap();
-    assert!(files.iter().any(|f| f.contains(keyword)), "no file of {dir} has {keyword}: {files:?}");
+    let files = tidb_ingestor_simplesst::get_all_file_names(
+        &tidb_gocontext::Context::background(),
+        store.as_ref(),
+        &[dir],
+    )
+    .unwrap();
+    assert!(
+        files.iter().any(|f| f.contains(keyword)),
+        "no file of {dir} has {keyword}: {files:?}"
+    );
 }
 
 /// Go `checkDataAndShowJobs`.
@@ -219,12 +260,30 @@ fn check_data_and_show_jobs(tk: &mut crate::realtikvtest::Tk, count: usize) {
 /// external file.
 fn check_external_fields(tk: &mut crate::realtikvtest::Tk) {
     for row in tk.must_query("select meta from mysql.tidb_background_subtask") {
-        let meta: tidb_ddl::backfilling_dist_executor::BackfillSubTaskMeta = serde_json::from_str(&row[0]).unwrap();
+        let meta: tidb_ddl::backfilling_dist_executor::BackfillSubTaskMeta =
+            serde_json::from_str(&row[0]).unwrap();
         assert!(!meta.external_path.is_empty(), "{}", row[0]);
-        assert!(meta.range_job_keys.is_empty() && meta.range_split_keys.is_empty(), "{}", row[0]);
-        assert!(meta.data_files.is_empty() && meta.stat_files.is_empty(), "{}", row[0]);
-        assert!(meta.meta_groups.is_empty() && meta.ele_ids.is_empty(), "{}", row[0]);
-        assert_eq!(meta.sorted_kv_meta, tidb_ingestor_globalsort::SortedKVMeta::default(), "{}", row[0]);
+        assert!(
+            meta.range_job_keys.is_empty() && meta.range_split_keys.is_empty(),
+            "{}",
+            row[0]
+        );
+        assert!(
+            meta.data_files.is_empty() && meta.stat_files.is_empty(),
+            "{}",
+            row[0]
+        );
+        assert!(
+            meta.meta_groups.is_empty() && meta.ele_ids.is_empty(),
+            "{}",
+            row[0]
+        );
+        assert_eq!(
+            meta.sorted_kv_meta,
+            tidb_ingestor_globalsort::SortedKVMeta::default(),
+            "{}",
+            row[0]
+        );
     }
 }
 
@@ -232,7 +291,10 @@ fn check_external_fields(tk: &mut crate::realtikvtest::Tk) {
 fn get_task_id(job_id: i64) -> i64 {
     let mgr = tidb_dxf_storage::get_task_manager().unwrap();
     let key = tidb_ddl::index::TaskKeyBuilder::new().build(job_id);
-    mgr.get_task_by_key_with_history(&tidb_gocontext::Context::background(), &key).unwrap().base.id
+    mgr.get_task_by_key_with_history(&tidb_gocontext::Context::background(), &key)
+        .unwrap()
+        .base
+        .id
 }
 
 /// Records the last job of Go's `afterWaitSchemaSynced` call.
@@ -240,9 +302,15 @@ fn record_job_id() -> (Arc<std::sync::atomic::AtomicI64>, tidb_failpoint::Guard)
     let job_id = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let guard = {
         let job_id = Arc::clone(&job_id);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", move |job| {
-            job_id.store(job.downcast_ref::<tidb_model::Job>().unwrap().id, Ordering::SeqCst);
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+            move |job| {
+                job_id.store(
+                    job.downcast_ref::<tidb_model::Job>().unwrap().id,
+                    Ordering::SeqCst,
+                );
+            },
+        )
     };
     (job_id, guard)
 }
@@ -277,26 +345,39 @@ fn test_global_sort_basic() {
     tk.must_exec("create database addindexlit;");
     tk.must_exec("use addindexlit;");
     tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = 1;");
-    tk.must_exec(&format!(r#"set @@global.tidb_cloud_storage_uri = "{cloud_storage_uri}""#));
+    tk.must_exec(&format!(
+        r#"set @@global.tidb_cloud_storage_uri = "{cloud_storage_uri}""#
+    ));
     let _reset = ResetCloudStorageUri;
     let cloud_storage_uri = cluster_cloud_storage_uri();
 
     tk.must_exec("create table t (a int, b int, c int);");
     let size = 100;
-    let values = (0..size).map(|i| format!("({i}, {i}, {i})")).collect::<Vec<_>>().join(",");
+    let values = (0..size)
+        .map(|i| format!("({i}, {i}, {i})"))
+        .collect::<Vec<_>>()
+        .join(",");
     tk.must_exec(&format!("insert into t values {values};"));
 
     let (job_id, _job) = record_job_id();
     let streaming = Arc::new(Mutex::new(Vec::<bool>::new()));
     let _streaming = {
         let streaming = Arc::clone(&streaming);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/checkEnableStreaming", move |enabled| {
-            streaming.lock().unwrap().push(*enabled.downcast_ref::<bool>().unwrap());
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/checkEnableStreaming",
+            move |enabled| {
+                streaming
+                    .lock()
+                    .unwrap()
+                    .push(*enabled.downcast_ref::<bool>().unwrap());
+            },
+        )
     };
     let wait_cleanup = || {
         for _ in 0..2 {
-            cleanup_rx.recv_timeout(std::time::Duration::from_secs(60)).expect("the task was cleaned up");
+            cleanup_rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("the task was cleaned up");
         }
     };
 
@@ -308,7 +389,10 @@ fn test_global_sort_basic() {
     wait_cleanup();
     check_file_cleaned(job_id.load(Ordering::SeqCst), task_id, &cloud_storage_uri);
 
-    let _merge = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/forceMergeSort", "return()");
+    let _merge = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/forceMergeSort",
+        "return()",
+    );
     tk.must_exec("alter table t add index idx1(a);");
     check_data_and_show_jobs(&mut tk, size);
     check_external_fields(&mut tk);
@@ -328,13 +412,19 @@ fn test_global_sort_basic() {
     check_file_cleaned(job_id.load(Ordering::SeqCst), task_id, &cloud_storage_uri);
     // Go: "streaming should be enabled with global sort".
     let streaming = streaming.lock().unwrap();
-    assert!(!streaming.is_empty() && streaming.iter().all(|enabled| *enabled), "{streaming:?}");
+    assert!(
+        !streaming.is_empty() && streaming.iter().all(|enabled| *enabled),
+        "{streaming:?}"
+    );
 }
 
 /// Go `TestGlobalSortMultiSchemaChange`.
 #[test]
 fn test_global_sort_multi_schema_change() {
-    let _batch = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockRegionBatch", "return(1)");
+    let _batch = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockRegionBatch",
+        "return(1)",
+    );
     let (_server, cloud_storage_uri) = gen_server_with_storage();
     let store = realtikv!();
     let mut tk = store.new_tk();
@@ -348,13 +438,20 @@ fn test_global_sort_multi_schema_change() {
     for i in 0..10 {
         tk.must_exec(&format!("insert into t_rowid values ({i}, {i}, '{i}');"));
         tk.must_exec(&format!("insert into t_int_handle values ({i}, '{i}');"));
-        tk.must_exec(&format!("insert into t_common_handle values ({i}, {i}, '{i}');"));
-        tk.must_exec(&format!("insert into t_partition values ({i}, {i}, '{i}');"));
+        tk.must_exec(&format!(
+            "insert into t_common_handle values ({i}, {i}, '{i}');"
+        ));
+        tk.must_exec(&format!(
+            "insert into t_partition values ({i}, {i}, '{i}');"
+        ));
     }
     tk.must_exec("create table t_dup (a int, b bigint);");
     tk.must_exec("insert into t_dup values (1, 2), (2, 2);");
     tk.must_exec("create table t_dup_2 (a int primary key, b bigint);");
-    tk.check("split table t_dup_2 between (0) and (80000) regions 7;", &["6 1"]);
+    tk.check(
+        "split table t_dup_2 between (0) and (80000) regions 7;",
+        &["6 1"],
+    );
     tk.must_exec("insert into t_dup_2 values (1, 2), (79999, 2);");
 
     let table_names = ["t_rowid", "t_int_handle", "t_common_handle", "t_partition"];
@@ -368,25 +465,52 @@ fn test_global_sort_multi_schema_change() {
         let streaming = Arc::new(Mutex::new(Vec::<bool>::new()));
         let _streaming = {
             let streaming = Arc::clone(&streaming);
-            tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/checkEnableStreaming", move |enabled| {
-                streaming.lock().unwrap().push(*enabled.downcast_ref::<bool>().unwrap());
-            })
+            tidb_failpoint::enable_call_for_test(
+                "github.com/pingcap/tidb/pkg/ddl/checkEnableStreaming",
+                move |enabled| {
+                    streaming
+                        .lock()
+                        .unwrap()
+                        .push(*enabled.downcast_ref::<bool>().unwrap());
+                },
+            )
         };
-        tk.must_exec(&format!("set @@global.tidb_ddl_enable_fast_reorg = {enable_fast_reorg};"));
-        tk.must_exec(&format!("set @@global.tidb_enable_dist_task = {enable_dist_task};"));
-        tk.must_exec(&format!("set @@global.tidb_cloud_storage_uri = '{cloud_storage_uri}';"));
+        tk.must_exec(&format!(
+            "set @@global.tidb_ddl_enable_fast_reorg = {enable_fast_reorg};"
+        ));
+        tk.must_exec(&format!(
+            "set @@global.tidb_enable_dist_task = {enable_dist_task};"
+        ));
+        tk.must_exec(&format!(
+            "set @@global.tidb_cloud_storage_uri = '{cloud_storage_uri}';"
+        ));
         for table in table_names {
-            tk.must_exec(&format!("alter table {table} add index idx_1(a), add index idx_2(b, a);"));
+            tk.must_exec(&format!(
+                "alter table {table} add index idx_1(a), add index idx_2(b, a);"
+            ));
             tk.must_exec(&format!("admin check table {table};"));
-            tk.must_exec(&format!("alter table {table} drop index idx_1, drop index idx_2;"));
+            tk.must_exec(&format!(
+                "alter table {table} drop index idx_1, drop index idx_2;"
+            ));
         }
         tk.must_contain_err_msg(
             "alter table t_dup add index idx(a), add unique index idx2(b);",
             "Duplicate entry '2' for key 't_dup.idx2'",
         );
-        tk.must_contain_err_msg("alter table t_dup_2 add unique index idx2(b);", "Duplicate entry '2' for key 't_dup_2.idx2'");
+        tk.must_contain_err_msg(
+            "alter table t_dup_2 add unique index idx2(b);",
+            "Duplicate entry '2' for key 't_dup_2.idx2'",
+        );
         let expected = !cloud_storage_uri.is_empty();
-        assert!(streaming.lock().unwrap().iter().all(|enabled| *enabled == expected), "{name}: {:?}", streaming.lock().unwrap());
+        assert!(
+            streaming
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|enabled| *enabled == expected),
+            "{name}: {:?}",
+            streaming.lock().unwrap()
+        );
     }
     tk.must_exec("set @@global.tidb_enable_dist_task = 1;");
     tk.must_exec("set @@global.tidb_cloud_storage_uri = '';");
@@ -401,7 +525,9 @@ fn test_add_index_ingest_show_reorg_tp() {
     tk.must_exec("drop database if exists addindexlit;");
     tk.must_exec("create database addindexlit;");
     tk.must_exec("use addindexlit;");
-    tk.must_exec(&format!("set @@global.tidb_cloud_storage_uri = '{cloud_storage_uri}';"));
+    tk.must_exec(&format!(
+        "set @@global.tidb_cloud_storage_uri = '{cloud_storage_uri}';"
+    ));
     tk.must_exec("set @@global.tidb_enable_dist_task = 0;");
     tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = 1;");
 
@@ -436,10 +562,15 @@ fn test_global_sort_duplicate_err_msg() {
     tk.must_exec("create database addindexlit;");
     tk.must_exec("use addindexlit;");
     tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = 1;");
-    tk.must_exec(&format!(r#"set @@global.tidb_cloud_storage_uri = "{cloud_storage_uri}""#));
+    tk.must_exec(&format!(
+        r#"set @@global.tidb_cloud_storage_uri = "{cloud_storage_uri}""#
+    ));
     let _reset = ResetCloudStorageUri;
     tk.must_exec("set @@session.tidb_scatter_region = 'table'");
-    let _batch = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockRegionBatch", "return(1)");
+    let _batch = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockRegionBatch",
+        "return(1)",
+    );
     // Go `testErrStep`: the step of the last subtask run (Go's `errP` is
     // never nil).
     let test_err_step = Arc::new(Mutex::new(tidb_dxf::STEP_INIT));
@@ -497,10 +628,13 @@ fn test_global_sort_duplicate_err_msg() {
         assert_eq!(*step, expected, "{name}");
         *step = tidb_dxf::STEP_INIT;
     };
-    for (name, create_table_sql, split_table_sql, init_data_sql, add_unique_key_sql, err_msg) in cases {
+    for (name, create_table_sql, split_table_sql, init_data_sql, add_unique_key_sql, err_msg) in
+        cases
+    {
         tk.must_exec(create_table_sql);
         tk.must_exec(init_data_sql);
-        let multiple_regions = !split_table_sql.is_empty() || create_table_sql.contains("partition");
+        let multiple_regions =
+            !split_table_sql.is_empty() || create_table_sql.contains("partition");
         if !split_table_sql.is_empty() {
             tk.check(split_table_sql, &["3 1"]);
         }
@@ -512,18 +646,30 @@ fn test_global_sort_duplicate_err_msg() {
         tk.must_contain_err_msg(add_unique_key_sql, err_msg);
         check_subtask_step_and_reset(
             name,
-            if multiple_regions { tidb_dxf::BACKFILL_STEP_WRITE_AND_INGEST } else { tidb_dxf::BACKFILL_STEP_READ_INDEX },
+            if multiple_regions {
+                tidb_dxf::BACKFILL_STEP_WRITE_AND_INGEST
+            } else {
+                tidb_dxf::BACKFILL_STEP_READ_INDEX
+            },
         );
         // Go `checkRedactMsgAndReset`.
         tk.must_exec("set global tidb_redact_log = on;");
-        tk.must_contain_err_msg(add_unique_key_sql, "[kv:1062]Duplicate entry '?' for key 't.idx'");
+        tk.must_contain_err_msg(
+            add_unique_key_sql,
+            "[kv:1062]Duplicate entry '?' for key 't.idx'",
+        );
         tk.must_exec("set global tidb_redact_log = off;");
         *test_err_step.lock().unwrap() = tidb_dxf::STEP_INIT;
 
         // 2. merge sort
-        let ignore_dup =
-            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/ignoreReadIndexDupKey", "return(true)");
-        let force_merge = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/forceMergeSort", "return()");
+        let ignore_dup = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/ignoreReadIndexDupKey",
+            "return(true)",
+        );
+        let force_merge = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/forceMergeSort",
+            "return()",
+        );
         tk.must_contain_err_msg(add_unique_key_sql, err_msg);
         check_subtask_step_and_reset(name, tidb_dxf::BACKFILL_STEP_MERGE_SORT);
 
@@ -548,8 +694,13 @@ fn test_global_sort_add_index_recover_from_retryable_error() {
     tk.must_exec("create database addindexlit;");
     tk.must_exec("use addindexlit;");
     tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = 1;");
-    tk.must_exec(&format!(r#"set @@global.tidb_cloud_storage_uri = "{cloud_storage_uri}""#));
-    let _merge = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/forceMergeSort", "return()");
+    tk.must_exec(&format!(
+        r#"set @@global.tidb_cloud_storage_uri = "{cloud_storage_uri}""#
+    ));
+    let _merge = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/forceMergeSort",
+        "return()",
+    );
     for fp in [
         "github.com/pingcap/tidb/pkg/ddl/mockCheckDuplicateForUniqueIndexError",
         "github.com/pingcap/tidb/pkg/ddl/mockCloudImportRunSubtaskError",
@@ -574,21 +725,33 @@ fn test_ingest_use_given_ts() {
     let use_cloud_storage = Arc::new(AtomicBool::new(false));
     let _loaded = {
         let use_cloud_storage = Arc::clone(&use_cloud_storage);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterLoadCloudStorageURI", move |job| {
-            let job = job.downcast_ref::<tidb_model::Job>().unwrap();
-            use_cloud_storage
-                .store(job.reorg_meta.as_ref().is_some_and(|meta| meta.read().use_cloud_storage), Ordering::SeqCst);
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterLoadCloudStorageURI",
+            move |job| {
+                let job = job.downcast_ref::<tidb_model::Job>().unwrap();
+                use_cloud_storage.store(
+                    job.reorg_meta
+                        .as_ref()
+                        .is_some_and(|meta| meta.read().use_cloud_storage),
+                    Ordering::SeqCst,
+                );
+            },
+        )
     };
     let mut tk = store.new_tk();
     tk.must_exec("drop database if exists addindexlit;");
     tk.must_exec("create database addindexlit;");
     tk.must_exec("use addindexlit;");
     tk.must_exec("set global tidb_ddl_enable_fast_reorg = on;");
-    tk.must_exec(&format!("set @@global.tidb_cloud_storage_uri = '{cloud_storage_uri}';"));
+    tk.must_exec(&format!(
+        "set @@global.tidb_cloud_storage_uri = '{cloud_storage_uri}';"
+    ));
 
     // Go `oracle.GoTimeToTS(time.Now())`.
-    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
     let preset_ts = now_ms << 18;
     {
         let _ts = tidb_failpoint::enable_for_test(
@@ -601,14 +764,32 @@ fn test_ingest_use_given_ts() {
     }
 
     let table = store.table_info("addindexlit", "t");
-    let index_id = table.indices.iter_deref().find(|index| index.read().name.lowercase() == "idx").unwrap().read().id;
+    let index_id = table
+        .indices
+        .iter_deref()
+        .find(|index| index.read().name.lowercase() == "idx")
+        .unwrap()
+        .read()
+        .id;
     let prefix = tidb_tablecodec::table_key::encode_table_index_prefix(table.id, index_id);
     let end = tidb_tablecodec::table_key::encode_table_index_prefix(table.id, index_id + 1);
     let index_key = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let client = tikv_client::TransactionClient::new(vec![std::env::var("TIDB_REALTIKV_PD").unwrap()]).await.unwrap();
+        let client =
+            tikv_client::TransactionClient::new(vec![std::env::var("TIDB_REALTIKV_PD").unwrap()])
+                .await
+                .unwrap();
         let ts = client.current_timestamp().await.unwrap();
-        let mut snapshot = client.snapshot(ts, tikv_client::TransactionOptions::new_optimistic().read_only());
-        let key: Vec<u8> = snapshot.scan_keys(prefix..end, 1).await.unwrap().next().unwrap().into();
+        let mut snapshot = client.snapshot(
+            ts,
+            tikv_client::TransactionOptions::new_optimistic().read_only(),
+        );
+        let key: Vec<u8> = snapshot
+            .scan_keys(prefix..end, 1)
+            .await
+            .unwrap()
+            .next()
+            .unwrap()
+            .into();
         key
     });
     let mvcc = store.region_store().mvcc_get_by_key(&index_key).unwrap();
@@ -624,13 +805,18 @@ fn test_ingest_use_given_ts() {
 /// while the job runs.
 #[test]
 fn test_alter_job_on_dxf_with_global_sort() {
-    let _cpu = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu", "return(16)");
+    let _cpu = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu",
+        "return(16)",
+    );
     let _restore = tidb_dxf_testutil::reduce_check_interval_for_test();
     let (_server, cloud_storage_uri) = gen_server_with_storage();
     let store = realtikv!();
     let mut tk = store.new_tk();
     tk.must_exec("set global tidb_ddl_enable_fast_reorg = on;");
-    tk.must_exec(&format!("set @@global.tidb_cloud_storage_uri = '{cloud_storage_uri}';"));
+    tk.must_exec(&format!(
+        "set @@global.tidb_cloud_storage_uri = '{cloud_storage_uri}';"
+    ));
     tk.must_exec("drop database if exists testalter;");
     tk.must_exec("create database testalter;");
     tk.must_exec("use testalter;");
@@ -643,11 +829,17 @@ fn test_alter_job_on_dxf_with_global_sort() {
     tk.must_exec("set @@tidb_ddl_reorg_batch_size = 32");
     tk.must_exec("set global tidb_ddl_reorg_max_write_speed = '256MiB'");
 
-    let _merge = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/forceMergeSort", "return(true)");
+    let _merge = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/forceMergeSort",
+        "return(true)",
+    );
     let modified_read_index = Arc::new(AtomicBool::new(false));
     let modified_merge = Arc::new(AtomicBool::new(false));
     let _modify = {
-        let (modified_read_index, modified_merge) = (Arc::clone(&modified_read_index), Arc::clone(&modified_merge));
+        let (modified_read_index, modified_merge) = (
+            Arc::clone(&modified_read_index),
+            Arc::clone(&modified_merge),
+        );
         tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/afterDetectAndHandleParamModify",
             move |step| match *step.downcast_ref::<tidb_dxf::Step>().unwrap() {
@@ -660,58 +852,89 @@ fn test_alter_job_on_dxf_with_global_sort() {
     let pipe_sizes = Arc::new(Mutex::new(None::<(i32, i32)>));
     let _closed = {
         let pipe_sizes = Arc::clone(&pipe_sizes);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterPipeLineClose", move |pipe| {
-            let pipe = pipe.downcast_ref::<Pipe>().unwrap();
-            let (reader, writer) = pipe.get_reader_and_writer();
-            *pipe_sizes.lock().unwrap() =
-                Some((reader.unwrap().worker_pool_size(), writer.unwrap().worker_pool_size()));
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterPipeLineClose",
+            move |pipe| {
+                let pipe = pipe.downcast_ref::<Pipe>().unwrap();
+                let (reader, writer) = pipe.get_reader_and_writer();
+                *pipe_sizes.lock().unwrap() = Some((
+                    reader.unwrap().worker_pool_size(),
+                    writer.unwrap().worker_pool_size(),
+                ));
+            },
+        )
     };
     // Change the batch size and concurrency during table scanning.
     let once = Once::new();
     let batch_size_after_alter = Arc::new(Mutex::new(None::<i64>));
     let tk1 = Mutex::new(store.new_tk());
     let _scan = {
-        let (modified_read_index, batch_size_after_alter) =
-            (Arc::clone(&modified_read_index), Arc::clone(&batch_size_after_alter));
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/scanRecordExec", move |reorg_meta| {
-            let reorg_meta = reorg_meta.downcast_ref::<tidb_model::GoShared<tidb_model::DDLReorgMeta>>().unwrap().clone();
-            once.call_once(|| {
-                let mut tk1 = tk1.lock().unwrap();
-                let rows = tk1.must_query("select job_id from mysql.tidb_ddl_job");
-                assert_eq!(rows.len(), 1);
-                tk1.must_exec(&format!("admin alter ddl jobs {} thread = 8, batch_size = 256", rows[0][0]));
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while !modified_read_index.load(Ordering::SeqCst) {
-                    assert!(std::time::Instant::now() < deadline, "the task executor saw the modification");
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                *batch_size_after_alter.lock().unwrap() =
-                    Some(reorg_meta.read().get_batch_size(tidb_ddl::index::reorg_defaults()));
-            });
-        })
+        let (modified_read_index, batch_size_after_alter) = (
+            Arc::clone(&modified_read_index),
+            Arc::clone(&batch_size_after_alter),
+        );
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/scanRecordExec",
+            move |reorg_meta| {
+                let reorg_meta = reorg_meta
+                    .downcast_ref::<tidb_model::GoShared<tidb_model::DDLReorgMeta>>()
+                    .unwrap()
+                    .clone();
+                once.call_once(|| {
+                    let mut tk1 = tk1.lock().unwrap();
+                    let rows = tk1.must_query("select job_id from mysql.tidb_ddl_job");
+                    assert_eq!(rows.len(), 1);
+                    tk1.must_exec(&format!(
+                        "admin alter ddl jobs {} thread = 8, batch_size = 256",
+                        rows[0][0]
+                    ));
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    while !modified_read_index.load(Ordering::SeqCst) {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the task executor saw the modification"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    *batch_size_after_alter.lock().unwrap() = Some(
+                        reorg_meta
+                            .read()
+                            .get_batch_size(tidb_ddl::index::reorg_defaults()),
+                    );
+                });
+            },
+        )
     };
     // Change the concurrency during merge sort and check the modified parameters.
     let once_merge = Once::new();
     let merge_pool_size = Arc::new(Mutex::new(None::<i32>));
     let tk2 = Mutex::new(store.new_tk());
     let _merge_files = {
-        let (modified_merge, merge_pool_size) = (Arc::clone(&modified_merge), Arc::clone(&merge_pool_size));
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/mergeOverlappingFiles", move |op| {
-            let op = op.downcast_ref::<Arc<tidb_ingestor_globalsort::MergeOperator>>().unwrap();
-            once_merge.call_once(|| {
-                let mut tk2 = tk2.lock().unwrap();
-                let rows = tk2.must_query("select job_id from mysql.tidb_ddl_job");
-                assert_eq!(rows.len(), 1);
-                tk2.must_exec(&format!("admin alter ddl jobs {} thread = 2", rows[0][0]));
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-                while !modified_merge.load(Ordering::SeqCst) {
-                    assert!(std::time::Instant::now() < deadline, "the task executor saw the merge modification");
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-                *merge_pool_size.lock().unwrap() = Some(op.get_worker_pool_size());
-            });
-        })
+        let (modified_merge, merge_pool_size) =
+            (Arc::clone(&modified_merge), Arc::clone(&merge_pool_size));
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/mergeOverlappingFiles",
+            move |op| {
+                let op = op
+                    .downcast_ref::<Arc<tidb_ingestor_globalsort::MergeOperator>>()
+                    .unwrap();
+                once_merge.call_once(|| {
+                    let mut tk2 = tk2.lock().unwrap();
+                    let rows = tk2.must_query("select job_id from mysql.tidb_ddl_job");
+                    assert_eq!(rows.len(), 1);
+                    tk2.must_exec(&format!("admin alter ddl jobs {} thread = 2", rows[0][0]));
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    while !modified_merge.load(Ordering::SeqCst) {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the task executor saw the merge modification"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    *merge_pool_size.lock().unwrap() = Some(op.get_worker_pool_size());
+                });
+            },
+        )
     };
     tk.must_exec("alter table gsort add index idx(a)");
     // Global sort uses equal reader and writer count.
@@ -732,12 +955,17 @@ fn test_alter_job_on_dxf_with_global_sort() {
 #[test]
 fn test_dxf_add_index_realtime_summary() {
     let (_server, cloud_storage_uri) = gen_server_with_storage();
-    let _cpu = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu", "return(16)");
+    let _cpu = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu",
+        "return(16)",
+    );
     let _restore = tidb_dxf_testutil::reduce_check_interval_for_test();
     let store = realtikv!();
     let mut tk = store.new_tk();
     tk.must_exec("set global tidb_ddl_enable_fast_reorg = on;");
-    tk.must_exec(&format!("set @@global.tidb_cloud_storage_uri = '{cloud_storage_uri}';"));
+    tk.must_exec(&format!(
+        "set @@global.tidb_cloud_storage_uri = '{cloud_storage_uri}';"
+    ));
     tk.must_exec("use test;");
     tk.must_exec("drop table if exists t;");
     tk.must_exec("create table t (id varchar(255), b int, c int, primary key(id) clustered);");
@@ -746,14 +974,20 @@ fn test_dxf_add_index_realtime_summary() {
     let job_id = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let _step = {
         let job_id = Arc::clone(&job_id);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", move |job| {
-            let job = job.downcast_ref::<tidb_model::Job>().unwrap();
-            if job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX {
-                job_id.store(job.id, Ordering::SeqCst);
-            }
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep",
+            move |job| {
+                let job = job.downcast_ref::<tidb_model::Job>().unwrap();
+                if job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX {
+                    job_id.store(job.id, Ordering::SeqCst);
+                }
+            },
+        )
     };
-    let _merge = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/forceMergeSort", "return()");
+    let _merge = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/forceMergeSort",
+        "return()",
+    );
     tk.must_exec("alter table t add index idx(c);");
     let task_id = tk.must_query(&format!(
         "with global_tasks as (table mysql.tidb_global_task union table mysql.tidb_global_task_history)
@@ -786,7 +1020,12 @@ fn test_dxf_add_index_realtime_summary() {
 }
 
 /// Go `TestSplitRangeForTable` and `TestSplitRangeForPartitionTable`.
-fn split_range_cases(create_table_sql: &str, insert: impl Fn(usize) -> String, table: &str, global_index: bool) {
+fn split_range_cases(
+    create_table_sql: &str,
+    insert: impl Fn(usize) -> String,
+    table: &str,
+    global_index: bool,
+) {
     let (_server, cloud_storage_uri) = gen_server_with_storage();
     let store = realtikv!();
     let mut tk = store.new_tk();
@@ -818,15 +1057,27 @@ fn split_range_cases(create_table_sql: &str, insert: impl Fn(usize) -> String, t
             },
         )
     };
-    let cases = [("local ingest", "off", String::new()), ("dxf ingest", "on", String::new()), ("dxf global-sort", "on", cloud_storage_uri)];
+    let cases = [
+        ("local ingest", "off", String::new()),
+        ("dxf ingest", "on", String::new()),
+        ("dxf global-sort", "on", cloud_storage_uri),
+    ];
     for (i, (name, enable_dist_task, global_sort)) in cases.into_iter().enumerate() {
-        tk.must_exec(&format!("set global tidb_enable_dist_task = {enable_dist_task};"));
-        tk.must_exec(&format!("set global tidb_cloud_storage_uri = '{global_sort}';"));
+        tk.must_exec(&format!(
+            "set global tidb_enable_dist_task = {enable_dist_task};"
+        ));
+        tk.must_exec(&format!(
+            "set global tidb_cloud_storage_uri = '{global_sort}';"
+        ));
         // 1. A small table (one region, under 100) skips the force split.
         add_cnt.store(0, Ordering::SeqCst);
         remove_cnt.store(0, Ordering::SeqCst);
         tk.must_exec(&format!("alter table {table} add index i_small_{i}(c)"));
-        assert_eq!(add_cnt.load(Ordering::SeqCst), 0, "small table should skip force split in {name}");
+        assert_eq!(
+            add_cnt.load(Ordering::SeqCst),
+            0,
+            "small table should skip force split in {name}"
+        );
         assert_eq!(remove_cnt.load(Ordering::SeqCst), 0);
         tk.must_exec(&format!("alter table {table} drop index i_small_{i}"));
         // 2. A large table, mocked by lowering the threshold; the local
@@ -840,8 +1091,14 @@ fn split_range_cases(create_table_sql: &str, insert: impl Fn(usize) -> String, t
             add_cnt.store(0, Ordering::SeqCst);
             remove_cnt.store(0, Ordering::SeqCst);
             tk.must_exec(&format!("alter table {table} add index i_large_{i}(c)"));
-            assert!(add_cnt.load(Ordering::SeqCst) > 0, "large table should trigger force split in {name}");
-            assert_eq!(add_cnt.load(Ordering::SeqCst), remove_cnt.load(Ordering::SeqCst));
+            assert!(
+                add_cnt.load(Ordering::SeqCst) > 0,
+                "large table should trigger force split in {name}"
+            );
+            assert_eq!(
+                add_cnt.load(Ordering::SeqCst),
+                remove_cnt.load(Ordering::SeqCst)
+            );
             tk.must_exec(&format!("alter table {table} drop index i_large_{i}"));
             if global_index {
                 // 3. A global index.
@@ -849,7 +1106,10 @@ fn split_range_cases(create_table_sql: &str, insert: impl Fn(usize) -> String, t
                 remove_cnt.store(0, Ordering::SeqCst);
                 tk.must_exec(&format!("alter table {table} add index gi(c) global"));
                 assert!(add_cnt.load(Ordering::SeqCst) > 0);
-                assert_eq!(add_cnt.load(Ordering::SeqCst), remove_cnt.load(Ordering::SeqCst));
+                assert_eq!(
+                    add_cnt.load(Ordering::SeqCst),
+                    remove_cnt.load(Ordering::SeqCst)
+                );
                 tk.must_exec(&format!("alter table {table} drop index gi"));
             }
         }
@@ -861,7 +1121,12 @@ fn split_range_cases(create_table_sql: &str, insert: impl Fn(usize) -> String, t
 /// Go `TestSplitRangeForTable`.
 #[test]
 fn test_split_range_for_table() {
-    split_range_cases("CREATE TABLE t (c int)", |i| format!("INSERT INTO t VALUES ({i})"), "t", false);
+    split_range_cases(
+        "CREATE TABLE t (c int)",
+        |i| format!("INSERT INTO t VALUES ({i})"),
+        "t",
+        false,
+    );
 }
 
 /// Go `TestSplitRangeForPartitionTable`.

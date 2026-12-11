@@ -80,10 +80,7 @@ fn regexp_like_with_column_patterns_matches_each_row() {
         ("猫Σ", r"\p{Greek}+", 1),
         ("\u{1e6c0}", r"\p{Tai_Yo}+", 1),
     ];
-    let mut chunk = Chunk::new_chunk_with_capacity(
-        &[string_type.clone(), string_type],
-        rows.len(),
-    );
+    let mut chunk = Chunk::new_chunk_with_capacity(&[string_type.clone(), string_type], rows.len());
     for (text, pattern, _) in rows {
         chunk.append_string(0, text);
         chunk.append_string(1, pattern);

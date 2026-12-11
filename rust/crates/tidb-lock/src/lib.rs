@@ -23,12 +23,12 @@ use std::collections::BTreeMap;
 
 use tidb_ast::TableLockType;
 use tidb_ddl_build::table_lock;
+use tidb_hack::go_to_lower;
 use tidb_model::TableLockTpInfo;
 use tidb_mysql::PrivilegeType;
-use tidb_hack::go_to_lower;
 
-use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_driver_error::DriverError;
+use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema::TableEntry;
 
 /// Go `lock.ErrLockedTableDropped`: the session dropped a table it holds a
@@ -54,7 +54,10 @@ pub struct Checker<'a> {
 
 impl<'a> Checker<'a> {
     /// A checker over the session's lock set and the statement's catalog.
-    pub fn new(locked_tables: &'a BTreeMap<i64, TableLockTpInfo>, catalog: &'a SessionExtendedInfoSchema) -> Self {
+    pub fn new(
+        locked_tables: &'a BTreeMap<i64, TableLockTpInfo>,
+        catalog: &'a SessionExtendedInfoSchema,
+    ) -> Self {
         Self {
             locked_tables,
             catalog,
@@ -149,7 +152,11 @@ impl<'a> Checker<'a> {
         if alter_writable && lock.tp == TableLockType::READ_ONLY {
             return Ok(());
         }
-        Err(DriverError::from(table_lock::table_locked_error(&go_to_lower(&tb.name()), &lock)).into())
+        Err(DriverError::from(table_lock::table_locked_error(
+            &go_to_lower(&tb.name()),
+            &lock,
+        ))
+        .into())
     }
 
     /// Go `Checker.CheckLockInDB`.

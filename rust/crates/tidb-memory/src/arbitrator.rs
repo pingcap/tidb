@@ -561,7 +561,11 @@ impl EntryMap {
     pub(crate) fn new_quota_shards(
         max_quota_shard: usize,
     ) -> [Vec<EntryQuotaShard>; MAX_ARBITRATION_PRIORITY] {
-        std::array::from_fn(|_| (0..max_quota_shard).map(|_| EntryQuotaShard::default()).collect())
+        std::array::from_fn(|_| {
+            (0..max_quota_shard)
+                .map(|_| EntryQuotaShard::default())
+                .collect()
+        })
     }
 
     /// Go `entryMap.delete` (arbitrator-only, in the round).
@@ -581,7 +585,12 @@ impl EntryMap {
     }
 
     /// Go `entryMap.addQuota` (arbitrator-only, in the round).
-    pub(crate) fn add_quota(&self, round: &mut ExecMuState, entry: &Arc<RootPoolEntry>, delta: i64) {
+    pub(crate) fn add_quota(
+        &self,
+        round: &mut ExecMuState,
+        entry: &Arc<RootPoolEntry>,
+        delta: i64,
+    ) {
         if delta == 0 {
             return;
         }
@@ -1538,7 +1547,10 @@ impl MemArbitrator {
     }
 
     /// Go `extractFirstTaskEntry`.
-    pub(crate) fn extract_first_task_entry(&self, round: &ExecMuState) -> Option<Arc<RootPoolEntry>> {
+    pub(crate) fn extract_first_task_entry(
+        &self,
+        round: &ExecMuState,
+    ) -> Option<Arc<RootPoolEntry>> {
         let tasks = self.tasks.lock().unwrap();
         if let Some(pe) = round.privileged_entry.as_ref() {
             if pe.task_mu.lock().unwrap().fifo.valid() {
@@ -1848,11 +1860,17 @@ impl MemArbitrator {
     #[cfg(test)]
     pub(crate) fn blocked_state(&self) -> BlockedState {
         let (allocated, utime_sec) = self.last_blocked_at();
-        BlockedState { allocated, utime_sec }
+        BlockedState {
+            allocated,
+            utime_sec,
+        }
     }
 
     pub(crate) fn last_blocked_at(&self) -> (i64, i64) {
-        (self.blocked_allocated.load(SeqCst), self.blocked_utime_sec.load(SeqCst))
+        (
+            self.blocked_allocated.load(SeqCst),
+            self.blocked_utime_sec.load(SeqCst),
+        )
     }
 
     /// Go `blockedState.reset`.
@@ -1863,7 +1881,8 @@ impl MemArbitrator {
 
     pub(crate) fn update_blocked_at(&self) {
         self.blocked_allocated.store(self.allocated(), SeqCst);
-        self.blocked_utime_sec.store(self.approx_unix_time_sec(), SeqCst);
+        self.blocked_utime_sec
+            .store(self.approx_unix_time_sec(), SeqCst);
     }
 
     // ----- work mode -----

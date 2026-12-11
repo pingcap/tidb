@@ -46,7 +46,6 @@ pub fn normalize_ru_version(version: RuVersion) -> RuVersion {
     }
 }
 
-
 /// Go `RUKey`: identifies an RU aggregation key by user, SQL digest, and plan
 /// digest.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]

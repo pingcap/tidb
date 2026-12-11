@@ -16,8 +16,6 @@
 //! query interface a connection holds) with its result sets, prepared
 //! statements and cancellation carriers.
 
-
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -26,10 +24,8 @@ use tidb_executor::adapter::ResultFieldMetadata;
 
 use crate::domain::configured_user_store::AuthenticatedIdentity;
 use crate::domain::resultset_source::ResultSetSource;
-use tidb_variable::wire_status::WireStatus;
 use tidb_sessmgr::ProcessKillTarget;
-
-
+use tidb_variable::wire_status::WireStatus;
 
 /// A backend query that can be interrupted during forced connection drain.
 pub trait ActiveQueryCancellation: Send + Sync {
@@ -259,10 +255,6 @@ impl Drop for QueryCancellationLease {
     }
 }
 
-
-
-
-
 /// A lazy query result owned by one worker-local session.
 pub struct QueryResult<'a> {
     source: BoxedResultSetSource<'a>,
@@ -318,7 +310,11 @@ pub struct PreparedGeneral {
 impl PreparedGeneral {
     /// Creates one from its statement text and the metadata a PREPARE reports.
     #[must_use]
-    pub fn new(sql: String, parameter_count: usize, result_fields: Vec<ResultFieldMetadata>) -> Self {
+    pub fn new(
+        sql: String,
+        parameter_count: usize,
+        result_fields: Vec<ResultFieldMetadata>,
+    ) -> Self {
         let (normalized_sql, sql_digest) = tidb_parser::normalize_digest(&sql);
         let digest = sql_digest.to_string();
         Self {
@@ -414,8 +410,7 @@ impl PreparedGeneral {
     /// The planned query or DML template whose markers EXECUTE binds.
     #[must_use]
     pub fn template(&self) -> Option<&Stmt> {
-        self.prepared_ast()
-            .map(crate::PreparedAst::statement)
+        self.prepared_ast().map(crate::PreparedAst::statement)
     }
 
     /// The session-owned prepared definition, when this is not a routed command.
@@ -437,8 +432,7 @@ impl PreparedGeneral {
     /// The immutable prepared DML plan.
     #[must_use]
     pub fn dml_plan(&self) -> Option<std::sync::Arc<tidb_executor::PlanCacheStmt>> {
-        self.prepared_ast()
-            .and_then(crate::PreparedAst::dml_plan)
+        self.prepared_ast().and_then(crate::PreparedAst::dml_plan)
     }
 }
 
@@ -578,10 +572,7 @@ impl<'a> QueryResult<'a> {
 
     /// Retains the process-list statement until this result set is finished.
     #[must_use]
-    pub fn with_process_statement(
-        self,
-        statement: tidb_sessmgr::ProcessStatementGuard,
-    ) -> Self {
+    pub fn with_process_statement(self, statement: tidb_sessmgr::ProcessStatementGuard) -> Self {
         let Self {
             source,
             cursor_materialization,
@@ -660,12 +651,14 @@ impl ResultSetSource for ProcessTrackedResultSet<'_> {
         self.inner.add_write_sql_resp_duration(duration);
     }
 
-
     fn try_detach(&mut self) -> crate::domain::resultset_source::TryDetach {
         let detached = self.inner.try_detach();
         // A detached statement is finished: Go's command ends with no
         // statement left running on the session.
-        if !matches!(detached, crate::domain::resultset_source::TryDetach::NotDetached) {
+        if !matches!(
+            detached,
+            crate::domain::resultset_source::TryDetach::NotDetached
+        ) {
             self.statement.take();
         }
         detached
@@ -720,7 +713,6 @@ impl ResultSetSource for BoxedResultSetSource<'_> {
         self.inner.add_write_sql_resp_duration(duration);
     }
 
-
     fn try_detach(&mut self) -> crate::domain::resultset_source::TryDetach {
         self.inner.try_detach()
     }
@@ -753,4 +745,3 @@ pub struct SessionContext {
     /// Handle a `KILL` uses to end this connection.
     pub close: ConnectionClose,
 }
-

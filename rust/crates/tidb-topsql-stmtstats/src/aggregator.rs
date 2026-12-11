@@ -24,11 +24,9 @@ use std::time::Duration;
 use indexmap::IndexMap;
 
 use super::rustats::{default_ru_version, normalize_ru_version, RuIncrementMap, RuVersionProvider};
-use tidb_pd_client::rm_client::RuVersion;
 use super::stmtstats::{StatementStats, StatementStatsMap};
-use tidb_topsql_reporter_metrics::{
-    IGNORE_EXCEED_RU_KEYS_COUNTER, IGNORE_EXCEED_RU_TOTAL_COUNTER,
-};
+use tidb_pd_client::rm_client::RuVersion;
+use tidb_topsql_reporter_metrics::{IGNORE_EXCEED_RU_KEYS_COUNTER, IGNORE_EXCEED_RU_TOTAL_COUNTER};
 use tidb_topsql_state::{top_ru_enabled, top_sql_enabled};
 
 /// Go `maxStmtStatsSize`.
@@ -307,7 +305,8 @@ impl Aggregator {
     /// Go's `sync.Map.Delete` plus unconditional `statsLen.Dec()` is kept
     /// as-is, including the wrap that a surplus unregister would cause.
     pub fn unregister(&self, stats: &Arc<StatementStats>) {
-        self.lock_stats().swap_remove(&(Arc::as_ptr(stats) as usize));
+        self.lock_stats()
+            .swap_remove(&(Arc::as_ptr(stats) as usize));
         self.stats_len.fetch_sub(1, Ordering::SeqCst);
     }
 
@@ -315,7 +314,8 @@ impl Aggregator {
     /// `m.statsSet.Load(stats)`.
     #[must_use]
     pub fn contains_stats(&self, stats: &Arc<StatementStats>) -> bool {
-        self.lock_stats().contains_key(&(Arc::as_ptr(stats) as usize))
+        self.lock_stats()
+            .contains_key(&(Arc::as_ptr(stats) as usize))
     }
 
     /// Go `aggregator.registerCollector`. Thread-safe.
@@ -395,7 +395,6 @@ impl Aggregator {
     }
 }
 
-
 /// Go `SetupAggregator`: initializes the background aggregator of the
 /// `stmtstats` module. **Not** thread-safe.
 pub fn setup_aggregator() {
@@ -452,8 +451,8 @@ mod tests {
         sql_plan_digest, MockCollector, MockRuCollector, MockRuVersionProvider,
     };
     use super::*;
-    use tidb_topsql_state::{disable_top_sql, enable_top_ru, enable_top_sql};
     use std::sync::Barrier;
+    use tidb_topsql_state::{disable_top_sql, enable_top_ru, enable_top_sql};
 
     const SECOND_NS: u64 = 1_000_000_000;
     const MILLISECOND_NS: u64 = 1_000_000;

@@ -143,10 +143,7 @@ fn formatter_uses_native_width_precision_indexing_and_radix() {
         ])
         .unwrap();
     drop(formatter);
-    assert_eq!(
-        output,
-        "00000042 abc 0x2a \"雪\"\n  body\n".as_bytes()
-    );
+    assert_eq!(output, "00000042 abc 0x2a \"雪\"\n  body\n".as_bytes());
 }
 
 #[derive(Default)]

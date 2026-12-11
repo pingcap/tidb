@@ -41,7 +41,10 @@ struct Pause {
     release: std::sync::mpsc::Sender<()>,
 }
 
-fn pause_at(failpoints: &[&str], filter: fn(&mut dyn std::any::Any) -> bool) -> (Pause, Vec<tidb_failpoint::Guard>) {
+fn pause_at(
+    failpoints: &[&str],
+    filter: fn(&mut dyn std::any::Any) -> bool,
+) -> (Pause, Vec<tidb_failpoint::Guard>) {
     let (prepared_tx, prepared) = std::sync::mpsc::channel::<()>();
     let (release, release_rx) = std::sync::mpsc::channel::<()>();
     let state = std::sync::Arc::new((Mutex::new(Some(prepared_tx)), Mutex::new(release_rx)));
@@ -92,7 +95,10 @@ fn test_masking_policy_invalid_name_characters() {
             format!("alter table t add masking policy {name} on (c) as c"),
         ] {
             let error = tk.must_exec_to_err(&sql).error_string();
-            assert!(error.contains("Cannot use character * or / in masking policy name"), "{sql}: {error}");
+            assert!(
+                error.contains("Cannot use character * or / in masking policy name"),
+                "{sql}: {error}"
+            );
         }
     }
     tk.must_exec("create masking policy valid_name on t(c) as c");
@@ -163,17 +169,30 @@ fn test_masking_policy_reject_folded_dependencies() {
                 let name = format!("{}/{expr}/{operation}", case.name);
                 tk.must_exec("drop table if exists t_dependencies");
                 tk.must_exec(&format!("create table t_dependencies({})", case.columns));
-                tk.must_exec(&format!("insert into t_dependencies values ({})", case.values));
+                tk.must_exec(&format!(
+                    "insert into t_dependencies values ({})",
+                    case.values
+                ));
                 if operation != "create" {
-                    tk.must_exec(&format!("create masking policy p on t_dependencies(a) as {}", case.valid_expr));
+                    tk.must_exec(&format!(
+                        "create masking policy p on t_dependencies(a) as {}",
+                        case.valid_expr
+                    ));
                 }
                 let before = tk.must_query(query).rows().to_vec();
                 let stmt = match operation {
-                    "replace" => format!("create or replace masking policy p on t_dependencies(a) as {expr}"),
-                    "modify" => format!("alter table t_dependencies modify masking policy p set expression={expr}"),
+                    "replace" => {
+                        format!("create or replace masking policy p on t_dependencies(a) as {expr}")
+                    }
+                    "modify" => format!(
+                        "alter table t_dependencies modify masking policy p set expression={expr}"
+                    ),
                     _ => format!("create masking policy p on t_dependencies(a) as {expr}"),
                 };
-                tk.must_get_err_code(&stmt, tidb_errno::errcode::ErrMaskingPolicyExprInvalidColumn);
+                tk.must_get_err_code(
+                    &stmt,
+                    tidb_errno::errcode::ErrMaskingPolicyExprInvalidColumn,
+                );
                 assert_eq!(tk.must_query(query).rows(), before, "{name}");
                 // A schema change must not expose a saved dependency on b.
                 tk.must_exec("alter table t_dependencies drop column b");
@@ -188,9 +207,18 @@ fn test_masking_policy_reject_folded_dependencies() {
     // need the query-time masking (register).
     tk.must_exec("create table t_valid(a varchar(20) not null default 'redacted', b varchar(20) not null default 'redacted')");
     tk.must_exec("insert into t_valid values ('secret', 'hidden')");
-    for expr in ["mask_full(a)", "mask_full(ifnull(a,a))", "mask_full(test.t_valid.a)", "if(1,a,a)"] {
-        tk.must_exec(&format!("create or replace masking policy p_valid on t_valid(a) as {expr}"));
-        tk.must_exec(&format!("alter table t_valid modify masking policy p_valid set expression={expr}"));
+    for expr in [
+        "mask_full(a)",
+        "mask_full(ifnull(a,a))",
+        "mask_full(test.t_valid.a)",
+        "if(1,a,a)",
+    ] {
+        tk.must_exec(&format!(
+            "create or replace masking policy p_valid on t_valid(a) as {expr}"
+        ));
+        tk.must_exec(&format!(
+            "alter table t_valid modify masking policy p_valid set expression={expr}"
+        ));
     }
     for expr in ["missing"] {
         tk.must_get_err_code(
@@ -209,7 +237,8 @@ fn test_masking_policy_drop_mixed_case_database() {
     tk.must_exec("create table MixedCaseMask.t(c varchar(20))");
     tk.must_exec("create masking policy p on MixedCaseMask.t(c) as mask_full(c)");
     tk.must_exec("drop database MixedCaseMask");
-    tk.must_query("select count(*) from mysql.tidb_masking_policy").check(["0"]);
+    tk.must_query("select count(*) from mysql.tidb_masking_policy")
+        .check(["0"]);
 }
 
 /// Go `TestMaskingPolicyChainedCaseOnlyRename`.
@@ -221,7 +250,8 @@ fn test_masking_policy_chained_case_only_rename() {
     tk.must_exec("insert into a values ('secret')");
     tk.must_exec("create masking policy p on a(c) as mask_full(c)");
     tk.must_exec("rename table a to tmp, tmp to A");
-    tk.must_query("select table_name from mysql.tidb_masking_policy where policy_name='p'").check(["A"]);
+    tk.must_query("select table_name from mysql.tidb_masking_policy where policy_name='p'")
+        .check(["A"]);
 }
 
 /// Go `TestMaskingPolicyQualifiedRename`: renames drop the qualifiers of
@@ -254,8 +284,10 @@ fn test_masking_policy_rename_normalizes_legacy_expression() {
     tk.must_exec("create masking policy p on t_legacy(a) as mask_full(a)");
     tk.must_exec("update mysql.tidb_masking_policy set expression = 'MASK_FULL(`test`.`t_legacy`.`a`)' where policy_name='p'");
     tk.must_exec("rename table t_legacy to u_legacy");
-    tk.must_query("select table_name, expression from mysql.tidb_masking_policy where policy_name='p'")
-        .check(["u_legacy MASK_FULL(`a`)"]);
+    tk.must_query(
+        "select table_name, expression from mysql.tidb_masking_policy where policy_name='p'",
+    )
+    .check(["u_legacy MASK_FULL(`a`)"]);
 }
 
 /// Go `TestMaskingPolicyExchangePartition`: the policies follow the
@@ -285,7 +317,9 @@ fn test_masking_policy_repartition_binding() {
     let mut tk = new_tk(&stack, 2212);
     tk.must_exec("create table t_repartition(id int primary key, c varchar(20))");
     tk.must_exec("insert into t_repartition values (1, 'secret')");
-    tk.must_exec("create masking policy p on t_repartition(c) as mask_full(c) restrict on (delete_select)");
+    tk.must_exec(
+        "create masking policy p on t_repartition(c) as mask_full(c) restrict on (delete_select)",
+    );
     for sql in [
         "alter table t_repartition partition by hash(id) partitions 2",
         "alter table t_repartition remove partitioning",
@@ -314,19 +348,30 @@ fn test_masking_policy_concurrent_alter_attributes() {
         let (pause, _guards) = pause_at(&["beforeSubmitMaskingPolicyAlter"], |arg| {
             matches!(
                 *arg.downcast_mut::<&'static str>().unwrap(),
-                "AlterTableModifyMaskingPolicyRestrictOn" | "AlterTableModifyMaskingPolicyExpression"
+                "AlterTableModifyMaskingPolicyRestrictOn"
+                    | "AlterTableModifyMaskingPolicyExpression"
             )
         });
-        let done = std::thread::spawn(move || other.exec_to_err(sql).map(|error| error.error_string()));
+        let done =
+            std::thread::spawn(move || other.exec_to_err(sql).map(|error| error.error_string()));
         pause.wait();
         tk.must_exec("alter table t_concurrent enable masking policy p");
         pause.release();
         assert_eq!(done.join().unwrap(), None, "{sql}");
-        tk.must_query("select status from mysql.tidb_masking_policy where table_name='t_concurrent'").check(["ENABLED"]);
+        tk.must_query(
+            "select status from mysql.tidb_masking_policy where table_name='t_concurrent'",
+        )
+        .check(["ENABLED"]);
         if sql.contains("restrict") {
-            tk.must_query("select restrict_on from mysql.tidb_masking_policy where table_name='t_concurrent'").check(["DELETE_SELECT"]);
+            tk.must_query(
+                "select restrict_on from mysql.tidb_masking_policy where table_name='t_concurrent'",
+            )
+            .check(["DELETE_SELECT"]);
         } else {
-            tk.must_query("select expression from mysql.tidb_masking_policy where table_name='t_concurrent'").check(["MASK_NULL(`c`)"]);
+            tk.must_query(
+                "select expression from mysql.tidb_masking_policy where table_name='t_concurrent'",
+            )
+            .check(["MASK_NULL(`c`)"]);
         }
     }
 }
@@ -371,7 +416,9 @@ fn test_masking_policy_alter_expression_after_concurrent_rename() {
     });
     let done = std::thread::spawn(move || {
         other
-            .exec_to_err("alter table t_rename_expr modify masking policy p set expression=mask_null(c)")
+            .exec_to_err(
+                "alter table t_rename_expr modify masking policy p set expression=mask_null(c)",
+            )
             .map(|error| error.error_string())
     });
     pause.wait();
@@ -408,7 +455,8 @@ fn test_masking_policy_concurrent_create_rename() {
         } else {
             "create masking policy if not exists p on t_create_rename(c) as mask_full(c) restrict on (insert_into_select, ctas) enable"
         };
-        let done = std::thread::spawn(move || other.exec_to_err(sql).map(|error| error.error_string()));
+        let done =
+            std::thread::spawn(move || other.exec_to_err(sql).map(|error| error.error_string()));
         pause.wait();
         tk.must_exec("alter table t_create_rename rename column c to d");
         pause.release();
@@ -466,7 +514,9 @@ fn test_masking_policy_concurrent_rename_table_history_query() {
                 ],
                 any_arg,
             );
-            let done = std::thread::spawn(move || other.exec_to_err(sql).map(|error| error.error_string()));
+            let done = std::thread::spawn(move || {
+                other.exec_to_err(sql).map(|error| error.error_string())
+            });
             pause.wait();
             tk.must_exec(&format!("rename table mp_src.t to {dst_db}.t2"));
             pause.release();
@@ -480,7 +530,11 @@ fn test_masking_policy_concurrent_rename_table_history_query() {
             tk.must_query(policy_sql).check(&policy);
             drop(guards);
             let job = tk.must_query("admin show ddl jobs 1").rows()[0].clone();
-            assert_eq!((job[1].as_str(), job[2].as_str()), (dst_db, "t2"), "{name}/{dst_db}");
+            assert_eq!(
+                (job[1].as_str(), job[2].as_str()),
+                (dst_db, "t2"),
+                "{name}/{dst_db}"
+            );
             let query = last_ddl_job_query(&mut tk);
             tk.must_exec("drop database mp_src");
             tk.must_exec("drop database mp_dst");
@@ -501,9 +555,12 @@ fn test_masking_policy_concurrent_rename_table_history_query() {
 /// the policy bound to the recovered table.
 #[test]
 fn test_masking_policy_recover_table() {
-    for (n, recover_sql) in ["recover table t_recover_mask", "flashback table t_recover_mask to recovered_mask"]
-        .into_iter()
-        .enumerate()
+    for (n, recover_sql) in [
+        "recover table t_recover_mask",
+        "flashback table t_recover_mask to recovered_mask",
+    ]
+    .into_iter()
+    .enumerate()
     {
         let (stack, _users) = cop_backed_stack();
         let mut tk = new_tk(&stack, 2400 + n as u64 * 2);
@@ -512,25 +569,37 @@ fn test_masking_policy_recover_table() {
         tk.must_exec("create masking policy p on t_recover_mask(c) as mask_full(t_recover_mask.c) restrict on (INSERT_INTO_SELECT)");
         tk.must_exec("insert into mysql.tidb(variable_name,variable_value) values ('tikv_gc_safe_point','20000101-00:00:00.000 +0000') on duplicate key update variable_value=values(variable_value)");
         tk.must_exec("drop table t_recover_mask");
-        let _restore_error = tidb_failpoint::enable_for_test(&format!("{DDL}mockRestoreMaskingPolicyError"), "1*return(true)");
+        let _restore_error = tidb_failpoint::enable_for_test(
+            &format!("{DDL}mockRestoreMaskingPolicyError"),
+            "1*return(true)",
+        );
         let rolled_back = std::sync::Arc::new(AtomicBool::new(false));
         let observed = std::sync::Arc::new(Mutex::new(None::<(String, u16)>));
         let check = std::sync::Arc::new(Mutex::new(new_tk(&stack, 2401 + n as u64 * 2)));
         let _step = {
-            let (rolled_back, observed, check) = (rolled_back.clone(), observed.clone(), check.clone());
-            tidb_failpoint::enable_call_for_test(&format!("{DDL}beforeTransitOneJobStep"), move |arg| {
-                let job = arg.downcast_mut::<tidb_model::JobW>().unwrap();
-                let job = job.job.as_ref().unwrap().read();
-                if job.type_ == tidb_model::ActionType::ACTION_RECOVER_TABLE
-                    && job.error_count > 0
-                    && !rolled_back.swap(true, Ordering::SeqCst)
-                {
-                    let mut check = check.lock().unwrap();
-                    let count = check.must_query("select count(*) from mysql.tidb_masking_policy").rows()[0][0].clone();
-                    let code = check.exec_to_err("select c from test.t_recover_mask").map_or(0, |error| error.code);
-                    *observed.lock().unwrap() = Some((count, code));
-                }
-            })
+            let (rolled_back, observed, check) =
+                (rolled_back.clone(), observed.clone(), check.clone());
+            tidb_failpoint::enable_call_for_test(
+                &format!("{DDL}beforeTransitOneJobStep"),
+                move |arg| {
+                    let job = arg.downcast_mut::<tidb_model::JobW>().unwrap();
+                    let job = job.job.as_ref().unwrap().read();
+                    if job.type_ == tidb_model::ActionType::ACTION_RECOVER_TABLE
+                        && job.error_count > 0
+                        && !rolled_back.swap(true, Ordering::SeqCst)
+                    {
+                        let mut check = check.lock().unwrap();
+                        let count = check
+                            .must_query("select count(*) from mysql.tidb_masking_policy")
+                            .rows()[0][0]
+                            .clone();
+                        let code = check
+                            .exec_to_err("select c from test.t_recover_mask")
+                            .map_or(0, |error| error.code);
+                        *observed.lock().unwrap() = Some((count, code));
+                    }
+                },
+            )
         };
         tk.must_exec(recover_sql);
         assert!(rolled_back.load(Ordering::SeqCst), "{recover_sql}");
@@ -539,7 +608,11 @@ fn test_masking_policy_recover_table() {
             Some(("0".to_owned(), tidb_errno::errcode::ErrNoSuchTable)),
             "{recover_sql}"
         );
-        let table = if recover_sql.contains(" to ") { "recovered_mask" } else { "t_recover_mask" };
+        let table = if recover_sql.contains(" to ") {
+            "recovered_mask"
+        } else {
+            "t_recover_mask"
+        };
         tk.must_query(&format!(
             "select table_name, column_name, expression, status, restrict_on from mysql.tidb_masking_policy where table_name='{table}'"
         ))
@@ -565,7 +638,10 @@ fn test_masking_policy_truncate_rollback_is_atomic() {
         .must_query("select tidb_table_id from information_schema.tables where table_schema='test' and table_name='t_atomic'")
         .rows()[0][0]
         .clone();
-    let _update = tidb_failpoint::enable_for_test(&format!("{DDL}mockMaskingPolicyUpdateError"), "1*off->1*return(true)->off");
+    let _update = tidb_failpoint::enable_for_test(
+        &format!("{DDL}mockMaskingPolicyUpdateError"),
+        "1*off->1*return(true)->off",
+    );
     let observed = std::sync::Arc::new(Mutex::new(None::<String>));
     let check = std::sync::Arc::new(Mutex::new(new_tk(&stack, 2421)));
     let _step = {
@@ -574,7 +650,10 @@ fn test_masking_policy_truncate_rollback_is_atomic() {
             let job = arg.downcast_mut::<tidb_model::JobW>().unwrap();
             let job = job.job.as_ref().unwrap().read();
             let mut observed = observed.lock().unwrap();
-            if job.type_ == tidb_model::ActionType::ACTION_TRUNCATE_TABLE && job.error_count > 0 && observed.is_none() {
+            if job.type_ == tidb_model::ActionType::ACTION_TRUNCATE_TABLE
+                && job.error_count > 0
+                && observed.is_none()
+            {
                 *observed = Some(
                     check.lock().unwrap()
                         .must_query(&format!("select count(*) from mysql.tidb_masking_policy where table_id={old_id}"))
@@ -586,7 +665,10 @@ fn test_masking_policy_truncate_rollback_is_atomic() {
     };
     tk.must_exec("truncate table t_atomic");
     assert_eq!(observed.lock().unwrap().as_deref(), Some("2"));
-    tk.must_query(&format!("select count(*) from mysql.tidb_masking_policy where table_id={old_id}")).check(["0"]);
+    tk.must_query(&format!(
+        "select count(*) from mysql.tidb_masking_policy where table_id={old_id}"
+    ))
+    .check(["0"]);
     tk.must_query("select count(*) from mysql.tidb_masking_policy p join information_schema.tables t on p.table_id=t.tidb_table_id where t.table_name='t_atomic'").check(["2"]);
 }
 
@@ -643,8 +725,13 @@ fn test_masking_policy_rename_rollback_is_atomic() {
     tk.must_exec("create table t_multi_atomic(a varchar(20), b varchar(20))");
     tk.must_exec("create masking policy p1 on t_multi_atomic(a) as mask_full(a)");
     tk.must_exec("create masking policy p2 on t_multi_atomic(b) as mask_full(b)");
-    let _update = tidb_failpoint::enable_for_test(&format!("{DDL}mockMaskingPolicyUpdateError"), "1*off->1*return(true)->off");
-    assert!(tk.exec_to_err("alter table t_multi_atomic change a aa varchar(20), change b bb varchar(20)").is_some());
+    let _update = tidb_failpoint::enable_for_test(
+        &format!("{DDL}mockMaskingPolicyUpdateError"),
+        "1*off->1*return(true)->off",
+    );
+    assert!(tk
+        .exec_to_err("alter table t_multi_atomic change a aa varchar(20), change b bb varchar(20)")
+        .is_some());
     tk.must_query("select column_name,expression from mysql.tidb_masking_policy where table_name='t_multi_atomic' order by policy_name")
         .check(["a MASK_FULL(`a`)", "b MASK_FULL(`b`)"]);
 }
@@ -664,27 +751,45 @@ fn test_masking_policy_single_table_modify_column_failure_is_atomic() {
     let rolled_back = Arc::new(AtomicBool::new(false));
     let _version = {
         let injected = Arc::clone(&injected);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", move |arg| {
-            let (job, error) = arg.downcast_mut::<(tidb_model::Job, Option<String>)>().expect("Go's (job, &err)");
-            if job.type_ == tidb_model::ActionType::ACTION_MODIFY_COLUMN
-                && job.is_running()
-                && injected.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
-            {
-                *error = Some("mock modify column update version failure".to_owned());
-            }
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion",
+            move |arg| {
+                let (job, error) = arg
+                    .downcast_mut::<(tidb_model::Job, Option<String>)>()
+                    .expect("Go's (job, &err)");
+                if job.type_ == tidb_model::ActionType::ACTION_MODIFY_COLUMN
+                    && job.is_running()
+                    && injected
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    *error = Some("mock modify column update version failure".to_owned());
+                }
+            },
+        )
     };
     let _restored = {
         let rolled_back = Arc::clone(&rolled_back);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint", move |arg| {
-            let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
-            if job.type_ == tidb_model::ActionType::ACTION_MODIFY_COLUMN && job.is_rollingback() {
-                rolled_back.store(true, Ordering::SeqCst);
-            }
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterRollbackStepForStepSavepoint",
+            move |arg| {
+                let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+                if job.type_ == tidb_model::ActionType::ACTION_MODIFY_COLUMN && job.is_rollingback()
+                {
+                    rolled_back.store(true, Ordering::SeqCst);
+                }
+            },
+        )
     };
-    let error = tk.exec_to_err("alter table t_mod_atomic change column a aa varchar(20)").expect("the step fails");
-    assert!(error.to_string().contains("mock modify column update version failure"), "{error}");
+    let error = tk
+        .exec_to_err("alter table t_mod_atomic change column a aa varchar(20)")
+        .expect("the step fails");
+    assert!(
+        error
+            .to_string()
+            .contains("mock modify column update version failure"),
+        "{error}"
+    );
     assert!(injected.load(Ordering::SeqCst));
     assert!(rolled_back.load(Ordering::SeqCst));
     // The statement-committed masking policy rename must be discarded along

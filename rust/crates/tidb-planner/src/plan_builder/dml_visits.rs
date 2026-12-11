@@ -18,9 +18,9 @@
 use tidb_ast::{DeleteKind, DeleteStmt, InsertStmt, UpdateStmt};
 use tidb_exprctx::Columns;
 
-use tidb_infoschema::table_source::TableSource;
 use super::visit_info::{VisitAuthError, VisitInfo};
 use super::PlanBuilder;
+use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::PlanError;
 
 impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
@@ -28,7 +28,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// any value or source: `InsertPriv` on the target (with the
     /// `ErrTableaccessDenied` authErr), then `DeletePriv` for `REPLACE` or
     /// `UpdatePriv` for `ON DUPLICATE KEY UPDATE`.
-    pub fn append_insert_target_visits(&mut self, insert: &InsertStmt, database: &str, table: &str) {
+    pub fn append_insert_target_visits(
+        &mut self,
+        insert: &InsertStmt,
+        database: &str,
+        table: &str,
+    ) {
         let (database, table) = (
             tidb_mysql::to_lowercase(database),
             tidb_mysql::to_lowercase(table),
@@ -46,18 +51,24 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             dynamic_with_grant: false,
             alter_writable: false,
         };
-        self.visit_info.push(named(tidb_mysql::InsertPriv, "INSERT"));
+        self.visit_info
+            .push(named(tidb_mysql::InsertPriv, "INSERT"));
         if insert.replace {
-            self.visit_info.push(named(tidb_mysql::DeletePriv, "DELETE"));
+            self.visit_info
+                .push(named(tidb_mysql::DeletePriv, "DELETE"));
         } else if !insert.on_duplicate.is_empty() {
-            self.visit_info.push(named(tidb_mysql::UpdatePriv, "UPDATE"));
+            self.visit_info
+                .push(named(tidb_mysql::UpdatePriv, "UPDATE"));
         }
     }
 
     /// Go `buildUpdateLists`'s `appendVisitInfo(UpdatePriv, dbName,
     /// name.OrigTblName.L, ...)` per assignment, each distinct table once
     /// (a repeat of the same lowered pair checks nothing new).
-    pub fn update_write_visits(&mut self, update: &UpdateStmt) -> Result<Vec<VisitInfo>, PlanError> {
+    pub fn update_write_visits(
+        &mut self,
+        update: &UpdateStmt,
+    ) -> Result<Vec<VisitInfo>, PlanError> {
         let mut visits: Vec<VisitInfo> = Vec::new();
         for target in self.resolve_update_targets(update)? {
             let database = tidb_mysql::to_lowercase(&target.database);
@@ -101,11 +112,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         })
                     }) {
                         return Err(PlanError::from(
-                            tidb_plannererrors::ERR_NON_UPDATABLE_TABLE
-                                .gen_with_stack_by_args(&[
-                                    (table.name.join(".")).into(),
-                                    "DELETE".into(),
-                                ]),
+                            tidb_plannererrors::ERR_NON_UPDATABLE_TABLE.gen_with_stack_by_args(&[
+                                (table.name.join(".")).into(),
+                                "DELETE".into(),
+                            ]),
                         ));
                     }
                 }
@@ -165,4 +175,3 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         Ok(visits)
     }
 }
-

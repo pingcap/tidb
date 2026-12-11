@@ -35,9 +35,14 @@ pub fn get_auto_random_column(info: &TableInfo) -> Option<GoShared<ColumnInfo>> 
         return info.get_pk_col_info();
     }
     if info.is_common_handle {
-        let pk = info.indices.iter_deref().find(|index| index.read().primary)?;
+        let pk = info
+            .indices
+            .iter_deref()
+            .find(|index| index.read().primary)?;
         let offset = pk.read().columns.get(0)?.read().offset;
-        return usize::try_from(offset).ok().and_then(|offset| info.columns.get(offset));
+        return usize::try_from(offset)
+            .ok()
+            .and_then(|offset| info.columns.get(offset));
     }
     None
 }

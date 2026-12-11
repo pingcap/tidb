@@ -21,11 +21,11 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod agg_spill;
 pub(crate) mod agg_hash_base_worker;
 pub mod agg_hash_executor;
 pub(crate) mod agg_hash_final_worker;
 pub(crate) mod agg_hash_partial_worker;
+pub mod agg_spill;
 pub mod agg_stream_executor;
 pub(crate) mod agg_util;
 mod group_key;

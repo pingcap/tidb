@@ -48,8 +48,8 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_QUERY;
 use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
+use tidb_server::command::COM_QUERY;
 use tidb_server::{
     serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit,
     ConnectionTracker,
@@ -113,7 +113,12 @@ fn native_response(password: &[u8], salt: &[u8]) -> [u8; 20] {
     response
 }
 
-fn authenticate(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, user: &str, password: &[u8]) {
+fn authenticate(
+    client: &mut TcpStream,
+    reader: &mut PacketReader<TcpStream>,
+    user: &str,
+    password: &[u8],
+) {
     let ok = try_authenticate(client, reader, user, password);
     assert_eq!(ok[0], 0, "auth OK for {user}: {ok:?}");
 }
@@ -126,13 +131,7 @@ fn try_authenticate(
     user: &str,
     password: &[u8],
 ) -> Vec<u8> {
-    try_authenticate_with_plugin(
-        client,
-        reader,
-        user,
-        password,
-        "mysql_native_password",
-    )
+    try_authenticate_with_plugin(client, reader, user, password, "mysql_native_password")
 }
 
 fn try_authenticate_with_plugin(
@@ -182,16 +181,13 @@ struct RestoreRequireSecureTransport(bool);
 
 impl RestoreRequireSecureTransport {
     fn snapshot() -> Self {
-        Self(tidb_tls::REQUIRE_SECURE_TRANSPORT.load(
-            std::sync::atomic::Ordering::SeqCst,
-        ))
+        Self(tidb_tls::REQUIRE_SECURE_TRANSPORT.load(std::sync::atomic::Ordering::SeqCst))
     }
 }
 
 impl Drop for RestoreRequireSecureTransport {
     fn drop(&mut self) {
-        tidb_tls::REQUIRE_SECURE_TRANSPORT
-            .store(self.0, std::sync::atomic::Ordering::SeqCst);
+        tidb_tls::REQUIRE_SECURE_TRANSPORT.store(self.0, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -212,7 +208,9 @@ fn skip_grant_table_still_rejects_insecure_transport_before_auth_switch() {
         cipher_suite: 0x1301,
         peer_certificates: Vec::new(),
     }));
-    session.run("SET GLOBAL require_secure_transport = ON").unwrap();
+    session
+        .run("SET GLOBAL require_secure_transport = ON")
+        .unwrap();
     assert_eq!(
         session.run("SELECT variable_value FROM mysql.global_variables WHERE variable_name='require_secure_transport'").unwrap(),
         tidb_session::StmtResult::Rows(vec![vec![tidb_datatype::Datum::new_string_datum("ON")]])
@@ -267,10 +265,7 @@ fn read_length_encoded_string(packet: &mut &[u8]) -> Vec<u8> {
     let first = packet[0];
     let (length, header) = match first {
         0xfb => (0, 1),
-        0xfc => (
-            usize::from(u16::from_le_bytes([packet[1], packet[2]])),
-            3,
-        ),
+        0xfc => (usize::from(u16::from_le_bytes([packet[1], packet[2]])), 3),
         other => (usize::from(other), 1),
     };
     let value = packet[header..header + length].to_vec();
@@ -322,7 +317,11 @@ fn run_query_expect_error(
 }
 
 /// Sends one COM_QUERY and reads its (deprecate-EOF) text result set.
-fn run_query(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str) -> Vec<Vec<String>> {
+fn run_query(
+    client: &mut TcpStream,
+    reader: &mut PacketReader<TcpStream>,
+    sql: &str,
+) -> Vec<Vec<String>> {
     let mut command = vec![COM_QUERY];
     command.extend_from_slice(sql.as_bytes());
     write_packet(client, 0, &command);
@@ -467,14 +466,10 @@ fn skip_grant_table_authentication_and_role_chain_reach_the_wire() {
         "SET DEFAULT ROLE no_such_role TO CURRENT_USER",
         "SET DEFAULT ROLE ALL TO CURRENT_USER",
     ] {
-        let (code, state, message) =
-            run_query_expect_error(&mut unknown, &mut unknown_reader, sql);
+        let (code, state, message) = run_query_expect_error(&mut unknown, &mut unknown_reader, sql);
         assert_eq!(code, 1396, "{sql}: {message}");
         assert_eq!(state, "HY000", "{sql}: {message}");
-        assert_eq!(
-            message, "Operation SET DEFAULT ROLE failed for @",
-            "{sql}"
-        );
+        assert_eq!(message, "Operation SET DEFAULT ROLE failed for @", "{sql}");
     }
     assert_eq!(
         run_write(
@@ -500,7 +495,10 @@ fn skip_grant_table_authentication_and_role_chain_reach_the_wire() {
         0
     );
     assert_eq!(run_write(&mut root, &mut root_reader, "CREATE ROLE r_1"), 0);
-    assert_eq!(run_write(&mut root, &mut root_reader, "GRANT r_1 TO root"), 0);
+    assert_eq!(
+        run_write(&mut root, &mut root_reader, "GRANT r_1 TO root"),
+        0
+    );
     let (code, state, message) = run_query_expect_error(
         &mut unknown,
         &mut unknown_reader,
@@ -508,10 +506,7 @@ fn skip_grant_table_authentication_and_role_chain_reach_the_wire() {
     );
     assert_eq!(code, 1396, "{message}");
     assert_eq!(state, "HY000", "{message}");
-    assert_eq!(
-        message,
-        "Operation SET DEFAULT ROLE failed for @"
-    );
+    assert_eq!(message, "Operation SET DEFAULT ROLE failed for @");
     assert_eq!(
         run_write(
             &mut root,
@@ -532,11 +527,8 @@ fn skip_grant_table_authentication_and_role_chain_reach_the_wire() {
         message,
         "Operation SET DEFAULT ROLE failed for `no_such_role`@`%`"
     );
-    let (code, state, message) = run_query_expect_error(
-        &mut root,
-        &mut root_reader,
-        "SET DEFAULT ROLE r_1 TO root",
-    );
+    let (code, state, message) =
+        run_query_expect_error(&mut root, &mut root_reader, "SET DEFAULT ROLE r_1 TO root");
     assert_eq!(code, 3530, "{message}");
     assert_eq!(state, "HY000", "{message}");
     assert_eq!(message, "`r_1`@`%` is not granted to root@%");
@@ -546,11 +538,8 @@ fn skip_grant_table_authentication_and_role_chain_reach_the_wire() {
         vec![vec!["NONE".to_owned()]],
         "skip-grant-table admits SET ROLE without activating registry roles"
     );
-    let (code, state, message) = run_query_expect_error(
-        &mut root,
-        &mut root_reader,
-        "SHOW GRANTS FOR 'root'@'%'",
-    );
+    let (code, state, message) =
+        run_query_expect_error(&mut root, &mut root_reader, "SHOW GRANTS FOR 'root'@'%'");
     assert_eq!(code, 1141, "{message}");
     assert_eq!(state, "42000", "{message}");
     assert_eq!(
@@ -726,7 +715,11 @@ fn grant_process_and_scoped_select_are_visible_and_live_across_real_connections(
         0
     );
     assert_eq!(
-        run_write(&mut root, &mut root_reader, "GRANT SELECT ON test.* TO 'bob'@'%'"),
+        run_write(
+            &mut root,
+            &mut root_reader,
+            "GRANT SELECT ON test.* TO 'bob'@'%'"
+        ),
         0
     );
 
@@ -764,7 +757,11 @@ fn grant_process_and_scoped_select_are_visible_and_live_across_real_connections(
     // reconnect, no cache to invalidate: the very next query on bob's
     // existing socket sees the change.
     assert_eq!(
-        run_write(&mut root, &mut root_reader, "GRANT PROCESS ON *.* TO 'bob'@'%'"),
+        run_write(
+            &mut root,
+            &mut root_reader,
+            "GRANT PROCESS ON *.* TO 'bob'@'%'"
+        ),
         0
     );
     let after = run_query(&mut bob, &mut bob_reader, "SHOW PROCESSLIST");
@@ -788,7 +785,11 @@ fn grant_process_and_scoped_select_are_visible_and_live_across_real_connections(
     // root REVOKEs PROCESS: bob's visibility shrinks back on the same
     // already-open connection.
     assert_eq!(
-        run_write(&mut root, &mut root_reader, "REVOKE PROCESS ON *.* FROM 'bob'@'%'"),
+        run_write(
+            &mut root,
+            &mut root_reader,
+            "REVOKE PROCESS ON *.* FROM 'bob'@'%'"
+        ),
         0
     );
     let revoked = run_query(&mut bob, &mut bob_reader, "SHOW PROCESSLIST");
@@ -800,9 +801,16 @@ fn grant_process_and_scoped_select_are_visible_and_live_across_real_connections(
     // until bob runs `SET ROLE`, and `SET ROLE NONE` takes it away again --
     // all without reconnecting, because there is no per-session privilege
     // cache on either side.
-    assert_eq!(run_write(&mut root, &mut root_reader, "CREATE ROLE watcher"), 0);
     assert_eq!(
-        run_write(&mut root, &mut root_reader, "GRANT PROCESS ON *.* TO watcher"),
+        run_write(&mut root, &mut root_reader, "CREATE ROLE watcher"),
+        0
+    );
+    assert_eq!(
+        run_write(
+            &mut root,
+            &mut root_reader,
+            "GRANT PROCESS ON *.* TO watcher"
+        ),
         0
     );
     assert_eq!(
@@ -844,7 +852,10 @@ fn grant_process_and_scoped_select_are_visible_and_live_across_real_connections(
     let deactivated = run_query(&mut bob, &mut bob_reader, "SHOW PROCESSLIST");
     assert_eq!(deactivated.len(), 1, "deactivated: {deactivated:?}");
     // Restore the state the rest of this test continues from.
-    assert_eq!(run_write(&mut root, &mut root_reader, "DROP ROLE watcher"), 0);
+    assert_eq!(
+        run_write(&mut root, &mut root_reader, "DROP ROLE watcher"),
+        0
+    );
 
     // Holding neither SUPER nor CONNECTION_ADMIN, bob cannot KILL root's
     // connection -- Go's `planbuilder.go` `*ast.KillStmt` case reports
@@ -855,10 +866,7 @@ fn grant_process_and_scoped_select_are_visible_and_live_across_real_connections(
         &format!("KILL {root_connection_id}"),
     );
     assert_eq!(code, 1227, "{message}");
-    assert!(
-        message.contains("SUPER or CONNECTION_ADMIN"),
-        "{message}"
-    );
+    assert!(message.contains("SUPER or CONNECTION_ADMIN"), "{message}");
 
     // Once root grants the DYNAMIC `CONNECTION_ADMIN` -- no SUPER anywhere --
     // the SAME kill from the SAME connection succeeds and really ends root's
@@ -884,7 +892,11 @@ fn grant_process_and_scoped_select_are_visible_and_live_across_real_connections(
         ]
     );
     assert_eq!(
-        run_write(&mut bob, &mut bob_reader, &format!("KILL {root_connection_id}")),
+        run_write(
+            &mut bob,
+            &mut bob_reader,
+            &format!("KILL {root_connection_id}")
+        ),
         0
     );
 
@@ -1229,7 +1241,11 @@ fn an_account_lock_rejects_the_next_login_with_3118_and_unlock_restores_it() {
     }
 
     assert_eq!(
-        run_write(&mut root, &mut root_reader, "ALTER USER 'eve'@'%' ACCOUNT LOCK"),
+        run_write(
+            &mut root,
+            &mut root_reader,
+            "ALTER USER 'eve'@'%' ACCOUNT LOCK"
+        ),
         0
     );
 
@@ -1251,7 +1267,11 @@ fn an_account_lock_rejects_the_next_login_with_3118_and_unlock_restores_it() {
     }
 
     assert_eq!(
-        run_write(&mut root, &mut root_reader, "ALTER USER 'eve'@'%' ACCOUNT UNLOCK"),
+        run_write(
+            &mut root,
+            &mut root_reader,
+            "ALTER USER 'eve'@'%' ACCOUNT UNLOCK"
+        ),
         0
     );
 
@@ -1616,14 +1636,22 @@ fn character_set_results_changes_the_metadata_charset_and_the_row_bytes_over_tcp
 
     // ascii out: the definition advertises ascii's default collation and the
     // byte the target charset cannot hold becomes Go's `?` replacement.
-    run_write(&mut client, &mut reader, "SET character_set_results = 'ascii'");
+    run_write(
+        &mut client,
+        &mut reader,
+        "SET character_set_results = 'ascii'",
+    );
     let (charsets, rows) =
         query_metadata_and_rows(&mut client, &mut reader, "SELECT 'caf\u{e9}' AS c");
     assert_eq!(charsets, vec![65], "ascii default collation id");
     assert_eq!(rows, vec![vec![b"caf?".to_vec()]]);
 
     // Back to the unset state, which leaves everything in the column charset.
-    run_write(&mut client, &mut reader, "SET character_set_results = 'utf8mb4'");
+    run_write(
+        &mut client,
+        &mut reader,
+        "SET character_set_results = 'utf8mb4'",
+    );
     let (charsets, rows) =
         query_metadata_and_rows(&mut client, &mut reader, "SELECT 'caf\u{e9}' AS c");
     assert_eq!(charsets, vec![46]);
@@ -1663,26 +1691,45 @@ fn test_client_errors() {
     authenticate(&mut client, &mut reader, "root", b"rootpw");
     run_write(&mut client, &mut reader, "CREATE DATABASE clientErrors");
     run_write(&mut client, &mut reader, "USE clientErrors");
-    run_write(&mut client, &mut reader, "set @@tidb_enable_cache_prepare_stmt = off");
+    run_write(
+        &mut client,
+        &mut reader,
+        "set @@tidb_enable_cache_prepare_stmt = off",
+    );
 
     // (stmt, incrementWarnings, incrementErrors, errCode)
     let client_errors = [
         ("SELECT 0/0", true, false, 1365), // div by zero
-        ("CREATE TABLE test_client_errors2 (a int primary key, b int primary key)", true, true, 1068), // multiple pkeys
-        ("gibberish", true, true, 1064), // parse error
+        (
+            "CREATE TABLE test_client_errors2 (a int primary key, b int primary key)",
+            true,
+            true,
+            1068,
+        ), // multiple pkeys
+        ("gibberish", true, true, 1064),   // parse error
     ];
-    let sources = ["client_errors_summary_global", "client_errors_summary_by_user", "client_errors_summary_by_host"];
-    let counts = |client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, table: &str, code: u16| {
-        let rows = run_query(
-            client,
-            reader,
-            &format!(
-                "SELECT SUM(error_count), SUM(warning_count) FROM information_schema.{table} \
+    let sources = [
+        "client_errors_summary_global",
+        "client_errors_summary_by_user",
+        "client_errors_summary_by_host",
+    ];
+    let counts =
+        |client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, table: &str, code: u16| {
+            let rows = run_query(
+                client,
+                reader,
+                &format!(
+                    "SELECT SUM(error_count), SUM(warning_count) FROM information_schema.{table} \
                  WHERE error_number = {code} GROUP BY error_number"
-            ),
-        );
-        rows.first().map_or((0, 0), |row| (row[0].parse::<i64>().unwrap(), row[1].parse::<i64>().unwrap()))
-    };
+                ),
+            );
+            rows.first().map_or((0, 0), |row| {
+                (
+                    row[0].parse::<i64>().unwrap(),
+                    row[1].parse::<i64>().unwrap(),
+                )
+            })
+        };
     for (stmt, increment_warnings, increment_errors, code) in client_errors {
         for table in sources {
             let (mut errors, mut warnings) = counts(&mut client, &mut reader, table, code);
@@ -1768,12 +1815,20 @@ fn max_connections_is_checked_when_the_session_opens() {
     assert_eq!(rows, vec![vec!["1".to_owned()]]);
 
     // The limit is read when the session opens.
-    run_write(&mut first, &mut first_reader, "SET GLOBAL max_connections = 0");
+    run_write(
+        &mut first,
+        &mut first_reader,
+        "SET GLOBAL max_connections = 0",
+    );
     let mut third = TcpStream::connect(address).unwrap();
     let mut third_reader = PacketReader::new(third.try_clone().unwrap());
     authenticate(&mut third, &mut third_reader, "root", b"rootpw");
 
-    for (client, reader) in [(first, first_reader), (second, second_reader), (third, third_reader)] {
+    for (client, reader) in [
+        (first, first_reader),
+        (second, second_reader),
+        (third, third_reader),
+    ] {
         let _ = client.shutdown(std::net::Shutdown::Both);
         drop(reader);
     }

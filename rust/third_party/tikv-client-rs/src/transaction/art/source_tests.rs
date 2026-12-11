@@ -37,7 +37,10 @@ fn assert_capacity_iteration(
     for (offset, handle) in handles.into_iter().enumerate() {
         let key = [(start_value as usize + offset) as u8];
         assert_eq!(tree.key_by_handle(handle), key.as_slice());
-        assert_eq!(tree.value_by_handle(handle).as_deref(), Some(key.as_slice()));
+        assert_eq!(
+            tree.value_by_handle(handle).as_deref(),
+            Some(key.as_slice())
+        );
     }
 
     let mut iterator = tree.iter_reverse(upper, lower);
@@ -55,7 +58,10 @@ fn assert_capacity_iteration(
     for (offset, handle) in handles.into_iter().enumerate() {
         let key = [(end_value as usize - offset) as u8];
         assert_eq!(tree.key_by_handle(handle), key.as_slice());
-        assert_eq!(tree.value_by_handle(handle).as_deref(), Some(key.as_slice()));
+        assert_eq!(
+            tree.value_by_handle(handle).as_deref(),
+            Some(key.as_slice())
+        );
     }
 }
 
@@ -139,7 +145,14 @@ fn source_test_update_inplace() {
     for _ in 0..256 {
         let value = vec![0; 4096];
         tree.set(&key, Some(&value), &[]).unwrap();
-        assert_eq!(read(&tree.tree).allocator.vlog_allocator.arena().block_count(), 1);
+        assert_eq!(
+            read(&tree.tree)
+                .allocator
+                .vlog_allocator
+                .arena()
+                .block_count(),
+            1
+        );
     }
 }
 
@@ -327,7 +340,10 @@ fn source_test_multi_level_iterate() {
     assert!(iterator.next().is_err());
     for (index, handle) in handles.into_iter().enumerate() {
         assert_eq!(tree.key_by_handle(handle), keys[index].as_slice());
-        assert_eq!(tree.value_by_handle(handle).as_deref(), Some(keys[index].as_slice()));
+        assert_eq!(
+            tree.value_by_handle(handle).as_deref(),
+            Some(keys[index].as_slice())
+        );
     }
 
     let mut iterator = tree.iter_reverse(None, None);

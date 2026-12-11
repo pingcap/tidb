@@ -28,7 +28,11 @@ pub(crate) struct AnalyzeSaveStatsWorker<'a, R> {
 impl<'a, R> AnalyzeSaveStatsWorker<'a, R> {
     /// Go `newAnalyzeSaveStatsWorker`.
     pub(crate) fn new(results: Receiver<R>, err: Sender<String>, killer: &'a SqlKiller) -> Self {
-        Self { results, err, killer }
+        Self {
+            results,
+            err,
+            killer,
+        }
     }
 
     /// Go `run`: consumes results and saves them. After a kill signal it
@@ -72,7 +76,10 @@ impl<'a, R> AnalyzeSaveStatsWorker<'a, R> {
                     Err(error) => {
                         tidb_logutil::bg_logger().warn(
                             "save table stats to storage failed",
-                            &[tidb_log::Field::new("error", tidb_log::Value::Str(error.clone()))],
+                            &[tidb_log::Field::new(
+                                "error",
+                                tidb_log::Value::Str(error.clone()),
+                            )],
                         );
                         finish(&results, Some(&error));
                         if !err_reported {

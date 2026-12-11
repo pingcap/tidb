@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `sessionctx/sessionstates.ErrCannotMigrateSession` (`pkg/sessionctx/sessionstates/session_states.go:31`).
 pub static ERR_CANNOT_MIGRATE_SESSION: LazyLock<TerrorError> =
@@ -46,9 +46,7 @@ mod go_class_code_tests {
             "sessionstates::ERR_CANNOT_MIGRATE_SESSION"
         );
         assert_eq!(
-            super::ERR_CANNOT_MIGRATE_SESSION
-                .code()
-                .value(),
+            super::ERR_CANNOT_MIGRATE_SESSION.code().value(),
             errcode::ErrCannotMigrateSession as isize,
             "sessionstates::ERR_CANNOT_MIGRATE_SESSION"
         );

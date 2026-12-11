@@ -24,9 +24,9 @@ use tidb_jemalloc as _;
 pub mod errors;
 mod util;
 pub use util::{
-    encode_int_row_id, escape_identifier, get_auto_random_column, skip_read_row_count, table_has_auto_id,
-    table_has_auto_row_id, unique_table, write_mysql_identifier, DEFAULT_IMPORTANT_VARIABLES,
-    DEFAULT_IMPORT_VARIABLES_TIDB,
+    encode_int_row_id, escape_identifier, get_auto_random_column, skip_read_row_count,
+    table_has_auto_id, table_has_auto_row_id, unique_table, write_mysql_identifier,
+    DEFAULT_IMPORTANT_VARIABLES, DEFAULT_IMPORT_VARIABLES_TIDB,
 };
 
 mod storage;

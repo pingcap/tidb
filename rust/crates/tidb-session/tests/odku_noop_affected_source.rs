@@ -9,7 +9,9 @@ use crate::support::execute as try_sql;
 #[test]
 fn changed_counts_two_noop_counts_zero() {
     let mut session = Session::new();
-    session.run("create table t (id int primary key, v int)").unwrap();
+    session
+        .run("create table t (id int primary key, v int)")
+        .unwrap();
     session.run("insert into t values (1, 10)").unwrap();
 
     // Changing the duplicate: 1 (the notional insert) + 1 (the update).

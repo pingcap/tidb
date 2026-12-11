@@ -32,9 +32,9 @@
 //! through `tk.get_table_by_name` (Go `external.GetTableByName`).
 
 use crate::support::testkit::{enable_failpoint, TestKit};
+use tidb_context::WarningLevel;
 use tidb_infoschema::TableEntry;
 use tidb_table::tables::TableCommon;
-use tidb_context::WarningLevel;
 
 /// Go `tbl.Meta().ForeignKeys` (the public ones), in the shapes the
 /// assertions read.
@@ -53,7 +53,10 @@ struct ForeignKeyView {
 
 fn foreign_keys(table: &tidb_table::tables::TableCommon) -> Vec<ForeignKeyView> {
     let names = |names: Vec<tidb_ast::CiString>| -> Vec<String> {
-        names.iter().map(|name| name.original().to_owned()).collect()
+        names
+            .iter()
+            .map(|name| name.original().to_owned())
+            .collect()
     };
     table
         .meta()
@@ -128,12 +131,18 @@ fn table_image(tk: &mut TestKit, table: &str) -> TableImage {
     let schema_version = tk.schema_version();
     tk.must_exec(&format!("admin check table {table}"));
     TableImage {
-        create: tk.must_query(&format!("show create table {table}")).rows().to_vec(),
+        create: tk
+            .must_query(&format!("show create table {table}"))
+            .rows()
+            .to_vec(),
         next_row_id: tk
             .must_query(&format!("show table {table} next_row_id"))
             .rows()
             .to_vec(),
-        rows: tk.must_query(&format!("select * from {table}")).rows().to_vec(),
+        rows: tk
+            .must_query(&format!("select * from {table}"))
+            .rows()
+            .to_vec(),
         schema_version,
     }
 }
@@ -191,7 +200,10 @@ fn multi_schema_change_rename_columns_combinations_refuse_conflicting_operations
     // add a column positioned AFTER the renamed-away column
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a int default 1, b int default 2)");
-    let error = tk.must_get_err_code("alter table t rename column b to c, add column e int after b", 8200);
+    let error = tk.must_get_err_code(
+        "alter table t rename column b to c, add column e int after b",
+        8200,
+    );
     assert_eq!(error.message, "Unsupported operate same column 'b'");
     assert_eq!(column_order(&tk, "t"), vec!["a", "b"]);
 
@@ -205,7 +217,10 @@ fn multi_schema_change_rename_columns_combinations_refuse_conflicting_operations
     // add an index over a column the same statement renames away
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a int default 1, b int default 2, index t(a, b))");
-    let error = tk.must_get_err_code("alter table t rename column b to c, add index t1(a, b)", 8200);
+    let error = tk.must_get_err_code(
+        "alter table t rename column b to c, add index t1(a, b)",
+        8200,
+    );
     assert_eq!(error.message, "Unsupported operate same column 'b'");
     assert_eq!(column_order(&tk, "t"), vec!["a", "b"]);
 }
@@ -271,19 +286,28 @@ fn multi_schema_change_change_columns_combinations_refuse_conflicts() {
     // change and drop the same column
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a int default 1, b int default 2)");
-    let error = tk.must_get_err_code("alter table t change column b c double, drop column b", 8200);
+    let error = tk.must_get_err_code(
+        "alter table t change column b c double, drop column b",
+        8200,
+    );
     assert_eq!(error.message, "Unsupported operate same column 'b'");
 
     // change and add the same column name
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a int default 1, b int default 2)");
-    let error = tk.must_get_err_code("alter table t change column b c double, add column c int", 8200);
+    let error = tk.must_get_err_code(
+        "alter table t change column b c double, add column c int",
+        8200,
+    );
     assert_eq!(error.message, "Unsupported operate same column 'c'");
 
     // change a column and add an index over its old name
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a int default 1, b int default 2, index t(a, b))");
-    let error = tk.must_get_err_code("alter table t change column b c double, add index t1(a, b)", 8200);
+    let error = tk.must_get_err_code(
+        "alter table t change column b c double, add index t1(a, b)",
+        8200,
+    );
     assert_eq!(error.message, "Unsupported operate same column 'b'");
 }
 
@@ -306,7 +330,11 @@ fn multi_schema_change_drop_columns_parallel_second_run_reports_1091() {
     }
     let warnings = tk.must_query("show warnings");
     assert_eq!(
-        warnings.rows().iter().filter(|row| row[1] == "1091").count(),
+        warnings
+            .rows()
+            .iter()
+            .filter(|row| row[1] == "1091")
+            .count(),
         2,
         "one note per guarded column: {:?}",
         warnings.rows()
@@ -316,7 +344,10 @@ fn multi_schema_change_drop_columns_parallel_second_run_reports_1091() {
     tk.must_exec("create table t (a int, b int, c int)");
     tk.must_exec("alter table t drop column b, drop column c");
     let error = tk.must_get_err_code("alter table t drop column b, drop column c", 1091);
-    assert_eq!(error.message, "Can't DROP 'b'; check that column/key exists");
+    assert_eq!(
+        error.message,
+        "Can't DROP 'b'; check that column/key exists"
+    );
 }
 
 /// Go `multi_schema_change_test.go::TestMultiSchemaChangeDropIndexesParallel`.
@@ -362,11 +393,14 @@ fn multi_schema_change_add_indexes_applies_all_four() {
     tk.must_exec("create table t (a int, b int, c int)");
     tk.must_exec("insert into t values (1, 2, 3)");
 
-    tk.must_exec("alter table t add index t(a, b), add index t1(a), add index t2(a), add index t3(a, b)");
+    tk.must_exec(
+        "alter table t add index t(a, b), add index t1(a), add index t2(a), add index t3(a, b)",
+    );
     let mut names = index_names(&tk, "t");
     names.sort();
     assert_eq!(names, vec!["t", "t1", "t2", "t3"]);
-    tk.must_query("select * from t use index(t, t1, t2, t3)").check(["1 2 3"]);
+    tk.must_query("select * from t use index(t, t1, t2, t3)")
+        .check(["1 2 3"]);
 }
 
 /// Go `multi_schema_change_test.go::TestMultiSchemaChangeDropIndexesCancelled`
@@ -382,7 +416,10 @@ fn multi_schema_change_drop_indexes_removes_all_and_use_index_answers_1176() {
 
     // Go: the drop succeeds (MustCancelFailed -- already non-revertible).
     tk.must_exec("alter table t drop index a, drop index b, drop index idx");
-    assert!(index_names(&tk, "t").is_empty(), "all three indexes dropped");
+    assert!(
+        index_names(&tk, "t").is_empty(),
+        "all three indexes dropped"
+    );
     for missing in ["a", "b", "idx"] {
         tk.must_get_err_code(&format!("select * from t use index ({missing})"), 1176);
     }
@@ -482,7 +519,8 @@ fn multi_schema_change_expression_index_rename_preserves_identity() {
     assert_eq!(table.indexes()[0].read().id, index_id);
     // The renamed index's entries still match the rows.
     tk.must_exec("admin check table t");
-    tk.must_query("select a from t use index (expr_j) where a+1=2").check(["1"]);
+    tk.must_query("select a from t use index (expr_j) where a+1=2")
+        .check(["1"]);
     // Go can reuse the old expression-index name after its hidden columns move.
     tk.must_exec("alter table t add index expr_i((a+2))");
     assert_eq!(index_names(&tk, "t"), vec!["expr_j", "expr_i"]);
@@ -508,7 +546,11 @@ fn multi_schema_change_index_jobs_exclude_conditional_noops() {
         tk.must_exec("create table t (a int, b int, index i(a))");
         tk.must_exec(sql);
         // Go `tk.Session().GetSessionVars().StmtCtx.WarningCount()`.
-        assert_eq!(tk.session().warnings().len(), 1, "one admission note: {sql}");
+        assert_eq!(
+            tk.session().warnings().len(),
+            1,
+            "one admission note: {sql}"
+        );
         assert_eq!(index_names(&tk, "t"), expected, "{sql}");
     }
 }
@@ -520,7 +562,10 @@ fn multi_schema_change_index_preparation_precedes_backfill() {
     tk.must_exec("insert into t values (1),(1)");
     let original = table_image(&mut tk, "t");
     // Job admission precedes the unique backfill.
-    tk.must_get_err_code("alter table t add unique index u(a), rename index missing to j", 1176);
+    tk.must_get_err_code(
+        "alter table t add unique index u(a), rename index missing to j",
+        1176,
+    );
     assert_unchanged_table(&mut tk, &original, "t");
 }
 
@@ -599,7 +644,9 @@ fn multi_schema_change_alter_index_mixed_with_modify_applies() {
     tk.must_exec("create table t (a int, b int, index i1(a, b), index i2(b))");
     tk.must_exec("insert into t values (1, 2)");
 
-    tk.must_exec("alter table t alter index i1 invisible, modify column a tinyint, alter index i2 invisible");
+    tk.must_exec(
+        "alter table t alter index i1 invisible, modify column a tinyint, alter index i2 invisible",
+    );
     for missing in ["i1", "i2"] {
         tk.must_get_err_code(&format!("select * from t use index ({missing})"), 1176);
     }
@@ -615,20 +662,29 @@ fn multi_schema_change_alter_index_combinations_refuse_conflicts() {
     // alter the same index twice
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a int, b int, index idx(a, b))");
-    let error = tk.must_get_err_code("alter table t alter index idx visible, alter index idx invisible", 8200);
+    let error = tk.must_get_err_code(
+        "alter table t alter index idx visible, alter index idx invisible",
+        8200,
+    );
     assert_eq!(error.message, "Unsupported operate same index 'idx'");
 
     // drop and alter the same index
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a int, b int, index idx(a, b))");
-    let error = tk.must_get_err_code("alter table t drop index idx, alter index idx visible", 8200);
+    let error = tk.must_get_err_code(
+        "alter table t drop index idx, alter index idx visible",
+        8200,
+    );
     assert_eq!(error.message, "Unsupported operate same index 'idx'");
 
     // Go validates the visibility source before collecting index conflicts:
     // a sibling ADD does not supply the original index.
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a int, b int)");
-    tk.must_get_err_code("alter table t add index idx(a, b), alter index idx invisible", 1176);
+    tk.must_get_err_code(
+        "alter table t add index idx(a, b), alter index idx invisible",
+        1176,
+    );
 }
 
 /// Go `multi_schema_change_test.go::TestMultiSchemaChangeModifyColumnOrderByStates`:
@@ -646,7 +702,9 @@ fn multi_schema_change_modify_column_order_by_states_all_orders_apply() {
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a int, b int)");
     tk.must_exec("insert into t values (1, 1)");
-    tk.must_exec("alter table t modify column a smallint, add column c int, modify column b smallint");
+    tk.must_exec(
+        "alter table t modify column a smallint, add column c int, modify column b smallint",
+    );
 
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a int, b int, c char(10))");
@@ -704,7 +762,10 @@ fn multi_schema_change_expression_index_combinations_measured() {
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a int, b int)");
     tk.must_exec("insert into t values (1, 2), (2, 1)");
-    let error = tk.must_get_err_code("alter table t drop column a, add unique index idx((a + b))", 8200);
+    let error = tk.must_get_err_code(
+        "alter table t drop column a, add unique index idx((a + b))",
+        8200,
+    );
     assert_eq!(error.message, "Unsupported operate same column 'a'");
 
     // add column c, change column a d bigint, add index idx((a + a))
@@ -805,7 +866,10 @@ fn multi_schema_change_failed_alter_keeps_auto_increment_conversion_counter() {
     // the MODIFY is refused before ADD COLUMN is reached.
     tk.must_exec("set @@tidb_allow_remove_auto_inc = 1");
     let original = table_image(&mut tk, "t");
-    tk.must_get_err_code("alter table t modify id bigint auto_random(3), add column v int", 1060);
+    tk.must_get_err_code(
+        "alter table t modify id bigint auto_random(3), add column v int",
+        1060,
+    );
     assert_unchanged_table(&mut tk, &original, "t");
 }
 
@@ -838,7 +902,10 @@ fn multi_schema_change_refuses_random_job_before_layout_execution() {
         "alter table t force auto_random_base=1000000, modify id bigint auto_random(15)",
         8200,
     );
-    assert_eq!(error.message, "Unsupported multi schema change for rebase auto_random ID");
+    assert_eq!(
+        error.message,
+        "Unsupported multi schema change for rebase auto_random ID"
+    );
     assert_unchanged_table(&mut tk, &original, "t");
 }
 
@@ -853,7 +920,8 @@ fn multi_schema_change_executes_prepared_rebases_on_success() {
         tk.must_exec("insert into t(v) values (1)");
         tk.must_exec(sql);
         tk.must_exec("insert into t(v) values (2)");
-        tk.must_query("select id,v,c from t where v=2").check(["1000000 2 3"]);
+        tk.must_query("select id,v,c from t where v=2")
+            .check(["1000000 2 3"]);
     }
     for option in ["auto_random_base=1000000", "force auto_random_base=1000000"] {
         let mut tk = TestKit::new();
@@ -889,7 +957,8 @@ fn multi_schema_change_failed_action_restores_dropped_index_entries() {
     let original = table_image(&mut tk, "t");
     tk.must_get_err_code("alter table t drop index b_idx, add column a int", 1060);
     assert_unchanged_table(&mut tk, &original, "t");
-    tk.must_query("select * from t force index(b_idx) where b = 2").check(["1 2"]);
+    tk.must_query("select * from t force index(b_idx) where b = 2")
+        .check(["1 2"]);
 }
 
 #[test]
@@ -901,10 +970,16 @@ fn multi_schema_change_failed_action_restores_referencing_table_metadata() {
     tk.must_exec("insert into child values (1)");
     let parent = table_image(&mut tk, "parent");
     let child = table_image(&mut tk, "child");
-    tk.must_get_err_code("alter table parent rename column a to renamed, add column b int", 1060);
+    tk.must_get_err_code(
+        "alter table parent rename column a to renamed, add column b int",
+        1060,
+    );
     assert_unchanged_table(&mut tk, &parent, "parent");
     assert_unchanged_table(&mut tk, &child, "child");
-    assert_eq!(foreign_keys(&table_meta(&tk, "child"))[0].ref_cols, vec!["a"]);
+    assert_eq!(
+        foreign_keys(&table_meta(&tk, "child"))[0].ref_cols,
+        vec!["a"]
+    );
     tk.must_exec("insert into child values (1)");
 }
 
@@ -922,7 +997,8 @@ fn multi_schema_change_expression_index_success_applies() {
     tk.must_exec(
         "alter table t add column c int default 10, add index idx1((a + b)), add unique index idx2((a*10 + b))",
     );
-    tk.must_query("select * from t use index(idx1, idx2)").check(["1 2 10", "2 1 10"]);
+    tk.must_query("select * from t use index(idx1, idx2)")
+        .check(["1 2 10", "2 1 10"]);
 }
 
 #[test]
@@ -931,9 +1007,12 @@ fn multi_schema_change_index_identity_survives_sibling_replacement() {
         let mut tk = TestKit::new();
         tk.must_exec("create table t (a int, b int, index i(b))");
         tk.must_exec("insert into t values (1,2)");
-        tk.must_exec(&format!("alter table t drop column b, add index fresh(a), {action}"));
+        tk.must_exec(&format!(
+            "alter table t drop column b, add index fresh(a), {action}"
+        ));
         assert_eq!(index_names(&tk, "t"), vec!["fresh"], "{action}");
-        tk.must_query("select * from t force index(fresh) where a=1").check(["1"]);
+        tk.must_query("select * from t force index(fresh) where a=1")
+            .check(["1"]);
     }
 }
 
@@ -944,7 +1023,9 @@ fn multi_schema_change_retains_metadata_id_high_water_marks() {
     tk.must_exec("alter table t drop column b");
     tk.must_exec("create table copy like t");
     for name in ["t", "copy"] {
-        tk.must_exec(&format!("alter table {name} add column c int default 7, add index j(a)"));
+        tk.must_exec(&format!(
+            "alter table {name} add column c int default 7, add index j(a)"
+        ));
         let table = table_meta(&tk, name);
         assert_eq!(table.columns()[1].read().id, 3, "{name}");
         assert_eq!(table.indexes()[0].read().id, 2, "{name}");
@@ -1053,7 +1134,10 @@ fn multi_schema_change_column_dependencies_use_original_schema() {
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a int, b int, index expr_i((a+1)))");
     let original = table_image(&mut tk, "t");
-    tk.must_get_err_code("alter table t drop index expr_i, modify column a bigint", 3106);
+    tk.must_get_err_code(
+        "alter table t drop index expr_i, modify column a bigint",
+        3106,
+    );
     assert_unchanged_table(&mut tk, &original, "t");
 }
 
@@ -1134,7 +1218,10 @@ fn multi_schema_change_metadata_admission_precedes_backfill() {
         tk.must_exec("create table occupied (id int)");
         tk.must_exec("insert into t values (1,2),(2,2)");
         let original = table_image(&mut tk, "t");
-        tk.must_get_err_code(&format!("alter table t add unique index idx_v(v), {tail}"), code);
+        tk.must_get_err_code(
+            &format!("alter table t add unique index idx_v(v), {tail}"),
+            code,
+        );
         assert_unchanged_table(&mut tk, &original, "t");
     }
 }
@@ -1150,7 +1237,10 @@ fn multi_schema_change_metadata_jobs_follow_go_allowlist() {
         tk.must_exec("create table t (id int, created timestamp)");
         let original = table_image(&mut tk, "t");
         let error = tk.must_get_err_code(&format!("alter table t {spec}, add column c int"), 8200);
-        assert_eq!(error.message, format!("Unsupported multi schema change for {job}"));
+        assert_eq!(
+            error.message,
+            format!("Unsupported multi schema change for {job}")
+        );
         assert_unchanged_table(&mut tk, &original, "t");
     }
 }
@@ -1171,7 +1261,9 @@ fn multi_schema_change_metadata_noops_do_not_create_jobs() {
 fn multi_schema_change_charset_options_share_go_resolution() {
     let mut tk = TestKit::new();
     tk.must_exec("create table t (id int) charset=utf8mb4");
-    tk.must_exec("alter table t charset=utf8mb4 charset=utf8mb4 collate=utf8mb4_bin, add column c int");
+    tk.must_exec(
+        "alter table t charset=utf8mb4 charset=utf8mb4 collate=utf8mb4_bin, add column c int",
+    );
     assert_eq!(column_order(&tk, "t"), vec!["id", "c"]);
     tk.must_get_err_code("alter table t collate=utf8_bin charset=utf8mb4", 1302);
 }
@@ -1188,7 +1280,10 @@ fn multi_schema_change_table_options_run_in_order() {
         "Can't Alter AUTO_ID_CACHE between 1 and non-1, the underlying implementation is different"
     );
     let error = tk.must_get_err_code("alter table t compression='lz4' auto_id_cache=1", 8200);
-    assert_eq!(error.message, "This type of ALTER TABLE is currently unsupported");
+    assert_eq!(
+        error.message,
+        "This type of ALTER TABLE is currently unsupported"
+    );
 }
 
 #[test]
@@ -1201,7 +1296,10 @@ fn multi_schema_change_metadata_uses_original_columns_and_publishes_notes() {
     );
     assert_eq!(column_order(&tk, "t"), vec!["id", "v"]);
     tk.must_exec("insert into t values (1,2),(2,2)");
-    tk.must_get_err_code("alter table t add unique index idx_v(v), with validation", 1062);
+    tk.must_get_err_code(
+        "alter table t add unique index idx_v(v), with validation",
+        1062,
+    );
     let notes = notes(&mut tk);
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert_eq!(notes[0].0, 8200);
@@ -1214,7 +1312,10 @@ fn multi_schema_change_metadata_single_jobs_and_siblings_keep_values() {
     tk.must_exec("alter table t ttl=created + interval 1 day");
     let original = table_image(&mut tk, "t");
     let error = tk.must_exec_to_err("alter table t remove ttl, add column c int");
-    assert_eq!(error.message, "Unsupported multi schema change for alter table no_ttl");
+    assert_eq!(
+        error.message,
+        "Unsupported multi schema change for alter table no_ttl"
+    );
     assert_unchanged_table(&mut tk, &original, "t");
     tk.must_exec("alter table t remove ttl");
     tk.must_exec("alter table t auto_id_cache=100");
@@ -1233,13 +1334,14 @@ fn multi_schema_change_rebase_uses_heap_allocator_without_auto_column() {
         let mut tk = TestKit::new();
         tk.must_exec("create table t (v int)");
         tk.must_exec("insert into t values (1)");
-        tk.must_exec(&format!("alter table t {option}, add column c int default 3"));
+        tk.must_exec(&format!(
+            "alter table t {option}, add column c int default 3"
+        ));
         tk.must_exec("insert into t(v) values (2)");
-        tk.must_query("select _tidb_rowid,v,c from t where v=2").check(["1000000 2 3"]);
+        tk.must_query("select _tidb_rowid,v,c from t where v=2")
+            .check(["1000000 2 3"]);
     }
 }
-
-
 
 // Go `ResolveAlterTableSpec` + `ResolveAlterAlgorithm`: the last ALGORITHM
 // is resolved against every valid spec before any of them runs. ADD
@@ -1269,11 +1371,15 @@ fn alter_table_algorithm_resolves_per_spec_like_go() {
     tk.must_exec("alter table t drop index i, add index k(b), algorithm=inplace");
     tk.must_query("show warnings").check([inplace_for_instant]);
     // A grouped ADD COLUMN is split first: its index is an ADD CONSTRAINT.
-    tk.must_get_err_code("alter table t add column (d int, index d1(d)), algorithm=instant", 1846);
+    tk.must_get_err_code(
+        "alter table t add column (d int, index d1(d)), algorithm=instant",
+        1846,
+    );
     tk.must_get_err_code("alter table nosuch add index i(a), algorithm=instant", 1146);
     tk.must_get_err_code("alter table nosuch algorithm=inplace", 1146);
     tk.must_exec("alter table t add column (e int, f int), algorithm=copy");
-    tk.must_query("show warnings").check([copy_for_instant, copy_for_instant]);
+    tk.must_query("show warnings")
+        .check([copy_for_instant, copy_for_instant]);
     assert_eq!(index_names(&tk, "t"), vec!["j", "k"]);
     tk.must_query("select column_name from information_schema.columns where table_schema = 'test' and table_name = 't' order by ordinal_position")
         .check(["a", "b", "c", "e", "f"]);
@@ -1288,7 +1394,10 @@ fn multi_schema_change_refuses_a_rename_beside_another_spec() {
     let mut tk = TestKit::new();
     tk.must_exec("create table t (v int)");
     let error = tk.must_get_err_code("alter table t add column w bigint, rename to t2", 8200);
-    assert_eq!(error.message, "Unsupported multi schema change for rename table");
+    assert_eq!(
+        error.message,
+        "Unsupported multi schema change for rename table"
+    );
     tk.must_query("select column_name from information_schema.columns where table_schema = 'test' and table_name = 't'")
         .check(["v"]);
 }
@@ -1304,16 +1413,20 @@ fn hypo_tiflash_replica_beside_another_spec_is_session_state() {
     tk.must_exec("alter table t set hypo tiflash replica 1, add column c int");
     tk.must_query("select column_name from information_schema.columns where table_schema = 'test' and table_name = 't' order by ordinal_position")
         .check(["a", "b", "c"]);
-    tk.must_query("explain format='brief' select a from t").check_contain("mpp[tiflash]");
+    tk.must_query("explain format='brief' select a from t")
+        .check_contain("mpp[tiflash]");
     tk.must_exec("alter table t set hypo tiflash replica 0, drop column c");
-    tk.must_query("explain format='brief' select a from t").check_not_contain("mpp[tiflash]");
+    tk.must_query("explain format='brief' select a from t")
+        .check_not_contain("mpp[tiflash]");
     tk.must_query("select column_name from information_schema.columns where table_schema = 'test' and table_name = 't' order by ordinal_position")
         .check(["a", "b"]);
     // Another session has none of it.
     tk.must_exec("alter table t set hypo tiflash replica 1");
     let mut other = tk.new_tk();
     other.must_exec("use test");
-    other.must_query("explain format='brief' select a from t").check_not_contain("mpp[tiflash]");
+    other
+        .must_query("explain format='brief' select a from t")
+        .check_not_contain("mpp[tiflash]");
 }
 
 // Go `DDLExec.Next` has no hypothetical exemption: `NewTxnInStmt` commits the
@@ -1342,7 +1455,10 @@ fn hypothetical_ddl_commits_the_open_transaction_like_go() {
 fn set_tiflash_replica_admission_is_gos() {
     let mut tk = TestKit::new();
     tk.must_exec("create table g (a varchar(10)) charset gbk");
-    for sql in ["alter table g set tiflash replica 1", "alter table g set hypo tiflash replica 1"] {
+    for sql in [
+        "alter table g set tiflash replica 1",
+        "alter table g set hypo tiflash replica 1",
+    ] {
         let error = tk.must_get_err_code(sql, 8200);
         assert_eq!(
             error.message,
@@ -1352,7 +1468,10 @@ fn set_tiflash_replica_admission_is_gos() {
     }
     tk.must_exec("create global temporary table tt (a int) on commit delete rows");
     let error = tk.must_get_err_code("alter table tt set tiflash replica 1", 8006);
-    assert_eq!(error.message, "`set TiFlash replica` is unsupported on temporary tables.");
+    assert_eq!(
+        error.message,
+        "`set TiFlash replica` is unsupported on temporary tables."
+    );
     tk.must_exec("create view v as select 1");
     let error = tk.must_get_err_code("alter table v set tiflash replica 1", 1347);
     assert_eq!(error.message, "'test.v' is not BASE TABLE");
@@ -1370,7 +1489,8 @@ fn set_tiflash_replica_admission_is_gos() {
 // With Go's `mockTiFlashStoreCount` the database's tables get the replica.
 #[test]
 fn tiflash_replica_count_is_checked_against_tiflash_servers_like_go() {
-    let count_error = "the tiflash replica count: 1 should be less than the total tiflash server count: 0";
+    let count_error =
+        "the tiflash replica count: 1 should be less than the total tiflash server count: 0";
     let mut tk = TestKit::new();
     tk.must_exec("create database d1");
     tk.must_exec("create database d2");
@@ -1402,7 +1522,10 @@ fn tiflash_replica_count_is_checked_against_tiflash_servers_like_go() {
     assert_eq!(error.message, count_error);
     tk.must_exec("alter database d2 set tiflash replica 0");
 
-    let _store_count = enable_failpoint("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount", "return(true)");
+    let _store_count = enable_failpoint(
+        "github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount",
+        "return(true)",
+    );
     tk.must_exec("alter database d2 set tiflash replica 2");
     // `information_schema.tiflash_replica` is read on the DDL owner's status
     // port, which this kit does not serve (Go's test starts an RPC server);
@@ -1434,9 +1557,13 @@ fn hypothetical_indexes_are_the_ddl_executors_like_go() {
     tk.must_get_err_code("drop hypo index if exists h on nosuch", 1146);
     tk.must_get_err_code("create index h on nosuch(b) type hypo", 1146);
     // The first spec's index is in the session when the second conflicts.
-    let error = tk.must_get_err_code("alter table t add index h(b) type hypo, add index h(a) type hypo", 1105);
+    let error = tk.must_get_err_code(
+        "alter table t add index h(b) type hypo, add index h(a) type hypo",
+        1105,
+    );
     assert_eq!(error.message, "conflict hypo index name h");
-    tk.must_query("explain format='brief' select b from t where b = 1").check_contain("index:h(b)");
+    tk.must_query("explain format='brief' select b from t where b = 1")
+        .check_contain("index:h(b)");
     tk.must_exec("create index ra on t(a)");
     tk.must_get_err_code("create index ra on t(a) type hypo", 1061);
     tk.must_exec("alter table t add index h2(a) type hypo, add column c int");

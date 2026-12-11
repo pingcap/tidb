@@ -12,30 +12,30 @@ use tidb_jemalloc as _;
 
 mod options;
 
+#[cfg(test)]
+mod azblob_tests;
+mod azclient;
 mod cloud;
 pub mod compress;
 pub mod compressedio;
 pub mod error;
+#[cfg(test)]
+mod gcs_tests;
+mod gcsclient;
 pub mod gopath;
 mod hdfs;
 mod local;
 pub mod locking;
 mod memstore;
 mod noop;
+pub mod objectio;
 mod ossstore;
 mod s3_transport;
-mod azclient;
-mod gcsclient;
 mod s3client;
-pub mod objectio;
 mod storage;
-pub mod storeapi;
 #[cfg(test)]
 mod storage_tests;
-#[cfg(test)]
-mod azblob_tests;
-#[cfg(test)]
-mod gcs_tests;
+pub mod storeapi;
 
 pub use cloud::{new_azure_blob_storage, new_gcs_storage, new_s3_storage, CloudStorage};
 pub use error::{berrors, Error, ErrorKind};
@@ -43,7 +43,9 @@ pub use hdfs::HdfsStorage;
 pub use local::{LocalStorage, LOCAL_URI_PREFIX, TOMBSTONE_SIZE};
 pub use memstore::MemStorage;
 pub use noop::{NoopStorage, NoopWriter};
-pub use storage::{create, new, new_from_url, new_with_default_opt, read_data_in_range, validate_cloud_storage_uri};
+pub use storage::{
+    create, new, new_from_url, new_with_default_opt, read_data_in_range, validate_cloud_storage_uri,
+};
 
 pub use options::{AzblobBackendOptions, GCSBackendOptions, QueryParameters};
 

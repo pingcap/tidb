@@ -46,7 +46,10 @@ pub fn update_ruv_2_metrics_from_ruv_2(m: Option<&RUV2Metrics>, ru: Option<&Ruv2
 /// accumulated in `RUDetails` since the last drain and adds them into the
 /// statement-level metrics. Safe to call multiple times; each call transfers
 /// only the delta.
-pub fn sync_ruv_2_metrics_from_ru_details(metrics: Option<&RUV2Metrics>, ru_details: Option<&RuDetails>) {
+pub fn sync_ruv_2_metrics_from_ru_details(
+    metrics: Option<&RUV2Metrics>,
+    ru_details: Option<&RuDetails>,
+) {
     let (Some(metrics), Some(ru_details)) = (metrics, ru_details) else {
         return;
     };
@@ -89,7 +92,9 @@ impl RUV2Metrics {
     fn apply_raw_counters(&self, ru: &Ruv2) {
         let v = ru.coprocessor_response_bytes;
         if v != 0 {
-            self.ensure_extra().tikv_coprocessor_response_bytes.fetch_add(go_i64(v), Ordering::Relaxed);
+            self.ensure_extra()
+                .tikv_coprocessor_response_bytes
+                .fetch_add(go_i64(v), Ordering::Relaxed);
         }
     }
 
@@ -121,13 +126,19 @@ impl RUV2Metrics {
         if self.bypass() {
             return;
         }
-        self.ensure_extra().tikv_coprocessor_response_bytes.fetch_add(delta, Ordering::Relaxed);
+        self.ensure_extra()
+            .tikv_coprocessor_response_bytes
+            .fetch_add(delta, Ordering::Relaxed);
     }
 
     /// Go `TiKVCoprocessorResponseBytes`: the TiKV coprocessor response bytes.
     #[must_use]
     pub fn tikv_coprocessor_response_bytes(&self) -> i64 {
-        self.load_extra().map_or(0, |extra| extra.tikv_coprocessor_response_bytes.load(Ordering::Relaxed))
+        self.load_extra().map_or(0, |extra| {
+            extra
+                .tikv_coprocessor_response_bytes
+                .load(Ordering::Relaxed)
+        })
     }
 }
 
@@ -142,14 +153,20 @@ mod tests {
         metrics.add_tikv_coprocessor_response_bytes(7);
         update_ruv_2_metrics_from_ruv_2(
             Some(&metrics),
-            Some(&Ruv2 { coprocessor_response_bytes: 5, ..Ruv2::default() }),
+            Some(&Ruv2 {
+                coprocessor_response_bytes: 5,
+                ..Ruv2::default()
+            }),
         );
         assert_eq!(metrics.tikv_coprocessor_response_bytes(), 12);
         metrics.set_bypass(true);
         metrics.add_tikv_coprocessor_response_bytes(100);
         update_ruv_2_metrics_from_ruv_2(
             Some(&metrics),
-            Some(&Ruv2 { coprocessor_response_bytes: 100, ..Ruv2::default() }),
+            Some(&Ruv2 {
+                coprocessor_response_bytes: 100,
+                ..Ruv2::default()
+            }),
         );
         assert_eq!(metrics.tikv_coprocessor_response_bytes(), 12);
     }

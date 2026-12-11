@@ -25,11 +25,10 @@ use tidb_mysql::types::{
     TypeTiny, TypeYear, UniqueKeyFlag,
 };
 
-use crate::charset_collation::{CollationLattice, charset, collation};
+use crate::charset_collation::{charset, collation, CollationLattice};
 use crate::lattice::{
-    IncompatibleError, Lattice, StringList, Value, combine_compare_result,
-    compare_field_type_codes, distinct_singletons_error, type_mismatch_error,
-    wrap_tuple_index_error,
+    combine_compare_result, compare_field_type_codes, distinct_singletons_error,
+    type_mismatch_error, wrap_tuple_index_error, IncompatibleError, Lattice, StringList, Value,
 };
 
 const FLAG_MASK_KEYS: u64 = (PriKeyFlag | UniqueKeyFlag | MultipleKeyFlag) as u64;

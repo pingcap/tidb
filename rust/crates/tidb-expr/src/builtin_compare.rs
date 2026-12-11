@@ -21,9 +21,9 @@
 use crate::builtin_arithmetic::numeric_return_field_type;
 use crate::builtin_ext::GlCmpStringMode;
 use crate::constant::Constant;
-use tidb_exprctx::context::{Columns, EvalError};
 use crate::expression::Expression;
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags};
+use tidb_exprctx::context::{Columns, EvalError};
 
 /// The result `FieldType` Go's `compareFunctionClass.getFunction` derives, for
 /// the comparison scalar-function `name` (`eq`/`nulleq`/`ne`/`lt`/`le`/`gt`/
@@ -86,8 +86,11 @@ fn note_string_truncation(ctx: &dyn Columns, datum: &Datum) -> Result<(), ()> {
     if tidb_datatype::str_to_float(text, false).event.is_none() {
         return Ok(());
     }
-    crate::expression_errors::handle_truncate(ctx, &format!("Truncated incorrect DOUBLE value: '{text}'"))
-        .map_err(|_| ())
+    crate::expression_errors::handle_truncate(
+        ctx,
+        &format!("Truncated incorrect DOUBLE value: '{text}'"),
+    )
+    .map_err(|_| ())
 }
 
 /// Go compares the converted datum with the original through Datum.Compare.
@@ -323,7 +326,11 @@ fn refine_numeric_constant_cmp_datetime(
 /// rounded integer constants (for example `a < '1.0'` -> `a < 1`) before
 /// comparison signature casts are selected.
 pub(crate) fn refine_integer_comparison_for_rewrite(name: &str, arguments: &mut [Expression]) {
-    refine_integer_comparison_for_rewrite_with_context(name, arguments, &tidb_exprctx::context::NoColumns);
+    refine_integer_comparison_for_rewrite_with_context(
+        name,
+        arguments,
+        &tidb_exprctx::context::NoColumns,
+    );
 }
 
 /// The same context-free integer comparison rewrite, but with the live
@@ -400,7 +407,11 @@ fn skip_plan_cache_for_comparison(ctx: &dyn Columns, constant: &Constant, target
 
 // Go allowCmpArgsRefining4PlanCache: only the value-dependent conversions
 // may refine a mutable operand, and they must disable caching.
-fn allow_comparison_refinement(ctx: &dyn Columns, args: &[Expression], op: &str) -> Result<bool, EvalError> {
+fn allow_comparison_refinement(
+    ctx: &dyn Columns,
+    args: &[Expression],
+    op: &str,
+) -> Result<bool, EvalError> {
     if !crate::expr_util::maybe_over_optimized_4_plan_cache(ctx.use_plan_cache(), args) {
         return Ok(true);
     }
@@ -435,7 +446,9 @@ fn allow_comparison_refinement(ctx: &dyn Columns, args: &[Expression], op: &str)
             && other_type.eval_type() == EvalType::Duration
             && constant_type != EvalType::Duration
         {
-            ctx.set_skip_plan_cache("NULL-safe duration comparison requires value-dependent refinement");
+            ctx.set_skip_plan_cache(
+                "NULL-safe duration comparison requires value-dependent refinement",
+            );
             return Ok(true);
         }
         let target = if !matches!(other, Expression::Constant(_))
@@ -446,8 +459,7 @@ fn allow_comparison_refinement(ctx: &dyn Columns, args: &[Expression], op: &str)
             && matches!(
                 constant_type,
                 EvalType::Int | EvalType::Real | EvalType::Decimal
-            )
-        {
+            ) {
             "datetime"
         } else {
             continue;
@@ -1456,8 +1468,11 @@ mod tests {
                 parameter.param_marker = None;
                 parameter.deferred_expr = Some(Box::new(child));
             }
-            let cast = crate::wrap_cast::wrap_with_cast_as_decimal(&crate::builtin::UnfoldedBuildContext, Expression::Constant(parameter))
-                .unwrap();
+            let cast = crate::wrap_cast::wrap_with_cast_as_decimal(
+                &crate::builtin::UnfoldedBuildContext,
+                Expression::Constant(parameter),
+            )
+            .unwrap();
             assert!(
                 matches!(&cast, Expression::ScalarFunction(function) if function.func_name.lowercase() == "cast")
             );
@@ -1789,7 +1804,9 @@ impl crate::builtin::FunctionClass for CoalesceFunctionClass {
             EvalType::Json => ScalarFuncSig::CoalesceJson,
             // Go sets no pb code for `builtinCoalesceVectorFloat32Sig`.
             EvalType::VectorFloat32 => {
-                bf.kernel = Some(crate::scalar_function::Kernel::Coalesce(EvalType::VectorFloat32));
+                bf.kernel = Some(crate::scalar_function::Kernel::Coalesce(
+                    EvalType::VectorFloat32,
+                ));
                 ScalarFuncSig::Unspecified
             }
         };
@@ -1906,7 +1923,9 @@ fn extremum_function(
             tidb_proto::tipb::ScalarFuncSig::Unspecified
         }
         EvalType::Json => {
-            return Err(EvalError::Unsupported("unsupported type json during evaluation"))
+            return Err(EvalError::Unsupported(
+                "unsupported type json during evaluation",
+            ))
         }
     };
     let (flen, decimal) = fix_flen_and_decimal_for_greatest_and_least(&bf.args);
@@ -1940,7 +1959,9 @@ impl crate::builtin::FunctionClass for GreatestFunctionClass {
                 duration: ScalarFuncSig::GreatestDuration,
                 date: ScalarFuncSig::GreatestDate,
                 time: ScalarFuncSig::GreatestTime,
-                vector_float32: crate::scalar_function::Kernel::Method(crate::scalar_function::greatest_method),
+                vector_float32: crate::scalar_function::Kernel::Method(
+                    crate::scalar_function::greatest_method,
+                ),
             },
         )
     }
@@ -1970,7 +1991,9 @@ impl crate::builtin::FunctionClass for LeastFunctionClass {
                 duration: ScalarFuncSig::LeastDuration,
                 date: ScalarFuncSig::LeastDate,
                 time: ScalarFuncSig::LeastTime,
-                vector_float32: crate::scalar_function::Kernel::Method(crate::scalar_function::least_method),
+                vector_float32: crate::scalar_function::Kernel::Method(
+                    crate::scalar_function::least_method,
+                ),
             },
         )
     }
@@ -1989,7 +2012,11 @@ impl crate::builtin::FunctionClass for IntervalFunctionClass {
         let all_int = args
             .iter()
             .all(|arg| crate::wrap_cast::type_of(arg).eval_type() == EvalType::Int);
-        let arg_tp = if all_int { EvalType::Int } else { EvalType::Real };
+        let arg_tp = if all_int {
+            EvalType::Int
+        } else {
+            EvalType::Real
+        };
         let arg_tps = vec![arg_tp; args.len()];
         let mut bf = crate::builtin::new_base_builtin_func_with_tp(
             ctx,
@@ -2039,7 +2066,10 @@ pub(crate) fn refine_comparison(expr: &mut Expression, ctx: &dyn Columns) -> Res
 
 /// [`refine_comparison`] over every comparison of the tree at `expr`.
 #[cfg(test)]
-pub(crate) fn refine_comparisons(expr: &mut Expression, ctx: &dyn Columns) -> Result<(), EvalError> {
+pub(crate) fn refine_comparisons(
+    expr: &mut Expression,
+    ctx: &dyn Columns,
+) -> Result<(), EvalError> {
     if let Expression::ScalarFunction(function) = expr {
         for arg in &mut function.args {
             refine_comparisons(arg, ctx)?;
@@ -2114,36 +2144,75 @@ impl crate::builtin::FunctionClass for CompareFunctionClass {
         // lt, le, gt, eq, ge, ne, nulleq
         let sigs = match tp {
             EvalType::Int => [
-                Sig::LtInt, Sig::LeInt, Sig::GtInt, Sig::EqInt, Sig::GeInt, Sig::NeInt,
+                Sig::LtInt,
+                Sig::LeInt,
+                Sig::GtInt,
+                Sig::EqInt,
+                Sig::GeInt,
+                Sig::NeInt,
                 Sig::NullEqInt,
             ],
             EvalType::Real => [
-                Sig::LtReal, Sig::LeReal, Sig::GtReal, Sig::EqReal, Sig::GeReal, Sig::NeReal,
+                Sig::LtReal,
+                Sig::LeReal,
+                Sig::GtReal,
+                Sig::EqReal,
+                Sig::GeReal,
+                Sig::NeReal,
                 Sig::NullEqReal,
             ],
             EvalType::Decimal => [
-                Sig::LtDecimal, Sig::LeDecimal, Sig::GtDecimal, Sig::EqDecimal, Sig::GeDecimal,
-                Sig::NeDecimal, Sig::NullEqDecimal,
+                Sig::LtDecimal,
+                Sig::LeDecimal,
+                Sig::GtDecimal,
+                Sig::EqDecimal,
+                Sig::GeDecimal,
+                Sig::NeDecimal,
+                Sig::NullEqDecimal,
             ],
             EvalType::String => [
-                Sig::LtString, Sig::LeString, Sig::GtString, Sig::EqString, Sig::GeString,
-                Sig::NeString, Sig::NullEqString,
+                Sig::LtString,
+                Sig::LeString,
+                Sig::GtString,
+                Sig::EqString,
+                Sig::GeString,
+                Sig::NeString,
+                Sig::NullEqString,
             ],
             EvalType::Duration => [
-                Sig::LtDuration, Sig::LeDuration, Sig::GtDuration, Sig::EqDuration,
-                Sig::GeDuration, Sig::NeDuration, Sig::NullEqDuration,
+                Sig::LtDuration,
+                Sig::LeDuration,
+                Sig::GtDuration,
+                Sig::EqDuration,
+                Sig::GeDuration,
+                Sig::NeDuration,
+                Sig::NullEqDuration,
             ],
             EvalType::Datetime | EvalType::Timestamp => [
-                Sig::LtTime, Sig::LeTime, Sig::GtTime, Sig::EqTime, Sig::GeTime, Sig::NeTime,
+                Sig::LtTime,
+                Sig::LeTime,
+                Sig::GtTime,
+                Sig::EqTime,
+                Sig::GeTime,
+                Sig::NeTime,
                 Sig::NullEqTime,
             ],
             EvalType::Json => [
-                Sig::LtJson, Sig::LeJson, Sig::GtJson, Sig::EqJson, Sig::GeJson, Sig::NeJson,
+                Sig::LtJson,
+                Sig::LeJson,
+                Sig::GtJson,
+                Sig::EqJson,
+                Sig::GeJson,
+                Sig::NeJson,
                 Sig::NullEqJson,
             ],
             EvalType::VectorFloat32 => [
-                Sig::LtVectorFloat32, Sig::LeVectorFloat32, Sig::GtVectorFloat32,
-                Sig::EqVectorFloat32, Sig::GeVectorFloat32, Sig::NeVectorFloat32,
+                Sig::LtVectorFloat32,
+                Sig::LeVectorFloat32,
+                Sig::GtVectorFloat32,
+                Sig::EqVectorFloat32,
+                Sig::GeVectorFloat32,
+                Sig::NeVectorFloat32,
                 Sig::NullEqVectorFloat32,
             ],
         };
@@ -2190,7 +2259,10 @@ pub enum CompareFunc {
 /// As Go's: a comparison type with no comparer.
 #[must_use]
 pub fn get_cmp_function(lhs: &Expression, rhs: &Expression) -> CompareFunc {
-    let (lhs_type, rhs_type) = (crate::wrap_cast::type_of(lhs), crate::wrap_cast::type_of(rhs));
+    let (lhs_type, rhs_type) = (
+        crate::wrap_cast::type_of(lhs),
+        crate::wrap_cast::type_of(rhs),
+    );
     let operand = |expr: &Expression, field_type| CmpOperand {
         field_type,
         is_constant: matches!(expr, Expression::Constant(_)),

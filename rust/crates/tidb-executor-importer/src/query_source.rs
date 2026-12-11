@@ -22,14 +22,23 @@ pub struct QuerySource {
     #[serde(rename = "EncodeTimestamp", default)]
     pub encode_timestamp: i64,
     /// Go `Tables`: the included source tables.
-    #[serde(rename = "Tables", default, deserialize_with = "null_default", serialize_with = "nil_when_empty")]
+    #[serde(
+        rename = "Tables",
+        default,
+        deserialize_with = "null_default",
+        serialize_with = "nil_when_empty"
+    )]
     pub tables: Vec<SourceTable>,
     /// Go `SessionStates`: the states of the submitting session.
     #[serde(rename = "SessionStates", default)]
     pub session_states: Option<tidb_sessionstates::SessionStates>,
     /// Go `InMViewMaintenance`: whether the submitter runs in MV
     /// maintenance, which the session states do not carry.
-    #[serde(rename = "InMViewMaintenance", default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        rename = "InMViewMaintenance",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub in_mview_maintenance: bool,
 }
 
@@ -44,7 +53,9 @@ pub struct SourceTable {
     pub revision: u64,
 }
 
-fn null_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(d: D) -> Result<T, D::Error> {
+fn null_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(
+    d: D,
+) -> Result<T, D::Error> {
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
@@ -91,7 +102,10 @@ impl QuerySource {
     /// into the worker session, except the variables in
     /// [`IMPORT_QUERY_WORKER_VARS`].
     pub fn restore_states(&self, sctx: &mut dyn QueryStatesSession) -> Result<(), String> {
-        let captured = self.session_states.as_ref().ok_or("import query has no session states")?;
+        let captured = self
+            .session_states
+            .as_ref()
+            .ok_or("import query has no session states")?;
         let mut states = captured.clone();
         states.system_vars = captured
             .system_vars
@@ -99,7 +113,8 @@ impl QuerySource {
             .filter(|(name, _)| !IMPORT_QUERY_WORKER_VARS.contains(&name.as_str()))
             // Internal session variables cannot be set in a session.
             .filter(|(name, _)| {
-                !tidb_variable::sysvar::get_sys_var(name).is_some_and(|sv| sv.is_internal_session_variable())
+                !tidb_variable::sysvar::get_sys_var(name)
+                    .is_some_and(|sv| sv.is_internal_session_variable())
             })
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
@@ -123,35 +138,55 @@ impl QuerySource {
         snapshot: &mut S,
         parent: &tidb_infoschema::SessionExtendedInfoSchema,
     ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, String> {
-        let mut db_by_id: std::collections::HashMap<i64, tidb_model::GoShared<tidb_model::db::DBInfo>> =
-            std::collections::HashMap::new();
+        let mut db_by_id: std::collections::HashMap<
+            i64,
+            tidb_model::GoShared<tidb_model::db::DBInfo>,
+        > = std::collections::HashMap::new();
         let mut dbs: Vec<tidb_model::GoShared<tidb_model::db::DBInfo>> = Vec::with_capacity(1);
-        let mut tables: std::collections::HashMap<i64, Vec<Option<tidb_model::GoShared<tidb_model::TableInfo>>>> =
-            std::collections::HashMap::new();
+        let mut tables: std::collections::HashMap<
+            i64,
+            Vec<Option<tidb_model::GoShared<tidb_model::TableInfo>>>,
+        > = std::collections::HashMap::new();
         for src in &self.tables {
             if !db_by_id.contains_key(&src.db_id) {
-                let db = tidb_infoschema::cluster_catalog::with_meta_reader(snapshot, |m| m.database(src.db_id))
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("source database {} not found at the import query snapshot", src.db_id))?;
+                let db = tidb_infoschema::cluster_catalog::with_meta_reader(snapshot, |m| {
+                    m.database(src.db_id)
+                })
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| {
+                    format!(
+                        "source database {} not found at the import query snapshot",
+                        src.db_id
+                    )
+                })?;
                 let db = tidb_model::GoShared::new(db);
                 db_by_id.insert(src.db_id, db.clone());
                 dbs.push(db);
             }
-            let tbl = tidb_infoschema::cluster_catalog::with_meta_reader(snapshot, |m| m.table(src.db_id, src.id))
-                .map_err(|e| e.to_string())?;
+            let tbl = tidb_infoschema::cluster_catalog::with_meta_reader(snapshot, |m| {
+                m.table(src.db_id, src.id)
+            })
+            .map_err(|e| e.to_string())?;
             // The submitter resolved the query with this revision.
             let Some(mut tbl) = tbl.filter(|tbl| tbl.revision == src.revision) else {
-                return Err(format!("source table {} changed before the import query snapshot", src.id));
+                return Err(format!(
+                    "source table {} changed before the import query snapshot",
+                    src.id
+                ));
             };
             tidb_infoschema::cluster_catalog::normalize_full_loaded_table_info(&mut tbl);
             let db_id = db_by_id[&src.db_id].read().id;
             tbl.db_id = db_id;
             tbl.table_cache_status_type = tidb_model::TableCacheStatusType::DISABLE;
-            tables.entry(src.db_id).or_default().push(Some(tidb_model::GoShared::new(tbl)));
+            tables
+                .entry(src.db_id)
+                .or_default()
+                .push(Some(tidb_model::GoShared::new(tbl)));
         }
         for (db_id, db) in &db_by_id {
-            db.write().deprecated_tables =
-                tidb_model::GoSharedPointerSlice::from_handles(tables.remove(db_id).unwrap_or_default());
+            db.write().deprecated_tables = tidb_model::GoSharedPointerSlice::from_handles(
+                tables.remove(db_id).unwrap_or_default(),
+            );
         }
         let mut is = tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos_for_cross_ks(
             dbs,
@@ -172,7 +207,10 @@ pub fn has_sequence_func<N: tidb_ast::Visitable + Clone>(node: &N) -> bool {
     impl tidb_ast::Visitor for SequenceFuncFinder {
         fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
             if let Some(tidb_ast::Expr::Func { name, .. }) = node.downcast_ref::<tidb_ast::Expr>() {
-                if matches!(tidb_hack::go_to_lower(name).as_str(), "nextval" | "lastval" | "setval") {
+                if matches!(
+                    tidb_hack::go_to_lower(name).as_str(),
+                    "nextval" | "lastval" | "setval"
+                ) {
                     self.found = true;
                 }
             }
@@ -192,7 +230,9 @@ pub fn has_sequence_func<N: tidb_ast::Visitable + Clone>(node: &N) -> bool {
 /// worker cannot read the same way as the submitter: temporary tables and
 /// sequences. Virtual tables are refused by their memory schema id before
 /// their metadata is read.
-pub fn check_source_table(tbl_info: &tidb_model::TableInfo) -> Result<(), tidb_terror::TerrorError> {
+pub fn check_source_table(
+    tbl_info: &tidb_model::TableInfo,
+) -> Result<(), tidb_terror::TerrorError> {
     let kind = if tbl_info.temp_table_type != tidb_model::TempTableType::NONE {
         "temporary source tables"
     } else if tbl_info.is_sequence() {
@@ -205,7 +245,8 @@ pub fn check_source_table(tbl_info: &tidb_model::TableInfo) -> Result<(), tidb_t
 
 /// Go `plannererrors.ErrNotSupportedYet` for `<what> in IMPORT INTO FROM SELECT`.
 pub fn not_supported(what: &str) -> tidb_terror::TerrorError {
-    tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&[format!("{what} in IMPORT INTO FROM SELECT").into()])
+    tidb_plannererrors::ERR_NOT_SUPPORTED_YET
+        .gen_with_stack_by_args(&[format!("{what} in IMPORT INTO FROM SELECT").into()])
 }
 
 /// Go `autoid.IsMemSchemaID` over a source table id (17fb68617f7).
@@ -232,7 +273,11 @@ mod tests {
         );
         let q = QuerySource {
             read_ts: 7,
-            tables: vec![SourceTable { db_id: 1, id: 2, revision: 3 }],
+            tables: vec![SourceTable {
+                db_id: 1,
+                id: 2,
+                revision: 3,
+            }],
             in_mview_maintenance: true,
             ..QuerySource::default()
         };
@@ -244,6 +289,10 @@ mod tests {
         let back = serde_json::from_str::<QuerySource>(&text).unwrap();
         assert_eq!(serde_json::to_string(&back).unwrap(), text);
         let empty = serde_json::from_str::<QuerySource>(r#"{"Tables":null}"#).unwrap();
-        assert!(empty.tables.is_empty() && empty.session_states.is_none() && !empty.in_mview_maintenance);
+        assert!(
+            empty.tables.is_empty()
+                && empty.session_states.is_none()
+                && !empty.in_mview_maintenance
+        );
     }
 }

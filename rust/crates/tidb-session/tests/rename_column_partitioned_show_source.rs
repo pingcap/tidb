@@ -38,7 +38,9 @@ fn setup(session: &mut Session) {
              (partition p0 values less than (10), partition p1 values less than (20))",
         )
         .unwrap();
-    session.run("insert into t values (1, 5), (11, 15)").unwrap();
+    session
+        .run("insert into t values (1, 5), (11, 15)")
+        .unwrap();
 }
 
 #[test]
@@ -59,6 +61,12 @@ fn rename_column_preserves_partitioned_show_create() {
     let ddl = &shown[0];
     assert!(ddl.contains("`bb` int DEFAULT NULL"), "{ddl}");
     assert!(ddl.contains("PARTITION BY RANGE (`a`)"), "{ddl}");
-    assert!(ddl.contains("PARTITION `p0` VALUES LESS THAN (10)"), "{ddl}");
-    assert!(ddl.contains("PARTITION `p1` VALUES LESS THAN (20)"), "{ddl}");
+    assert!(
+        ddl.contains("PARTITION `p0` VALUES LESS THAN (10)"),
+        "{ddl}"
+    );
+    assert!(
+        ddl.contains("PARTITION `p1` VALUES LESS THAN (20)"),
+        "{ddl}"
+    );
 }

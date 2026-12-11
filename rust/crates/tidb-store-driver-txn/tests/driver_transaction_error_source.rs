@@ -3,21 +3,23 @@
 
 //! Source-derived transaction diagnostic and driver-error regressions.
 
-use tidb_store_driver_txn::txn_error::{extract_key_err_with_redaction, pretty_lock_not_found_key};
 use tidb_kv::driver::transaction_error::{Redaction, WriteConflict};
+use tidb_store_driver_txn::txn_error::{extract_key_err_with_redaction, pretty_lock_not_found_key};
 
 /// client-go's `ErrWriteConflict` carrying `conflict`.
 fn write_conflict(conflict: WriteConflict) -> Box<dyn std::error::Error + Send + Sync> {
     use tikv_client::proto::kvrpcpb::write_conflict::Reason;
-    Box::new(tikv_client::error::new_write_conflict(tikv_client::proto::kvrpcpb::WriteConflict {
-        start_ts: conflict.start_ts,
-        conflict_ts: conflict.conflict_ts,
-        conflict_commit_ts: conflict.conflict_commit_ts,
-        key: conflict.key,
-        primary: conflict.primary,
-        reason: Reason::from_str_name(&conflict.reason).expect("a TiKV conflict reason") as i32,
-        ..Default::default()
-    }))
+    Box::new(tikv_client::error::new_write_conflict(
+        tikv_client::proto::kvrpcpb::WriteConflict {
+            start_ts: conflict.start_ts,
+            conflict_ts: conflict.conflict_ts,
+            conflict_commit_ts: conflict.conflict_commit_ts,
+            key: conflict.key,
+            primary: conflict.primary,
+            reason: Reason::from_str_name(&conflict.reason).expect("a TiKV conflict reason") as i32,
+            ..Default::default()
+        },
+    ))
 }
 
 #[test]
@@ -59,9 +61,11 @@ fn test_write_conflict_pretty_format() {
         primary: meta,
         reason: "Optimistic".into(),
     };
-    let visible = extract_key_err_with_redaction(write_conflict(conflict.clone()), Redaction::Disabled);
+    let visible =
+        extract_key_err_with_redaction(write_conflict(conflict.clone()), Redaction::Disabled);
     assert_eq!(visible.to_string(), "[kv:9007]Write conflict, txnStartTS=399402937522847774, conflictStartTS=399402937719455772, conflictCommitTS=399402937719455773, key={metaKey=true, key=DB:56, field=TID:108}, originalKey=6d44423a3536000000fc00000000000000685449443a31303800fe, primary={metaKey=true, key=DB:56, field=TID:108}, originalPrimaryKey=6d44423a3536000000fc00000000000000685449443a31303800fe, reason=Optimistic [try again later]");
-    let enabled = extract_key_err_with_redaction(write_conflict(conflict.clone()), Redaction::Enabled);
+    let enabled =
+        extract_key_err_with_redaction(write_conflict(conflict.clone()), Redaction::Enabled);
     assert_eq!(enabled.to_string(), "[kv:9007]Write conflict, txnStartTS=399402937522847774, conflictStartTS=399402937719455772, conflictCommitTS=399402937719455773, key=????, reason=Optimistic [try again later]");
     let marker = extract_key_err_with_redaction(write_conflict(conflict), Redaction::Marker);
     assert_eq!(marker.to_string(), "[kv:9007]Write conflict, txnStartTS=399402937522847774, conflictStartTS=399402937719455772, conflictCommitTS=399402937719455773, key=‹›‹{metaKey=true, key=DB:56, field=TID:108}, originalKey=6d44423a3536000000fc00000000000000685449443a31303800fe, primary=›‹›‹{metaKey=true, key=DB:56, field=TID:108}, originalPrimaryKey=6d44423a3536000000fc00000000000000685449443a31303800fe›, reason=Optimistic [try again later]");
@@ -88,7 +92,9 @@ fn extract_key_err_write_conflict_is_txn_retryable() {
 fn retryable_routes_through_lock_key_diagnostics() {
     let message = "TxnLockNotFound key: [116,128,0,0,0,0,0,50,137,95,105,128,0,0,0,0,0,0,1,1,67,49,57,48,57,50,57,48,255,48,48,48,48,48,52,56,54,255,50,53,53,50,51,0,0,0,252]";
     let error = extract_key_err_with_redaction(
-        Box::new(tikv_client::error::RetryableError { message: message.into() }),
+        Box::new(tikv_client::error::RetryableError {
+            message: message.into(),
+        }),
         Redaction::Disabled,
     );
     assert!(error
@@ -137,9 +143,15 @@ fn extract_key_err_names_a_lost_shared_lock() {
         },
     };
     let error = extract_key_err_with_redaction(Box::new(lost), Redaction::Disabled);
-    let terror = error.downcast_ref::<tidb_terror::TerrorError>().expect("ErrSharedLockLost");
+    let terror = error
+        .downcast_ref::<tidb_terror::TerrorError>()
+        .expect("ErrSharedLockLost");
     assert!(tidb_kv::ERR_SHARED_LOCK_LOST.equal(Some(terror)));
-    assert!(terror.message().contains("txnStartTS=101"), "{}", terror.message());
+    assert!(
+        terror.message().contains("txnStartTS=101"),
+        "{}",
+        terror.message()
+    );
 }
 
 /// Go `extractKeyErr`: a shared-lock upgrade conflict is a non-retryable
@@ -156,7 +168,8 @@ fn extract_key_err_turns_an_upgrade_conflict_into_a_deadlock() {
         },
     };
     let error = extract_key_err_with_redaction(Box::new(conflict), Redaction::Disabled);
-    let Some(tikv_client::Error::Deadlock(deadlock)) = error.downcast_ref::<tikv_client::Error>() else {
+    let Some(tikv_client::Error::Deadlock(deadlock)) = error.downcast_ref::<tikv_client::Error>()
+    else {
         panic!("expected ErrDeadlock, got {error}");
     };
     assert!(!deadlock.is_retryable);

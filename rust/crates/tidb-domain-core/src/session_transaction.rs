@@ -39,10 +39,10 @@ pub fn restricted_transaction_options(
 fn options_from_getter<V: AsRef<str>>(
     get: impl Fn(&str) -> V,
 ) -> tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions {
-    use tidb_variable::varsutil::{tidb_opt_assertion_level, AssertionLevel};
     use tidb_vardef::tidb_vars::{
         TIDB_ENABLE1_PC, TIDB_ENABLE_ASYNC_COMMIT, TIDB_TXN_ASSERTION_LEVEL,
     };
+    use tidb_variable::varsutil::{tidb_opt_assertion_level, AssertionLevel};
     options_from_values(
         get(TIDB_ENABLE_ASYNC_COMMIT).as_ref(),
         get(TIDB_ENABLE1_PC).as_ref(),
@@ -75,11 +75,11 @@ pub fn assertion_level_on_txn_active(
 
 /// Go `SetOptionsOnTxnActive`: capture the validated session values once.
 pub fn set_options_on_txn_active(vars: &tidb_variable::SessionVars) -> SessionTransactionOptions {
-    use tidb_variable::sysvar::StaticSysVarIndex;
     use tidb_vardef::tidb_vars::{
         TIDB_BACKOFF_LOCK_FAST, TIDB_BACK_OFF_WEIGHT, TIDB_ENABLE1_PC, TIDB_ENABLE_ASYNC_COMMIT,
         TIDB_TXN_ENTRY_SIZE_LIMIT,
     };
+    use tidb_variable::sysvar::StaticSysVarIndex;
     static IDX_ASYNC_COMMIT: StaticSysVarIndex = StaticSysVarIndex::new(TIDB_ENABLE_ASYNC_COMMIT);
     static IDX_ONE_PC: StaticSysVarIndex = StaticSysVarIndex::new(TIDB_ENABLE1_PC);
     static IDX_BACKOFF_LOCK_FAST: StaticSysVarIndex =
@@ -120,7 +120,8 @@ pub fn set_options_on_txn_active(vars: &tidb_variable::SessionVars) -> SessionTr
     // Go `tidb_enable_txn_file` / `tidb_txn_file_min_mutation_size`'s
     // `SetSession` (1f946991340): `KVVars.DisableTxnFile` is the variable's
     // inverse, the threshold `TidbOptUint64` (0 defers to the client config).
-    options.disable_txn_file = !tidb_vardef::option_values::tidb_opt_on(get_at(&IDX_ENABLE_TXN_FILE).as_ref());
+    options.disable_txn_file =
+        !tidb_vardef::option_values::tidb_opt_on(get_at(&IDX_ENABLE_TXN_FILE).as_ref());
     options.txn_file_min_mutation_size = tidb_variable::varsutil::tidb_opt_uint64(
         get_at(&IDX_TXN_FILE_MIN_MUTATION_SIZE).as_ref(),
         tidb_vardef::defaults::DEF_TIDB_TXN_FILE_MIN_MUTATION_SIZE,
@@ -170,7 +171,9 @@ pub fn options_from_values(
     }
 }
 
-pub fn global_lock_wait_timeout(vars: &tidb_domain::global_sysvars::GlobalSysvars) -> std::time::Duration {
+pub fn global_lock_wait_timeout(
+    vars: &tidb_domain::global_sysvars::GlobalSysvars,
+) -> std::time::Duration {
     let seconds = vars
         .get("innodb_lock_wait_timeout")
         .ok()

@@ -15,11 +15,11 @@
 //! The row source used by Go's `executorBuilder.buildMemTable` path after a
 //! `PhysicalMemTable` resolves its virtual-table rows.
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::predicate_pushdown::{PushedScanFilter, ScanFilterProbe};
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType};
+use tidb_driver_error::ExecError;
+use tidb_executor_internal_exec::predicate_pushdown::{PushedScanFilter, ScanFilterProbe};
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::schema::Schema;
 
 /// Builds a memory-table scan's rows when it is first read (Go's
@@ -126,7 +126,9 @@ impl Executor for MemTableSourceExec {
         self.meta.new_chunk()
     }
 
-    fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
+    fn table_access(
+        &mut self,
+    ) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
         Some(self)
     }
 }

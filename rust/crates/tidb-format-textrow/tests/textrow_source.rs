@@ -17,12 +17,9 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-use tidb_server_internal_column::TYPE_ENUM;
-use tidb_server_internal_column::TYPE_JSON;
-use tidb_server_internal_column::TYPE_SET;
-use tidb_server_internal_column::TYPE_TIDB_VECTOR_FLOAT32;
 use tidb_format_textrow::append_format_float;
 use tidb_format_textrow::format_text_value;
+use tidb_format_textrow::result_encoder::ResultEncoder;
 use tidb_format_textrow::TextColumn;
 use tidb_format_textrow::TextFormatError;
 use tidb_format_textrow::TextScalar;
@@ -36,8 +33,11 @@ use tidb_format_textrow::TYPE_LONGLONG;
 use tidb_format_textrow::TYPE_NEW_DECIMAL;
 use tidb_format_textrow::TYPE_TIMESTAMP;
 use tidb_format_textrow::TYPE_YEAR;
-use tidb_format_textrow::result_encoder::ResultEncoder;
 use tidb_format_textrow::UNSIGNED_FLAG;
+use tidb_server_internal_column::TYPE_ENUM;
+use tidb_server_internal_column::TYPE_JSON;
+use tidb_server_internal_column::TYPE_SET;
+use tidb_server_internal_column::TYPE_TIDB_VECTOR_FLOAT32;
 
 #[test]
 fn test_append_format_float() {
@@ -174,11 +174,17 @@ fn result_encoder_unknown_charset_keeps_go_binary_fallback() {
     // pkg/format/textrow/result_encoder_test.go with "utf-8".
     let mut encoder = ResultEncoder::new("utf-8").expect("Go falls back to binary");
     assert_eq!(encoder.column_charset_id(47, true), 0);
-    assert_eq!(encoder.encode_meta("一".as_bytes()).unwrap(), "一".as_bytes());
+    assert_eq!(
+        encoder.encode_meta("一".as_bytes()).unwrap(),
+        "一".as_bytes()
+    );
     encoder
         .update_data_encoding(47)
         .expect("the source column charset is registered");
-    assert_eq!(encoder.encode_data("一".as_bytes()).unwrap(), "一".as_bytes());
+    assert_eq!(
+        encoder.encode_data("一".as_bytes()).unwrap(),
+        "一".as_bytes()
+    );
 }
 
 #[test]
@@ -209,8 +215,11 @@ fn source_scalar_formatter_rejects_mismatched_and_invalid_branches() {
             "temporal type={type_code}"
         );
         assert_eq!(
-            format_text_value(TextColumn::new(type_code), TextScalar::Temporal(b"12:00:00"))
-                .unwrap(),
+            format_text_value(
+                TextColumn::new(type_code),
+                TextScalar::Temporal(b"12:00:00")
+            )
+            .unwrap(),
             Some(b"12:00:00".to_vec()),
             "temporal type={type_code}"
         );

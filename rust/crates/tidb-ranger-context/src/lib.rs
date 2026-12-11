@@ -38,9 +38,9 @@ use tidb_jemalloc as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use tidb_context::{PlanCacheTracker, RangeFallbackHandler};
 use tidb_datatype::ConversionContext;
 use tidb_errctx as errctx;
-use tidb_context::{PlanCacheTracker, RangeFallbackHandler};
 
 /// boundary: Go `pkg/expression/exprctx.BuildContext` — ranger's context
 /// stores the interface value and swaps it on detach without calling it, so

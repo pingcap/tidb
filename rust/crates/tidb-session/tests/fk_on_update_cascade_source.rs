@@ -25,6 +25,12 @@ fn parent_key_update_cascades() {
     session.run("update p set id = 10 where id = 1").unwrap();
 
     // Child 1 follows the parent's new id; child 2 is untouched.
-    assert_eq!(rows(&mut session, "select id, pid from c order by id"), "i:1|i:10;i:2|i:2");
-    assert_eq!(rows(&mut session, "select id from p order by id"), "i:2;i:10");
+    assert_eq!(
+        rows(&mut session, "select id, pid from c order by id"),
+        "i:1|i:10;i:2|i:2"
+    );
+    assert_eq!(
+        rows(&mut session, "select id from p order by id"),
+        "i:2;i:10"
+    );
 }

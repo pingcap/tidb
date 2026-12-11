@@ -16,9 +16,9 @@
 //! table from (`GetStatsTable`) and its `UsedStatsInfo` record
 //! (`LoadTableStats`).
 
+use crate::stmt_ctx::PlannerStmtCtx as _;
 use tidb_stats::Table;
 use tidb_stats_handle::stmt_ctx::StatsStmtCtx as _;
-use crate::stmt_ctx::PlannerStmtCtx as _;
 
 /// One table's loaded statistics as the statement's statistics handle holds
 /// them (Go `sctx.GetStatsHandle().GetPhysicalTableStats`); `None` is Go's

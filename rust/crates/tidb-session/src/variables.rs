@@ -21,8 +21,8 @@
 //! read side); both read the one [`crate::SessionVars`] this session owns, so
 //! both live here.
 
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use std::borrow::Cow;
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 
 use tidb_ast::{DmlStmt, SessionStmt, Stmt, Visitable, Visitor};
 use tidb_datatype::Datum;
@@ -288,7 +288,8 @@ impl Session {
     }
 
     fn resolve_statement_resource_group(&mut self, stmt: &Stmt) {
-        self.active_resource_group.clone_from(&self.vars.resource_group);
+        self.active_resource_group
+            .clone_from(&self.vars.resource_group);
         let Some(hints) = statement_hints(stmt) else {
             return;
         };
@@ -358,7 +359,9 @@ impl Session {
         // Go `ResetContextOfStmt`'s `default` branch (SET is none of its
         // cases): `WithIgnoreTruncateErr(true)`, so a truncation in a value
         // is neither an error nor a warning.
-        let ctx = self.statement_context(false).with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
+        let ctx = self
+            .statement_context(false)
+            .with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
         let database = self.current_database().to_owned();
         let (plan, visits) = self.with_catalog_retrieving(&ctx, |catalog| {
             tidb_executor::driver::plan_set_stmt(&set, catalog, &database, &ctx)
@@ -552,8 +555,7 @@ impl Session {
                 0 => Ok(Datum::Null),
                 1 => Ok(rows[0].first().cloned().unwrap_or(Datum::Null)),
                 _ => Err(DriverError::from(
-                    tidb_exeerrors::ERR_SUBQUERY_MORE_THAN1_ROW
-                        .gen_with_stack_by_args(&[]),
+                    tidb_exeerrors::ERR_SUBQUERY_MORE_THAN1_ROW.gen_with_stack_by_args(&[]),
                 )),
             };
         }
@@ -777,8 +779,16 @@ impl Session {
         // statement, and the statement is warned once.
         if self.stmt_hints.has_replica_read_hint && !stmt.is_read_only(true) {
             const IGNORED: &str = "Ignore replica read hint for non-read-only statement";
-            if !self.warnings.iter().any(|warning| warning.message() == IGNORED) {
-                self.append_warning(tidb_context::WarningLevel::Warning, 1105, IGNORED.to_owned());
+            if !self
+                .warnings
+                .iter()
+                .any(|warning| warning.message() == IGNORED)
+            {
+                self.append_warning(
+                    tidb_context::WarningLevel::Warning,
+                    1105,
+                    IGNORED.to_owned(),
+                );
             }
         }
         for (name, value) in set_vars {
@@ -788,11 +798,7 @@ impl Session {
                 match tidb_fixcontrol::OptimizerFixControl::parse(&value) {
                     Ok((_parsed, warnings)) => {
                         for warning in warnings {
-                            self.append_warning(
-                                tidb_context::WarningLevel::Warning,
-                                1105,
-                                warning,
-                            );
+                            self.append_warning(tidb_context::WarningLevel::Warning, 1105, warning);
                         }
                     }
                     Err(error) => {
@@ -830,7 +836,8 @@ impl Session {
                 }
                 Err(error)
                     if !is_fix_control
-                        && error.equal(&tidb_variable::variable_errors::ERR_WRONG_VALUE_FOR_VAR) =>
+                        && error
+                            .equal(&tidb_variable::variable_errors::ERR_WRONG_VALUE_FOR_VAR) =>
                 {
                     // go's SET_VAR application validates the hint's variables
                     // TWICE (the plan build and the execute pass), and each

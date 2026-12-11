@@ -20,10 +20,8 @@
 //! the arithmetic contract while leaving mock-store, histogram, TopN, and
 //! session-variable ownership to the Go planner ring.
 
+use tidb_planner_cardinality::uniform::{estimate_uniform_equality, UniformEqualityStats};
 use tidb_stats::{calculate_skew_ratio_counts, RowEstimate};
-use tidb_planner_cardinality::{
-    uniform::{estimate_uniform_equality, UniformEqualityStats},
-};
 
 fn stats() -> UniformEqualityStats {
     UniformEqualityStats {

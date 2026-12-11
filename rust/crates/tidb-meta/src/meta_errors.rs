@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `meta.ErrDBExists` (`pkg/meta/meta.go:151`).
 pub static ERR_DB_EXISTS: LazyLock<TerrorError> =
@@ -142,9 +142,7 @@ mod go_class_code_tests {
             "meta::ERR_MASKING_POLICY_EXPR_INVALID_COLUMN"
         );
         assert_eq!(
-            super::ERR_MASKING_POLICY_EXPR_INVALID_COLUMN
-                .code()
-                .value(),
+            super::ERR_MASKING_POLICY_EXPR_INVALID_COLUMN.code().value(),
             errcode::ErrMaskingPolicyExprInvalidColumn as isize,
             "meta::ERR_MASKING_POLICY_EXPR_INVALID_COLUMN"
         );
@@ -194,9 +192,7 @@ mod go_class_code_tests {
             "meta::ERR_DDL_REORG_ELEMENT_NOT_EXIST"
         );
         assert_eq!(
-            super::ERR_DDL_REORG_ELEMENT_NOT_EXIST
-                .code()
-                .value(),
+            super::ERR_DDL_REORG_ELEMENT_NOT_EXIST.code().value(),
             errcode::ErrDDLReorgElementNotExist as isize,
             "meta::ERR_DDL_REORG_ELEMENT_NOT_EXIST"
         );

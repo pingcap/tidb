@@ -48,7 +48,12 @@ pub fn extract_filters_for_index_merge(
     let mut pushed = Vec::new();
     let mut remaining = Vec::new();
     for expr in filters {
-        if can_exprs_push_down_reporting(std::slice::from_ref(&expr), StoreType::TiKv, blacklist, report) {
+        if can_exprs_push_down_reporting(
+            std::slice::from_ref(&expr),
+            StoreType::TiKv,
+            blacklist,
+            report,
+        ) {
             pushed.push(expr);
         } else if can_exprs_push_down_reporting(
             std::slice::from_ref(&expr),

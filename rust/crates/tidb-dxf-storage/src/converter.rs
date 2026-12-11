@@ -12,12 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `converter.go`: the framework's table rows as `proto` values.
 
 use chrono::{DateTime, FixedOffset, TimeZone};
 use tidb_datatype::Datum;
-use tidb_dxf::{int_2_type, ExtraParams, ModifyParam, Step, Subtask, SubtaskBase, SubtaskState, Task, TaskBase, TaskState, TaskType};
+use tidb_dxf::{
+    int_2_type, ExtraParams, ModifyParam, Step, Subtask, SubtaskBase, SubtaskState, Task, TaskBase,
+    TaskState, TaskType,
+};
 
 /// Go's zero `time.Time`, as this port's `proto` values hold it.
 pub(crate) fn zero_time() -> DateTime<FixedOffset> {
@@ -116,7 +118,10 @@ impl std::fmt::Display for TaskError {
 impl std::error::Error for TaskError {}
 
 /// Go `row2TaskError`: Go's `*errors.Error` read back from its JSON.
-pub(crate) fn row2_task_error(r: &[Datum], idx: usize) -> Option<std::sync::Arc<dyn std::error::Error + Send + Sync>> {
+pub(crate) fn row2_task_error(
+    r: &[Datum],
+    idx: usize,
+) -> Option<std::sync::Arc<dyn std::error::Error + Send + Sync>> {
     if is_null(r, idx) {
         return None;
     }
@@ -125,7 +130,9 @@ pub(crate) fn row2_task_error(r: &[Datum], idx: usize) -> Option<std::sync::Arc<
         Ok(std_err) => Some(std::sync::Arc::new(std_err)),
         Err(error) => {
             tracing::error!(%error, "unmarshal task error");
-            Some(std::sync::Arc::new(TaskError(String::from_utf8_lossy(&err_bytes).into_owned())))
+            Some(std::sync::Arc::new(TaskError(
+                String::from_utf8_lossy(&err_bytes).into_owned(),
+            )))
         }
     }
 }
@@ -134,8 +141,16 @@ pub(crate) fn row2_task_error(r: &[Datum], idx: usize) -> Option<std::sync::Arc<
 #[must_use]
 pub fn row2_task(r: &[Datum]) -> Task {
     let base = row2_task_basic(r);
-    let start_time = if is_null(r, 12) { zero_time() } else { get_local_time(r, 12) };
-    let state_update_time = if is_null(r, 13) { zero_time() } else { get_local_time(r, 13) };
+    let start_time = if is_null(r, 12) {
+        zero_time()
+    } else {
+        get_local_time(r, 12)
+    };
+    let state_update_time = if is_null(r, 13) {
+        zero_time()
+    } else {
+        get_local_time(r, 13)
+    };
     let mut modify_param = ModifyParam::default();
     if !is_null(r, 17) {
         match serde_json::from_str(&get_json_string(r, 17)) {
@@ -168,9 +183,17 @@ pub(crate) fn row2_basic_sub_task(r: &[Datum]) -> SubtaskBase {
         tracing::warn!(subtask_id = %task_id_str, "unexpected subtask id");
         0
     });
-    let ordinal = if is_null(r, 8) { 0 } else { get_int64(r, 8) as isize };
+    let ordinal = if is_null(r, 8) {
+        0
+    } else {
+        get_int64(r, 8) as isize
+    };
     // The subtask table defines start time as bigint.
-    let start_time = if is_null(r, 9) { zero_time() } else { unix_local(get_int64(r, 9)) };
+    let start_time = if is_null(r, 9) {
+        zero_time()
+    } else {
+        unix_local(get_int64(r, 9))
+    };
     SubtaskBase {
         id: get_int64(r, 0),
         step: Step(get_int64(r, 1)),
@@ -189,7 +212,11 @@ pub(crate) fn row2_basic_sub_task(r: &[Datum]) -> SubtaskBase {
 #[must_use]
 pub fn row2_sub_task(r: &[Datum]) -> Subtask {
     // The subtask table defines update time as bigint.
-    let update_time = if is_null(r, 10) { zero_time() } else { unix_local(get_int64(r, 10)) };
+    let update_time = if is_null(r, 10) {
+        zero_time()
+    } else {
+        unix_local(get_int64(r, 10))
+    };
     Subtask {
         base: row2_basic_sub_task(r),
         update_time,

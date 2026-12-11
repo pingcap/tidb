@@ -223,7 +223,12 @@ fn unique_by_schema_scoped(
         index.columns.len() == 1
             && table
                 .columns
-                .get(index.columns.get(0).map_or(usize::MAX, |column| column.read().offset as usize))
+                .get(
+                    index
+                        .columns
+                        .get(0)
+                        .map_or(usize::MAX, |column| column.read().offset as usize),
+                )
                 .is_some_and(|column| column.read().id == id)
     })
 }
@@ -251,6 +256,8 @@ fn is_unique_key(table: &tidb_model::TableInfo, index: &tidb_model::IndexInfo) -
         table
             .columns
             .get(column.read().offset as usize)
-            .is_some_and(|info| tidb_mysql::types::has_not_null_flag(info.read().get_flag() as usize))
+            .is_some_and(|info| {
+                tidb_mysql::types::has_not_null_flag(info.read().get_flag() as usize)
+            })
     })
 }

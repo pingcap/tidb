@@ -179,7 +179,8 @@ pub(super) fn eq_on(lhs: usize, rhs: usize, left_width: usize) -> Expression {
         "eq",
         long(),
         vec![column(lhs), column(left_width + rhs)],
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 pub(super) fn join_of(
@@ -286,7 +287,9 @@ fn decimal_residual_uses_the_general_join_evaluator() {
         long(),
         vec![
             column(1, decimal_type.clone()),
-            tidb_expr::new_function_base(&tidb_exprctx::NoColumns, "mul",
+            tidb_expr::new_function_base(
+                &tidb_exprctx::NoColumns,
+                "mul",
                 decimal_type.clone(),
                 vec![
                     Expression::Constant(Constant::new(
@@ -295,9 +298,11 @@ fn decimal_residual_uses_the_general_join_evaluator() {
                     )),
                     column(3, decimal_type.clone()),
                 ],
-            ).unwrap(),
+            )
+            .unwrap(),
         ],
-    ).unwrap();
+    )
+    .unwrap();
     let conditions = vec![eq_on(0, 0, 2), residual];
     let left = vec![
         vec![Datum::Int(1), Datum::Decimal(decimal("3.00"))],
@@ -334,7 +339,9 @@ fn decimal_residual_unique_integer_join_uses_parallel_probe_window() {
         long(),
         vec![
             column(1, decimal_type.clone()),
-            tidb_expr::new_function_base(&tidb_exprctx::NoColumns, "mul",
+            tidb_expr::new_function_base(
+                &tidb_exprctx::NoColumns,
+                "mul",
                 decimal_type.clone(),
                 vec![
                     Expression::Constant(Constant::new(
@@ -343,9 +350,11 @@ fn decimal_residual_unique_integer_join_uses_parallel_probe_window() {
                     )),
                     column(3, decimal_type.clone()),
                 ],
-            ).unwrap(),
+            )
+            .unwrap(),
         ],
-    ).unwrap();
+    )
+    .unwrap();
     let left = (0..10_000)
         .map(|row| {
             vec![
@@ -377,7 +386,8 @@ fn general_residual_unique_integer_join_uses_parallel_probe_window() {
         "lt",
         long(),
         vec![column(1), column(3)],
-    ).unwrap();
+    )
+    .unwrap();
     let left = (0..10_000)
         .map(|row| vec![Datum::Int(1), Datum::Int(if row % 2 == 0 { 3 } else { 12 })])
         .collect();
@@ -674,7 +684,8 @@ fn residual_hash_join_resumes_candidates_after_a_full_output_chunk() {
         "lt",
         long(),
         vec![column(3), column(1)],
-    ).unwrap();
+    )
+    .unwrap();
     let left = vec![vec![Datum::Int(1), Datum::Int(2)]];
     let right = vec![vec![Datum::Int(1), Datum::Int(1)]; CHUNK + 1];
     let mut join = join_of(
@@ -714,7 +725,8 @@ fn naaj_residual_condition_gets_no_has_null_forgiveness() {
             Expression::Column(na_key_left),
             Expression::Column(na_key_right),
         ],
-    ).unwrap();
+    )
+    .unwrap();
     let mut leftover_left = Column::new(103, long());
     leftover_left.index = 1;
     leftover_left.in_operand = true;
@@ -728,7 +740,8 @@ fn naaj_residual_condition_gets_no_has_null_forgiveness() {
             Expression::Column(leftover_left),
             Expression::Column(leftover_right),
         ],
-    ).unwrap();
+    )
+    .unwrap();
     // Same-key bucket match on column 0 (1 = 1); the leftover residual then
     // compares the probe's NULL value column against the build row's,
     // which Go's own NAAJ joiner treats as a plain non-match, never a
@@ -792,13 +805,15 @@ fn nested_loop_emission_order_matches_gos_chain_direction() {
                 column(0),
                 Expression::Constant(Constant::new(Datum::Int(0), long())),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         tidb_expr::new_function_base(
             &tidb_exprctx::NoColumns,
             "eq",
             long(),
             vec![plus, column(2)],
-        ).unwrap()
+        )
+        .unwrap()
     };
     let right = vec![
         vec![Datum::Int(1), Datum::Int(70)],
@@ -978,7 +993,8 @@ pub(super) fn in_eq_residual(lhs: usize, rhs: usize, left_width: usize) -> Expre
         "eq",
         long(),
         vec![Expression::Column(left), Expression::Column(right)],
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 /// An ordinary predicate on the same columns, for the control cases.
@@ -992,7 +1008,8 @@ fn gt_residual(lhs: usize, rhs: usize, left_width: usize) -> Expression {
         "gt",
         long(),
         vec![Expression::Column(right), Expression::Column(left)],
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 /// Go `leftOuterSemiJoiner.TryToMatchInners` accumulates `hasNull` across
@@ -1222,7 +1239,12 @@ fn index_join_inner_result_cleanup() {
         let mut next_calls = 0;
         let panic_tracker = Arc::clone(&tracker);
         let mut inner = InnerResultExecutor {
-            meta: ExecutorMeta::new(schema_with_types(&[FieldType::new(FieldTypeCode::LongLong)]), 0, 32, 32),
+            meta: ExecutorMeta::new(
+                schema_with_types(&[FieldType::new(FieldTypeCode::LongLong)]),
+                0,
+                32,
+                32,
+            ),
             next: Box::new(move |chk| {
                 next_calls += 1;
                 if mode == "error" {
@@ -1232,9 +1254,11 @@ fn index_join_inner_result_cleanup() {
                     chk.append_int64(0, 1);
                     if mode == "oom" {
                         panic_tracker.set_bytes_limit(1);
-                        panic_tracker.set_action_on_exceed(Some(Arc::new(tidb_memory::PanicOnExceed::new(
-                            Arc::new(tidb_sqlkiller::SqlKiller::default()),
-                        ))));
+                        panic_tracker.set_action_on_exceed(Some(Arc::new(
+                            tidb_memory::PanicOnExceed::new(Arc::new(
+                                tidb_sqlkiller::SqlKiller::default(),
+                            )),
+                        )));
                     }
                 }
                 Ok(())
@@ -1251,21 +1275,29 @@ fn index_join_inner_result_cleanup() {
                 assert!(panicked.is_err(), "{mode}");
             }
             "error" => {
-                let err = fetch_index_inner(&shared, &mut inner, max_rows, None).err().unwrap();
-                assert!(format!("{err:?}").contains("inner next failed"), "{mode}: {err:?}");
+                let err = fetch_index_inner(&shared, &mut inner, max_rows, None)
+                    .err()
+                    .unwrap();
+                assert!(
+                    format!("{err:?}").contains("inner next failed"),
+                    "{mode}: {err:?}"
+                );
             }
             "batch" => {
-                let (window, _, done) = fetch_index_inner(&shared, &mut inner, max_rows, None).unwrap();
+                let (window, _, done) =
+                    fetch_index_inner(&shared, &mut inner, max_rows, None).unwrap();
                 assert!(!done, "{mode}");
                 assert_eq!(inner.close_count, 0, "{mode}");
                 assert_eq!(window.rows.len(), 1, "{mode}");
                 // A bounded fetch retains the reader for the next batch until EOF.
-                let (window, _, done) = fetch_index_inner(&shared, &mut inner, max_rows, Some(window)).unwrap();
+                let (window, _, done) =
+                    fetch_index_inner(&shared, &mut inner, max_rows, Some(window)).unwrap();
                 assert!(done, "{mode}");
                 assert_eq!(window.rows.len(), 0, "{mode}");
             }
             _ => {
-                let (window, _, done) = fetch_index_inner(&shared, &mut inner, max_rows, None).unwrap();
+                let (window, _, done) =
+                    fetch_index_inner(&shared, &mut inner, max_rows, None).unwrap();
                 assert!(done, "{mode}");
                 assert_eq!(window.rows.len(), 1, "{mode}");
             }

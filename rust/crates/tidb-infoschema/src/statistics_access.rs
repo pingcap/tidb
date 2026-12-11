@@ -26,48 +26,54 @@ impl SessionExtendedInfoSchema {
     #[must_use]
     pub fn statistics_schema(&self, table_id: i64) -> Option<Arc<tidb_stats::PseudoStatsTable>> {
         let schemas = self.statistics_schemas.get_or_init(|| {
-                let mut schemas = HashMap::new();
-                // The shared schema's tables and the session's LOCAL
-                // temporary ones, which Go's `TableByID` finds too.
-                let entries = self
-                    .schema.databases
-                    .values()
-                    .flat_map(|database| {
-                        let database_name = database.name().go_to_lower();
-                        database
-                            .tables
-                            .values()
-                            .map(move |entry| (database_name.clone(), entry))
-                    })
-                    .chain(
-                        self.local_temporary
-                            .iter()
-                            .map(|(key, entry)| (key.database.clone(), entry)),
-                    );
-                for (database_name, entry) in entries {
-                    // Go `Handle.isSystemTable`: `filter.IsSystemSchema(db.Name.L)`,
-                    // which `SkipSystemTableCheck` skips in tests.
-                    let system_schema = !skip_system_table_check() && tidb_filter::is_system_schema(&database_name);
-                    {
-                        let TableEntry::Kv(table) = entry.as_ref() else {
-                            continue;
-                        };
-                        let schema = Arc::new(tidb_stats::PseudoStatsTable {
-                            info: table.meta(),
-                            partitioned: table.partition().is_some(),
-                            cacheable: table.temp_table_type() == tidb_model::TempTableType::NONE
-                                && !system_schema,
-                        });
-                        if let Some(pi) = table.meta().read().get_partition_info() {
-                            for id in pi.read().definitions.map_visible(|definition| definition.id) {
-                                schemas.insert(id, Arc::clone(&schema));
-                            }
+            let mut schemas = HashMap::new();
+            // The shared schema's tables and the session's LOCAL
+            // temporary ones, which Go's `TableByID` finds too.
+            let entries = self
+                .schema
+                .databases
+                .values()
+                .flat_map(|database| {
+                    let database_name = database.name().go_to_lower();
+                    database
+                        .tables
+                        .values()
+                        .map(move |entry| (database_name.clone(), entry))
+                })
+                .chain(
+                    self.local_temporary
+                        .iter()
+                        .map(|(key, entry)| (key.database.clone(), entry)),
+                );
+            for (database_name, entry) in entries {
+                // Go `Handle.isSystemTable`: `filter.IsSystemSchema(db.Name.L)`,
+                // which `SkipSystemTableCheck` skips in tests.
+                let system_schema =
+                    !skip_system_table_check() && tidb_filter::is_system_schema(&database_name);
+                {
+                    let TableEntry::Kv(table) = entry.as_ref() else {
+                        continue;
+                    };
+                    let schema = Arc::new(tidb_stats::PseudoStatsTable {
+                        info: table.meta(),
+                        partitioned: table.partition().is_some(),
+                        cacheable: table.temp_table_type() == tidb_model::TempTableType::NONE
+                            && !system_schema,
+                    });
+                    if let Some(pi) = table.meta().read().get_partition_info() {
+                        for id in pi
+                            .read()
+                            .definitions
+                            .map_visible(|definition| definition.id)
+                        {
+                            schemas.insert(id, Arc::clone(&schema));
                         }
-                        schemas.insert(table.table_id(), schema);
                     }
+                    schemas.insert(table.table_id(), schema);
                 }
-                schemas
-            });
+            }
+            schemas
+        });
         schemas.get(&table_id).cloned().or_else(|| {
             let v2 = self.v2()?;
             let id = v2.table_id_by_partition_id(table_id).unwrap_or(table_id);
@@ -75,13 +81,14 @@ impl SessionExtendedInfoSchema {
             let item = v2.table_item_by_id(id)?;
             let meta = table.info.read();
             Some(Arc::new(tidb_stats::PseudoStatsTable {
-                info: table.info.clone(), partitioned: meta.get_partition_info().is_some(),
+                info: table.info.clone(),
+                partitioned: meta.get_partition_info().is_some(),
                 cacheable: meta.temp_table_type == tidb_model::TempTableType::NONE
-                    && (skip_system_table_check() || !tidb_filter::is_system_schema(item.db_name.lowercase())),
+                    && (skip_system_table_check()
+                        || !tidb_filter::is_system_schema(item.db_name.lowercase())),
             }))
         })
     }
-
 
     /// Replaces the statement-time `information_schema` storage estimates
     /// without moving either catalog epoch. Go keeps these values in the
@@ -159,6 +166,9 @@ impl SessionExtendedInfoSchema {
 /// test caches a system table's pseudo statistics like any other's.
 fn skip_system_table_check() -> bool {
     let mut skip = false;
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/SkipSystemTableCheck", |value| skip = value.as_bool() == Some(true));
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/statistics/handle/SkipSystemTableCheck",
+        |value| skip = value.as_bool() == Some(true),
+    );
     skip
 }

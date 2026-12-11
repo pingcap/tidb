@@ -88,15 +88,30 @@ impl JoinHints {
         let plan = canonical.read().unwrap();
         let mut hints = Self::default();
         for (tables, flag) in [
-            (&plan.index_join.inlj_tables, tidb_hint::join_hint_flags::INLJ),
-            (&plan.index_join.inlhj_tables, tidb_hint::join_hint_flags::INLHJ),
-            (&plan.index_join.inlmj_tables, tidb_hint::join_hint_flags::INLMJ),
+            (
+                &plan.index_join.inlj_tables,
+                tidb_hint::join_hint_flags::INLJ,
+            ),
+            (
+                &plan.index_join.inlhj_tables,
+                tidb_hint::join_hint_flags::INLHJ,
+            ),
+            (
+                &plan.index_join.inlmj_tables,
+                tidb_hint::join_hint_flags::INLMJ,
+            ),
             (&plan.hash_join, tidb_hint::join_hint_flags::HASH_JOIN),
             (&plan.hash_join_build, tidb_hint::join_hint_flags::HJ_BUILD),
             (&plan.hash_join_probe, tidb_hint::join_hint_flags::HJ_PROBE),
             (&plan.no_hash_join, tidb_hint::join_hint_flags::NO_HASH_JOIN),
-            (&plan.sort_merge_join, tidb_hint::join_hint_flags::MERGE_JOIN),
-            (&plan.no_merge_join, tidb_hint::join_hint_flags::NO_MERGE_JOIN),
+            (
+                &plan.sort_merge_join,
+                tidb_hint::join_hint_flags::MERGE_JOIN,
+            ),
+            (
+                &plan.no_merge_join,
+                tidb_hint::join_hint_flags::NO_MERGE_JOIN,
+            ),
             (
                 &plan.no_index_join.inlj_tables,
                 tidb_hint::join_hint_flags::NO_INDEX_JOIN,
@@ -137,7 +152,8 @@ impl JoinHints {
             && plan_offset >= 0
             && self
                 .block_as_names
-                .read().unwrap()
+                .read()
+                .unwrap()
                 .get(&plan_offset)
                 .is_some_and(|name| !name.is_empty())
         {
@@ -180,16 +196,26 @@ impl JoinHints {
                 tidb_hint::join_hint_flags::HJ_BUILD => canonical.if_prefer_hj_build(&tables),
                 tidb_hint::join_hint_flags::HJ_PROBE => canonical.if_prefer_hj_probe(&tables),
                 tidb_hint::join_hint_flags::HASH_JOIN => canonical.prefer_hash_join(&tables),
-                tidb_hint::join_hint_flags::NO_HASH_JOIN => canonical.if_prefer_no_hash_join(&tables),
+                tidb_hint::join_hint_flags::NO_HASH_JOIN => {
+                    canonical.if_prefer_no_hash_join(&tables)
+                }
                 tidb_hint::join_hint_flags::MERGE_JOIN => canonical.prefer_merge_join(&tables),
-                tidb_hint::join_hint_flags::NO_MERGE_JOIN => canonical.if_prefer_no_merge_join(&tables),
-                tidb_hint::join_hint_flags::NO_INDEX_JOIN => canonical.if_prefer_no_index_join(&tables),
-                tidb_hint::join_hint_flags::NO_INDEX_HASH_JOIN => canonical.if_prefer_no_index_hash_join(&tables),
+                tidb_hint::join_hint_flags::NO_MERGE_JOIN => {
+                    canonical.if_prefer_no_merge_join(&tables)
+                }
+                tidb_hint::join_hint_flags::NO_INDEX_JOIN => {
+                    canonical.if_prefer_no_index_join(&tables)
+                }
+                tidb_hint::join_hint_flags::NO_INDEX_HASH_JOIN => {
+                    canonical.if_prefer_no_index_hash_join(&tables)
+                }
                 tidb_hint::join_hint_flags::NO_INDEX_MERGE_JOIN => {
                     canonical.if_prefer_no_index_merge_join(&tables)
                 }
                 tidb_hint::join_hint_flags::BC_JOIN => canonical.if_prefer_broadcast_join(&tables),
-                tidb_hint::join_hint_flags::SHUFFLE_JOIN => canonical.if_prefer_shuffle_join(&tables),
+                tidb_hint::join_hint_flags::SHUFFLE_JOIN => {
+                    canonical.if_prefer_shuffle_join(&tables)
+                }
                 _ => false,
             };
         }

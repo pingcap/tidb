@@ -15,9 +15,7 @@
 //! `pkg/expression/builtin_other.go`: `IN`, `ROW`, `BIT_COUNT`, `SETVAR` and
 //! `GETPARAM`.
 
-use crate::builtin::{
-    new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass,
-};
+use crate::builtin::{new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass};
 use crate::builtin_miscellaneous::function_class;
 use crate::expr_util::predicates::disable_parse_json_flag_4_expr;
 use crate::expression::Expression;
@@ -133,17 +131,25 @@ impl InHashSet {
 
     pub(crate) fn contains_real(&self, value: f64) -> bool {
         // Go's float map never matches NaN, even with the same NaN bits.
-        !value.is_nan() && self.values.contains_key(&InKey::Real((value + 0.0).to_bits()))
+        !value.is_nan()
+            && self
+                .values
+                .contains_key(&InKey::Real((value + 0.0).to_bits()))
     }
 
     pub(crate) fn contains_string(&self, value: &[u8], collator: tidb_datatype::Collator) -> bool {
         self.bytes.contains(collator.immutable_key(value).as_ref())
     }
 
-    pub(crate) fn contains_decimal(&self, value: &tidb_datatype::MyDecimal) -> Result<bool, EvalError> {
-        let key = value.to_hash_key().map_err(|tidb_datatype::DecimalCodecError::BadNumber| {
-            EvalError::Conversion(tidb_datatype::types_errors::ERR_BAD_NUMBER.clone())
-        })?;
+    pub(crate) fn contains_decimal(
+        &self,
+        value: &tidb_datatype::MyDecimal,
+    ) -> Result<bool, EvalError> {
+        let key = value
+            .to_hash_key()
+            .map_err(|tidb_datatype::DecimalCodecError::BadNumber| {
+                EvalError::Conversion(tidb_datatype::types_errors::ERR_BAD_NUMBER.clone())
+            })?;
         Ok(self.bytes.contains(key.as_slice()))
     }
 
@@ -172,10 +178,7 @@ impl InHashSet {
 }
 
 /// The key Go's `Eval<Type>` result of a list constant hashes to.
-fn in_key(
-    value: &Datum,
-    collator: tidb_datatype::Collator,
-) -> Result<Option<InKey>, EvalError> {
+fn in_key(value: &Datum, collator: tidb_datatype::Collator) -> Result<Option<InKey>, EvalError> {
     Ok(Some(match value {
         Datum::Int(value) => InKey::Int(*value),
         Datum::UInt(value) => InKey::Int(*value as i64),
@@ -215,7 +218,10 @@ fn build_hash_map_for_const_args(
     }
     let collator = tidb_datatype::get_collator(bf.collation.charset_and_collation().1);
     let mut cache = InHashSet::default();
-    if matches!(type_of(&bf.args[0]).eval_type(), EvalType::String | EvalType::Decimal) {
+    if matches!(
+        type_of(&bf.args[0]).eval_type(),
+        EvalType::String | EvalType::Decimal
+    ) {
         cache.bytes.reserve(bf.args.len() - 1);
     } else {
         cache.values.reserve(bf.args.len() - 1);
@@ -238,14 +244,18 @@ fn build_hash_map_for_const_args(
         let unique = match &value {
             Datum::Null => !std::mem::replace(&mut cache.has_null, true),
             value => in_key(value, collator)?.is_none_or(|key| {
-                if matches!(value, Datum::Real(v) | Datum::Float32(v) if v.is_nan()) { return true; }
+                if matches!(value, Datum::Real(v) | Datum::Float32(v) if v.is_nan()) {
+                    return true;
+                }
                 if let InKey::Bytes(key) = key {
                     return cache.bytes.insert(key);
                 }
                 if let std::collections::hash_map::Entry::Vacant(entry) = cache.values.entry(key) {
                     entry.insert(type_of(&arg).is_unsigned());
                     true
-                } else { false }
+                } else {
+                    false
+                }
             }),
         };
         if unique {
@@ -292,15 +302,26 @@ impl FunctionClass for SetVarFunctionClass {
         };
         if !matches!(
             arg_tp,
-            EvalType::String | EvalType::Real | EvalType::Decimal | EvalType::Int | EvalType::Datetime
+            EvalType::String
+                | EvalType::Real
+                | EvalType::Decimal
+                | EvalType::Int
+                | EvalType::Datetime
         ) {
             return Err(EvalError::Unsupported("unexpected types.EvalType"));
         }
-        let mut bf =
-            new_base_builtin_func_with_tp(ctx, "setvar", args, arg_tp, &[EvalType::String, arg_tp])?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            "setvar",
+            args,
+            arg_tp,
+            &[EvalType::String, arg_tp],
+        )?;
         let flen = type_of(&bf.args[1]).flen();
         bf.tp.set_flen_under_limit(flen);
-        Ok(bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::setvar)))
+        Ok(bf.evaluated_by(crate::scalar_function::Kernel::Row(
+            crate::scalar_function::class_kernels::setvar,
+        )))
     }
 }
 
@@ -347,7 +368,9 @@ impl FunctionClass for GetVarFunctionClass {
                 }
             }
         }
-        Ok(bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::getvar)))
+        Ok(bf.evaluated_by(crate::scalar_function::Kernel::Row(
+            crate::scalar_function::class_kernels::getvar,
+        )))
     }
 }
 
@@ -364,7 +387,10 @@ pub fn build_get_var_function(
         tp @ (EvalType::Int | EvalType::Decimal | EvalType::Real | EvalType::Datetime) => tp,
         _ => EvalType::String,
     };
-    let fc = GetVarFunctionClass { ret_tp, tp: ret_type.clone() };
+    let fc = GetVarFunctionClass {
+        ret_tp,
+        tp: ret_type.clone(),
+    };
     let f = fc.get_function(ctx, vec![expr])?;
     Ok(convert_readonly_var_to_const(
         ctx,
@@ -384,7 +410,9 @@ fn convert_readonly_var_to_const(
         }
         _ => return Expression::ScalarFunction(get_var),
     };
-    let Some(eval_ctx) = ctx.columns().filter(|eval_ctx| eval_ctx.is_readonly_user_var(&var_name))
+    let Some(eval_ctx) = ctx
+        .columns()
+        .filter(|eval_ctx| eval_ctx.is_readonly_user_var(&var_name))
     else {
         return Expression::ScalarFunction(get_var);
     };
@@ -393,7 +421,10 @@ fn convert_readonly_var_to_const(
     let Ok(mut v) = ctx.eval_constant(&get_var) else {
         return get_var;
     };
-    if matches!(eval_ctx.get_uservar(&var_name), Some(Datum::BinaryLiteral(_))) {
+    if matches!(
+        eval_ctx.get_uservar(&var_name),
+        Some(Datum::BinaryLiteral(_))
+    ) {
         v = Datum::BinaryLiteral(v.go_bytes().to_vec().into());
     }
     let mut constant = crate::constant::Constant::default();
@@ -419,8 +450,12 @@ impl FunctionClass for ValuesFunctionClass {
             return Err(EvalError::WrongParameterCount("values"));
         }
         let mut bf = crate::builtin::new_base_builtin_func(ctx, "values", args, self.tp.clone())?;
-        bf.sig = crate::builtin::SigFields::Values { offset: self.offset };
-        Ok(bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::values)))
+        bf.sig = crate::builtin::SigFields::Values {
+            offset: self.offset,
+        };
+        Ok(bf.evaluated_by(crate::scalar_function::Kernel::Row(
+            crate::scalar_function::class_kernels::values,
+        )))
     }
 }
 
@@ -430,7 +465,10 @@ pub fn new_values_func(
     offset: usize,
     ret_tp: FieldType,
 ) -> Result<crate::scalar_function::ScalarFunction, EvalError> {
-    let fc = ValuesFunctionClass { offset, tp: ret_tp.clone() };
+    let fc = ValuesFunctionClass {
+        offset,
+        tp: ret_tp.clone(),
+    };
     let bt = fc.get_function(ctx, Vec::new())?;
     Ok(crate::scalar_function::ScalarFunction::from_builtin_func(
         tidb_ast::CiString::new("values"),

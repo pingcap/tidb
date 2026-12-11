@@ -45,7 +45,10 @@ pub struct BaseCount {
 
 impl BaseCount {
     fn alloc_partial_result(&self) -> (PartialResult, i64) {
-        (Box::new(0 as PartialResult4Count), DEF_PARTIAL_RESULT_4_COUNT_SIZE)
+        (
+            Box::new(0 as PartialResult4Count),
+            DEF_PARTIAL_RESULT_4_COUNT_SIZE,
+        )
     }
 
     fn reset_partial_result(&self, pr: &mut PartialResult) {
@@ -73,7 +76,10 @@ impl BaseCount {
     }
 
     /// Go `deserializeForSpill`.
-    fn deserialize_for_spill(&self, helper: &mut DeserializeHelper<'_>) -> Option<(PartialResult, i64)> {
+    fn deserialize_for_spill(
+        &self,
+        helper: &mut DeserializeHelper<'_>,
+    ) -> Option<(PartialResult, i64)> {
         let value = helper.deserialize_partial_result_4_count()?;
         Some((Box::new(value), DEF_PARTIAL_RESULT_4_COUNT_SIZE))
     }
@@ -88,12 +94,22 @@ impl BaseCount {
                 }
             }
         }
-        Ok(self.base.args[0].eval(sctx, row).map_err(ExecError::Eval)?.is_null())
+        Ok(self.base.args[0]
+            .eval(sctx, row)
+            .map_err(ExecError::Eval)?
+            .is_null())
     }
 
-    fn count_rows(&self, sctx: &AggFuncUpdateContext, rows: &[Row<'_>], count: &mut i64) -> Result<i64, ExecError> {
+    fn count_rows(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows: &[Row<'_>],
+        count: &mut i64,
+    ) -> Result<i64, ExecError> {
         if let Some(index) = self.base.integer_column_index().filter(|_| rows.len() > 1) {
-            for run in rows.chunk_by(|a, b| a.chunk().map(std::ptr::from_ref) == b.chunk().map(std::ptr::from_ref)) {
+            for run in rows.chunk_by(|a, b| {
+                a.chunk().map(std::ptr::from_ref) == b.chunk().map(std::ptr::from_ref)
+            }) {
                 if let Some(chunk) = run[0].chunk().filter(|chunk| index < chunk.num_cols()) {
                     let column = chunk.column(index);
                     if column.type_size() == 8 {
@@ -143,7 +159,8 @@ macro_rules! base_count_methods {
             chk: &mut Chunk,
             spill_helper: &mut SerializeHelper,
         ) {
-            self.0.serialize_partial_result(partial_result, chk, spill_helper);
+            self.0
+                .serialize_partial_result(partial_result, chk, spill_helper);
         }
 
         fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
@@ -233,11 +250,18 @@ impl AggFunc for CountPartial {
     ) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4Count>(pr);
         for row in rows_in_group {
-            let input = match self.0.base.args[0].eval(sctx, *row).map_err(ExecError::Eval)? {
+            let input = match self.0.base.args[0]
+                .eval(sctx, *row)
+                .map_err(ExecError::Eval)?
+            {
                 Datum::Null => continue,
                 Datum::Int(value) => value,
                 Datum::UInt(value) => value as i64,
-                _ => return Err(ExecError::internal("a partial COUNT's input is not an integer")),
+                _ => {
+                    return Err(ExecError::internal(
+                        "a partial COUNT's input is not an integer",
+                    ))
+                }
             };
             *p += input;
         }

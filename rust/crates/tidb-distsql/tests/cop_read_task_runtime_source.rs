@@ -16,19 +16,19 @@
 
 use std::time::Duration;
 
-use tidb_copr::cop_paging::{CopReadTaskError, CopReadTaskResponse, CopReadTaskRuntime};
 use tidb_copr::cop_paging::CopPagingState;
+use tidb_copr::cop_paging::ReadEngineGeneration;
+use tidb_copr::cop_paging::{CopReadTaskError, CopReadTaskResponse, CopReadTaskRuntime};
 use tidb_copr::copr_cache::CoprCache;
 use tidb_copr::copr_cache::CoprCacheConfig;
 use tidb_copr::copr_cache::CoprCacheResponseOutcome;
-use tidb_copr::cop_paging::ReadEngineGeneration;
 use tidb_copr::region_task::RegionTaskTopology;
-use tidb_kv::KeyRange;
-use tidb_kv::PartitionedKeyRanges;
 use tidb_copr::response_channel::ResponseChannelEvent;
+use tidb_kv::KeyRange;
 use tidb_kv::KvRequestMetadata;
-use tidb_kv::StoreType;
+use tidb_kv::PartitionedKeyRanges;
 use tidb_kv::RequestType;
+use tidb_kv::StoreType;
 use tidb_proto::{
     CoprocessorExecDetailsV2, CoprocessorKeyRange, CoprocessorResponse, CoprocessorScanDetailV2,
 };
@@ -166,19 +166,32 @@ fn continuation_uses_the_next_iterator_wide_paging_task_index() {
 #[test]
 fn paging_and_retry_share_unchanged_request_keys() {
     let metadata = metadata(vec![range("a", "e"), range("g", "m"), range("m", "z")]);
-    let original = &metadata.key_ranges.as_ref().unwrap().first_partition_ranges()[1];
+    let original = &metadata
+        .key_ranges
+        .as_ref()
+        .unwrap()
+        .first_partition_ranges()[1];
     let mut runtime = prepare(&metadata, &[topology(1, "a", "z")], None).unwrap();
     let first = runtime.prepared_attempt(1).unwrap();
     assert!(std::ptr::eq(&first.request().ranges[1], original));
     let accepted = runtime
-        .accept_response(1, response("partial", "a", "c", 1), None, Duration::from_secs(1))
+        .accept_response(
+            1,
+            response("partial", "a", "c", 1),
+            None,
+            Duration::from_secs(1),
+        )
         .unwrap();
     assert_eq!(accepted.paging.remaining_ranges[0], range("c", "e"));
     assert!(std::ptr::eq(&accepted.paging.remaining_ranges[1], original));
 
-    let failed = runtime.consume_failed_attempt(accepted.next_attempt_id.unwrap()).unwrap();
+    let failed = runtime
+        .consume_failed_attempt(accepted.next_attempt_id.unwrap())
+        .unwrap();
     let retried = runtime.retry_transport_attempt(failed).unwrap();
-    let attempt = runtime.prepared_attempt(retried.active_attempt_ids[0]).unwrap();
+    let attempt = runtime
+        .prepared_attempt(retried.active_attempt_ids[0])
+        .unwrap();
     assert_eq!(attempt.request().ranges[0], range("c", "e"));
     assert!(std::ptr::eq(&attempt.request().ranges[1], original));
 }
@@ -250,7 +263,10 @@ fn cache_is_prepared_per_attempt_restored_before_paging_and_rebuilt_for_continua
     let replay_initial_key = replay.prepared_attempt(1).unwrap().cache_key().unwrap();
     let replay_continued = replay.prepared_attempt(replay_continuation).unwrap();
     assert_eq!(replay_continued.page_index(), 2);
-    assert_eq!(replay_continued.request().ranges.to_ranges(), [range("m", "z")]);
+    assert_eq!(
+        replay_continued.request().ranges.to_ranges(),
+        [range("m", "z")]
+    );
     assert_ne!(replay_continued.cache_key().unwrap(), replay_initial_key);
     assert_eq!(
         replay.next_response(1).map(|(event, _)| event),
@@ -606,11 +622,21 @@ fn rebuild_splits_only_failed_task_and_preserves_prior_page_and_future_attempt()
     assert_eq!(replacement.active_attempt_ids, [4, 5]);
     assert_eq!(runtime.in_flight_attempt_ids(), [2, 4, 5]);
     assert_eq!(
-        runtime.prepared_attempt(4).unwrap().request().ranges.to_ranges(),
+        runtime
+            .prepared_attempt(4)
+            .unwrap()
+            .request()
+            .ranges
+            .to_ranges(),
         [range("g", "j")]
     );
     assert_eq!(
-        runtime.prepared_attempt(5).unwrap().request().ranges.to_ranges(),
+        runtime
+            .prepared_attempt(5)
+            .unwrap()
+            .request()
+            .ranges
+            .to_ranges(),
         [range("j", "m")]
     );
     assert_eq!(
@@ -622,7 +648,12 @@ fn rebuild_splits_only_failed_task_and_preserves_prior_page_and_future_attempt()
         4
     );
     assert_eq!(
-        runtime.prepared_attempt(2).unwrap().request().ranges.to_ranges(),
+        runtime
+            .prepared_attempt(2)
+            .unwrap()
+            .request()
+            .ranges
+            .to_ranges(),
         [range("m", "z")]
     );
     assert_eq!(runtime.prepared_attempt(2).unwrap().logical_task_id(), 2);
@@ -723,10 +754,24 @@ fn the_pre_charge_hint_needs_a_byte_budget_and_starts_at_zero() {
     let mut metadata = metadata(vec![range("a", "z")]);
     metadata.paging.enabled = false;
     metadata.paging.size_bytes = 4 * 1024 * 1024;
-    let mut runtime = prepare(&metadata, &[topology(1, "a", "m"), topology(2, "m", "z")], None).unwrap();
-    assert_eq!(runtime.task_predicted_read_bytes(1), Some(0), "nothing observed yet");
+    let mut runtime = prepare(
+        &metadata,
+        &[topology(1, "a", "m"), topology(2, "m", "z")],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        runtime.task_predicted_read_bytes(1),
+        Some(0),
+        "nothing observed yet"
+    );
     runtime
-        .accept_response(1, response("region-1", "a", "m", 4096), None, Duration::from_secs(100))
+        .accept_response(
+            1,
+            response("region-1", "a", "m", 4096),
+            None,
+            Duration::from_secs(100),
+        )
         .unwrap();
     assert_eq!(runtime.task_predicted_read_bytes(2), Some(4096));
     assert_eq!(runtime.task_predicted_read_bytes(99), None);

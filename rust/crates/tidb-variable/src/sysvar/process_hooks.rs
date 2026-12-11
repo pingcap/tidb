@@ -442,12 +442,15 @@ pub(super) fn set_tidb_low_resolution_tso_update_interval(
     value: &str,
 ) -> Result<(), VarError> {
     tidb_vardef::LOW_RESOLUTION_TSO_UPDATE_INTERVAL.store(
-        crate::varsutil::tidb_opt_int64(value, tidb_vardef::defaults::DEF_TIDB_LOW_RESOLUTION_TSO_UPDATE_INTERVAL) as u32,
+        crate::varsutil::tidb_opt_int64(
+            value,
+            tidb_vardef::defaults::DEF_TIDB_LOW_RESOLUTION_TSO_UPDATE_INTERVAL,
+        ) as u32,
         SeqCst,
     );
-    crate::domain_slots::low_resolution_tso_update_interval(std::time::Duration::from_millis(u64::from(
-        tidb_vardef::LOW_RESOLUTION_TSO_UPDATE_INTERVAL.load(SeqCst),
-    )))
+    crate::domain_slots::low_resolution_tso_update_interval(std::time::Duration::from_millis(
+        u64::from(tidb_vardef::LOW_RESOLUTION_TSO_UPDATE_INTERVAL.load(SeqCst)),
+    ))
 }
 
 get_global! {
@@ -507,7 +510,11 @@ get_global! {
 
 /// Go `tidbOptPositiveInt32`.
 fn opt_positive_int32(value: &str, default: i32) -> i32 {
-    value.parse::<i32>().ok().filter(|v| *v > 0).unwrap_or(default)
+    value
+        .parse::<i32>()
+        .ok()
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
 }
 
 set_global! {
@@ -712,7 +719,10 @@ set_global! {
 }
 
 /// Go `tidb_ddl_reorg_max_write_speed`'s `SetGlobal`.
-pub(super) fn set_tidb_ddl_reorg_max_write_speed(_vars: &mut SessionVars, val: &str) -> Result<(), VarError> {
+pub(super) fn set_tidb_ddl_reorg_max_write_speed(
+    _vars: &mut SessionVars,
+    val: &str,
+) -> Result<(), VarError> {
     /// Go `units.PiB`.
     const PIB: i64 = 1 << 50;
     // Go `units.RAMInBytes`' error.
@@ -732,16 +742,30 @@ pub(super) fn set_tidb_ddl_reorg_max_write_speed(_vars: &mut SessionVars, val: &
 }
 
 /// Go `tidb_top_sql_max_time_series_count`'s `SetGlobal`.
-pub(super) fn set_tidb_top_sql_max_time_series_count(_vars: &mut SessionVars, s: &str) -> Result<(), VarError> {
-    let val = s.parse::<i64>().map_err(|error| VarError::unknown(error.to_string()))?;
-    tidb_topsql_state::GLOBAL_STATE.max_statement_count.store(val, SeqCst);
+pub(super) fn set_tidb_top_sql_max_time_series_count(
+    _vars: &mut SessionVars,
+    s: &str,
+) -> Result<(), VarError> {
+    let val = s
+        .parse::<i64>()
+        .map_err(|error| VarError::unknown(error.to_string()))?;
+    tidb_topsql_state::GLOBAL_STATE
+        .max_statement_count
+        .store(val, SeqCst);
     Ok(())
 }
 
 /// Go `tidb_top_sql_max_meta_count`'s `SetGlobal`.
-pub(super) fn set_tidb_top_sql_max_meta_count(_vars: &mut SessionVars, s: &str) -> Result<(), VarError> {
-    let val = s.parse::<i64>().map_err(|error| VarError::unknown(error.to_string()))?;
-    tidb_topsql_state::GLOBAL_STATE.max_collect.store(val, SeqCst);
+pub(super) fn set_tidb_top_sql_max_meta_count(
+    _vars: &mut SessionVars,
+    s: &str,
+) -> Result<(), VarError> {
+    let val = s
+        .parse::<i64>()
+        .map_err(|error| VarError::unknown(error.to_string()))?;
+    tidb_topsql_state::GLOBAL_STATE
+        .max_collect
+        .store(val, SeqCst);
     Ok(())
 }
 
@@ -777,7 +801,10 @@ pub(super) fn get_tidb_trace_event() -> Result<String, crate::vars::VarError> {
 }
 
 /// Go `tidb_slow_log_max_per_sec`'s `SetGlobal` (`TidbOptInt(s, 0)`).
-pub(super) fn set_tidb_slow_log_max_per_sec(_vars: &mut SessionVars, value: &str) -> Result<(), VarError> {
+pub(super) fn set_tidb_slow_log_max_per_sec(
+    _vars: &mut SessionVars,
+    value: &str,
+) -> Result<(), VarError> {
     crate::slow_log::set_slow_log_max_per_sec(crate::varsutil::tidb_opt_int64(value, 0));
     Ok(())
 }
@@ -788,7 +815,10 @@ pub(super) fn get_tidb_slow_log_max_per_sec() -> Result<String, crate::vars::Var
 }
 
 /// Go `tidb_slow_log_rules`' `SetGlobal`.
-pub(super) fn set_tidb_slow_log_rules(_vars: &mut SessionVars, value: &str) -> Result<(), VarError> {
+pub(super) fn set_tidb_slow_log_rules(
+    _vars: &mut SessionVars,
+    value: &str,
+) -> Result<(), VarError> {
     crate::slow_log_rules::set_global_slow_log_rules(value).map_err(VarError::unknown)
 }
 
@@ -800,10 +830,14 @@ pub(super) fn get_tidb_slow_log_rules() -> Result<String, crate::vars::VarError>
 /// Go `variable.GenerateBinaryPlan` (`session.go`): whether the slow log and
 /// the statement summary record binary plans. Go's zero value, set by the
 /// variable's `SetGlobal` when the sysvar cache is built.
-pub static GENERATE_BINARY_PLAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static GENERATE_BINARY_PLAN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Go `tidb_generate_binary_plan`'s `SetGlobal`: `GenerateBinaryPlan.Store(TiDBOptOn(val))`.
-pub(super) fn set_tidb_generate_binary_plan(_vars: &mut SessionVars, value: &str) -> Result<(), VarError> {
+pub(super) fn set_tidb_generate_binary_plan(
+    _vars: &mut SessionVars,
+    value: &str,
+) -> Result<(), VarError> {
     GENERATE_BINARY_PLAN.store(on(value), SeqCst);
     Ok(())
 }
@@ -813,12 +847,14 @@ pub(super) fn set_tidb_generate_binary_plan(_vars: &mut SessionVars, value: &str
 pub(super) fn set_tidb_external_ts(vars: &mut SessionVars, value: &str) -> Result<(), VarError> {
     // Go `types.ParseTime` refuses an empty value as a datetime.
     if value.is_empty() {
-        return Err(tidb_terror::MysqlError::from_sql_error(tidb_mysql::errors::SqlError::new_f(
-            tidb_mysql::errors::errcode::ErrTruncatedWrongValue,
-            "Incorrect datetime value: '%s'",
-            &[],
-            &[tidb_mysql::errors::FormatArg::from(value)],
-        )));
+        return Err(tidb_terror::MysqlError::from_sql_error(
+            tidb_mysql::errors::SqlError::new_f(
+                tidb_mysql::errors::errcode::ErrTruncatedWrongValue,
+                "Incorrect datetime value: '%s'",
+                &[],
+                &[tidb_mysql::errors::FormatArg::from(value)],
+            ),
+        ));
     }
     let ts = crate::vars::parse_read_timestamp(value, &vars.session_time_zone(), true)?;
     crate::domain_slots::set_external_timestamp(ts)

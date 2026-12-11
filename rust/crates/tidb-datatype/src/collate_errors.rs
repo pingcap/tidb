@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{plain_err, std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `util/collate.ErrUnsupportedCollation` (`pkg/util/collate/collate.go:43`).
 pub static ERR_UNSUPPORTED_COLLATION: LazyLock<TerrorError> = LazyLock::new(|| {

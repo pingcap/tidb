@@ -139,7 +139,9 @@ fn nanos(duration: Duration) -> i64 {
 /// Go `types.NewDatum(string)` / `types.NewDatum(nil)` for the `any` that
 /// `convertEmptyToNil` returns.
 fn opt_string_datum(value: Option<&str>) -> Datum {
-    value.map_or(Datum::Null, |value| Datum::new_string_datum(value.as_bytes()))
+    value.map_or(Datum::Null, |value| {
+        Datum::new_string_datum(value.as_bytes())
+    })
 }
 
 /// Go `types.NewDatum(bool)`: `SetInt64(1)` or `SetInt64(0)`.
@@ -192,7 +194,9 @@ pub fn column_factory(name: &str) -> Option<ColumnFactory> {
         BINDING_DIGEST_STR => {
             |_, record| opt_string_datum(convert_empty_to_nil(&record.binding_digest))
         }
-        BINDING_DIGEST_TEXT_STR => |_, record| Datum::new_string_datum(record.binding_sql.as_bytes()),
+        BINDING_DIGEST_TEXT_STR => {
+            |_, record| Datum::new_string_datum(record.binding_sql.as_bytes())
+        }
         TABLE_NAMES_STR => |_, record| opt_string_datum(convert_empty_to_nil(&record.table_names)),
         INDEX_NAMES_STR => |_, record| {
             let joined = record.index_names.join(",");
@@ -426,7 +430,10 @@ pub fn column_factory(name: &str) -> Option<ColumnFactory> {
         }
         PREPARED_STR => |_, record| bool_datum(record.prepared),
         AVG_AFFECTED_ROWS_STR => |_, record| {
-            Datum::new_real(avg_float_4_uint(record.sum_affected_rows, record.exec_count))
+            Datum::new_real(avg_float_4_uint(
+                record.sum_affected_rows,
+                record.exec_count,
+            ))
         },
         FIRST_SEEN_STR => {
             |info, record| timestamp_datum(record.first_seen.with_timezone(&info.time_location()))
@@ -468,13 +475,15 @@ pub fn column_factory(name: &str) -> Option<ColumnFactory> {
             ))
         },
         MAX_QUEUED_RC_TIME_STR => |_, record| Datum::new_int(nanos(record.ru.max_ru_wait_duration)),
-        RESOURCE_GROUP_NAME => |_, record| Datum::new_string_datum(record.resource_group_name.as_bytes()),
+        RESOURCE_GROUP_NAME => {
+            |_, record| Datum::new_string_datum(record.resource_group_name.as_bytes())
+        }
         PLAN_CACHE_UNQUALIFIED_STR => {
             |_, record| Datum::new_int(record.plan_cache_unqualified_count)
         }
-        PLAN_CACHE_UNQUALIFIED_LAST_REASON_STR => {
-            |_, record| Datum::new_string_datum(record.plan_cache_unqualified_last_reason.as_bytes())
-        }
+        PLAN_CACHE_UNQUALIFIED_LAST_REASON_STR => |_, record| {
+            Datum::new_string_datum(record.plan_cache_unqualified_last_reason.as_bytes())
+        },
         SUM_UNPACKED_BYTES_SENT_TIKV_TOTAL_STR => {
             |_, record| Datum::new_int(record.network.unpacked_bytes_sent_tikv_total)
         }
@@ -647,21 +656,37 @@ mod tests {
                 CLUSTER_TABLE_INSTANCE_COLUMN_NAME_STR => {
                     assert_eq!(column, Datum::new_string_datum("instance_addr"));
                 }
-                STMT_TYPE_STR => assert_eq!(column, Datum::new_string_datum(record.stmt_type.as_bytes())),
+                STMT_TYPE_STR => {
+                    assert_eq!(column, Datum::new_string_datum(record.stmt_type.as_bytes()))
+                }
                 SCHEMA_NAME_STR => {
-                    assert_eq!(column, Datum::new_string_datum(record.schema_name.as_bytes()));
+                    assert_eq!(
+                        column,
+                        Datum::new_string_datum(record.schema_name.as_bytes())
+                    );
                 }
                 DIGEST_STR => assert_eq!(column, Datum::new_string_datum(record.digest.as_bytes())),
                 DIGEST_TEXT_STR => {
-                    assert_eq!(column, Datum::new_string_datum(record.normalized_sql.as_bytes()));
+                    assert_eq!(
+                        column,
+                        Datum::new_string_datum(record.normalized_sql.as_bytes())
+                    );
                 }
                 TABLE_NAMES_STR => {
-                    assert_eq!(column, Datum::new_string_datum(record.table_names.as_bytes()));
+                    assert_eq!(
+                        column,
+                        Datum::new_string_datum(record.table_names.as_bytes())
+                    );
                 }
                 INDEX_NAMES_STR => {
-                    assert_eq!(column, Datum::new_string_datum(record.index_names.join(",")));
+                    assert_eq!(
+                        column,
+                        Datum::new_string_datum(record.index_names.join(","))
+                    );
                 }
-                SAMPLE_USER_STR => assert_eq!(column, Datum::new_string_datum(info.user.as_bytes())),
+                SAMPLE_USER_STR => {
+                    assert_eq!(column, Datum::new_string_datum(info.user.as_bytes()))
+                }
                 EXEC_COUNT_STR => assert_eq!(column, Datum::new_int(1)),
                 SUM_LATENCY_STR => {
                     assert_eq!(column, Datum::new_int(nanos(record.sum_latency)));

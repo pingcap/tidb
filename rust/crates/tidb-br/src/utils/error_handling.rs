@@ -77,7 +77,10 @@ pub struct ErrorHandlingResult {
 }
 
 fn result(strategy: ErrorHandlingStrategy, reason: impl Into<String>) -> ErrorHandlingResult {
-    ErrorHandlingResult { strategy, reason: reason.into() }
+    ErrorHandlingResult {
+        strategy,
+        reason: reason.into(),
+    }
 }
 
 /// Go `ErrorContext`: how often each store hit an unknown error, against
@@ -93,7 +96,11 @@ impl ErrorContext {
     /// Go `NewErrorContext`.
     #[must_use]
     pub fn new(scenario: &str, limitation: i32) -> Self {
-        Self { encounter_times: Mutex::new(HashMap::new()), encounter_times_limitation: limitation, description: scenario.into() }
+        Self {
+            encounter_times: Mutex::new(HashMap::new()),
+            encounter_times_limitation: limitation,
+            description: scenario.into(),
+        }
     }
 
     /// Go `NewDefaultContext`.
@@ -111,8 +118,14 @@ impl ErrorContext {
 
 /// Go `HandleBackupError`.
 #[must_use]
-pub fn handle_backup_error(err: Option<&backup::Error>, store_id: u64, ec: &ErrorContext) -> ErrorHandlingResult {
-    let Some(err) = err else { return result(ErrorHandlingStrategy::Retry, UNREACHABLE_RETRY_MSG) };
+pub fn handle_backup_error(
+    err: Option<&backup::Error>,
+    store_id: u64,
+    ec: &ErrorContext,
+) -> ErrorHandlingResult {
+    let Some(err) = err else {
+        return result(ErrorHandlingStrategy::Retry, UNREACHABLE_RETRY_MSG);
+    };
     let res = handle_backup_proto_error(err);
     if res.strategy == ErrorHandlingStrategy::Unknown && !err.msg.is_empty() {
         return handle_unknown_backup_error(&err.msg, store_id, ec);
@@ -123,9 +136,15 @@ pub fn handle_backup_error(err: Option<&backup::Error>, store_id: u64, ec: &Erro
 /// Go `handleBackupProtoError`.
 fn handle_backup_proto_error(e: &backup::Error) -> ErrorHandlingResult {
     match &e.detail {
-        Some(backup::error::Detail::KvError(_)) => result(ErrorHandlingStrategy::Retry, RETRY_ON_KV_ERROR_MSG),
-        Some(backup::error::Detail::RegionError(_)) => result(ErrorHandlingStrategy::Retry, RETRY_ON_REGION_ERROR_MSG),
-        Some(backup::error::Detail::ClusterIdError(_)) => result(ErrorHandlingStrategy::GiveUp, CLUSTER_ID_MISMATCH_MSG),
+        Some(backup::error::Detail::KvError(_)) => {
+            result(ErrorHandlingStrategy::Retry, RETRY_ON_KV_ERROR_MSG)
+        }
+        Some(backup::error::Detail::RegionError(_)) => {
+            result(ErrorHandlingStrategy::Retry, RETRY_ON_REGION_ERROR_MSG)
+        }
+        Some(backup::error::Detail::ClusterIdError(_)) => {
+            result(ErrorHandlingStrategy::GiveUp, CLUSTER_ID_MISMATCH_MSG)
+        }
         None => result(ErrorHandlingStrategy::Unknown, UNKNOWN_ERROR_MSG),
     }
 }
@@ -163,7 +182,10 @@ pub fn handle_unknown_backup_error(msg: &str, uuid: u64, ec: &ErrorContext) -> E
     if message_is_retryable_storage_error(msg) {
         tidb_log::warn(
             RETRYABLE_STORAGE_ERROR_MSG,
-            &[Field::new("description", Value::Str(ec.description.clone())), Field::new("error", Value::Str(msg.into()))],
+            &[
+                Field::new("description", Value::Str(ec.description.clone())),
+                Field::new("error", Value::Str(msg.into())),
+            ],
         );
         return result(ErrorHandlingStrategy::Retry, RETRYABLE_STORAGE_ERROR_MSG);
     }

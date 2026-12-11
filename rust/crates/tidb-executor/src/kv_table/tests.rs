@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use tidb_kv::staged_writes::{StagedKey, StagedWrites};
 use super::*;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_tablecodec::table_key::{get_table_handle_key_range, RecordHandle};
 use tidb_datatype::{FieldType, FieldTypeCode};
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
+use tidb_kv::staged_writes::{StagedKey, StagedWrites};
+use tidb_tablecodec::table_key::{get_table_handle_key_range, RecordHandle};
 
 fn long() -> FieldType {
     FieldType::new(FieldTypeCode::LongLong)
@@ -50,7 +50,9 @@ fn auto_id_owner_explicit_hidden_handle_does_not_rebase_auto_increment() {
     table.set_auto_increment_offset(0);
     table.init_auto_id_cache(1);
     table
-        .insert_row_with_row_id(&mut store, &[Datum::Int(1), Datum::Null],
+        .insert_row_with_row_id(
+            &mut store,
+            &[Datum::Int(1), Datum::Null],
             Some(700),
             0,
             &crate::StmtContext::for_dml(false, false, false),
@@ -126,10 +128,18 @@ fn writable_check_constraints_guard_insert_and_update() {
         .expect("persisted CHECK expression builds");
 
     let handle = table
-        .insert_row(&mut store, &[Datum::Int(1), Datum::Null], &tidb_exprctx::NoColumns)
+        .insert_row(
+            &mut store,
+            &[Datum::Int(1), Datum::Null],
+            &tidb_exprctx::NoColumns,
+        )
         .expect("TRUE passes CHECK");
     table
-        .insert_row(&mut store, &[Datum::Null, Datum::Null], &tidb_exprctx::NoColumns)
+        .insert_row(
+            &mut store,
+            &[Datum::Null, Datum::Null],
+            &tidb_exprctx::NoColumns,
+        )
         .expect("UNKNOWN passes CHECK");
     assert!(matches!(
         table.insert_row(&mut store, &[Datum::Int(-1), Datum::Null], &tidb_exprctx::NoColumns),
@@ -159,10 +169,7 @@ fn writable_check_constraints_guard_insert_and_update() {
             .fast_gen_by_args(&["positive_a".into()]),
     )
     .to_mysql_error();
-    assert_eq!(
-        wire.code,
-        tidb_errno::errcode::ErrCheckConstraintViolated
-    );
+    assert_eq!(wire.code, tidb_errno::errcode::ErrCheckConstraintViolated);
     assert_eq!(wire.state, *b"HY000");
     assert_eq!(wire.message, "Check constraint 'positive_a' is violated.");
 }
@@ -242,10 +249,7 @@ fn test_options() {
     context.append_warning_parts(1105, "source context marker");
     assert_eq!(create.context().unwrap().warning_count(), 1);
     assert_eq!(
-        add.get_create_idx_opt()
-            .context()
-            .unwrap()
-            .warning_count(),
+        add.get_create_idx_opt().context().unwrap().warning_count(),
         1
     );
     assert_eq!(
@@ -330,8 +334,7 @@ fn test_extract_columns_from_condition() {
             (false, expected.as_slice()),
             (true, expected_with_virtual.as_slice()),
         ] {
-            let actual =
-                extract_columns_from_condition(&index, &table, include_virtual).unwrap();
+            let actual = extract_columns_from_condition(&index, &table, include_virtual).unwrap();
             let actual = actual
                 .iter()
                 .map(|column| {
@@ -453,7 +456,10 @@ fn column_and_index_mutators_keep_the_table_info_in_step() {
     let part = primary.read().columns.get(0).unwrap();
     assert_eq!(part.read().name.original(), "s");
     let s = meta.columns.get(1).unwrap();
-    assert!(s.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY));
+    assert!(s
+        .read()
+        .field_type
+        .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY));
 }
 
 #[test]
@@ -485,16 +491,13 @@ fn drop_index_removes_orphan_entries_without_decoding_rows() {
     store.set(retired.clone(), vec![1]).unwrap();
     store.set(retained.clone(), vec![2]).unwrap();
     assert!(table.drop_index(&mut store, "retired").unwrap());
-    assert!(matches!(
-        store.get(&retired),
-        Err(StorageError::NotFound)
-    ));
+    assert!(matches!(store.get(&retired), Err(StorageError::NotFound)));
     assert_eq!(store.get(&retained).unwrap(), vec![2]);
 }
 
 #[test]
 fn drop_index_covers_all_partition_ranges_and_global_ownership() {
-    use tidb_table::partition_routing::{PartitionKind, PartitionExpr};
+    use tidb_table::partition_routing::{PartitionExpr, PartitionKind};
     for global in [false, true] {
         let mut store = tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
         let mut table = TableCommon::new(42, Vec::new());
@@ -625,7 +628,10 @@ fn update_rewrites_only_index_entries_whose_bytes_change() {
                     .iter()
                     .enumerate()
                     .map(|(position, _)| tidb_model::IndexColumn {
-                        length: (vec![tidb_datatype::UNSPECIFIED_LENGTH]).get(position).copied().unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
+                        length: (vec![tidb_datatype::UNSPECIFIED_LENGTH])
+                            .get(position)
+                            .copied()
+                            .unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
                         ..tidb_model::IndexColumn::default()
                     })
                     .collect::<Vec<_>>()
@@ -639,7 +645,9 @@ fn update_rewrites_only_index_entries_whose_bytes_change() {
         false,
     );
     table
-        .insert_row(&mut store, &[Datum::Int(1), Datum::Bytes(b"s0".to_vec()), Datum::Int(10)],
+        .insert_row(
+            &mut store,
+            &[Datum::Int(1), Datum::Bytes(b"s0".to_vec()), Datum::Int(10)],
             &tidb_exprctx::NoColumns,
         )
         .unwrap();
@@ -650,7 +658,9 @@ fn update_rewrites_only_index_entries_whose_bytes_change() {
     // Update a NON-indexed column only: the index entry must survive
     // byte-identical.
     table
-        .update_row_with_old_context(&mut store, &handle,
+        .update_row_with_old_context(
+            &mut store,
+            &handle,
             Some(&[Datum::Int(1), Datum::Bytes(b"s0".to_vec()), Datum::Int(10)]),
             &[Datum::Int(1), Datum::Bytes(b"s0".to_vec()), Datum::Int(11)],
             &crate::StmtContext::for_dml(false, false, false),
@@ -665,7 +675,9 @@ fn update_rewrites_only_index_entries_whose_bytes_change() {
 
     // Update the INDEXED column: the entry moves to the new key.
     table
-        .update_row_with_old_context(&mut store, &handle,
+        .update_row_with_old_context(
+            &mut store,
+            &handle,
             Some(&[Datum::Int(1), Datum::Bytes(b"s0".to_vec()), Datum::Int(11)]),
             &[Datum::Int(1), Datum::Bytes(b"s9".to_vec()), Datum::Int(11)],
             &crate::StmtContext::for_dml(false, false, false),
@@ -696,7 +708,10 @@ fn row_conflicts_only_include_matching_partial_indexes() {
                     .iter()
                     .enumerate()
                     .map(|(position, _)| tidb_model::IndexColumn {
-                        length: (vec![-1]).get(position).copied().unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
+                        length: (vec![-1])
+                            .get(position)
+                            .copied()
+                            .unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
                         ..tidb_model::IndexColumn::default()
                     })
                     .collect::<Vec<_>>()
@@ -714,18 +729,24 @@ fn row_conflicts_only_include_matching_partial_indexes() {
         .add_partial_index_condition(1, "unique_s", &condition, &SessionTimeZone::utc(), b'\\')
         .unwrap();
     table
-        .insert_row(&mut store, &[Datum::Int(1), Datum::Bytes(b"same".to_vec())],
+        .insert_row(
+            &mut store,
+            &[Datum::Int(1), Datum::Bytes(b"same".to_vec())],
             &tidb_exprctx::NoColumns,
         )
         .unwrap();
     assert!(table
-        .row_conflicts(&mut store, &[Datum::Int(-1), Datum::Bytes(b"same".to_vec())],
+        .row_conflicts(
+            &mut store,
+            &[Datum::Int(-1), Datum::Bytes(b"same".to_vec())],
             &tidb_exprctx::NoColumns
         )
         .unwrap()
         .is_empty());
     let conflicts = table
-        .row_conflicts(&mut store, &[Datum::Int(2), Datum::Bytes(b"same".to_vec())],
+        .row_conflicts(
+            &mut store,
+            &[Datum::Int(2), Datum::Bytes(b"same".to_vec())],
             &tidb_exprctx::NoColumns,
         )
         .unwrap();
@@ -782,7 +803,10 @@ fn a_nonpublic_index_is_written_by_its_backfill_state() {
                     .iter()
                     .enumerate()
                     .map(|(position, _)| tidb_model::IndexColumn {
-                        length: (vec![tidb_datatype::UNSPECIFIED_LENGTH]).get(position).copied().unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
+                        length: (vec![tidb_datatype::UNSPECIFIED_LENGTH])
+                            .get(position)
+                            .copied()
+                            .unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
                         ..tidb_model::IndexColumn::default()
                     })
                     .collect::<Vec<_>>()
@@ -795,11 +819,16 @@ fn a_nonpublic_index_is_written_by_its_backfill_state() {
         };
         table.add_nonpublic_index(index.clone(), state, backfill);
         let row = [Datum::Int(7), Datum::Null];
-        table.insert_row(&mut store, &row, &tidb_exprctx::NoColumns).unwrap();
+        table
+            .insert_row(&mut store, &row, &tidb_exprctx::NoColumns)
+            .unwrap();
         // No reader sees an index a DDL has not made public.
         assert!(table.index_entries_for_check(&mut store, 1).is_err());
         let handle = table
-            .scan_rows_with_handles_with_context(&mut store, &RowDecodeContext::for_test_query_utc())
+            .scan_rows_with_handles_with_context(
+                &mut store,
+                &RowDecodeContext::for_test_query_utc(),
+            )
             .unwrap()[0]
             .0
             .clone();
@@ -827,7 +856,11 @@ fn a_nonpublic_index_is_written_by_its_backfill_state() {
             "{state:?} {backfill:?}"
         );
         table
-            .delete_row_with_context(&mut store, &handle, &crate::StmtContext::for_dml(false, false, false))
+            .delete_row_with_context(
+                &mut store,
+                &handle,
+                &crate::StmtContext::for_dml(false, false, false),
+            )
             .unwrap();
         assert!(
             table.stored_raw_value(&mut store, &key).is_none(),
@@ -862,7 +895,10 @@ fn test_unique_index_multiple_null_entries() {
                     .iter()
                     .enumerate()
                     .map(|(position, _)| tidb_model::IndexColumn {
-                        length: (vec![tidb_datatype::UNSPECIFIED_LENGTH]).get(position).copied().unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
+                        length: (vec![tidb_datatype::UNSPECIFIED_LENGTH])
+                            .get(position)
+                            .copied()
+                            .unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
                         ..tidb_model::IndexColumn::default()
                     })
                     .collect::<Vec<_>>()
@@ -877,10 +913,18 @@ fn test_unique_index_multiple_null_entries() {
     );
 
     table
-        .insert_row(&mut store, &[Datum::Int(1), Datum::Null], &tidb_exprctx::NoColumns)
+        .insert_row(
+            &mut store,
+            &[Datum::Int(1), Datum::Null],
+            &tidb_exprctx::NoColumns,
+        )
         .unwrap();
     table
-        .insert_row(&mut store, &[Datum::Int(2), Datum::Null], &tidb_exprctx::NoColumns)
+        .insert_row(
+            &mut store,
+            &[Datum::Int(2), Datum::Null],
+            &tidb_exprctx::NoColumns,
+        )
         .unwrap();
     assert_eq!(
         table
@@ -889,7 +933,10 @@ fn test_unique_index_multiple_null_entries() {
             .len(),
         2
     );
-    assert_eq!(table.index_entries_for_check(&mut store, 1).unwrap().len(), 2);
+    assert_eq!(
+        table.index_entries_for_check(&mut store, 1).unwrap().len(),
+        2
+    );
 }
 
 #[test]
@@ -947,10 +994,18 @@ fn test_iter_records() {
     );
     table.set_pk_handle_offset(0);
     table
-        .insert_row(&mut store, &[Datum::Int(-1), Datum::Int(2)], &tidb_exprctx::NoColumns)
+        .insert_row(
+            &mut store,
+            &[Datum::Int(-1), Datum::Int(2)],
+            &tidb_exprctx::NoColumns,
+        )
         .unwrap();
     table
-        .insert_row(&mut store, &[Datum::Int(2), Datum::Null], &tidb_exprctx::NoColumns)
+        .insert_row(
+            &mut store,
+            &[Datum::Int(2), Datum::Null],
+            &tidb_exprctx::NoColumns,
+        )
         .unwrap();
 
     let rows = table
@@ -980,7 +1035,9 @@ fn scan_reports_the_handles_the_key_codec_wrote() {
     let mut handles = Vec::new();
     for i in 0..3 {
         handles.push(
-            t.insert_row(&mut store, &[Datum::Int(i * 10), Datum::Bytes(b"x".to_vec())],
+            t.insert_row(
+                &mut store,
+                &[Datum::Int(i * 10), Datum::Bytes(b"x".to_vec())],
                 &tidb_exprctx::NoColumns,
             )
             .unwrap(),
@@ -995,7 +1052,9 @@ fn scan_reports_the_handles_the_key_codec_wrote() {
     assert_eq!(scanned, handles);
 
     // A row written under an explicit handle round-trips too.
-    t.update_row_with_context(&mut store, &handles[1],
+    t.update_row_with_context(
+        &mut store,
+        &handles[1],
         &[Datum::Int(99), Datum::Bytes(b"y".to_vec())],
         &crate::StmtContext::for_dml(false, false, false),
     )
@@ -1007,7 +1066,9 @@ fn scan_reports_the_handles_the_key_codec_wrote() {
     assert_eq!(rows[1].0, handles[1]);
     assert_eq!(rows[1].1[0], Datum::Int(99));
 
-    t.delete_row_with_context(&mut store, &handles[0],
+    t.delete_row_with_context(
+        &mut store,
+        &handles[0],
         &crate::StmtContext::for_dml(false, false, false),
     )
     .unwrap();
@@ -1025,7 +1086,9 @@ fn scan_covers_the_whole_table_and_stops_at_its_range() {
     let mut store = tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
     let mut t = test_table();
     for i in 0..3 {
-        t.insert_row(&mut store, &[Datum::Int(i), Datum::Bytes(b"x".to_vec())],
+        t.insert_row(
+            &mut store,
+            &[Datum::Int(i), Datum::Bytes(b"x".to_vec())],
             &tidb_exprctx::NoColumns,
         )
         .unwrap();
@@ -1033,7 +1096,9 @@ fn scan_covers_the_whole_table_and_stops_at_its_range() {
     // A row of the next table id, written into the same storage layout.
     let mut neighbour = TableCommon::new(t.table_id() + 1, t.columns().to_vec());
     neighbour
-        .insert_row(&mut store, &[Datum::Int(99), Datum::Bytes(b"y".to_vec())],
+        .insert_row(
+            &mut store,
+            &[Datum::Int(99), Datum::Bytes(b"y".to_vec())],
             &tidb_exprctx::NoColumns,
         )
         .unwrap();
@@ -1062,10 +1127,18 @@ fn insert_encodes_real_bytes_and_scan_decodes() {
     let mut t = test_table();
     let mut s1 = Datum::Null;
     s1.set_bytes(b"hello".to_vec());
-    t.insert_row(&mut store, &[Datum::Int(7), s1.clone()], &tidb_exprctx::NoColumns)
-        .unwrap();
-    t.insert_row(&mut store, &[Datum::Int(8), Datum::Null], &tidb_exprctx::NoColumns)
-        .unwrap();
+    t.insert_row(
+        &mut store,
+        &[Datum::Int(7), s1.clone()],
+        &tidb_exprctx::NoColumns,
+    )
+    .unwrap();
+    t.insert_row(
+        &mut store,
+        &[Datum::Int(8), Datum::Null],
+        &tidb_exprctx::NoColumns,
+    )
+    .unwrap();
     assert_eq!(store.key_count(), 2);
 
     let rows = t
@@ -1082,7 +1155,6 @@ fn insert_encodes_real_bytes_and_scan_decodes() {
         other => panic!("unexpected decoded string datum {other:?}"),
     }
 }
-
 
 #[test]
 fn record_keys_are_the_real_format() {
@@ -1151,7 +1223,10 @@ fn a_short_common_handle_indexes_under_the_key_the_delete_path_computes() {
                     .iter()
                     .enumerate()
                     .map(|(position, _)| tidb_model::IndexColumn {
-                        length: (vec![tidb_datatype::UNSPECIFIED_LENGTH]).get(position).copied().unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
+                        length: (vec![tidb_datatype::UNSPECIFIED_LENGTH])
+                            .get(position)
+                            .copied()
+                            .unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
                         ..tidb_model::IndexColumn::default()
                     })
                     .collect::<Vec<_>>()
@@ -1165,7 +1240,9 @@ fn a_short_common_handle_indexes_under_the_key_the_delete_path_computes() {
         false,
     );
     let written = t
-        .insert_row(&mut store, &[
+        .insert_row(
+            &mut store,
+            &[
                 Datum::Decimal(tidb_datatype::Decimal::from_int(5)),
                 Datum::Int(42),
             ],
@@ -1181,7 +1258,9 @@ fn a_short_common_handle_indexes_under_the_key_the_delete_path_computes() {
     assert_eq!(scanned.len(), 1);
     assert_eq!(scanned[0].0, written, "the write and the read disagree");
 
-    t.delete_row_with_context(&mut store, &scanned[0].0,
+    t.delete_row_with_context(
+        &mut store,
+        &scanned[0].0,
         &crate::StmtContext::for_dml(false, false, false),
     )
     .unwrap();
@@ -1274,23 +1353,39 @@ fn the_mutation_checker_compares_a_stage_with_its_row() {
     let zone = tidb_datatype::SessionTimeZone::utc();
     let written = [Datum::Int(1), Datum::Bytes(b"ab".to_vec())];
     let sh = store.staging();
-    table.insert_row(&mut store, &written, &tidb_exprctx::NoColumns).unwrap();
+    table
+        .insert_row(&mut store, &written, &tidb_exprctx::NoColumns)
+        .unwrap();
     table
         .check_data_consistency(&store, &zone, 42, Some(&written), None, sh)
         .unwrap();
     let error = table
-        .check_data_consistency(&store, &zone, 42, Some(&[Datum::Int(1), Datum::Bytes(b"cd".to_vec())]), None, sh)
+        .check_data_consistency(
+            &store,
+            &zone,
+            42,
+            Some(&[Datum::Int(1), Datum::Bytes(b"cd".to_vec())]),
+            None,
+            sh,
+        )
         .unwrap_err();
     assert!(
         matches!(&error, KvTableError::Mysql(e) if e.code == tidb_errno::errcode::ErrInconsistentIndexedValue),
         "{error:?}"
     );
     table
-        .insert_row(&mut store, &[Datum::Int(2), Datum::Bytes(b"ef".to_vec())], &tidb_exprctx::NoColumns)
+        .insert_row(
+            &mut store,
+            &[Datum::Int(2), Datum::Bytes(b"ef".to_vec())],
+            &tidb_exprctx::NoColumns,
+        )
         .unwrap();
     let error = table
         .check_data_consistency(&store, &zone, 42, Some(&written), None, sh)
         .unwrap_err();
-    assert!(format!("{error:?}").contains("multiple row mutations"), "{error:?}");
+    assert!(
+        format!("{error:?}").contains("multiple row mutations"),
+        "{error:?}"
+    );
     store.release(sh);
 }

@@ -36,20 +36,31 @@ fn rows(session: &mut Session, sql: &str) -> String {
 fn aliases_resolve_in_group_by_and_having() {
     let mut session = Session::new();
     session.run("create table t (a int, v int)").unwrap();
-    session.run("insert into t values (1, 1), (1, 2), (2, 3)").unwrap();
+    session
+        .run("insert into t values (1, 1), (1, 2), (2, 3)")
+        .unwrap();
 
     assert_eq!(
-        rows(&mut session, "select a as g, sum(v) from t group by g order by g"),
+        rows(
+            &mut session,
+            "select a as g, sum(v) from t group by g order by g"
+        ),
         r#"1|"3";2|"3""#
     );
 
     // s = sum(v): both groups have 3, so `s > 2` keeps both, `s > 3` drops both.
     assert_eq!(
-        rows(&mut session, "select a as g, sum(v) s from t group by g having s > 2 order by g"),
+        rows(
+            &mut session,
+            "select a as g, sum(v) s from t group by g having s > 2 order by g"
+        ),
         r#"1|"3";2|"3""#
     );
     assert_eq!(
-        rows(&mut session, "select a as g, sum(v) s from t group by g having s > 3 order by g"),
+        rows(
+            &mut session,
+            "select a as g, sum(v) s from t group by g having s > 3 order by g"
+        ),
         ""
     );
 }

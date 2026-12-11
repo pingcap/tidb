@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `Domain.initLogBackup`: the log backup checkpoint advancer every TiDB
 //! node runs under the `/tidb/br-stream/owner` election. Dropping the
 //! handle stops the daemon loop and closes the owner manager (Go
@@ -20,7 +19,9 @@
 
 use std::sync::Arc;
 
-use tidb_br::streamhelper::advancer::{owner_id_for_log_backup, CheckpointAdvancer, OWNER_PATH, OWNER_PROMPT};
+use tidb_br::streamhelper::advancer::{
+    owner_id_for_log_backup, CheckpointAdvancer, OWNER_PATH, OWNER_PROMPT,
+};
 use tidb_br::streamhelper::advancer_env::{ClusterEnv, TikvLockResolver};
 use tidb_br::streamhelper::daemon::OwnerDaemon;
 use tidb_br::streamhelper::MetaDataClient;
@@ -72,7 +73,8 @@ pub(crate) fn init_log_backup(
     );
     let adv = CheckpointAdvancer::new_tidb(Arc::new(env));
     // Go `OwnerManagerForLogBackup`.
-    let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+    let (ctx, cancel) =
+        tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
     let owner: Arc<dyn tidb_owner::Manager> = Arc::new(tidb_owner::OwnerManager::new(
         tidb_owner::Context::background(),
         etcd as Arc<dyn tidb_owner::OwnerStore>,
@@ -94,5 +96,9 @@ pub(crate) fn init_log_backup(
         .name("logBackupAdvancer".into())
         .spawn(run)
         .map_err(|e| e.to_string())?;
-    Ok(Some(LogBackupAdvancer { cancel, owner, loop_thread: Some(loop_thread) }))
+    Ok(Some(LogBackupAdvancer {
+        cancel,
+        owner,
+        loop_thread: Some(loop_thread),
+    }))
 }

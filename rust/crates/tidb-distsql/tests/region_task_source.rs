@@ -18,8 +18,8 @@ use prost::Message;
 use tidb_copr::region_task::RegionTaskEnvelope;
 use tidb_copr::region_task::RegionTaskEpoch;
 use tidb_copr::region_task::RegionTaskPeer;
-use tidb_kv::KeyRange;
 use tidb_copr::region_task::VersionedRegionKeyRange;
+use tidb_kv::KeyRange;
 use tidb_proto::StoreBatchTask;
 
 #[test]
@@ -42,7 +42,8 @@ fn store_batch_task_preserves_region_epoch_peer_ranges_and_bucket_version() {
         ranges: vec![KeyRange {
             start_key: b"a".to_vec().into(),
             end_key: b"b".to_vec().into(),
-        }].into(),
+        }]
+        .into(),
         task_id: 42,
         versioned_ranges: vec![VersionedRegionKeyRange {
             range: KeyRange {
@@ -78,7 +79,12 @@ fn store_batch_task_preserves_region_epoch_peer_ranges_and_bucket_version() {
     assert_eq!(decoded.task_id, 42);
     assert_eq!(decoded.versioned_ranges[0].read_ts, 99);
     assert_eq!(
-        decoded.versioned_ranges[0].range.as_ref().unwrap().start.as_ref(),
+        decoded.versioned_ranges[0]
+            .range
+            .as_ref()
+            .unwrap()
+            .start
+            .as_ref(),
         b"p"
     );
     assert_eq!(decoded.buckets_version, 202);
@@ -107,7 +113,8 @@ fn absent_region_metadata_stays_absent_and_ranges_keep_order() {
                 start_key: vec![0].into(),
                 end_key: vec![1].into(),
             },
-        ].into(),
+        ]
+        .into(),
         ..Default::default()
     };
     let decoded = StoreBatchTask::decode(envelope.encode_to_vec().as_slice()).unwrap();

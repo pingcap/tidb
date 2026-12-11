@@ -6,13 +6,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use crate::error::StaticError;
 use crate::kv::GetOption;
 use crate::pd::{PdClient, PdRpcClient};
 use crate::request::{EncodeKeyspace, KeyMode, Keyspace, TruncateKeyspace};
 use crate::transaction::buffer::scan_memdb_and_fetch;
 use crate::transaction::unionstore::MemDb;
 use crate::transaction::KvSnapshot;
-use crate::error::StaticError;
 use crate::{BoundRange, Key, KvPair, Result, Value, ValueEntry};
 
 /// client-go `KVUnionStore`: the MemDB answers what it holds (a pipelined
@@ -37,7 +37,11 @@ impl<PdC: PdClient> Clone for UnionStore<PdC> {
 
 impl<PdC: PdClient> UnionStore<PdC> {
     /// client-go `NewUnionStore`.
-    pub(crate) fn new(memdb: Arc<MemDb>, snapshot: Arc<KvSnapshot<PdC>>, keyspace: Keyspace) -> Self {
+    pub(crate) fn new(
+        memdb: Arc<MemDb>,
+        snapshot: Arc<KvSnapshot<PdC>>,
+        keyspace: Keyspace,
+    ) -> Self {
         Self {
             memdb,
             snapshot,
@@ -113,7 +117,10 @@ impl<PdC: PdClient> UnionStore<PdC> {
         options: &[GetOption],
     ) -> Result<BTreeMap<Key, ValueEntry>> {
         let keys = keys.into_iter().map(Into::into).collect::<Vec<Key>>();
-        let raw_keys = keys.iter().map(|key| Vec::from(key.clone())).collect::<Vec<_>>();
+        let raw_keys = keys
+            .iter()
+            .map(|key| Vec::from(key.clone()))
+            .collect::<Vec<_>>();
         let buffered = self.memdb.batch_get(&raw_keys)?;
         let mut entries = BTreeMap::new();
         let mut missing = Vec::new();
@@ -127,7 +134,11 @@ impl<PdC: PdClient> UnionStore<PdC> {
             }
         }
         if !missing.is_empty() {
-            entries.extend(self.snapshot.batch_get_with_options(missing, options).await?);
+            entries.extend(
+                self.snapshot
+                    .batch_get_with_options(missing, options)
+                    .await?,
+            );
         }
         Ok(entries)
     }
@@ -153,9 +164,14 @@ impl<PdC: PdClient> UnionStore<PdC> {
         let keyspace = self.keyspace;
         let range = range.into().encode_keyspace(keyspace, KeyMode::Txn);
         let snapshot = &self.snapshot;
-        let pairs = scan_memdb_and_fetch(&self.memdb, keyspace, range, limit, reverse, |range, limit| {
-            snapshot.scan_physical(range, limit, key_only, reverse)
-        })
+        let pairs = scan_memdb_and_fetch(
+            &self.memdb,
+            keyspace,
+            range,
+            limit,
+            reverse,
+            |range, limit| snapshot.scan_physical(range, limit, key_only, reverse),
+        )
         .await?;
         Ok(pairs.map(|pair| pair.truncate_keyspace(keyspace)).collect())
     }

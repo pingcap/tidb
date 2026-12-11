@@ -18,10 +18,12 @@
 
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
+mod analyze_commit_size_source;
 mod base_join_probe_source;
 mod concurrent_entry_map_source;
 mod cteutil_source;
 mod ddl_job_queue_executor_source;
+mod explain_exec_source;
 mod hash_join_v2_source;
 mod hash_table_v2_source;
 mod index_entry_go_bytes;
@@ -34,8 +36,6 @@ mod row_decoder_source;
 mod table_mode_transition_source;
 mod tagged_ptr_source;
 mod window_executor_source;
-mod explain_exec_source;
-mod analyze_commit_size_source;
 
 mod analyze_panic_error_source;
 mod brie_source;

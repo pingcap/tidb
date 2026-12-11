@@ -24,9 +24,9 @@
 //! in its per-statement reads as a [`TableRowStatsSnapshot`]. Either way the tables
 //! walked are the statement's own schema.
 
-use tidb_table::tables::TableCommon;
-use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_datatype::{UNSPECIFIED_LENGTH, VAR_STORAGE_LEN};
+use tidb_infoschema::SessionExtendedInfoSchema;
+use tidb_table::tables::TableCommon;
 
 /// `(rows, average row length, data length, index length)`.
 pub type StorageEstimate = (u64, u64, u64, u64);
@@ -62,12 +62,17 @@ pub fn physical_table_ids(catalog: &SessionExtendedInfoSchema) -> Vec<i64> {
     let mut ids = Vec::new();
     for database in catalog.database_names() {
         for name in catalog.table_names(&database).unwrap_or_default() {
-            let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_in(&database, &name) else {
+            let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_in(&database, &name)
+            else {
                 continue;
             };
             ids.push(table.table_id());
             if let Some(pi) = table.meta().read().get_partition_info() {
-                ids.extend(pi.read().definitions.map_visible(|definition| definition.id));
+                ids.extend(
+                    pi.read()
+                        .definitions
+                        .map_visible(|definition| definition.id),
+                );
             }
         }
     }
@@ -87,12 +92,16 @@ pub struct TableRowStatsSnapshot {
 
 /// The estimates of every stored table in `catalog` from `source`.
 #[must_use]
-pub fn estimates_from(catalog: &SessionExtendedInfoSchema, source: &dyn TableSizeSource) -> Vec<TableStorageEstimate> {
+pub fn estimates_from(
+    catalog: &SessionExtendedInfoSchema,
+    source: &dyn TableSizeSource,
+) -> Vec<TableStorageEstimate> {
     let stats = SizeStats { source };
     let mut estimates = Vec::new();
     for database in catalog.database_names() {
         for name in catalog.table_names(&database).unwrap_or_default() {
-            let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_in(&database, &name) else {
+            let Some(tidb_infoschema::TableEntry::Kv(table)) = catalog.table_in(&database, &name)
+            else {
                 continue;
             };
             let partitions = table
@@ -176,7 +185,11 @@ impl SizeStats<'_> {
         if let Some(pi) = table.meta().read().get_partition_info() {
             rows = 0;
             data = 0;
-            for id in pi.read().definitions.map_visible(|definition| definition.id) {
+            for id in pi
+                .read()
+                .definitions
+                .map_visible(|definition| definition.id)
+            {
                 let partition_rows = self.table_rows(id);
                 rows = rows.wrapping_add(partition_rows);
                 let (partition_data, partition_index) =
@@ -192,7 +205,12 @@ impl SizeStats<'_> {
     /// width per row, a variable-width one its histogram's total size; an
     /// index part costs its column's length, or its prefix per row. Global
     /// indexes count at the table level, local ones per partition.
-    fn data_and_index_length(&self, table: &TableCommon, physical_id: i64, rows: u64) -> (u64, u64) {
+    fn data_and_index_length(
+        &self,
+        table: &TableCommon,
+        physical_id: i64,
+        rows: u64,
+    ) -> (u64, u64) {
         let mut column_lengths = vec![0_u64; table.columns().len()];
         let mut data = 0_u64;
         for (offset, column) in table.columns().iter().enumerate() {

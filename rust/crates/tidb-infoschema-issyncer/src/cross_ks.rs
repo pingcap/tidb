@@ -74,7 +74,11 @@ pub fn skip_loading_diff<S: MetaSnapshot>(
     // TruncateTable, ExchangePartition, etc."
     let is_related_to_system_tables =
         tidb_infoschema::is_system_table_in_next_gen(latest, is_legacy_next_gen, diff.table_id)
-            || tidb_infoschema::is_system_table_in_next_gen(latest, is_legacy_next_gen, diff.old_table_id);
+            || tidb_infoschema::is_system_table_in_next_gen(
+                latest,
+                is_legacy_next_gen,
+                diff.old_table_id,
+            );
     if is_related_to_system_tables || !is_legacy_next_gen {
         return Ok(!is_related_to_system_tables);
     }
@@ -82,8 +86,15 @@ pub fn skip_loading_diff<S: MetaSnapshot>(
     // Resolve unknown IDs from the same snapshot used to apply the diffs,
     // including later changes in this batch, so assumed servers can
     // acknowledge the table's MDL."
-    let old_schema_id = if diff.old_schema_id == 0 { diff.schema_id } else { diff.old_schema_id };
-    for (schema_id, table_id) in [(diff.schema_id, diff.table_id), (old_schema_id, diff.old_table_id)] {
+    let old_schema_id = if diff.old_schema_id == 0 {
+        diff.schema_id
+    } else {
+        diff.old_schema_id
+    };
+    for (schema_id, table_id) in [
+        (diff.schema_id, diff.table_id),
+        (old_schema_id, diff.old_table_id),
+    ] {
         if table_id == 0 || latest.table_item_by_id(table_id).is_some() {
             continue;
         }
@@ -95,7 +106,9 @@ pub fn skip_loading_diff<S: MetaSnapshot>(
             continue;
         }
         let table = with_meta_reader(snapshot, |meta| meta.table(schema_id, table_id))?;
-        if table.is_some_and(|table| tidb_metadef::is_builtin_system_table(&database_name, table.name.lowercase())) {
+        if table.is_some_and(|table| {
+            tidb_metadef::is_builtin_system_table(&database_name, table.name.lowercase())
+        }) {
             return Ok(false);
         }
     }
@@ -120,17 +133,23 @@ pub fn skip_mdl_check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_infoschema::SessionExtendedInfoSchema;
+    use tidb_ast::CiString;
     use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs};
+    use tidb_infoschema::SessionExtendedInfoSchema;
     use tidb_meta::transaction::{MemoryTransaction, Mutator};
-    use tidb_structure::transaction::RawTransaction;
     use tidb_metadef::system::GLOBAL_PRIV_TABLE_ID;
     use tidb_metadef::RESERVED_GLOBAL_ID_UPPER_BOUND as RESERVED;
-    use tidb_ast::CiString;
     use tidb_model::{db::DBInfo, table_info::TableInfo, SchemaState};
+    use tidb_structure::transaction::RawTransaction;
 
     fn table(id: i64, db_id: i64, name: &str) -> TableInfo {
-        TableInfo { id, db_id, name: CiString::new(name.to_owned()), state: SchemaState::PUBLIC, ..TableInfo::default() }
+        TableInfo {
+            id,
+            db_id,
+            name: CiString::new(name.to_owned()),
+            state: SchemaState::PUBLIC,
+            ..TableInfo::default()
+        }
     }
 
     fn database(id: i64, name: &str, tables: Vec<TableInfo>) -> GoShared<DBInfo> {
@@ -138,7 +157,9 @@ mod tests {
             id,
             name: CiString::new(name.to_owned()),
             state: SchemaState::PUBLIC,
-            deprecated_tables: GoSharedPointerSlice::from_handles(tables.into_iter().map(|t| Some(GoShared::new(t))).collect()),
+            deprecated_tables: GoSharedPointerSlice::from_handles(
+                tables.into_iter().map(|t| Some(GoShared::new(t))).collect(),
+            ),
             ..DBInfo::default()
         })
     }
@@ -146,7 +167,14 @@ mod tests {
     /// Go's cached schema: `mysql` (id 2) with the built-in `stats_meta`
     /// (9999) and `custom_table` (10000), plus `test` (id 1).
     fn cached_schema(with_test: bool) -> SessionExtendedInfoSchema {
-        let mut databases = vec![database(2, "mysql", vec![table(9999, 2, "stats_meta"), table(10000, 2, "custom_table")])];
+        let mut databases = vec![database(
+            2,
+            "mysql",
+            vec![
+                table(9999, 2, "stats_meta"),
+                table(10000, 2, "custom_table"),
+            ],
+        )];
         if with_test {
             databases.push(database(1, "test", vec![]));
         }
@@ -154,7 +182,11 @@ mod tests {
     }
 
     fn diff(table_id: i64, old_table_id: i64) -> SchemaDiff {
-        SchemaDiff { table_id, old_table_id, ..Default::default() }
+        SchemaDiff {
+            table_id,
+            old_table_id,
+            ..Default::default()
+        }
     }
 
     /// A meta snapshot over a source transaction.
@@ -162,10 +194,18 @@ mod tests {
 
     impl MetaSnapshot for Snapshot {
         fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, ClusterCatalogError> {
-            self.0.get(key).map_err(|error| ClusterCatalogError::Snapshot(error.to_string()))
+            self.0
+                .get(key)
+                .map_err(|error| ClusterCatalogError::Snapshot(error.to_string()))
         }
         fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-            Ok(self.0.entries().range(prefix.to_vec()..).take_while(|(key, _)| key.starts_with(prefix)).map(|(key, value)| (key.clone(), value.clone())).collect())
+            Ok(self
+                .0
+                .entries()
+                .range(prefix.to_vec()..)
+                .take_while(|(key, _)| key.starts_with(prefix))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect())
         }
     }
 
@@ -183,8 +223,18 @@ mod tests {
     #[test]
     fn test_loader_skip_loading_diff() {
         let empty = empty();
-        for (table, old) in [(0, 0), (100, 0), (0, 100), (100, 100), (RESERVED, 0), (0, RESERVED), (RESERVED, RESERVED)] {
-            assert!(!skip_loading_diff(&mut unread(), &empty, false, false, &diff(table, old)).unwrap());
+        for (table, old) in [
+            (0, 0),
+            (100, 0),
+            (0, 100),
+            (100, 100),
+            (RESERVED, 0),
+            (0, RESERVED),
+            (RESERVED, RESERVED),
+        ] {
+            assert!(
+                !skip_loading_diff(&mut unread(), &empty, false, false, &diff(table, old)).unwrap()
+            );
         }
         let latest = cached_schema(false);
         for legacy in [false, true] {
@@ -195,7 +245,8 @@ mod tests {
                 (10000, true, true),
                 (GLOBAL_PRIV_TABLE_ID, false, true),
             ] {
-                let want = tidb_config_kerneltype::is_classic() || if legacy { skip_legacy } else { skip_native };
+                let want = tidb_config_kerneltype::is_classic()
+                    || if legacy { skip_legacy } else { skip_native };
                 for diff in [diff(id, 0), diff(0, id), diff(id, id)] {
                     // The cached mysql schema has no unknown built-in to
                     // resolve, so none of these reads the snapshot.
@@ -208,11 +259,20 @@ mod tests {
             }
             // "AffectedOpts alone must not make a diff relevant to system tables."
             for affected in [
-                tidb_model::AffectedOption { schema_id: 2, table_id: 9999, ..Default::default() },
-                tidb_model::AffectedOption { old_schema_id: 2, old_table_id: GLOBAL_PRIV_TABLE_ID, ..Default::default() },
+                tidb_model::AffectedOption {
+                    schema_id: 2,
+                    table_id: 9999,
+                    ..Default::default()
+                },
+                tidb_model::AffectedOption {
+                    old_schema_id: 2,
+                    old_table_id: GLOBAL_PRIV_TABLE_ID,
+                    ..Default::default()
+                },
             ] {
                 let mut diff = diff(100, 100);
-                diff.affected_options = GoSharedPointerSlice::from_handles(vec![Some(GoShared::new(affected))]);
+                diff.affected_options =
+                    GoSharedPointerSlice::from_handles(vec![Some(GoShared::new(affected))]);
                 assert!(skip_loading_diff(&mut unread(), &latest, true, legacy, &diff).unwrap());
             }
         }
@@ -229,40 +289,145 @@ mod tests {
         let snapshot_with = |table_name: Option<&str>| {
             let mut txn = MemoryTransaction::default();
             let meta = Mutator::new(&mut txn);
-            meta.create_database(&DBInfo { id: 2, name: CiString::new("mysql".to_owned()), ..DBInfo::default() }).unwrap();
+            meta.create_database(&DBInfo {
+                id: 2,
+                name: CiString::new("mysql".to_owned()),
+                ..DBInfo::default()
+            })
+            .unwrap();
             if let Some(name) = table_name {
                 meta.create_table_or_view(2, &table(101, 2, name)).unwrap();
             }
             drop(meta);
             Snapshot(txn)
         };
-        let schema_diff = |schema_id: i64, old_schema_id: i64, table_id: i64, old_table_id: i64| SchemaDiff {
-            schema_id,
-            old_schema_id,
-            table_id,
-            old_table_id,
-            ..Default::default()
-        };
+        let schema_diff =
+            |schema_id: i64, old_schema_id: i64, table_id: i64, old_table_id: i64| SchemaDiff {
+                schema_id,
+                old_schema_id,
+                table_id,
+                old_table_id,
+                ..Default::default()
+            };
         // (name, diff, the stored table's name, native, skip, reads)
         for (name, diff, table_name, native, skip, reads) in [
-            ("new built-in", schema_diff(2, 0, 101, 0), Some("global_priv"), false, false, true),
-            ("custom mysql table", schema_diff(2, 0, 101, 0), Some("custom_new"), false, true, true),
-            ("missing table", schema_diff(2, 0, 101, 0), None, false, true, true),
-            ("cached built-in", schema_diff(2, 0, 9999, 0), None, false, false, false),
-            ("cached custom table", schema_diff(2, 0, 10000, 0), None, false, true, false),
-            ("user database", schema_diff(1, 0, 101, 0), None, false, true, false),
-            ("unknown database", schema_diff(3, 0, 101, 0), None, false, true, false),
-            ("zero table ID", schema_diff(2, 0, 0, 0), None, false, true, false),
-            ("old ID in same database", schema_diff(2, 0, 0, 101), Some("global_priv"), false, false, true),
-            ("old database ID", schema_diff(1, 2, 0, 101), Some("global_priv"), false, false, true),
-            ("old user database", schema_diff(2, 1, 0, 101), None, false, true, false),
-            ("native NextGen", schema_diff(2, 0, 101, 0), None, true, true, false),
+            (
+                "new built-in",
+                schema_diff(2, 0, 101, 0),
+                Some("global_priv"),
+                false,
+                false,
+                true,
+            ),
+            (
+                "custom mysql table",
+                schema_diff(2, 0, 101, 0),
+                Some("custom_new"),
+                false,
+                true,
+                true,
+            ),
+            (
+                "missing table",
+                schema_diff(2, 0, 101, 0),
+                None,
+                false,
+                true,
+                true,
+            ),
+            (
+                "cached built-in",
+                schema_diff(2, 0, 9999, 0),
+                None,
+                false,
+                false,
+                false,
+            ),
+            (
+                "cached custom table",
+                schema_diff(2, 0, 10000, 0),
+                None,
+                false,
+                true,
+                false,
+            ),
+            (
+                "user database",
+                schema_diff(1, 0, 101, 0),
+                None,
+                false,
+                true,
+                false,
+            ),
+            (
+                "unknown database",
+                schema_diff(3, 0, 101, 0),
+                None,
+                false,
+                true,
+                false,
+            ),
+            (
+                "zero table ID",
+                schema_diff(2, 0, 0, 0),
+                None,
+                false,
+                true,
+                false,
+            ),
+            (
+                "old ID in same database",
+                schema_diff(2, 0, 0, 101),
+                Some("global_priv"),
+                false,
+                false,
+                true,
+            ),
+            (
+                "old database ID",
+                schema_diff(1, 2, 0, 101),
+                Some("global_priv"),
+                false,
+                false,
+                true,
+            ),
+            (
+                "old user database",
+                schema_diff(2, 1, 0, 101),
+                None,
+                false,
+                true,
+                false,
+            ),
+            (
+                "native NextGen",
+                schema_diff(2, 0, 101, 0),
+                None,
+                true,
+                true,
+                false,
+            ),
         ] {
-            let mut snapshot = if reads { snapshot_with(table_name) } else { unread() };
-            assert_eq!(skip_loading_diff(&mut snapshot, &latest, true, !native, &diff).unwrap(), skip, "{name}");
+            let mut snapshot = if reads {
+                snapshot_with(table_name)
+            } else {
+                unread()
+            };
+            assert_eq!(
+                skip_loading_diff(&mut snapshot, &latest, true, !native, &diff).unwrap(),
+                skip,
+                "{name}"
+            );
         }
         // "lookup error": the snapshot's failure is the loader's.
-        let error = skip_loading_diff(&mut unread(), &latest, true, true, &schema_diff(2, 0, 101, 0)).unwrap_err();
+        let error = skip_loading_diff(
+            &mut unread(),
+            &latest,
+            true,
+            true,
+            &schema_diff(2, 0, 101, 0),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("unexpected read"), "{error}");
     }
 
@@ -270,7 +435,13 @@ mod tests {
     #[test]
     fn test_syncer_skip_mdl_check() {
         let empty = empty();
-        for tables in [vec![], vec![123], vec![123, 456], vec![RESERVED], vec![123, RESERVED]] {
+        for tables in [
+            vec![],
+            vec![123],
+            vec![123, 456],
+            vec![RESERVED],
+            vec![123, RESERVED],
+        ] {
             assert!(!skip_mdl_check(false, &tables, &empty, false));
         }
         let latest = cached_schema(false);
@@ -283,8 +454,13 @@ mod tests {
                 (10000, true, true),
                 (GLOBAL_PRIV_TABLE_ID, false, true),
             ] {
-                let want = tidb_config_kerneltype::is_classic() || if legacy { skip_legacy } else { skip_native };
-                assert_eq!(skip_mdl_check(true, &[id], &latest, legacy), want, "legacy={legacy} id={id}");
+                let want = tidb_config_kerneltype::is_classic()
+                    || if legacy { skip_legacy } else { skip_native };
+                assert_eq!(
+                    skip_mdl_check(true, &[id], &latest, legacy),
+                    want,
+                    "legacy={legacy} id={id}"
+                );
                 assert_eq!(skip_mdl_check(true, &[123, id], &latest, legacy), want);
             }
         }

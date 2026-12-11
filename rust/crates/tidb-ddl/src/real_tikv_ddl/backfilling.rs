@@ -90,7 +90,8 @@ pub(super) struct BackfillExecutor<'a> {
     pub shrink_end_key: bool,
     /// Go `BackfillData` for one batch of `[start, end)` of at most the
     /// given rows.
-    pub backfill_data: &'a (dyn Fn(&[u8], &[u8], usize) -> Result<BatchStep, ClusterDdlError> + Sync),
+    pub backfill_data:
+        &'a (dyn Fn(&[u8], &[u8], usize) -> Result<BatchStep, ClusterDdlError> + Sync),
     /// Go `GetRangeEndKey`.
     pub range_end_key: &'a (dyn Fn(&[u8], &[u8]) -> Result<Vec<u8>, ClusterDdlError> + Sync),
     /// Go `reorgInfo.UpdateReorgMeta(nextKey, sessPool)`; a failure is only
@@ -254,7 +255,11 @@ pub(super) fn load_table_ranges(
     let ranges = loop {
         info(
             "load table ranges from PD",
-            vec![pid.clone(), hex_field("start key", start_key), hex_field("end key", end_key)],
+            vec![
+                pid.clone(),
+                hex_field("start key", start_key),
+                hex_field("end key", end_key),
+            ],
         );
         if let Some(value) =
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/loadTableRangesFromPDErr")
@@ -268,10 +273,15 @@ pub(super) fn load_table_ranges(
             .batch_load_regions_with_key_range(start_key, end_key, limit)
             .map_err(ClusterDdlError::backfill_message)?;
         let mut mock_err = false;
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeLoadRangeFromPD", &mut mock_err);
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/beforeLoadRangeFromPD",
+            &mut mock_err,
+        );
         if mock_err {
             return Err(ClusterDdlError::backfill_message(
-                tidb_kv::kv_errors::ERR_TXN_RETRYABLE.gen_with_stack_by_args(&[]).to_string(),
+                tidb_kv::kv_errors::ERR_TXN_RETRYABLE
+                    .gen_with_stack_by_args(&[])
+                    .to_string(),
             ));
         }
         match validate_and_fill_ranges(&mut ranges, start_key, end_key) {
@@ -294,7 +304,10 @@ pub(super) fn load_table_ranges(
             tidb_log::Field::new("range count", tidb_log::Value::I64(ranges.len() as i64)),
         ],
     );
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterLoadTableRanges", &mut ranges.len());
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/ddl/afterLoadTableRanges",
+        &mut ranges.len(),
+    );
     Ok(ranges)
 }
 
@@ -424,7 +437,10 @@ pub(super) fn write_physical_table_record(
                         return;
                     };
                     crate::job_ctx::attach_top_profiling_info(exec.job_id, exec.job_query);
-                    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockBackfillRunErr").is_some() && id == 0 {
+                    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockBackfillRunErr")
+                        .is_some()
+                        && id == 0
+                    {
                         let result = BackfillResult {
                             task_id: task.id,
                             added_count: 0,
@@ -440,19 +456,31 @@ pub(super) fn write_physical_table_record(
                         }
                         continue;
                     }
-                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockHighLoadForAddIndex", |_| {
-                        tidb_topsql::mock_high_cpu_load(exec.job_query, &["alter"], 5);
-                    });
-                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockBackfillSlow", |_| {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                    });
+                    tidb_failpoint::inject(
+                        "github.com/pingcap/tidb/pkg/ddl/mockHighLoadForAddIndex",
+                        |_| {
+                            tidb_topsql::mock_high_cpu_load(exec.job_query, &["alter"], 5);
+                        },
+                    );
+                    tidb_failpoint::inject(
+                        "github.com/pingcap/tidb/pkg/ddl/mockBackfillSlow",
+                        |_| {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        },
+                    );
                     // A stopped step drains the tasks it will not run:
                     // `handle_backfill_task` returns them unstarted.
                     // Go `backfillWorker.run`'s `util.Recover`: a panicking
                     // task reports `ErrReorgPanic`.
                     let task_id = task.id;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        handle_backfill_task(exec, task, batch_cnt.load(Ordering::SeqCst), stop, total)
+                        handle_backfill_task(
+                            exec,
+                            task,
+                            batch_cnt.load(Ordering::SeqCst),
+                            stop,
+                            total,
+                        )
                     }))
                     .unwrap_or_else(|_| BackfillResult {
                         task_id,
@@ -461,7 +489,9 @@ pub(super) fn write_physical_table_record(
                         warnings: Vec::new(),
                         done: false,
                         err: Some(TableRecordOutcome::Failed(LockSqlError::from(
-                            tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_REORG_PANIC.gen_with_stack_by_args(&[])),
+                            tidb_terror::MysqlError::from_terror(
+                                &tidb_dbterror::ERR_REORG_PANIC.gen_with_stack_by_args(&[]),
+                            ),
                         ))),
                     });
                     let failed = result.err.is_some();
@@ -495,7 +525,9 @@ pub(super) fn write_physical_table_record(
                 ) {
                     Ok(ranges) => ranges,
                     Err(error) => {
-                        *generate_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+                        *generate_error
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
                         stop.store(true, Ordering::SeqCst);
                         break;
                     }
@@ -507,7 +539,10 @@ pub(super) fn write_physical_table_record(
                     "start backfill workers to reorg record",
                     vec![
                         tidb_log::Field::new("workerCnt", tidb_log::Value::I64(worker_cnt as i64)),
-                        tidb_log::Field::new("regionCnt", tidb_log::Value::I64(kv_ranges.len() as i64)),
+                        tidb_log::Field::new(
+                            "regionCnt",
+                            tidb_log::Value::I64(kv_ranges.len() as i64),
+                        ),
                         hex_field("startKey", &start),
                         hex_field("endKey", &end),
                     ],
@@ -521,7 +556,8 @@ pub(super) fn write_physical_table_record(
                     }
                     let end_key = if exec.shrink_end_key {
                         // Go `getActualEndKey`: a failure keeps the region end.
-                        (exec.range_end_key)(range_start, range_end).unwrap_or_else(|_| range_end.clone())
+                        (exec.range_end_key)(range_start, range_end)
+                            .unwrap_or_else(|_| range_end.clone())
                     } else {
                         range_end.clone()
                     };
@@ -550,7 +586,10 @@ pub(super) fn write_physical_table_record(
         let mut cnt = 0;
         let mut last_config = Instant::now();
         loop {
-            if spawn_tx.is_some() && generated.load(Ordering::SeqCst) && live.load(Ordering::SeqCst) == 0 {
+            if spawn_tx.is_some()
+                && generated.load(Ordering::SeqCst)
+                && live.load(Ordering::SeqCst) == 0
+            {
                 spawn_tx = None;
             }
             if spawn_tx.is_some() && last_config.elapsed() >= UPDATE_DDL_JOB_REORG_CFG_INTERVAL {
@@ -564,7 +603,10 @@ pub(super) fn write_physical_table_record(
                         workers.push(spawn_worker(workers.len(), result_tx));
                     }
                     while workers.len() > target {
-                        workers.pop().expect("more workers than the target").store(true, Ordering::SeqCst);
+                        workers
+                            .pop()
+                            .expect("more workers than the target")
+                            .store(true, Ordering::SeqCst);
                     }
                 }
             }
@@ -579,7 +621,10 @@ pub(super) fn write_physical_table_record(
                 tidb_ddl_logutil::ddl_logger().warn(
                     "backfill worker failed",
                     &[
-                        tidb_log::Field::new("total added count", tidb_log::Value::I64(total.load(Ordering::SeqCst))),
+                        tidb_log::Field::new(
+                            "total added count",
+                            tidb_log::Value::I64(total.load(Ordering::SeqCst)),
+                        ),
                         hex_field("start key", start_key),
                         hex_field("result next key", &result.next_key),
                     ],
@@ -596,11 +641,17 @@ pub(super) fn write_physical_table_record(
             keeper.update_next_key(result.task_id, result.next_key);
             if cnt % (workers.len().max(1) * 4) == 0 {
                 (exec.update_reorg_meta)(&keeper.next_key);
-                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterUpdateReorgMeta", &mut ());
+                tidb_failpoint::inject_call(
+                    "github.com/pingcap/tidb/pkg/ddl/afterUpdateReorgMeta",
+                    &mut (),
+                );
             }
         }
     });
-    if let Some(error) = generate_error.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+    if let Some(error) = generate_error
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
         return Err(error);
     }
     // Go persists the reorg handle only at the result loop's periodic
@@ -608,7 +659,9 @@ pub(super) fn write_physical_table_record(
     // and a later run resumes from that checkpoint.
     let next_key = partial.remove(&keeper.current).unwrap_or(keeper.next_key);
     match failure {
-        Some(TableRecordOutcome::Failed(error)) => Ok((TableRecordOutcome::Failed(error), next_key)),
+        Some(TableRecordOutcome::Failed(error)) => {
+            Ok((TableRecordOutcome::Failed(error), next_key))
+        }
         // A stopped task (the job stopped being runnable).
         Some(_) => Ok((TableRecordOutcome::Interrupted, next_key)),
         None if stop.load(Ordering::SeqCst) || !all_done || next_key.as_slice() < end_key => {
@@ -618,7 +671,10 @@ pub(super) fn write_physical_table_record(
             info(
                 "backfill workers successfully processed",
                 vec![
-                    tidb_log::Field::new("total added count", tidb_log::Value::I64(total.load(Ordering::SeqCst))),
+                    tidb_log::Field::new(
+                        "total added count",
+                        tidb_log::Value::I64(total.load(Ordering::SeqCst)),
+                    ),
                     hex_field("start key", start_key),
                 ],
             );
@@ -652,8 +708,17 @@ mod tests {
     fn validate_and_fill_ranges_clamps_and_checks_continuity() {
         let mut ranges = vec![(Vec::new(), b"c".to_vec()), (b"c".to_vec(), Vec::new())];
         validate_and_fill_ranges(&mut ranges, b"b", b"x").unwrap();
-        assert_eq!(ranges, [(b"b".to_vec(), b"c".to_vec()), (b"c".to_vec(), b"x".to_vec())]);
-        let mut gap = vec![(b"a".to_vec(), b"c".to_vec()), (b"d".to_vec(), b"z".to_vec())];
+        assert_eq!(
+            ranges,
+            [
+                (b"b".to_vec(), b"c".to_vec()),
+                (b"c".to_vec(), b"x".to_vec())
+            ]
+        );
+        let mut gap = vec![
+            (b"a".to_vec(), b"c".to_vec()),
+            (b"d".to_vec(), b"z".to_vec()),
+        ];
         assert!(validate_and_fill_ranges(&mut gap, b"b", b"x")
             .unwrap_err()
             .to_string()
@@ -678,7 +743,8 @@ mod tests {
                 start: &[u8],
                 _end: &[u8],
             ) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
-                let bounds: [(&[u8], &[u8]); 4] = [(b"", b"c"), (b"c", b"f"), (b"f", b"k"), (b"k", b"")];
+                let bounds: [(&[u8], &[u8]); 4] =
+                    [(b"", b"c"), (b"c", b"f"), (b"f", b"k"), (b"k", b"")];
                 Ok(bounds
                     .iter()
                     .filter(|(_, end)| end.is_empty() || *end > start)
@@ -689,7 +755,12 @@ mod tests {
                     })
                     .collect())
             }
-            fn split_regions(&self, _: Vec<Vec<u8>>, _: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
+            fn split_regions(
+                &self,
+                _: Vec<Vec<u8>>,
+                _: bool,
+                _: Option<i64>,
+            ) -> (Vec<u64>, Option<String>) {
                 (Vec::new(), None)
             }
             fn wait_scatter_region_finish(&self, _: u64, _: i64) -> Result<(), String> {
@@ -715,12 +786,26 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
             if start == b"f" && end == b"j" {
-                return Ok(BatchStep::Failed(LockSqlError::from(tidb_terror::MysqlError::unknown("dup"))));
+                return Ok(BatchStep::Failed(LockSqlError::from(
+                    tidb_terror::MysqlError::unknown("dup"),
+                )));
             }
-            Ok(BatchStep::Advanced { next_key: end.to_vec(), done: true, scanned: 1, added: 1, batch_warnings: Vec::new() })
+            Ok(BatchStep::Advanced {
+                next_key: end.to_vec(),
+                done: true,
+                scanned: 1,
+                added: 1,
+                batch_warnings: Vec::new(),
+            })
         };
         // Row tasks shrink to the last row (`GetRangeEndKey`).
-        let range_end = |_start: &[u8], end: &[u8]| Ok(if end == b"k" { b"j".to_vec() } else { end.to_vec() });
+        let range_end = |_start: &[u8], end: &[u8]| {
+            Ok(if end == b"k" {
+                b"j".to_vec()
+            } else {
+                end.to_vec()
+            })
+        };
         let updates = Mutex::new(Vec::new());
         let update = |key: &[u8]| updates.lock().unwrap().push(key.to_vec());
         let exec = BackfillExecutor {
@@ -737,7 +822,8 @@ mod tests {
             update_reorg_meta: &update,
         };
         let (total, mut warnings) = (AtomicI64::new(0), Vec::new());
-        let (outcome, next) = write_physical_table_record(&exec, b"a", b"z", &total, &mut warnings).unwrap();
+        let (outcome, next) =
+            write_physical_table_record(&exec, b"a", b"z", &total, &mut warnings).unwrap();
         assert!(matches!(outcome, TableRecordOutcome::Done));
         assert_eq!(next, b"z");
         assert_eq!(total.load(Ordering::SeqCst), 4);
@@ -752,7 +838,10 @@ mod tests {
                 (b"k".to_vec(), b"z".to_vec())
             ]
         );
-        assert!(threads.lock().unwrap().len() > 1, "the tasks ran on several workers");
+        assert!(
+            threads.lock().unwrap().len() > 1,
+            "the tasks ran on several workers"
+        );
         // Go persists the handle only every `4 x workers` results: four
         // results over four workers reach no checkpoint, and the finished
         // backfill persists nothing.
@@ -765,13 +854,21 @@ mod tests {
         );
         tidb_topsql_state::disable_top_sql();
 
-        let failing = BackfillExecutor { shrink_end_key: true, concurrency: 1, ..exec };
+        let failing = BackfillExecutor {
+            shrink_end_key: true,
+            concurrency: 1,
+            ..exec
+        };
         ran.lock().unwrap().clear();
-        let (outcome, next) = write_physical_table_record(&failing, b"a", b"z", &total, &mut warnings).unwrap();
+        let (outcome, next) =
+            write_physical_table_record(&failing, b"a", b"z", &total, &mut warnings).unwrap();
         assert!(matches!(outcome, TableRecordOutcome::Failed(_)));
         // The handle stays past the tasks done before the failed one.
         assert_eq!(next, b"f");
-        assert!(!ran.lock().unwrap().iter().any(|(start, _)| start == b"k"), "no task runs after a failure");
+        assert!(
+            !ran.lock().unwrap().iter().any(|(start, _)| start == b"k"),
+            "no task runs after a failure"
+        );
     }
 
     /// Go's worker-count goroutine: every `UpdateDDLJobReorgCfgInterval`
@@ -798,7 +895,12 @@ mod tests {
                     })
                     .collect())
             }
-            fn split_regions(&self, _: Vec<Vec<u8>>, _: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
+            fn split_regions(
+                &self,
+                _: Vec<Vec<u8>>,
+                _: bool,
+                _: Option<i64>,
+            ) -> (Vec<u64>, Option<String>) {
                 (Vec::new(), None)
             }
             fn wait_scatter_region_finish(&self, _: u64, _: i64) -> Result<(), String> {
@@ -820,7 +922,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(400));
             running.fetch_sub(1, Ordering::SeqCst);
             seen.lock().unwrap().push(batch);
-            Ok(BatchStep::Advanced { next_key: end.to_vec(), done: true, scanned: 1, added: 1, batch_warnings: Vec::new() })
+            Ok(BatchStep::Advanced {
+                next_key: end.to_vec(),
+                done: true,
+                scanned: 1,
+                added: 1,
+                batch_warnings: Vec::new(),
+            })
         };
         let range_end = |_: &[u8], end: &[u8]| Ok(end.to_vec());
         let update = |_: &[u8]| {};
@@ -838,13 +946,17 @@ mod tests {
             update_reorg_meta: &update,
         };
         let (total, mut warnings) = (AtomicI64::new(0), Vec::new());
-        let (outcome, next) = write_physical_table_record(&exec, b"a", b"m", &total, &mut warnings).unwrap();
+        let (outcome, next) =
+            write_physical_table_record(&exec, b"a", b"m", &total, &mut warnings).unwrap();
         assert!(matches!(outcome, TableRecordOutcome::Done));
         assert_eq!(next, b"m");
         assert_eq!(total.load(Ordering::SeqCst), 12);
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen[0], 128);
         assert_eq!(*seen.last().unwrap(), 7);
-        assert!(peak_late.load(Ordering::SeqCst) > 1, "the workers grew to the job's concurrency");
+        assert!(
+            peak_late.load(Ordering::SeqCst) > 1,
+            "the workers grew to the job's concurrency"
+        );
     }
 }

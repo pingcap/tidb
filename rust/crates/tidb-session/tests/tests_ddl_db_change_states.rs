@@ -38,16 +38,20 @@ fn alter_index_visibility_matches_the_exact_index_not_its_suffix_siblings() {
         )
     };
 
-    tk.must_exec("create table t_invisible (k int, key idx_k(k), key idx_k_1(k), key idx_k_copy(k))");
+    tk.must_exec(
+        "create table t_invisible (k int, key idx_k(k), key idx_k_1(k), key idx_k_copy(k))",
+    );
     tk.must_exec("alter table t_invisible alter index idx_k invisible");
-    tk.must_query(&query("t_invisible")).check(["idx_k NO", "idx_k_1 YES", "idx_k_copy YES"]);
+    tk.must_query(&query("t_invisible"))
+        .check(["idx_k NO", "idx_k_1 YES", "idx_k_copy YES"]);
 
     tk.must_exec(
         "create table t_visible (k int, key idx_k(k) invisible, key idx_k_1(k) invisible, \
          key idx_k_copy(k) invisible)",
     );
     tk.must_exec("alter table t_visible alter index idx_k visible");
-    tk.must_query(&query("t_visible")).check(["idx_k YES", "idx_k_1 NO", "idx_k_copy NO"]);
+    tk.must_query(&query("t_visible"))
+        .check(["idx_k YES", "idx_k_1 NO", "idx_k_copy NO"]);
 }
 
 /// `db_change_test.go::TestShowIndex`, final-state halves.

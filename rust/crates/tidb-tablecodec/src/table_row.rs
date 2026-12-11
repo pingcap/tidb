@@ -23,9 +23,9 @@ use chrono::Utc;
 use smallvec::SmallVec;
 
 use tidb_datatype::{
-    parse_enum_value, parse_set_value, BinaryJSON, BinaryLiteralIntOutcome, BinaryLiteralWidth, CoreTime,
-    Datum, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum, PackedTime, SessionTimeZone,
-    StringDatum, Time, TimeType, VectorFloat32,
+    parse_enum_value, parse_set_value, BinaryJSON, BinaryLiteralIntOutcome, BinaryLiteralWidth,
+    CoreTime, Datum, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum, PackedTime,
+    SessionTimeZone, StringDatum, Time, TimeType, VectorFloat32,
 };
 
 use tidb_codec::{
@@ -33,12 +33,11 @@ use tidb_codec::{
     encode_value_in_timezone, encode_value_refs_in_timezone, CodecError, COMPACT_BYTES_FLAG,
     JSON_FLAG, NIL_FLAG, VARINT_FLAG, VECTOR_FLOAT32_FLAG,
 };
+use tidb_kv::Handle;
 use tidb_rowcodec::{
     decode_row_to_map_with_fields, decode_shared_row_to_map_with_fields, encode_row_with_values,
-    is_new_format, RowChecksumPolicy, RowPackageError,
-    MIN_SHARED_ROW_VALUE_BYTES,
+    is_new_format, RowChecksumPolicy, RowPackageError, MIN_SHARED_ROW_VALUE_BYTES,
 };
-use tidb_kv::Handle;
 
 /// Failure while translating table rows between SQL datums and persisted
 /// codec values.
@@ -521,7 +520,9 @@ fn decode_legacy_row_into_map(
             decode_varint(id)?
         } else {
             let (tail, id) = decode_one(remaining)?;
-            let id = id.as_int().ok_or(TableRowError::InvalidDatum("column ID"))?;
+            let id = id
+                .as_int()
+                .ok_or(TableRowError::InvalidDatum("column ID"))?;
             (tail, id)
         };
         let (encoded, tail) = cut_one(tail)?;
@@ -532,9 +533,8 @@ fn decode_legacy_row_into_map(
                     decode_column_value_into(encoded, field_type, timezone, slot.get_mut())?;
                 }
                 Entry::Occupied(mut slot) => {
-                    *slot.get_mut() = decode_column_value_with_backing(
-                        encoded, field_type, timezone, backing,
-                    )?;
+                    *slot.get_mut() =
+                        decode_column_value_with_backing(encoded, field_type, timezone, backing)?;
                 }
                 Entry::Vacant(slot) => {
                     slot.insert(decode_column_value_with_backing(

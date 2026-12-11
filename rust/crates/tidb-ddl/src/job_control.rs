@@ -18,8 +18,8 @@
 //! `ResumeJobs`). The command rewrites each job's row in
 //! `mysql.tidb_ddl_job`; the owner's next step of the job acts on the state.
 
-use tidb_dbterror as dbterror;
 use crate::ddl_job_scheduler::{get_jobs_by_sql, update_ddl_job_2_table};
+use tidb_dbterror as dbterror;
 use tidb_ddl_build::session_pool::session_error;
 use tidb_ddl_session::DdlSession;
 use tidb_model::{AdminCommandOperator, Job, JobState};
@@ -55,18 +55,14 @@ pub type JobCommand = fn(&mut Job, AdminCommandOperator) -> Result<(), TerrorErr
 pub fn cancel_running_job(job: &mut Job, by_who: AdminCommandOperator) -> Result<(), TerrorError> {
     // These states can't be cancelled.
     if job.is_done() || job.is_synced() {
-        return Err(
-            dbterror::ERR_CANCEL_FINISHED_DDL_JOB.gen_with_stack_by_args(&[job.id.into()])
-        );
+        return Err(dbterror::ERR_CANCEL_FINISHED_DDL_JOB.gen_with_stack_by_args(&[job.id.into()]));
     }
     // A rolling-back job is already cleaning up after a cancel.
     if job.is_cancelled() || job.is_rollingback() || job.is_rollback_done() {
         return Ok(());
     }
     if !job.is_rollbackable() {
-        return Err(
-            dbterror::ERR_CANNOT_CANCEL_DDL_JOB.gen_with_stack_by_args(&[job.id.into()])
-        );
+        return Err(dbterror::ERR_CANNOT_CANCEL_DDL_JOB.gen_with_stack_by_args(&[job.id.into()]));
     }
     job.state = JobState::CANCELLING;
     job.admin_operator = by_who;
@@ -152,7 +148,9 @@ pub fn process_jobs(
     ids: &[i64],
     by_who: AdminCommandOperator,
 ) -> Result<Vec<Option<JobCommandError>>, MysqlError> {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockFailedCommandOnConcurencyDDL").is_some_and(|val| val.bool()) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockFailedCommandOnConcurencyDDL")
+        .is_some_and(|val| val.bool())
+    {
         return Err(MysqlError::unknown("mock failed admin command on ddl jobs"));
     }
     if ids.is_empty() {
@@ -168,7 +166,8 @@ pub fn process_jobs(
 
         // Go `ns.Begin`: `sessiontxn.NewTxn` enters an optimistic
         // transaction.
-        sess.begin(&tidb_sqlexec::BackgroundContext).map_err(session_error)?;
+        sess.begin(&tidb_sqlexec::BackgroundContext)
+            .map_err(session_error)?;
         let jobs = match get_jobs_by_sql(
             sess,
             &format!("job_id in ({}) order by job_id", ids_str.join(", ")),
@@ -195,9 +194,13 @@ pub fn process_jobs(
                 job_errs[i] = Some(JobCommandError::Sql(error));
             }
         }
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockCommitFailedOnDDLCommand").is_some_and(|val| val.bool()) {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockCommitFailedOnDDLCommand")
+            .is_some_and(|val| val.bool())
+        {
             sess.rollback();
-            return Err(MysqlError::unknown("mock commit failed on admin command on ddl jobs"));
+            return Err(MysqlError::unknown(
+                "mock commit failed on admin command on ddl jobs",
+            ));
         }
         // A conflicting update retries the whole command.
         if let Err(error) = sess.commit(&tidb_sqlexec::BackgroundContext) {
@@ -221,11 +224,13 @@ pub fn process_jobs(
 /// # Errors
 ///
 /// The job's command error or the transaction's.
-pub fn pause_job_by_system(
-    sess: &DdlSession,
-    job_id: i64,
-) -> Result<(), JobCommandError> {
-    one_job(process_jobs(pause_running_job, sess, &[job_id], AdminCommandOperator::BY_SYSTEM))
+pub fn pause_job_by_system(sess: &DdlSession, job_id: i64) -> Result<(), JobCommandError> {
+    one_job(process_jobs(
+        pause_running_job,
+        sess,
+        &[job_id],
+        AdminCommandOperator::BY_SYSTEM,
+    ))
 }
 
 /// Go `ResumeJobsBySystem` for one job.
@@ -233,11 +238,13 @@ pub fn pause_job_by_system(
 /// # Errors
 ///
 /// The job's command error or the transaction's.
-pub fn resume_job_by_system(
-    sess: &DdlSession,
-    job_id: i64,
-) -> Result<(), JobCommandError> {
-    one_job(process_jobs(resume_paused_job, sess, &[job_id], AdminCommandOperator::BY_SYSTEM))
+pub fn resume_job_by_system(sess: &DdlSession, job_id: i64) -> Result<(), JobCommandError> {
+    one_job(process_jobs(
+        resume_paused_job,
+        sess,
+        &[job_id],
+        AdminCommandOperator::BY_SYSTEM,
+    ))
 }
 
 fn one_job(
@@ -287,7 +294,8 @@ pub fn process_all_jobs(
 ) -> Result<std::collections::BTreeMap<i64, JobCommandError>, MysqlError> {
     let mut job_errs = std::collections::BTreeMap::new();
 
-    sess.begin(&tidb_sqlexec::BackgroundContext).map_err(session_error)?;
+    sess.begin(&tidb_sqlexec::BackgroundContext)
+        .map_err(session_error)?;
 
     let mut job_id: i64 = 0;
     let mut job_id_max: i64 = 0;
@@ -331,7 +339,8 @@ pub fn process_all_jobs(
         job_id = job_id_max + 1;
     }
 
-    sess.commit(&tidb_sqlexec::BackgroundContext).map_err(session_error)?;
+    sess.commit(&tidb_sqlexec::BackgroundContext)
+        .map_err(session_error)?;
     Ok(job_errs)
 }
 
@@ -356,5 +365,9 @@ pub fn pause_all_jobs_by_system(
 pub fn resume_all_jobs_by_system(
     sess: &DdlSession,
 ) -> Result<std::collections::BTreeMap<i64, JobCommandError>, MysqlError> {
-    process_all_jobs(resume_paused_job_for_upgrade_finish, sess, AdminCommandOperator::BY_SYSTEM)
+    process_all_jobs(
+        resume_paused_job_for_upgrade_finish,
+        sess,
+        AdminCommandOperator::BY_SYSTEM,
+    )
 }

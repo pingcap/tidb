@@ -18,7 +18,10 @@ fn string_extremum_and_binary_lengths() {
 
     // BINARY strips the charset: every byte is a character.
     assert_eq!(
-        try_sql(&mut session, "select length(binary('中a')), char_length(binary('中a'))"),
+        try_sql(
+            &mut session,
+            "select length(binary('中a')), char_length(binary('中a'))"
+        ),
         "i:4|i:4"
     );
 }

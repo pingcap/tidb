@@ -362,5 +362,4 @@ mod tests {
         assert_eq!(merged.sorted_hashes(), vec![1, 2, 4]);
         assert_eq!(source, source_before);
     }
-
 }

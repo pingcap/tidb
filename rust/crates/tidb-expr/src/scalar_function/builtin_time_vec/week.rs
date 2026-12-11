@@ -6,7 +6,7 @@
 //! kernels reject only a zero date: a date with a zero month or day computes
 //! on (`Weekday` normalizing it as Go's `time.Date` does, `Week` answering 0).
 
-use super::super::{ScalarFunction, vec_eval};
+use super::super::{vec_eval, ScalarFunction};
 use crate::expression::Expression;
 use crate::{Columns, EvalError};
 use tidb_chunk::{chunk::Chunk, column::Column};

@@ -20,7 +20,9 @@
 use prometheus::{Counter, CounterVec, Opts};
 use std::sync::LazyLock;
 
-fn register<C: prometheus::core::Collector + Clone + 'static>(collector: prometheus::Result<C>) -> C {
+fn register<C: prometheus::core::Collector + Clone + 'static>(
+    collector: prometheus::Result<C>,
+) -> C {
     let collector = collector.expect("valid metric definition");
     prometheus::default_registry()
         .register(Box::new(collector.clone()))
@@ -92,7 +94,8 @@ pub static RUV2_BY_SQL_TYPE: LazyLock<CounterVec> = LazyLock::new(|| {
 });
 
 /// Go `RUV2BySQLTypeDDL`.
-pub static RUV2_BY_SQL_TYPE_DDL: LazyLock<Counter> = LazyLock::new(|| RUV2_BY_SQL_TYPE.with_label_values(&[LBL_SQL_TYPE_DDL]));
+pub static RUV2_BY_SQL_TYPE_DDL: LazyLock<Counter> =
+    LazyLock::new(|| RUV2_BY_SQL_TYPE.with_label_values(&[LBL_SQL_TYPE_DDL]));
 
 /// Go `RUV2ByEngine`.
 pub static RUV2_BY_ENGINE: LazyLock<CounterVec> = LazyLock::new(|| {
@@ -106,12 +109,16 @@ pub static RUV2_BY_ENGINE: LazyLock<CounterVec> = LazyLock::new(|| {
 });
 
 /// Go `RUV2ByEngineTiKV`.
-pub static RUV2_BY_ENGINE_TIKV: LazyLock<Counter> = LazyLock::new(|| RUV2_BY_ENGINE.with_label_values(&[LBL_ENGINE_TIKV]));
+pub static RUV2_BY_ENGINE_TIKV: LazyLock<Counter> =
+    LazyLock::new(|| RUV2_BY_ENGINE.with_label_values(&[LBL_ENGINE_TIKV]));
 
 /// Go `RUV2Unit`.
 pub static RUV2_UNIT: LazyLock<CounterVec> = LazyLock::new(|| {
     register(CounterVec::new(
-        Opts::new("tidb_ruv2_unit_total", "Counter of raw statement units for RU v2."),
+        Opts::new(
+            "tidb_ruv2_unit_total",
+            "Counter of raw statement units for RU v2.",
+        ),
         &[LBL_ENGINE, "opclass", LBL_RUV2_UNIT],
     ))
 });
@@ -159,7 +166,13 @@ static COUNTERS: LazyLock<RuV2Counters> = LazyLock::new(|| {
 
 /// Go `AddRUV2Results`: records the total, SQL-type and engine results
 /// without a label lookup on the statement hot path.
-pub fn add_ruv2_results(tikv_ru: f64, tidb_ru: f64, tiflash_ru: f64, total_ru: f64, sql_type: &str) {
+pub fn add_ruv2_results(
+    tikv_ru: f64,
+    tidb_ru: f64,
+    tiflash_ru: f64,
+    total_ru: f64,
+    sql_type: &str,
+) {
     let counters = &*COUNTERS;
     let counter = match sql_type {
         "select" => &counters.select,

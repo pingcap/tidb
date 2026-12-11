@@ -15,9 +15,7 @@
 //! `pkg/expression/builtin_regexp.go`: the regular expression function
 //! classes.
 
-use crate::builtin::{
-    new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass,
-};
+use crate::builtin::{new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass};
 use crate::expression::Expression;
 use crate::regexp::{err_regexp, err_regexp_wrapping, BINARY_COLLATE_ERR};
 use crate::wrap_cast::type_of;

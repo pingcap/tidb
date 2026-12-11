@@ -14,28 +14,24 @@
 
 //! Semantic tests for transaction-backed `pkg/meta` behavior.
 
-use tikv_client::proto::kvrpcpb::{MvccInfo, MvccWrite};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use tikv_client::proto::kvrpcpb::{MvccInfo, MvccWrite};
 
 use chrono::TimeZone;
 use serde::{Deserialize, Serialize};
 use tidb_ast::CiString;
 use tidb_meta::transaction::{
     default_group_meta_4_test, extract_schema_and_table_name_from_job,
-    fast_unmarshal_table_name_info, iter_all_tables, is_job_match, get_oldest_schema_version, get_schema_diff_commit_ts,
-    split_range_int64_max, is_table_info_must_load, unescape_name, unescape_name_bytes, AutoIdGroup,
-    DailyRuStats, DdlJobCodec, DdlTableVersion, GroupRuStats, MemoryTransaction, MetaSnapshotStore,
-    MustLoadFilterAttr, Mutator, MutatorOption,
-    NextGenBootTableVersion, RuConsumption, RuStats,
-    NAME_EXTRACT_REGEXP,
+    fast_unmarshal_table_name_info, get_oldest_schema_version, get_schema_diff_commit_ts,
+    is_job_match, is_table_info_must_load, iter_all_tables, split_range_int64_max, unescape_name,
+    unescape_name_bytes, AutoIdGroup, DailyRuStats, DdlJobCodec, DdlTableVersion, GroupRuStats,
+    MemoryTransaction, MetaSnapshotStore, MustLoadFilterAttr, Mutator, MutatorOption,
+    NextGenBootTableVersion, RuConsumption, RuStats, NAME_EXTRACT_REGEXP,
 };
 use tidb_meta::{key, value, MetaError, Result};
-use tidb_structure::transaction::RawTransaction;
-use tidb_structure::StructureError;
-use tidb_tablecodec::table_key::META_PREFIX;
 use tidb_model::go_runtime::GoShared;
 use tidb_model::placement::PlacementSettings;
 use tidb_model::resource_group::{ResourceGroupInfo, ResourceGroupSettings};
@@ -43,6 +39,9 @@ use tidb_model::{
     ActionType, DBInfo, MaskingPolicyInfo, MaskingPolicyStatus, MaskingPolicyType, PolicyInfo,
     SchemaDiff, TableInfo,
 };
+use tidb_structure::transaction::RawTransaction;
+use tidb_structure::StructureError;
+use tidb_tablecodec::table_key::META_PREFIX;
 
 #[test]
 fn global_ids_are_atomic_contiguous_and_source_limited() {
@@ -540,7 +539,9 @@ fn catalog_fast_paths_cover_metas_names_attributes_cancellation_and_corruption()
         .iter()
         .any(|pair| pair.field == key::auto_table_id_key(10) && pair.value == b"7"));
 
-    let (names, must_load) = meta.get_all_name_to_id_and_the_must_loaded_table_info(1).unwrap();
+    let (names, must_load) = meta
+        .get_all_name_to_id_and_the_must_loaded_table_info(1)
+        .unwrap();
     assert_eq!(names.get(b"ordinary".as_slice()), Some(&10));
     assert_eq!(names.get(b"Special".as_slice()), Some(&11));
     assert_eq!(
@@ -605,7 +606,11 @@ fn system_database_creation_and_iteration_cover_classic_and_nextgen_rules() {
     assert!(meta.is_database_exist(42).unwrap());
     // Go master `GetSystemDBID` (8ee91eaa0f6): NextGen looks only at the
     // reserved ID and the first ten legacy IDs.
-    let want = if tidb_config_kerneltype::is_next_gen() { 0 } else { 42 };
+    let want = if tidb_config_kerneltype::is_next_gen() {
+        0
+    } else {
+        42
+    };
     assert_eq!(meta.system_database_id().unwrap(), want);
     assert_eq!(meta.database(42).unwrap().unwrap().name.original(), "mysql");
 
@@ -664,19 +669,37 @@ fn create_mysql_database_keeps_a_classic_bootstrap_id() {
         };
         let id = m.create_mysql_database_if_not_exists().unwrap();
         assert_eq!(id, want, "{name}");
-        assert_eq!(m.create_mysql_database_if_not_exists().unwrap(), id, "{name}");
+        assert_eq!(
+            m.create_mysql_database_if_not_exists().unwrap(),
+            id,
+            "{name}"
+        );
         if mysql_id != 0 && mysql_id != reserved {
             assert!(m.database(reserved).unwrap().is_none(), "{name}");
         }
     }
-    for (mysql_id, reserved_db) in [(1, false), (10, false), (11, false), (10, true), (reserved, false)] {
+    for (mysql_id, reserved_db) in [
+        (1, false),
+        (10, false),
+        (11, false),
+        (10, true),
+        (reserved, false),
+    ] {
         let m = Mutator::new(MemoryTransaction::default());
         m.create_sys_database_by_id("mysql", mysql_id).unwrap();
         if reserved_db {
             m.create_sys_database_by_id("mysql", reserved).unwrap();
         }
-        let want = if (1..=10).contains(&mysql_id) { mysql_id } else { 0 };
-        assert_eq!(m.get_legacy_system_db_id().unwrap(), want, "{mysql_id} {reserved_db}");
+        let want = if (1..=10).contains(&mysql_id) {
+            mysql_id
+        } else {
+            0
+        };
+        assert_eq!(
+            m.get_legacy_system_db_id().unwrap(),
+            want,
+            "{mysql_id} {reserved_db}"
+        );
     }
 }
 
@@ -863,8 +886,10 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
             .ru_rate,
         100
     );
-    let group_field =
-        tidb_tablecodec::table_key::encode_meta_key(key::RESOURCE_GROUPS, &key::resource_group_key(2));
+    let group_field = tidb_tablecodec::table_key::encode_meta_key(
+        key::RESOURCE_GROUPS,
+        &key::resource_group_key(2),
+    );
     let raw_group = meta
         .inspect(|transaction| transaction.entries()[&group_field].clone())
         .unwrap();
@@ -1334,7 +1359,10 @@ fn malformed_scalar_storage_returns_the_source_parse_error_class() {
                 as fn(&Mutator<MemoryTransaction>) -> Result<i64>,
         ),
         (key::POLICY_GLOBAL_ID, Mutator::policy_id),
-        (key::MASKING_POLICY_GLOBAL_ID, Mutator::get_masking_policy_id),
+        (
+            key::MASKING_POLICY_GLOBAL_ID,
+            Mutator::get_masking_policy_id,
+        ),
         (key::SCHEMA_VERSION, Mutator::schema_version),
         (key::BOOTSTRAP, Mutator::get_bootstrap_version),
         (
@@ -1887,19 +1915,29 @@ fn ddl_history_is_big_endian_reverse_inclusive_and_filtered_before_decode() {
     );
 
     assert_eq!(
-        meta.get_history_ddl_job::<RecordedJob>(2).unwrap().unwrap().id,
+        meta.get_history_ddl_job::<RecordedJob>(2)
+            .unwrap()
+            .unwrap()
+            .id,
         2
     );
-    assert!(meta.get_history_ddl_job::<RecordedJob>(9).unwrap().is_none());
+    assert!(meta
+        .get_history_ddl_job::<RecordedJob>(9)
+        .unwrap()
+        .is_none());
 
-    let mut all = meta.get_last_history_ddl_jobs_iterator::<RecordedJob>().unwrap();
+    let mut all = meta
+        .get_last_history_ddl_jobs_iterator::<RecordedJob>()
+        .unwrap();
     let mut jobs = Vec::new();
     all.get_last_jobs(2, &mut jobs).unwrap();
     assert_eq!(jobs.iter().map(|job| job.id).collect::<Vec<_>>(), [3, 2]);
     all.get_last_jobs(2, &mut jobs).unwrap();
     assert_eq!(jobs.iter().map(|job| job.id).collect::<Vec<_>>(), [1]);
 
-    let mut from_two = meta.get_history_ddl_jobs_iterator::<RecordedJob>(2).unwrap();
+    let mut from_two = meta
+        .get_history_ddl_jobs_iterator::<RecordedJob>(2)
+        .unwrap();
     from_two.get_last_jobs(9, &mut jobs).unwrap();
     assert_eq!(jobs.iter().map(|job| job.id).collect::<Vec<_>>(), [2, 1]);
 
@@ -1940,7 +1978,9 @@ fn ddl_history_count_buffer_filter_and_decode_error_edges_match_go() {
         meta.add_history_ddl_job(&mut job, false).unwrap();
     }
 
-    let mut iterator = meta.get_last_history_ddl_jobs_iterator::<PoisonJob>().unwrap();
+    let mut iterator = meta
+        .get_last_history_ddl_jobs_iterator::<PoisonJob>()
+        .unwrap();
     let mut jobs = vec![PoisonJob {
         id: 99,
         schema_name: String::new(),
@@ -1987,26 +2027,56 @@ fn ddl_history_count_buffer_filter_and_decode_error_edges_match_go() {
 fn ddl_history_min_job_id_bounds_the_reverse_scan() {
     let meta = Mutator::new(MemoryTransaction::default());
     for mut job in [
-        PoisonJob { id: 1, schema_name: "s".to_owned(), table_name: "poison".to_owned(), poison: true },
-        PoisonJob { id: 2, schema_name: "s".to_owned(), table_name: "a".to_owned(), poison: false },
-        PoisonJob { id: 3, schema_name: "s".to_owned(), table_name: "b".to_owned(), poison: false },
-        PoisonJob { id: 4, schema_name: "s".to_owned(), table_name: "a".to_owned(), poison: false },
+        PoisonJob {
+            id: 1,
+            schema_name: "s".to_owned(),
+            table_name: "poison".to_owned(),
+            poison: true,
+        },
+        PoisonJob {
+            id: 2,
+            schema_name: "s".to_owned(),
+            table_name: "a".to_owned(),
+            poison: false,
+        },
+        PoisonJob {
+            id: 3,
+            schema_name: "s".to_owned(),
+            table_name: "b".to_owned(),
+            poison: false,
+        },
+        PoisonJob {
+            id: 4,
+            schema_name: "s".to_owned(),
+            table_name: "a".to_owned(),
+            poison: false,
+        },
     ] {
         meta.add_history_ddl_job(&mut job, false).unwrap();
     }
     let ids = |table: Option<&str>, min_job_id: i64| {
         let tables = table.map_or_else(BTreeSet::new, |table| BTreeSet::from([table.to_owned()]));
         let mut iterator = meta
-            .get_last_history_ddl_jobs_iterator_with_filter::<PoisonJob>(BTreeSet::new(), tables, min_job_id)
+            .get_last_history_ddl_jobs_iterator_with_filter::<PoisonJob>(
+                BTreeSet::new(),
+                tables,
+                min_job_id,
+            )
             .unwrap();
         let mut jobs = Vec::new();
-        iterator.get_last_jobs(9, &mut jobs).map(|()| jobs.iter().map(|job| job.id).collect::<Vec<_>>())
+        iterator
+            .get_last_jobs(9, &mut jobs)
+            .map(|()| jobs.iter().map(|job| job.id).collect::<Vec<_>>())
     };
     assert_eq!(ids(None, 2), Ok(vec![4, 3, 2]), "inclusive of min_job_id");
     assert_eq!(ids(None, 4), Ok(vec![4]));
     assert_eq!(ids(Some("a"), 2), Ok(vec![4, 2]));
     assert_eq!(ids(None, 5), Ok(vec![]));
-    assert_eq!(ids(None, 0), Err(MetaError::InvalidJson("poison job".to_owned())), "zero is unbounded");
+    assert_eq!(
+        ids(None, 0),
+        Err(MetaError::InvalidJson("poison job".to_owned())),
+        "zero is unbounded"
+    );
 }
 
 #[test]
@@ -2079,7 +2149,10 @@ fn dxf_and_ru_stats_match_go_json_shapes_including_null() {
         .inspect(|transaction| transaction.entries()[&dxf_key].clone())
         .unwrap();
     assert_eq!(dxf, br#"{"expire_time":"0001-01-01T00:00:00Z"}"#);
-    assert_eq!(meta.get_dxf_schedule_tune_factors("ks").unwrap(), Some(factors));
+    assert_eq!(
+        meta.get_dxf_schedule_tune_factors("ks").unwrap(),
+        Some(factors)
+    );
     assert_eq!(meta.get_dxf_schedule_tune_factors("missing").unwrap(), None);
 
     let factors = tidb_dxf::schstatus::TtlTuneFactors {
@@ -2140,7 +2213,10 @@ fn dxf_and_ru_stats_match_go_json_shapes_including_null() {
     assert!(stored.contains("\\u003crg\\u003e"));
     // Go `time.Time.MarshalJSON` keeps the offset; `rmpb.Consumption`'s
     // JSON names every field it carries.
-    assert!(stored.contains(r#""date":"2026-08-07T01:02:03+08:00""#), "{stored}");
+    assert!(
+        stored.contains(r#""date":"2026-08-07T01:02:03+08:00""#),
+        "{stored}"
+    );
     assert!(
         stored.contains(r#""ru_consumption":{"r_r_u":1.25,"read_cross_az_traffic_bytes":9,"tiflash_r_u_v2":0.5}"#),
         "{stored}"
@@ -2250,10 +2326,14 @@ fn oldest_schema_version_reads_the_last_mvcc_short_value_at_max_ts() {
 struct PlainStore;
 
 impl tidb_kv::kv_storage::Storage for PlainStore {
-    fn begin(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+    fn begin(
+        &self,
+    ) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         unreachable!()
     }
-    fn begin_read_only(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+    fn begin_read_only(
+        &self,
+    ) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         unreachable!()
     }
 }
@@ -2265,10 +2345,14 @@ impl tidb_kv::kv_storage::Storage for HelperStore {
     fn as_helper_storage(&self) -> Option<&dyn tidb_kv::kv_storage::HelperStorage> {
         Some(&self.0)
     }
-    fn begin(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+    fn begin(
+        &self,
+    ) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         unreachable!()
     }
-    fn begin_read_only(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+    fn begin_read_only(
+        &self,
+    ) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         unreachable!()
     }
 }
@@ -2285,8 +2369,14 @@ fn schema_diff_commit_ts_reads_the_first_write_of_the_diff_key() {
         expected_key: key::schema_diff_kv_key(7),
         result: Some(MvccInfo {
             writes: vec![
-                MvccWrite { commit_ts: 90, ..Default::default() },
-                MvccWrite { commit_ts: 80, ..Default::default() },
+                MvccWrite {
+                    commit_ts: 90,
+                    ..Default::default()
+                },
+                MvccWrite {
+                    commit_ts: 80,
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         }),
@@ -2306,7 +2396,12 @@ fn schema_diff_commit_ts_reads_the_first_write_of_the_diff_key() {
 #[test]
 fn is_job_match_applies_both_filters() {
     let job = br#"{"schema_name":"db1","table_name":"t1"}"#;
-    let set = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
+    let set = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
     for (name, schemas, tables, want) in [
         ("no filters", &[][..], &[][..], true),
         ("schema matches", &["db1"][..], &[][..], true),
@@ -2314,11 +2409,30 @@ fn is_job_match_applies_both_filters() {
         ("table matches", &[][..], &["t1"][..], true),
         ("table differs", &[][..], &["t2"][..], false),
         ("both match", &["db1"][..], &["t1"][..], true),
-        ("same table in another schema", &["db2"][..], &["t1"][..], false),
-        ("same schema with another table", &["db1"][..], &["t2"][..], false),
+        (
+            "same table in another schema",
+            &["db2"][..],
+            &["t1"][..],
+            false,
+        ),
+        (
+            "same schema with another table",
+            &["db1"][..],
+            &["t2"][..],
+            false,
+        ),
         ("both differ", &["db2"][..], &["t2"][..], false),
-        ("multiple schemas and tables", &["db2", "db1"][..], &["t2", "t1"][..], true),
+        (
+            "multiple schemas and tables",
+            &["db2", "db1"][..],
+            &["t2", "t1"][..],
+            true,
+        ),
     ] {
-        assert_eq!(is_job_match(job, &set(schemas), &set(tables)).unwrap(), want, "{name}");
+        assert_eq!(
+            is_job_match(job, &set(schemas), &set(tables)).unwrap(),
+            want,
+            "{name}"
+        );
     }
 }

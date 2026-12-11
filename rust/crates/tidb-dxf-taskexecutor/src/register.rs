@@ -26,22 +26,33 @@ use crate::{Param, TaskExecutor};
 pub type FactoryFn = Arc<dyn Fn(&Context, Task, Param) -> Arc<dyn TaskExecutor> + Send + Sync>;
 
 /// Go `factoryFns`.
-pub(crate) static FACTORY_FNS: LazyLock<RwLock<HashMap<TaskType, FactoryFn>>> = LazyLock::new(Default::default);
+pub(crate) static FACTORY_FNS: LazyLock<RwLock<HashMap<TaskType, FactoryFn>>> =
+    LazyLock::new(Default::default);
 
 /// Go `RegisterTaskType`.
 pub fn register_task_type(task_type: TaskType, factory: FactoryFn) {
-    FACTORY_FNS.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(task_type, factory);
+    FACTORY_FNS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(task_type, factory);
 }
 
 /// Go `GetTaskExecutorFactory`.
 #[must_use]
 pub fn get_task_executor_factory(task_type: &TaskType) -> Option<FactoryFn> {
-    FACTORY_FNS.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(task_type).cloned()
+    FACTORY_FNS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(task_type)
+        .cloned()
 }
 
 /// Go `ClearTaskExecutors`: only used in test.
 pub fn clear_task_executors() {
-    FACTORY_FNS.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    FACTORY_FNS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
 #[cfg(test)]
@@ -53,7 +64,8 @@ mod tests {
     fn test_register_task_type() {
         // other case might add task types, so we need to clear it first
         clear_task_executors();
-        let factory_fn: FactoryFn = Arc::new(|_, _, _| unreachable!("the test creates no executor"));
+        let factory_fn: FactoryFn =
+            Arc::new(|_, _, _| unreachable!("the test creates no executor"));
         let len = || FACTORY_FNS.read().unwrap().len();
         register_task_type(TaskType::new("test1"), Arc::clone(&factory_fn));
         assert_eq!(len(), 1);

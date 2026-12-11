@@ -19,8 +19,8 @@
 //! `mysql.tables_priv` and `mysql.global_grants`, and the privilege-list
 //! formatting of `MySQLPrivilege.showGrants`.
 
-use crate::PrivilegeTypeExt;
 use super::{Account, PrivilegeType};
+use crate::PrivilegeTypeExt;
 
 /// The printed names of every static privilege a mask carries, in the order
 /// `SHOW GRANTS` prints them -- the same spelling

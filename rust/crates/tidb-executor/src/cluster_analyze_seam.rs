@@ -50,19 +50,17 @@ use std::time::Duration;
 use tidb_store_driver_txn::transaction::StoreClient;
 
 use crate::cluster_analyze::AnalyzeStatement;
+use crate::real_tikv_analyze::{analyze_exec_next, AnalyzeExecReport, AnalyzeJobLifecycle};
 use tidb_infoschema::cluster_catalog::load_info_schema;
-use crate::real_tikv_analyze::{
-    analyze_exec_next, AnalyzeExecReport, AnalyzeJobLifecycle,
-};
-use tidb_pdhelper::ApproximateTableCountProvider;
 use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
+use tidb_pdhelper::ApproximateTableCountProvider;
+use tidb_sqlkiller::SqlKiller;
 use tidb_stats_handle_storage::real_tikv_load_stats::{
     commit_cluster_load_stats, ClusterLoadStatsCommitError, ClusterLoadStatsReport,
 };
 use tidb_stats_handle_syncload::real_tikv_stats::{update_stats_cache, StatsTarget};
 use tidb_stats_handle_syncload::stats_watch::SharedStats;
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
-use tidb_sqlkiller::SqlKiller;
 
 use crate::real_tikv_analyze::cluster_analyze_error;
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool;
@@ -208,9 +206,7 @@ where
                 .flat_map(|table| StatsTarget::for_table(&table.read()))
                 .collect()
         };
-        transaction
-            .rollback()
-            .map_err(|error| error.to_string())?;
+        transaction.rollback().map_err(|error| error.to_string())?;
         Ok(result)
     }
 }

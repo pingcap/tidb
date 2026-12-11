@@ -15,9 +15,9 @@
 //! Go `pkg/table/table.go`'s `Err*` family: what encoding, decoding or
 //! writing a table's bytes can fail with.
 
+use tidb_expr::EvalErrorSql;
 use tidb_kv::storage::StorageError;
 use tidb_terror::MysqlError;
-use tidb_expr::EvalErrorSql;
 
 /// A failure while encoding or decoding table bytes.
 #[derive(Debug)]

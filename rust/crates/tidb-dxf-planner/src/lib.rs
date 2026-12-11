@@ -22,7 +22,10 @@ use tidb_jemalloc as _;
 mod plan;
 mod planner;
 
-pub use plan::{InputSpec, LinkSpec, LogicalPlan, OutputSpec, PhysicalPlan, PipelineSpec, PlanCtx, ProcessorSpec};
+pub use plan::{
+    InputSpec, LinkSpec, LogicalPlan, OutputSpec, PhysicalPlan, PipelineSpec, PlanCtx,
+    ProcessorSpec,
+};
 pub use planner::Planner;
 
 /// The error a plan returns.

@@ -78,10 +78,10 @@ use tidb_ast::{
 };
 use tidb_datatype::{FieldName, FieldTypeFlags};
 
-use tidb_infoschema::table_source::TableSource;
 use super::{find_field_name, PlanBuilder, ProjectionField};
-use tidb_planner_core_base::PlanError;
 use tidb_exprctx::Columns;
+use tidb_infoschema::table_source::TableSource;
+use tidb_planner_core_base::PlanError;
 
 /// The clause an offending expression was written in, as Go names it in the
 /// error and as it decides which error is reported.
@@ -543,10 +543,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 continue;
             }
             let whole_index_determined = index.read().columns.iter_deref().all(|index_column| {
-                table.column_at(index_column.read().offset as usize).is_some_and(|column| {
-                    column.read().field_type.flags() & FieldTypeFlags::NOT_NULL != 0
-                        && determined(column.read().name.original())
-                })
+                table
+                    .column_at(index_column.read().offset as usize)
+                    .is_some_and(|column| {
+                        column.read().field_type.flags() & FieldTypeFlags::NOT_NULL != 0
+                            && determined(column.read().name.original())
+                    })
             });
             if whole_index_determined {
                 return true;
@@ -557,7 +559,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut has_primary_field = false;
         let mut primary_determined = true;
         for column in table.columns.iter() {
-            if !column.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY) {
+            if !column
+                .read()
+                .field_type
+                .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)
+            {
                 continue;
             }
             has_primary_field = true;
@@ -856,10 +862,7 @@ fn collect_table_names(node: &JoinNode, out: &mut Vec<String>) {
 /// parenthesized column is no dependency, and it then looks both up before
 /// reporting either as unknown (an ambiguous right operand wins over an
 /// unknown left one).
-fn func_depend_col(
-    cond: &Expr,
-    names: &[FieldName],
-) -> Result<Option<(usize, usize)>, PlanError> {
+fn func_depend_col(cond: &Expr, names: &[FieldName]) -> Result<Option<(usize, usize)>, PlanError> {
     let Expr::Binary(BinaryOp::Eq, left, right) = cond else {
         return Ok(None);
     };

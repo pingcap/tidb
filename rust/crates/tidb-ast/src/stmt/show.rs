@@ -19,7 +19,6 @@
 use crate::util::{back_quote, push_name_path};
 use crate::{Expr, Limit, UserSpec};
 
-
 /// Go `ast.ShowStmtType`, in Go's order. Each variant is Go's `ShowXxx`
 /// constant of the same name.
 #[allow(missing_docs)]
@@ -263,7 +262,11 @@ impl ShowStmt {
             }
         };
         let scope = |out: &mut String| {
-            out.push_str(if self.global_scope { "GLOBAL " } else { "SESSION " });
+            out.push_str(if self.global_scope {
+                "GLOBAL "
+            } else {
+                "SESSION "
+            });
         };
         out.push_str("SHOW ");
         match self.tp {

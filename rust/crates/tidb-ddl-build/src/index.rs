@@ -30,13 +30,12 @@
 use tidb_datatype::{FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH};
 use tidb_terror::MysqlError;
 
+use tidb_context::WarnErr;
+use tidb_hack::GoCaseCompare;
+use tidb_hack::GoToLower;
 use tidb_model::column::ColumnInfo;
 use tidb_model::index::{ColumnarIndexType, IndexColumn, IndexInfo};
 use tidb_model::table_info::TableInfo;
-use tidb_hack::GoCaseCompare;
-use tidb_context::WarnErr;
-use tidb_hack::GoToLower;
-
 
 /// Go `CheckAndBuildIndexConditionString` (`pkg/ddl/index.go`): the checked
 /// condition restored as `IndexInfo.ConditionExprString`, empty without one.
@@ -80,7 +79,8 @@ pub fn check_expression_index_auto_increment(
     auto_increment_column: Option<&str>,
     ctx: &tidb_metabuild::Context,
 ) -> Result<(), MysqlError> {
-    let Some(auto) = auto_increment_column.filter(|_| !ctx.enable_auto_increment_in_generated()) else {
+    let Some(auto) = auto_increment_column.filter(|_| !ctx.enable_auto_increment_in_generated())
+    else {
         return Ok(());
     };
     if hidden.iter().any(|(_, column)| {
@@ -200,10 +200,10 @@ pub fn check_index_condition(
     };
     let generated = |name: &str| {
         MysqlError::from_terror(
-            &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX.gen_with_stack_by_args(&[
-                (format!("generated column {name} cannot be used in partial index condition"))
-                    .into(),
-            ]),
+            &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX.gen_with_stack_by_args(&[(format!(
+                "generated column {name} cannot be used in partial index condition"
+            ))
+            .into()]),
         )
     };
     match condition {
@@ -220,11 +220,12 @@ pub fn check_index_condition(
             };
             let Some(info) = column(&name) else {
                 return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
-                        .gen_with_stack_by_args(&[(format!(
+                    &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX.gen_with_stack_by_args(&[
+                        (format!(
                     "column name {name} referenced in partial index condition is not found in table"
                 ))
-                        .into()]),
+                        .into(),
+                    ]),
                 ));
             };
             if info.generated {
@@ -243,12 +244,10 @@ pub fn check_index_condition(
                     | tidb_ast::BinaryOp::Le
             ) {
                 return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
-                        .gen_with_stack_by_args(&[(format!(
-                            "binary operation {} is not supported",
-                            op.opcode().name()
-                        ))
-                        .into()]),
+                    &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX.gen_with_stack_by_args(&[
+                        (format!("binary operation {} is not supported", op.opcode().name()))
+                            .into(),
+                    ]),
                 ));
             }
             let (name, another_side) = match (name_of(left), name_of(right)) {
@@ -411,11 +410,14 @@ pub fn set_global_index_version(table: &TableInfo, index: &mut IndexInfo) {
         || has_nullable_index_column(table, index),
     );
     if index.global_index_version == tidb_model::index::GLOBAL_INDEX_VERSION_V1 {
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/SetGlobalIndexVersion", |val| {
-            if let Some(version) = val.as_int() {
-                index.global_index_version = version as u8;
-            }
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/ddl/SetGlobalIndexVersion",
+            |val| {
+                if let Some(version) = val.as_int() {
+                    index.global_index_version = version as u8;
+                }
+            },
+        );
     }
 }
 
@@ -451,7 +453,6 @@ fn has_nullable_index_column(table: &TableInfo, index: &IndexInfo) -> bool {
         .break_value()
         .unwrap_or(false)
 }
-
 
 /// Go `setGlobalIndexVersion`'s decision: V1 (entries keyed by partition
 /// too) for a global index on a table without a clustered index that is not
@@ -514,7 +515,9 @@ pub struct IndexPartSpecification<'a> {
 /// Go `model.FindColumnInfo` over a plain column slice.
 fn find_column_info<'a>(columns: &'a [ColumnInfo], name: &str) -> Option<&'a ColumnInfo> {
     let name = tidb_mysql::to_lowercase_cow(name);
-    columns.iter().find(|column| column.name.lowercase() == name)
+    columns
+        .iter()
+        .find(|column| column.name.lowercase() == name)
 }
 
 /// Go `buildIndexColumns` (`pkg/ddl/index.go:116`): each key part resolved to
@@ -538,9 +541,12 @@ pub fn build_index_columns(
     index_part_specifications: &[IndexPartSpecification<'_>],
     columnar_index_type: ColumnarIndexType,
 ) -> Result<(Vec<IndexColumn>, bool), MysqlError> {
-    build_index_columns_with(ctx, index_part_specifications, columnar_index_type, |name| {
-        find_column_info(columns, name)
-    })
+    build_index_columns_with(
+        ctx,
+        index_part_specifications,
+        columnar_index_type,
+        |name| find_column_info(columns, name),
+    )
 }
 
 pub(crate) fn build_index_columns_with<C: std::ops::Deref<Target = ColumnInfo>>(
@@ -566,35 +572,37 @@ pub(crate) fn build_index_columns_with<C: std::ops::Deref<Target = ColumnInfo>>(
         if columnar_index_type == ColumnarIndexType::VECTOR && code != FieldTypeCode::VectorFloat32
         {
             return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_UNSUPPORTED_ADD_VECTOR_INDEX.gen_with_stack_by_args(
-                    &[format!(
+                &tidb_dbterror::ERR_UNSUPPORTED_ADD_VECTOR_INDEX.gen_with_stack_by_args(&[
+                    format!(
                         "only support vector type, but this is type: {}",
                         col.field_type
                     )
-                    .into()],
-                ),
+                    .into(),
+                ]),
             ));
         }
         if columnar_index_type == ColumnarIndexType::INVERTED && !code.is_type_stored_as_integer() {
             return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX
-                    .gen_with_stack_by_args(&[format!(
+                &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX.gen_with_stack_by_args(&[
+                    format!(
                         "only support integer type, but this is type: {}",
                         col.field_type
                     )
-                    .into()]),
+                    .into(),
+                ]),
             ));
         }
         if columnar_index_type == ColumnarIndexType::FULLTEXT
             && !is_supported_full_text_column_type(&col.field_type)
         {
             return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX
-                    .gen_with_stack_by_args(&[format!(
+                &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX.gen_with_stack_by_args(&[
+                    format!(
                         "fulltext index does not support column type: {}",
                         col.field_type
                     )
-                    .into()]),
+                    .into(),
+                ]),
             ));
         }
 
@@ -735,21 +743,41 @@ pub fn check_index_column(
 ) -> Result<(), MysqlError> {
     let code = col.field_type.code();
     let flen = col.field_type.flen();
-    if code == FieldTypeCode::Null
-        || (flen == 0 && (code.is_type_char() || code.is_type_varchar()))
+    if code == FieldTypeCode::Null || (flen == 0 && (code.is_type_char() || code.is_type_varchar()))
     {
         if col.hidden {
-            return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_KEY_COLUMN_FUNCTIONAL_INDEX.gen_with_stack_by_args(&[(col.generated_expr_string.clone()).to_string().into()])));
+            return Err(tidb_terror::MysqlError::from_terror(
+                &tidb_dbterror::ERR_WRONG_KEY_COLUMN_FUNCTIONAL_INDEX.gen_with_stack_by_args(&[
+                    (col.generated_expr_string.clone()).to_string().into(),
+                ]),
+            ));
         }
-        return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_KEY_COLUMN.gen_with_stack_by_args(&[(col.name.original().to_owned()).to_string().into()])));
+        return Err(tidb_terror::MysqlError::from_terror(
+            &tidb_dbterror::ERR_WRONG_KEY_COLUMN.gen_with_stack_by_args(&[(col
+                .name
+                .original()
+                .to_owned())
+            .to_string()
+            .into()]),
+        ));
     }
 
     // JSON column cannot index.
     if code == FieldTypeCode::Json && !col.field_type.is_array() {
         if col.hidden {
-            return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_FUNCTIONAL_INDEX_ON_JSON_OR_GEOMETRY_FUNCTION.gen_with_stack_by_args(&[])));
+            return Err(tidb_terror::MysqlError::from_terror(
+                &tidb_dbterror::ERR_FUNCTIONAL_INDEX_ON_JSON_OR_GEOMETRY_FUNCTION
+                    .gen_with_stack_by_args(&[]),
+            ));
         }
-        return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_JSON_USED_AS_KEY.gen_with_stack_by_args(&[(col.name.original().to_owned()).to_string().into()])));
+        return Err(tidb_terror::MysqlError::from_terror(
+            &tidb_dbterror::ERR_JSON_USED_AS_KEY.gen_with_stack_by_args(&[(col
+                .name
+                .original()
+                .to_owned())
+            .to_string()
+            .into()]),
+        ));
     }
 
     if code == FieldTypeCode::VectorFloat32 {
@@ -763,28 +791,55 @@ pub fn check_index_column(
     if code.is_type_blob() {
         if index_column_len == UNSPECIFIED_LENGTH {
             if col.hidden {
-                return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_FUNCTIONAL_INDEX_ON_BLOB.gen_with_stack_by_args(&[])));
+                return Err(tidb_terror::MysqlError::from_terror(
+                    &tidb_dbterror::ERR_FUNCTIONAL_INDEX_ON_BLOB.gen_with_stack_by_args(&[]),
+                ));
             }
-            return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_BLOB_KEY_WITHOUT_LENGTH.gen_with_stack_by_args(&[(col.name.original().to_owned()).to_string().into()])));
+            return Err(tidb_terror::MysqlError::from_terror(
+                &tidb_dbterror::ERR_BLOB_KEY_WITHOUT_LENGTH.gen_with_stack_by_args(&[(col
+                    .name
+                    .original()
+                    .to_owned())
+                .to_string()
+                .into()]),
+            ));
         }
         if index_column_len == ERROR_LENGTH {
-            return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_KEY_PART0.gen_with_stack_by_args(&[(col.name.original().to_owned()).to_string().into()])));
+            return Err(tidb_terror::MysqlError::from_terror(
+                &tidb_dbterror::ERR_KEY_PART0.gen_with_stack_by_args(&[(col
+                    .name
+                    .original()
+                    .to_owned())
+                .to_string()
+                .into()]),
+            ));
         }
     }
 
     // Length can only be specified for specifiable types.
     if index_column_len != UNSPECIFIED_LENGTH && !code.is_type_prefixable() {
-        return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_INCORRECT_PREFIX_KEY.gen_with_stack_by_args(&[])));
+        return Err(tidb_terror::MysqlError::from_terror(
+            &tidb_dbterror::ERR_INCORRECT_PREFIX_KEY.gen_with_stack_by_args(&[]),
+        ));
     }
 
     // Key length must be shorter or equal to the column length.
     if index_column_len != UNSPECIFIED_LENGTH && code.is_type_char() {
         if flen < index_column_len {
-            return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_INCORRECT_PREFIX_KEY.gen_with_stack_by_args(&[])));
+            return Err(tidb_terror::MysqlError::from_terror(
+                &tidb_dbterror::ERR_INCORRECT_PREFIX_KEY.gen_with_stack_by_args(&[]),
+            ));
         }
         // Length must be non-zero for char.
         if index_column_len == ERROR_LENGTH {
-            return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_KEY_PART0.gen_with_stack_by_args(&[(col.name.original().to_owned()).to_string().into()])));
+            return Err(tidb_terror::MysqlError::from_terror(
+                &tidb_dbterror::ERR_KEY_PART0.gen_with_stack_by_args(&[(col
+                    .name
+                    .original()
+                    .to_owned())
+                .to_string()
+                .into()]),
+            ));
         }
     }
 
@@ -967,8 +1022,16 @@ mod index_column_tests {
     #[test]
     fn a_length_on_a_non_prefixable_type_is_1089() {
         let int = column("a", tidb_datatype::FieldType::new(FieldTypeCode::Long));
-        assert_eq!(check_index_column(&int, 3, false), Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_INCORRECT_PREFIX_KEY.gen_with_stack_by_args(&[]))));
-        assert!(matches!(check_index_column(&int, UNSPECIFIED_LENGTH, false), Ok(())));
+        assert_eq!(
+            check_index_column(&int, 3, false),
+            Err(tidb_terror::MysqlError::from_terror(
+                &tidb_dbterror::ERR_INCORRECT_PREFIX_KEY.gen_with_stack_by_args(&[])
+            ))
+        );
+        assert!(matches!(
+            check_index_column(&int, UNSPECIFIED_LENGTH, false),
+            Ok(())
+        ));
     }
 
     /// Captured: `create table e2 (a blob, key idx(a))` is refused, and
@@ -979,8 +1042,7 @@ mod index_column_tests {
         assert_eq!(
             check_index_column(&blob, UNSPECIFIED_LENGTH, false),
             Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_BLOB_KEY_WITHOUT_LENGTH
-                    .gen_with_stack_by_args(&["a".into()])
+                &tidb_dbterror::ERR_BLOB_KEY_WITHOUT_LENGTH.gen_with_stack_by_args(&["a".into()])
             ))
         );
         assert!(matches!(check_index_column(&blob, 5, false), Ok(())));
@@ -1030,10 +1092,28 @@ mod index_column_tests {
             build_index_columns(None, &columns, &[part], ColumnarIndexType::NA)
                 .map(|(parts, _)| parts[0].length)
         };
-        assert!(matches!(lengths(IndexPartSpecification { column: "a", length: 10 }), Ok(UNSPECIFIED_LENGTH)));
+        assert!(matches!(
+            lengths(IndexPartSpecification {
+                column: "a",
+                length: 10
+            }),
+            Ok(UNSPECIFIED_LENGTH)
+        ));
         // One short of the column is a real prefix.
-        assert!(matches!(lengths(IndexPartSpecification { column: "a", length: 9 }), Ok(9)));
-        assert!(matches!(lengths(IndexPartSpecification { column: "t", length: 10 }), Ok(10)));
+        assert!(matches!(
+            lengths(IndexPartSpecification {
+                column: "a",
+                length: 9
+            }),
+            Ok(9)
+        ));
+        assert!(matches!(
+            lengths(IndexPartSpecification {
+                column: "t",
+                length: 10
+            }),
+            Ok(10)
+        ));
     }
 
     /// Go multiplies the length by the charset's bytes per character before
@@ -1162,26 +1242,25 @@ pub fn validate_partial_index_condition(
             })
     };
     check_index_condition(&column, expression, ctx.get_expr_ctx().get_charset_info())
-        
 }
 
 /// Go planner `checkDuplicateColumnName`: a named column may occur only once
 /// in one index. Expression parts are independent hidden columns and do not
 /// participate in this name set.
-pub fn reject_duplicate_index_columns(
-    parts: &[tidb_ast::IndexPart],
-) -> Result<(), MysqlError> {
+pub fn reject_duplicate_index_columns(parts: &[tidb_ast::IndexPart]) -> Result<(), MysqlError> {
     let mut seen = std::collections::HashSet::with_capacity(parts.len());
     for part in parts {
         if let tidb_ast::IndexPart::Column { name, .. } = part {
             if !seen.insert(name.go_to_lower()) {
-                return Err(tidb_terror::MysqlError::from_terror(&tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS.gen_with_stack_by_args(&[(name.clone()).to_string().into()])));
+                return Err(tidb_terror::MysqlError::from_terror(
+                    &tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
+                        .gen_with_stack_by_args(&[(name.clone()).to_string().into()]),
+                ));
             }
         }
     }
     Ok(())
 }
-
 
 /// One column of the table an index is built over, as Go
 /// `checkCreateGlobalIndex` reads it.
@@ -1246,10 +1325,13 @@ pub fn check_create_global_index(
         );
     }
     if let Some(partition_offsets) = partition_offsets.filter(|_| unique && !global) {
-        if !partition_offsets
-            .iter()
-            .all(|offset| crate::table_partition::check_unique_key_include_part_key(offsets, prefix_lengths, *offset))
-        {
+        if !partition_offsets.iter().all(|offset| {
+            crate::table_partition::check_unique_key_include_part_key(
+                offsets,
+                prefix_lengths,
+                *offset,
+            )
+        }) {
             return Err(tidb_terror::MysqlError::from_terror(
                 &tidb_dbterror::ERR_GLOBAL_INDEX_NOT_EXPLICITLY_SET
                     .gen_with_stack_by_args(&[index_name.to_owned().into()]),
@@ -1380,19 +1462,18 @@ pub fn build_index_info(
             })
             .collect::<Vec<_>>();
         let (names, types): (Vec<_>, Vec<_>) = visible.into_iter().unzip();
-        let hidden =
-            crate::expression_index::build_hidden_columns_with_like_default_escape(
-                info.name.original(),
-                name,
-                &parts,
-                &names,
-                &types,
-                &context.session_zone(),
-                context.like_default_escape(),
-                context.connection_charset_info().0,
-                context.default_week_format(),
-            )
-            .map_err(admission)?;
+        let hidden = crate::expression_index::build_hidden_columns_with_like_default_escape(
+            info.name.original(),
+            name,
+            &parts,
+            &names,
+            &types,
+            &context.session_zone(),
+            context.like_default_escape(),
+            context.connection_charset_info().0,
+            context.default_week_format(),
+        )
+        .map_err(admission)?;
         let auto_increment = info.columns.iter_deref().find_map(|column| {
             let column = column.read();
             column
@@ -1440,8 +1521,9 @@ pub fn build_index_info(
     let partition_offsets = match info.partition.as_ref() {
         Some(partition) => {
             let stored_columns = info.columns.iter_deref().collect::<Vec<_>>();
-            let spec = tidb_table::table_from_meta::partition_spec_for(&stored_columns, &partition.read())
-                .map_err(DdlAdmissionError::from_mysql_error)?;
+            let spec =
+                tidb_table::table_from_meta::partition_spec_for(&stored_columns, &partition.read())
+                    .map_err(DdlAdmissionError::from_mysql_error)?;
             let mut partition_offsets = Vec::with_capacity(spec.dependencies.len());
             for dependency in &spec.dependencies {
                 let Some(offset) = columns
@@ -1449,11 +1531,10 @@ pub fn build_index_info(
                     .position(|column| column.name.original().go_lower_eq(dependency))
                 else {
                     return Err(DdlAdmissionError::plain(format!(
-                            "the partition expression of `{}` reads column `{dependency}`, \
+                        "the partition expression of `{}` reads column `{dependency}`, \
                              which the table does not define",
-                            info.name.original()
-                        ),
-                    ));
+                        info.name.original()
+                    )));
                 };
                 partition_offsets.push(offset);
             }
@@ -1461,10 +1542,7 @@ pub fn build_index_info(
         }
         None => None,
     };
-    let expression_parts = expressions
-        .iter()
-        .map(Option::is_some)
-        .collect::<Vec<_>>();
+    let expression_parts = expressions.iter().map(Option::is_some).collect::<Vec<_>>();
     crate::index::check_create_global_index(
         name,
         added.unique,
@@ -1484,7 +1562,12 @@ pub fn build_index_info(
         &context.metabuild_context(),
     )
     .map_err(admission)?;
-    crate::table_info_build::build_index_condition(info, &mut added, condition, &context.metabuild_context())?;
+    crate::table_info_build::build_index_condition(
+        info,
+        &mut added,
+        condition,
+        &context.metabuild_context(),
+    )?;
     Ok(added)
 }
 
@@ -1513,10 +1596,8 @@ pub fn resolve_index_columns(
         else {
             // Go `buildIndexColumns`' `GenWithStack("column does not exist: %s")`.
             return Err(DdlAdmissionError::from_terror(
-                &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS.gen_with_stack(format!(
-                    "column does not exist: {}",
-                    part.name.original()
-                )),
+                &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS
+                    .gen_with_stack(format!("column does not exist: {}", part.name.original())),
             ));
         };
         offsets.push(offset);
@@ -1567,7 +1648,8 @@ pub fn index_template(
     // took `createColumnarIndex` before this).
     if create.kind == tidb_ast::IndexKind::Spatial {
         return Err(DdlAdmissionError::from_terror(
-            &tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE.gen_with_stack("SPATIAL index is not supported"),
+            &tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE
+                .gen_with_stack("SPATIAL index is not supported"),
         ));
     }
     let unique = create.kind == tidb_ast::IndexKind::Unique;
@@ -1603,9 +1685,7 @@ pub fn index_template(
         }
     }
     if columns.is_empty() {
-        return Err(DdlAdmissionError::plain(
-            "CREATE INDEX names no column",
-        ));
+        return Err(DdlAdmissionError::plain("CREATE INDEX names no column"));
     }
     let index = IndexInfo {
         // The publishing transaction allocates it from the table's own
@@ -1745,9 +1825,11 @@ pub(crate) fn build_full_text_index_field_option(
             field_option.ngram = Some(Box::new(build_full_text_ngram_option()?));
         }
         full_text_parser_type::PATH_HIERARCHY_V1 => {
-            field_option.path_hierarchy = Some(Box::new(tidb_model::index::FullTextPathHierarchyOption {
-                delimiter: tidb_model::index::DEFAULT_FULL_TEXT_PATH_HIERARCHY_DELIMITER.to_owned(),
-            }));
+            field_option.path_hierarchy =
+                Some(Box::new(tidb_model::index::FullTextPathHierarchyOption {
+                    delimiter: tidb_model::index::DEFAULT_FULL_TEXT_PATH_HIERARCHY_DELIMITER
+                        .to_owned(),
+                }));
         }
         // These parsers accept no parameters.
         full_text_parser_type::STANDARD_V1

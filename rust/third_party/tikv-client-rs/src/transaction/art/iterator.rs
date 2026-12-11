@@ -70,8 +70,12 @@ impl ArtIterator {
         };
         {
             let tree = super::read(&it.tree);
-            let (valid, inner, end_addr) =
-                init(&tree, lower_bound.unwrap_or_default(), upper_bound.unwrap_or_default(), reverse);
+            let (valid, inner, end_addr) = init(
+                &tree,
+                lower_bound.unwrap_or_default(),
+                upper_bound.unwrap_or_default(),
+                reverse,
+            );
             it.valid = valid;
             it.inner = inner;
             it.end_addr = end_addr;

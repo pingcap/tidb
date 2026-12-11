@@ -119,12 +119,14 @@ pub trait ImporterClient: Send + Sync {
                 Err(err) if errors::grpc_code(err.as_ref()) == tonic::Code::Unimplemented => {
                     return Ok(false)
                 }
-                Err(err) => return Err(errors::annotate(
-                    err,
-                    format!(
+                Err(err) => {
+                    return Err(errors::annotate(
+                        err,
+                        format!(
                         "failed to check BatchDownloadLatestMVCC support. (store id {store_id})"
                     ),
-                )),
+                    ))
+                }
             }
         }
         Ok(true)

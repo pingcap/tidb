@@ -30,7 +30,6 @@ use tokio::runtime::{Handle, Runtime};
 /// response decode scale the way gRPC-go's per-connection goroutines spread
 /// across `GOMAXPROCS`.
 
-
 /// The transport runtime: tonic/h2 framing, the batch stream loops, PD and
 /// TTL keep-alive. Connection scopes and transport joins own their lifetime,
 /// not this runtime.
@@ -182,7 +181,8 @@ mod tests {
         canceller.join().unwrap();
 
         let started = Instant::now();
-        let (ctx, _cancel) = tidb_gocontext::Context::with_timeout(&background, Duration::from_millis(20));
+        let (ctx, _cancel) =
+            tidb_gocontext::Context::with_timeout(&background, Duration::from_millis(20));
         assert_eq!(
             wait_with_call(std::future::pending::<()>(), &ctx),
             Err(tidb_gocontext::CtxError::DeadlineExceeded)

@@ -5,16 +5,19 @@
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use operator::{
+    compose, AsyncOperator, AsyncPipeline, Context as OperatorContext, Operator, OperatorError,
+    SimpleDataSource, TunableOperator,
+};
 use tidb_dxf_execute::{Collector, SubtaskSummary};
-use operator::{compose, AsyncOperator, AsyncPipeline, Context as OperatorContext, Operator, OperatorError, SimpleDataSource, TunableOperator};
 use tidb_gocontext::Context;
-use tidb_resourcemanager_pool_workerpool::{TaskMayPanic, Worker, WorkerPool};
 use tidb_ingestor_engineapi::OnDuplicateKey;
 use tidb_ingestor_simplesst::{
-    MergeKVIter, OnWriterCloseFunc, WriterBuilder, DEFAULT_ONE_WRITER_MEM_SIZE_LIMIT, DEFAULT_READ_BUFFER_SIZE,
-    MAX_UPLOAD_PART_COUNT, MIN_UPLOAD_PART_SIZE,
+    MergeKVIter, OnWriterCloseFunc, WriterBuilder, DEFAULT_ONE_WRITER_MEM_SIZE_LIMIT,
+    DEFAULT_READ_BUFFER_SIZE, MAX_UPLOAD_PART_COUNT, MIN_UPLOAD_PART_SIZE,
 };
 use tidb_objstore::storeapi::Storage;
+use tidb_resourcemanager_pool_workerpool::{TaskMayPanic, Worker, WorkerPool};
 
 use crate::{int_field, str_field, Result};
 
@@ -89,7 +92,10 @@ impl MergeOperator {
         let total_reader_memory_size = get_merge_reader_memory(memory_per_core, concurrency);
         tidb_log::info(
             "create merge operator",
-            &[int_field("memory-per-core", memory_per_core), int_field("total-reader-memory-size", total_reader_memory_size)],
+            &[
+                int_field("memory-per-core", memory_per_core),
+                int_field("total-reader-memory-size", total_reader_memory_size),
+            ],
         );
         // Go's workers run under the workerpool context itself, which an
         // operator error cancels; here a failing worker cancels the
@@ -114,7 +120,10 @@ impl MergeOperator {
             "mergeOperator".to_owned(),
             tidb_resourcemanager_util::Component::ImportInto,
             concurrency as isize,
-            move || Some(Box::new(worker.clone()) as Box<dyn Worker<MergeMinimalTask, (), OperatorError>>),
+            move || {
+                Some(Box::new(worker.clone())
+                    as Box<dyn Worker<MergeMinimalTask, (), OperatorError>>)
+            },
             vec![],
         );
         Self {
@@ -169,7 +178,11 @@ struct MergeWorker {
 
 impl Worker<MergeMinimalTask, (), OperatorError> for MergeWorker {
     /// Go `HandleTask`.
-    fn handle_task(&mut self, task: MergeMinimalTask, _: &mut dyn FnMut(())) -> std::result::Result<(), OperatorError> {
+    fn handle_task(
+        &mut self,
+        task: MergeMinimalTask,
+        _: &mut dyn FnMut(()),
+    ) -> std::result::Result<(), OperatorError> {
         let memory_size_per_group = self.total_reader_memory_size / task.active_group_count as i64;
         merge_overlapping_files_internal(
             &self.ctx,
@@ -186,7 +199,10 @@ impl Worker<MergeMinimalTask, (), OperatorError> for MergeWorker {
         )
         .map_err(|error| {
             let operator_error = OperatorError::new(error.to_string());
-            self.first_err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(error);
+            self.first_err
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert(error);
             self.cancel.cancel();
             operator_error
         })
@@ -218,16 +234,29 @@ pub fn merge_overlapping_files(ctx: &Context, paths: &[String], op: &MergeOperat
     let active_group_count = data_files_slice.len().min(concurrency);
     let merge_tasks: Vec<MergeMinimalTask> = data_files_slice
         .into_iter()
-        .map(|files| MergeMinimalTask { files, active_group_count, writer_id: uuid::Uuid::new_v4().to_string() })
+        .map(|files| MergeMinimalTask {
+            files,
+            active_group_count,
+            writer_id: uuid::Uuid::new_v4().to_string(),
+        })
         .collect();
 
     let source_op = Arc::new(SimpleDataSource::new(Arc::clone(&op.ctx), merge_tasks));
     compose(source_op.as_ref(), op.op.as_ref());
-    let pipe = AsyncPipeline::new(vec![source_op as Arc<dyn Operator>, Arc::clone(&op.op) as Arc<dyn Operator>]);
-    pipe.execute().map_err(|error| crate::other(error.to_string()))?;
+    let pipe = AsyncPipeline::new(vec![
+        source_op as Arc<dyn Operator>,
+        Arc::clone(&op.op) as Arc<dyn Operator>,
+    ]);
+    pipe.execute()
+        .map_err(|error| crate::other(error.to_string()))?;
     let closed = pipe.close();
     if op.ctx.operator_err().is_some() {
-        if let Some(error) = op.first_err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        if let Some(error) = op
+            .first_err
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             return Err(error);
         }
     }
@@ -247,7 +276,9 @@ pub(crate) fn get_target_file_count(file_count: usize, concurrency: usize) -> us
     if file_count == 0 {
         return 0;
     }
-    let mut shares = file_count.div_ceil(MAX_MERGING_FILES_PER_THREAD).max(concurrency);
+    let mut shares = file_count
+        .div_ceil(MAX_MERGING_FILES_PER_THREAD)
+        .max(concurrency);
     if file_count < 2 * concurrency {
         shares = (file_count / 2).max(1);
     }
@@ -256,7 +287,11 @@ pub(crate) fn get_target_file_count(file_count: usize, concurrency: usize) -> us
 
 /// Go `getGroupedTargetFileCount`: the target file count when `total`
 /// files are divided as evenly as possible into `group_count` groups.
-pub(crate) fn get_grouped_target_file_count(total: usize, group_count: usize, concurrency: usize) -> usize {
+pub(crate) fn get_grouped_target_file_count(
+    total: usize,
+    group_count: usize,
+    concurrency: usize,
+) -> usize {
     let quotient = total / group_count;
     let remainder = total % group_count;
     remainder * get_target_file_count(quotient + 1, concurrency)
@@ -302,20 +337,27 @@ fn merge_overlapping_files_internal(
     on_dup: OnDuplicateKey,
     memory_size_per_group: i64,
 ) -> Result<()> {
-    if let Some(v) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/globalsort/mergeOverlappingFilesInternal") {
+    if let Some(v) = tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/ingestor/globalsort/mergeOverlappingFilesInternal",
+    ) {
         if let Some(v) = v.as_int() {
             match v {
                 1 => return Err(crate::other("mock error in mergeOverlappingFilesInternal")),
                 2 => panic!("mock panic in mergeOverlappingFilesInternal"),
                 3 => {
                     ctx.sleep(std::time::Duration::from_secs(5));
-                    return ctx.err().map_or(Ok(()), |e| Err(crate::other(e.to_string())));
+                    return ctx
+                        .err()
+                        .map_or(Ok(()), |e| Err(crate::other(e.to_string())));
                 }
                 _ => return Ok(()),
             }
         }
     }
-    let task = tidb_lightning_log::begin_logutil_task(tidb_logutil::bg_logger(), "merge overlapping files");
+    let task = tidb_lightning_log::begin_logutil_task(
+        tidb_logutil::bg_logger(),
+        "merge overlapping files",
+    );
     let result = merge_into_one_file(
         ctx,
         paths,
@@ -331,8 +373,14 @@ fn merge_overlapping_files_internal(
     );
     task.end(
         tidb_log::Level::Error,
-        result.as_ref().err().map(|e| e.as_ref() as &(dyn std::error::Error + 'static)),
-        &[str_field("writer-id", writer_id), int_field("file-count", paths.len() as i64)],
+        result
+            .as_ref()
+            .err()
+            .map(|e| e.as_ref() as &(dyn std::error::Error + 'static)),
+        &[
+            str_field("writer-id", writer_id),
+            int_field("file-count", paths.len() as i64),
+        ],
     );
     result
 }
@@ -403,7 +451,10 @@ fn merge_into_one_file(
         }
     }
     if let Err(e) = iter.close() {
-        tidb_log::warn("close iterator failed", &[str_field("error", &e.to_string())]);
+        tidb_log::warn(
+            "close iterator failed",
+            &[str_field("error", &e.to_string())],
+        );
     }
     result
 }

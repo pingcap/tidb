@@ -42,7 +42,11 @@ impl Source for EtcdSource<'_> {
         self.0.scan(from, to, limit).map_err(|e| {
             errors::annotate(
                 e,
-                format!("failed to scan [{}, {})", tidb_redact::key(from), tidb_redact::key(to)),
+                format!(
+                    "failed to scan [{}, {})",
+                    tidb_redact::key(from),
+                    tidb_redact::key(to)
+                ),
             )
         })
     }
@@ -122,9 +126,13 @@ mod tests {
 
     impl Source for &Paged {
         fn scan(&self, from: &[u8], to: &[u8], limit: usize) -> Result<(Vec<Entry>, bool)> {
-            self.calls.borrow_mut().push((from.to_vec(), to.to_vec(), limit));
-            let mut in_range =
-                self.kvs.range(from.to_vec()..to.to_vec()).map(|(k, v)| (k.clone(), v.clone()));
+            self.calls
+                .borrow_mut()
+                .push((from.to_vec(), to.to_vec(), limit));
+            let mut in_range = self
+                .kvs
+                .range(from.to_vec()..to.to_vec())
+                .map(|(k, v)| (k.clone(), v.clone()));
             let page: Vec<Entry> = in_range.by_ref().take(limit).collect();
             Ok((page, in_range.next().is_some()))
         }
@@ -139,23 +147,39 @@ mod tests {
             .iter()
             .map(|k| (k.as_bytes().to_vec(), k.as_bytes().to_vec()))
             .collect();
-        let src = Paged { kvs, calls: RefCell::default() };
+        let src = Paged {
+            kvs,
+            calls: RefCell::default(),
+        };
         let read = scan_prefix(&src, "/p/").all_pages(2).unwrap();
-        let keys: Vec<_> = read.iter().map(|(k, _)| String::from_utf8_lossy(k).into_owned()).collect();
+        let keys: Vec<_> = read
+            .iter()
+            .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
+            .collect();
         assert_eq!(keys, ["/p/1", "/p/2", "/p/3", "/p/4", "/p/5"]);
         let calls = src.calls.borrow();
         let froms: Vec<_> = calls.iter().map(|(from, _, _)| from.clone()).collect();
-        assert_eq!(froms, [b"/p/".to_vec(), b"/p/2\0".to_vec(), b"/p/4\0".to_vec()]);
-        assert!(calls.iter().all(|(_, to, limit)| to == b"/p0" && *limit == 2));
+        assert_eq!(
+            froms,
+            [b"/p/".to_vec(), b"/p/2\0".to_vec(), b"/p/4\0".to_vec()]
+        );
+        assert!(calls
+            .iter()
+            .all(|(_, to, limit)| to == b"/p0" && *limit == 2));
     }
 
     /// A page that reads the range's last key ends the scan: etcd answers
     /// `More` false, so no further request is made.
     #[test]
     fn a_full_last_page_ends_the_scan() {
-        let kvs: BTreeMap<_, _> =
-            ["/p/1", "/p/2"].iter().map(|k| (k.as_bytes().to_vec(), Vec::new())).collect();
-        let src = Paged { kvs, calls: RefCell::default() };
+        let kvs: BTreeMap<_, _> = ["/p/1", "/p/2"]
+            .iter()
+            .map(|k| (k.as_bytes().to_vec(), Vec::new()))
+            .collect();
+        let src = Paged {
+            kvs,
+            calls: RefCell::default(),
+        };
         let mut scanner = scan_prefix(&src, "/p/");
         assert_eq!(scanner.page(2).unwrap().len(), 2);
         assert!(scanner.done());

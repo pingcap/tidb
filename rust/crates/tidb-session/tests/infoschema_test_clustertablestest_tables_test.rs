@@ -23,8 +23,12 @@ use crate::support::testkit::*;
 fn test_attributes() {
     let mut tk = TestKit::new();
     tk.must_exec("use test");
-    tk.must_query("select * from information_schema.attributes").check(Vec::<&str>::new());
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockOutputOfAttributes", "return");
+    tk.must_query("select * from information_schema.attributes")
+        .check(Vec::<&str>::new());
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/mockOutputOfAttributes",
+        "return",
+    );
     tk.must_query("select * from information_schema.attributes").check([
         r#"schema/test/test_label key-range "merge_option=allow" [7480000000000000ff395f720000000000fa, 7480000000000000ff3a5f720000000000fa]"#,
     ]);

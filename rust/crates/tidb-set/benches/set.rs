@@ -22,9 +22,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use tidb_goruntime::GoString;
-use tidb_set::{
-    Float64SetWithMemoryUsage, Int64SetWithMemoryUsage, StringSetWithMemoryUsage,
-};
+use tidb_set::{Float64SetWithMemoryUsage, Int64SetWithMemoryUsage, StringSetWithMemoryUsage};
 
 const ROW_COUNTS: [usize; 8] = [
     0, 100, 10_000, 1_000_000, 851_968, 851_969, 425_984, 425_985,

@@ -26,13 +26,17 @@ fn test_meta_file_size() {
 fn test_new_meta_writer_initializes_backup_schema_version() {
     let dir = tempfile::tempdir().unwrap();
     let writer = MetaWriter::new(
-        std::sync::Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap()) as crate::metautil::Storage,
+        std::sync::Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap())
+            as crate::metautil::Storage,
         META_FILE_SIZE,
         false,
         "",
         None,
     );
-    assert_eq!(writer.backupmeta().backup_schema_version, BACKUP_SCHEMA_VERSION);
+    assert_eq!(
+        writer.backupmeta().backup_schema_version,
+        BACKUP_SCHEMA_VERSION
+    );
 }
 
 /// Go `metafile_test.go:TestEncryptAndDecrypt`, including invalid cipher/key
@@ -101,7 +105,9 @@ fn test_meta_writer() {
     for v2 in [false, true] {
         let ctx = Context::background();
         let dir = tempfile::tempdir().unwrap();
-        let storage = std::sync::Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap()) as crate::metautil::Storage;
+        let storage = std::sync::Arc::new(
+            tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap(),
+        ) as crate::metautil::Storage;
         let mut writer = MetaWriter::new(storage.clone(), 16, v2, "", None);
         writer.update(|meta| {
             meta.start_version = 10;
@@ -173,11 +179,13 @@ fn test_meta_writer() {
 /// archive checksums and local-file replacement, pinned to captured output.
 #[test]
 fn test_metadata_edges() {
-    use crate::metautil::{MetaReader, ReadSchemaConfig, archive_table_size};
+    use crate::metautil::{archive_table_size, MetaReader, ReadSchemaConfig};
     use tidb_proto::encryptionpb::EncryptionMethod;
     let ctx = Context::background();
     let dir = tempfile::tempdir().unwrap();
-    let storage = std::sync::Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap()) as crate::metautil::Storage;
+    let storage = std::sync::Arc::new(
+        tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap(),
+    ) as crate::metautil::Storage;
     let mut actual = String::new();
     for name in ["file", "/nested/file"] {
         let before = storage.file_exists(&ctx, name).unwrap();

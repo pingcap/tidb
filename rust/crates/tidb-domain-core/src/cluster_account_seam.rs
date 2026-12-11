@@ -49,7 +49,6 @@ use tidb_privilege::PrivilegeRegistry;
 
 use crate::cluster_privileges::{priv_reload_event, PrivilegeEvent};
 
-
 /// This node's one route to the cluster's stored accounts.
 ///
 /// The seam exists so the routing decision -- what a session does with an
@@ -152,8 +151,9 @@ pub fn notify_privilege_update(notifier: Option<&EtcdClient>, event: &PrivilegeE
     };
     // Go `Domain.notifyUpdatePrivilege` is silent on success.
     if let Err(error) = notifier.notify_privilege_update(&event.encode()) {
-        tidb_logutil::bg_logger()
-            .warn("notify update privilege failed", &[tidb_logutil::zap_error(error)]);
+        tidb_logutil::bg_logger().warn(
+            "notify update privilege failed",
+            &[tidb_logutil::zap_error(error)],
+        );
     }
 }
-

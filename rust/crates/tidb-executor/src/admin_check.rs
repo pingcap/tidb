@@ -21,13 +21,12 @@
 //! (`index_lookup.rs`'s `compareData`), which calls `CheckRecordAndIndex` when
 //! the table holds more rows than an index.
 
-
 use tidb_datatype::Datum;
 
-use tidb_table::tables::TableHandle;
+use tidb_table::tables::Index;
 use tidb_table::tables::RowDecodeContext;
 use tidb_table::tables::TableCommon;
-use tidb_table::tables::Index;
+use tidb_table::tables::TableHandle;
 
 /// Why an `ADMIN CHECK` could not answer, or answered that the table is
 /// inconsistent.
@@ -93,7 +92,8 @@ pub(crate) fn kv_handle_of(handle: &TableHandle) -> Result<tidb_kv::Handle, Admi
     Ok(match handle {
         TableHandle::Int(value) => tidb_kv::Handle::Int(tidb_kv::IntHandle::new(*value)),
         TableHandle::Common(bytes) => tidb_kv::Handle::Common(
-            tidb_kv::CommonHandle::new(bytes.clone()).map_err(|error| AdminCheckError::Decode(error.to_string()))?,
+            tidb_kv::CommonHandle::new(bytes.clone())
+                .map_err(|error| AdminCheckError::Decode(error.to_string()))?,
         ),
     })
 }
@@ -111,7 +111,10 @@ pub struct ReportContext {
 impl ReportContext {
     /// The report context of a statement.
     pub fn of(ctx: &crate::StmtContext) -> Self {
-        Self { enable_redact_log: ctx.enable_redact_log().to_owned(), storage: Some(ctx.region_store().clone()) }
+        Self {
+            enable_redact_log: ctx.enable_redact_log().to_owned(),
+            storage: Some(ctx.region_store().clone()),
+        }
     }
 }
 
@@ -143,7 +146,8 @@ fn check_record_and_index_in(
     context: &RowDecodeContext,
     report: &ReportContext,
 ) -> Result<(), AdminCheckError> {
-    let decode = |error: tidb_table::tables::KvTableError| AdminCheckError::Decode(format!("{error:?}"));
+    let decode =
+        |error: tidb_table::tables::KvTableError| AdminCheckError::Decode(format!("{error:?}"));
     let tbl_meta = table.meta();
     let tbl_meta = tbl_meta.read().clone();
     let idx_meta = index.read().clone();
@@ -165,7 +169,10 @@ fn check_record_and_index_in(
                     continue;
                 }
                 let column = &table.columns()[offset];
-                if column.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
+                if column
+                    .read()
+                    .field_type
+                    .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
                     && column.origin_default.is_none()
                 {
                     return Err(AdminCheckError::NotNullWithoutValue {
@@ -186,26 +193,59 @@ fn check_record_and_index_in(
                 tidb_table::tables::IndexExistence::Missing => {
                     let values = table.index_values_for_check(index, &row);
                     let kv_handle = kv_handle_of(&handle)?;
-                    let tbl_row = tidb_logutil_consistency::RecordData { handle: kv_handle.clone(), values };
-                    return Err(AdminCheckError::Report(
-                        reporter(table, &tbl_meta, &idx_meta, index_id, physical_id, &zone, report, &|reporter| {
-                            reporter.report_admin_check_inconsistent(&kv_handle, None, Some(&tbl_row))
-                        }),
-                    ));
+                    let tbl_row = tidb_logutil_consistency::RecordData {
+                        handle: kv_handle.clone(),
+                        values,
+                    };
+                    return Err(AdminCheckError::Report(reporter(
+                        table,
+                        &tbl_meta,
+                        &idx_meta,
+                        index_id,
+                        physical_id,
+                        &zone,
+                        report,
+                        &|reporter| {
+                            reporter.report_admin_check_inconsistent(
+                                &kv_handle,
+                                None,
+                                Some(&tbl_row),
+                            )
+                        },
+                    )));
                 }
                 tidb_table::tables::IndexExistence::OtherHandle(other) => {
                     let values = table.index_values_for_check(index, &row);
                     let kv_handle = kv_handle_of(&handle)?;
-                    let idx_row = tidb_logutil_consistency::RecordData { handle: kv_handle_of(&other)?, values: values.clone() };
-                    let tbl_row = tidb_logutil_consistency::RecordData { handle: kv_handle.clone(), values };
-                    return Err(AdminCheckError::Report(
-                        reporter(table, &tbl_meta, &idx_meta, index_id, physical_id, &zone, report, &|reporter| {
-                            reporter.report_admin_check_inconsistent(&kv_handle, Some(&idx_row), Some(&tbl_row))
-                        }),
-                    ));
+                    let idx_row = tidb_logutil_consistency::RecordData {
+                        handle: kv_handle_of(&other)?,
+                        values: values.clone(),
+                    };
+                    let tbl_row = tidb_logutil_consistency::RecordData {
+                        handle: kv_handle.clone(),
+                        values,
+                    };
+                    return Err(AdminCheckError::Report(reporter(
+                        table,
+                        &tbl_meta,
+                        &idx_meta,
+                        index_id,
+                        physical_id,
+                        &zone,
+                        report,
+                        &|reporter| {
+                            reporter.report_admin_check_inconsistent(
+                                &kv_handle,
+                                Some(&idx_row),
+                                Some(&tbl_row),
+                            )
+                        },
+                    )));
                 }
             }
-            iterator.next().map_err(|error| AdminCheckError::Decode(error.to_string()))?;
+            iterator
+                .next()
+                .map_err(|error| AdminCheckError::Decode(error.to_string()))?;
         }
         Ok(())
     })();
@@ -227,12 +267,21 @@ fn reporter(
     run: &dyn Fn(&tidb_logutil_consistency::Reporter<'_>) -> tidb_terror::TerrorError,
 ) -> tidb_terror::TerrorError {
     let handle_encode = |handle: &tidb_kv::Handle| {
-        Some(tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &table_handle_of(handle).record_handle()))
+        Some(tidb_tablecodec::table_key::encode_row_key_with_handle(
+            physical_id,
+            &table_handle_of(handle).record_handle(),
+        ))
     };
     let index_encode = |idx_row: &tidb_logutil_consistency::RecordData| {
         let values = idx_row.values[..idx_meta.columns.len().min(idx_row.values.len())].to_vec();
         table
-            .gen_index_key(index_id, values, Some(&table_handle_of(&idx_row.handle)), physical_id, zone)
+            .gen_index_key(
+                index_id,
+                values,
+                Some(&table_handle_of(&idx_row.handle)),
+                physical_id,
+                zone,
+            )
             .ok()
             .map(|(key, _)| key)
     };

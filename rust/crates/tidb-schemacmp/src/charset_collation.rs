@@ -221,7 +221,8 @@ impl Lattice for CollationLattice {
         let Some(b) = other.as_any().downcast_ref::<Self>() else {
             return Err(type_mismatch_error(self, other));
         };
-        self.join_collation(b).map(|joined| Box::new(joined) as Box<dyn Lattice>)
+        self.join_collation(b)
+            .map(|joined| Box::new(joined) as Box<dyn Lattice>)
     }
 
     fn go_type_name(&self) -> &'static str {

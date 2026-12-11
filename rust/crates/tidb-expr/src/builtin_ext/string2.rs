@@ -14,7 +14,6 @@
 //! `string2` family builtins. Every builtin here is transcreated from its
 //! implementation in `pkg/expression/builtin_*.go`, cited per function.
 
-
 use crate::coerce::{coerce_str, coerce_str_bytes};
 use crate::string_fn::format_num_locale;
 use crate::string_signature::is_binary_str;
@@ -186,7 +185,10 @@ fn trimmed(value: &Datum, strip: fn(&[u8]) -> Vec<u8>) -> Result<Datum, EvalErro
 /// `pkg/expression/builtin_string.go`. A `NULL` locale warns 1649 naming the
 /// literal text `NULL` and then falls back to `en_US`; an unrecognized one
 /// warns 1649 naming itself. [`format_num_locale`] owns both.
-pub(crate) fn format_with_locale(vals: &[Datum], ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
+pub(crate) fn format_with_locale(
+    vals: &[Datum],
+    ctx: &dyn crate::Columns,
+) -> Result<Datum, EvalError> {
     let locale = coerce_str(&vals[2])?;
     format_num_locale(vals, locale.as_deref(), ctx)
 }
@@ -287,19 +289,19 @@ pub(crate) fn find_in_set_with_collation(
 #[cfg(test)]
 mod tests {
     use super::{build_find_in_set_lookup, find_in_set_lookup};
-    use crate::tests::eval_builtin_func;
     use crate::coerce::coerce_str;
     use crate::string_fn::{
         char_func, format_num, format_num_locale, position_with_collation, substring,
     };
     use crate::string_packet::to_base64;
+    use crate::tests::eval_builtin_func;
     use crate::Datum;
 
     fn position(substr: Option<String>, str: Option<String>) -> Datum {
         position_with_collation(substr, str, tidb_charset::Collation::Utf8Mb4Bin)
     }
+    use tidb_charset::Collation;
     use tidb_datatype::{MysqlEnum, MysqlSet};
-use tidb_charset::Collation;
 
     fn string(value: &str) -> Datum {
         Datum::new_string_datum(value.to_string())
@@ -410,7 +412,10 @@ use tidb_charset::Collation;
             call("TRANSLATE", &[string("x"), string("y"), Datum::Null]),
             Datum::Null
         );
-        assert!(eval_builtin_func("TRANSLATE", &[string("x"), string("y")], &crate::NoColumns).is_none());
+        assert!(
+            eval_builtin_func("TRANSLATE", &[string("x"), string("y")], &crate::NoColumns)
+                .is_none()
+        );
     }
 
     #[test]
@@ -467,8 +472,7 @@ use tidb_charset::Collation;
             find_in_set_lookup(&string(" "), &lookup, tidb_charset::Collation::Binary,).unwrap(),
             Datum::Int(2)
         );
-        let empty =
-            build_find_in_set_lookup(&string(""), tidb_charset::Collation::Binary).unwrap();
+        let empty = build_find_in_set_lookup(&string(""), tidb_charset::Collation::Binary).unwrap();
         assert_eq!(
             find_in_set_lookup(&string(""), &empty, tidb_charset::Collation::Binary,).unwrap(),
             Datum::Int(0)
@@ -886,14 +890,20 @@ use tidb_charset::Collation;
         );
         assert_eq!(
             to_base64(
-                &[Datum::new_bytes_datum(vec![0xd2, 0xbb, 0xb6, 0xfe, 0xc8, 0xfd])],
+                &[Datum::new_bytes_datum(vec![
+                    0xd2, 0xbb, 0xb6, 0xfe, 0xc8, 0xfd
+                ])],
                 &crate::NoColumns
             )
             .unwrap(),
             string("0ru2/sj9")
         );
         assert_eq!(
-            to_base64(&[Datum::new_bytes_datum(vec![0xff, 0x00])], &crate::NoColumns).unwrap(),
+            to_base64(
+                &[Datum::new_bytes_datum(vec![0xff, 0x00])],
+                &crate::NoColumns
+            )
+            .unwrap(),
             string("/wA=")
         );
         let long = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -957,7 +967,10 @@ use tidb_charset::Collation;
             vec![string("Sakila"), Datum::Null, Datum::Int(3)],
             vec![string("Sakila"), Datum::Int(2), Datum::Null],
         ] {
-            assert_eq!(substring(&args, &crate::NoColumns, false).unwrap(), Datum::Null);
+            assert_eq!(
+                substring(&args, &crate::NoColumns, false).unwrap(),
+                Datum::Null
+            );
         }
 
         // LOCATE(substr, str) is the two-argument form.  The source's
@@ -1007,7 +1020,11 @@ use tidb_charset::Collation;
         ];
         for (needle, haystack, start, want) in locate3_cases {
             assert_eq!(
-                crate::tests::builtin("locate", &[string(needle), string(haystack), Datum::Int(start)]).unwrap(),
+                crate::tests::builtin(
+                    "locate",
+                    &[string(needle), string(haystack), Datum::Int(start)]
+                )
+                .unwrap(),
                 Datum::Int(want),
                 "LOCATE({needle:?}, {haystack:?}, {start})"
             );
@@ -1023,11 +1040,31 @@ use tidb_charset::Collation;
         }
 
         let binary = [
-            (Datum::new_bytes_datum(b"BaR".to_vec()), string("foobArbar"), 0),
-            (string("BaR"), Datum::new_bytes_datum(b"foobArbar".to_vec()), 0),
-            (Datum::new_bytes_datum(b"bAr".to_vec()), string("foobarBaR"), 0),
-            (string("bAr"), Datum::new_bytes_datum(b"foobarBaR".to_vec()), 0),
-            (string("bAr"), Datum::new_bytes_datum(b"foobarbAr".to_vec()), 7),
+            (
+                Datum::new_bytes_datum(b"BaR".to_vec()),
+                string("foobArbar"),
+                0,
+            ),
+            (
+                string("BaR"),
+                Datum::new_bytes_datum(b"foobArbar".to_vec()),
+                0,
+            ),
+            (
+                Datum::new_bytes_datum(b"bAr".to_vec()),
+                string("foobarBaR"),
+                0,
+            ),
+            (
+                string("bAr"),
+                Datum::new_bytes_datum(b"foobarBaR".to_vec()),
+                0,
+            ),
+            (
+                string("bAr"),
+                Datum::new_bytes_datum(b"foobarbAr".to_vec()),
+                7,
+            ),
         ];
         for (needle, haystack, want) in binary {
             assert_eq!(
@@ -1093,8 +1130,10 @@ use tidb_charset::Collation;
             // is already rendered by its argument cast when the signature
             // body runs.
             let cast =
-                vec![crate::cast::cast_arg_as_string(&Datum::Int(123), None, &crate::NoColumns)
-                    .unwrap()];
+                vec![
+                    crate::cast::cast_arg_as_string(&Datum::Int(123), None, &crate::NoColumns)
+                        .unwrap(),
+                ];
             assert_eq!(call(name, &cast), string("123"));
             assert!(eval_builtin_func(name, &[], &crate::NoColumns).is_none());
         }

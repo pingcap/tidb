@@ -334,11 +334,16 @@ impl<Req: KvRequest> Dispatch<Req> {
         // client-go `actionPessimisticLock.handleSingleBatch`: each lock RPC
         // charges `LockRPCTime`/`LockRPCCount`, and one whose keys all locked
         // is a candidate for the slowest request.
-        if let Some(lock) = (&self.request as &dyn std::any::Any).downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
+        if let Some(lock) =
+            (&self.request as &dyn std::any::Any).downcast_ref::<kvrpcpb::PessimisticLockRequest>()
+        {
             if let Some(details) = crate::util::lock_keys_details_from_context(&self.trace_context)
                 .cloned()
                 .or_else(|| {
-                    crate::util::lock_keys_details_from_context(&crate::trace::current_trace_context()).cloned()
+                    crate::util::lock_keys_details_from_context(
+                        &crate::trace::current_trace_context(),
+                    )
+                    .cloned()
                 })
             {
                 let mut details = details.lock().unwrap();
@@ -346,11 +351,9 @@ impl<Req: KvRequest> Dispatch<Req> {
                     .lock_rpc_time_ns
                     .wrapping_add(i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX));
                 details.lock_rpc_count = details.lock_rpc_count.wrapping_add(1);
-                if let Some(response) = result
-                    .as_ref()
-                    .ok()
-                    .and_then(|response| response.downcast_ref::<kvrpcpb::PessimisticLockResponse>())
-                {
+                if let Some(response) = result.as_ref().ok().and_then(|response| {
+                    response.downcast_ref::<kvrpcpb::PessimisticLockResponse>()
+                }) {
                     if response.region_error.is_none() && response.errors.is_empty() {
                         details.merge_request_details(
                             duration,
@@ -368,7 +371,10 @@ impl<Req: KvRequest> Dispatch<Req> {
         // primary commit of a non-async-commit transaction.
         if let Some(committer) = crate::util::committer_detail_from_context(&self.trace_context)
             .cloned()
-            .or_else(|| crate::util::committer_detail_from_context(&crate::trace::current_trace_context()).cloned())
+            .or_else(|| {
+                crate::util::committer_detail_from_context(&crate::trace::current_trace_context())
+                    .cloned()
+            })
         {
             let request = &self.request as &dyn std::any::Any;
             let response = result.as_ref().ok();
@@ -377,12 +383,19 @@ impl<Req: KvRequest> Dispatch<Req> {
                 response.and_then(|response| response.downcast_ref::<kvrpcpb::PrewriteResponse>()),
             ) {
                 if response.region_error.is_none() && response.errors.is_empty() {
-                    committer.detail.lock().unwrap().merge_prewrite_request_details(
-                        duration,
-                        prewrite.context.as_ref().map_or(0, |context| context.region_id),
-                        self.target.clone(),
-                        response.exec_details_v2.as_deref(),
-                    );
+                    committer
+                        .detail
+                        .lock()
+                        .unwrap()
+                        .merge_prewrite_request_details(
+                            duration,
+                            prewrite
+                                .context
+                                .as_ref()
+                                .map_or(0, |context| context.region_id),
+                            self.target.clone(),
+                            response.exec_details_v2.as_deref(),
+                        );
                 }
             }
             if let (Some(commit), Some(response)) = (
@@ -393,12 +406,19 @@ impl<Req: KvRequest> Dispatch<Req> {
                     && commit.commit_role == kvrpcpb::CommitRole::Primary as i32
                     && response.region_error.is_none()
                 {
-                    committer.detail.lock().unwrap().merge_commit_request_details(
-                        duration,
-                        commit.context.as_ref().map_or(0, |context| context.region_id),
-                        self.target.clone(),
-                        response.exec_details_v2.as_deref(),
-                    );
+                    committer
+                        .detail
+                        .lock()
+                        .unwrap()
+                        .merge_commit_request_details(
+                            duration,
+                            commit
+                                .context
+                                .as_ref()
+                                .map_or(0, |context| context.region_id),
+                            self.target.clone(),
+                            response.exec_details_v2.as_deref(),
+                        );
                 }
             }
         }
@@ -663,9 +683,12 @@ impl<Req: KvRequest> Dispatch<Req> {
                             }
                             None => dispatch.await,
                         }
-                    }) as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
+                    })
+                        as futures::future::BoxFuture<'_, crate::interceptor::RpcDispatchResult>
                 });
-                let result = interceptor.dispatch(&self.target, request.as_ref(), next).await;
+                let result = interceptor
+                    .dispatch(&self.target, request.as_ref(), next)
+                    .await;
                 if reached_transport.load(std::sync::atomic::Ordering::Relaxed) {
                     if let Some(slot) = dispatched_target.as_deref_mut() {
                         *slot = Some(self.target.clone());
@@ -825,7 +848,8 @@ impl<Req: KvRequest> Dispatch<Req> {
                 self.physical_endpoint_type == crate::store::EndpointType::TiKv
                     && !crate::resource_control::should_bypass(&self.request)
             }) {
-                let (read_rpc_count, write_rpc_count) = if self.request.is_resource_control_write() {
+                let (read_rpc_count, write_rpc_count) = if self.request.is_resource_control_write()
+                {
                     (0, 1)
                 } else {
                     (1, 0)
@@ -1131,7 +1155,11 @@ impl SnapshotRegionBackoff {
 #[async_trait]
 impl RegionRetryState for SnapshotRegionBackoff {
     async fn check_killed(&self) -> Result<()> {
-        self.backoff.lock().await.check_killed().map_err(Error::from)
+        self.backoff
+            .lock()
+            .await
+            .check_killed()
+            .map_err(Error::from)
     }
 
     async fn backoff(&mut self, config: RetryConfig, _reason: String) -> Result<bool> {
@@ -1537,7 +1565,10 @@ where
         snapshot_async_batch_get: bool,
         relocated_from: Option<crate::region::RegionVerId>,
     ) -> Result<<Self as Plan>::Result> {
-        let mut shards = current_plan.take_shards(&pd_client).collect::<Vec<_>>().await;
+        let mut shards = current_plan
+            .take_shards(&pd_client)
+            .collect::<Vec<_>>()
+            .await;
         // client-go `doActionOnGroupMutations` on the request's grouping. A
         // region error's `batch.relocate` retries a batch whose first key
         // stays in the same region in place, and otherwise runs the action on
@@ -1570,7 +1601,11 @@ where
                     .filter_map(|shard| shard.as_ref().ok().map(|(_, region)| region.id()))
                     .collect::<Vec<_>>();
                 regions.dedup();
-                current_plan.observe_grouping(regions.len(), shards.len(), relocated_from.is_some());
+                current_plan.observe_grouping(
+                    regions.len(),
+                    shards.len(),
+                    relocated_from.is_some(),
+                );
             }
             if let Some(internal) = snapshot_region_scope {
                 if shards.iter().all(Result::is_ok) {
@@ -1744,7 +1779,10 @@ where
         // client-go's 2PC batch executor never merges a batch's forked
         // Backoffer back (`UpdateUsingForked` is for snapshot, raw and
         // resolver fan-outs).
-        if let Some(forked) = last_forked.as_ref().filter(|_| current_plan.absorbs_forked_backoff()) {
+        if let Some(forked) = last_forked
+            .as_ref()
+            .filter(|_| current_plan.absorbs_forked_backoff())
+        {
             backoff.update_using_forked(forked);
         }
 
@@ -2021,12 +2059,12 @@ where
                 // rebuilds its request (a cop task without its configurable
                 // read timeout, say).
                 if !backoff.retries_terminal_region_errors() {
-                    return ControlFlow::Break(SendReqOutcome::Done(Err(Error::RegionError(Box::new(
-                        errorpb::Error {
+                    return ControlFlow::Break(SendReqOutcome::Done(Err(Error::RegionError(
+                        Box::new(errorpb::Error {
                             epoch_not_match: Some(errorpb::EpochNotMatch::default()),
                             ..Default::default()
-                        },
-                    )))));
+                        }),
+                    ))));
                 }
                 // Source `SendReqCtx` with `rpcCtx == nil` after the selector
                 // ran out of replicas: the request was not sent this round,
@@ -2736,7 +2774,10 @@ pub(crate) async fn handle_region_error<PdC: PdClient>(
             // isolated and removed from the Raft group. So it's necessary to reload
             // the region from PD.
             pd_client
-                .invalidate_cached_region_with_reason(ver_id, crate::region_cache::InvalidReason::NoLeader)
+                .invalidate_cached_region_with_reason(
+                    ver_id,
+                    crate::region_cache::InvalidReason::NoLeader,
+                )
                 .await;
             Ok(RegionErrorRetry::Backoff(BO_REGION_SCHEDULING))
         }
@@ -2869,7 +2910,10 @@ pub(crate) async fn on_region_epoch_not_match<PdC: PdClient>(
     let ver_id = region_store.region_with_leader.ver_id();
     if error.current_regions.is_empty() {
         pd_client
-            .invalidate_cached_region_with_reason(ver_id, crate::region_cache::InvalidReason::EpochNotMatch)
+            .invalidate_cached_region_with_reason(
+                ver_id,
+                crate::region_cache::InvalidReason::EpochNotMatch,
+            )
             .await;
         return Ok(EpochNotMatchOutcome::Stop);
     }
@@ -2912,7 +2956,10 @@ pub(crate) async fn on_region_epoch_not_match<PdC: PdClient>(
     });
     if !preserves_old_region {
         pd_client
-            .invalidate_cached_region_with_reason(ver_id, crate::region_cache::InvalidReason::EpochNotMatch)
+            .invalidate_cached_region_with_reason(
+                ver_id,
+                crate::region_cache::InvalidReason::EpochNotMatch,
+            )
             .await;
     }
     let replacements = error
@@ -3085,14 +3132,16 @@ where
             clone.apply_store(&store);
             let backoff = self.backoff.clone();
             let concurrency_permits = concurrency_permits.clone();
-            join_set.spawn(crate::trace::inherit_trace_context(crate::async_util::inherit_background_rpc_context(
-                crate::trace::inherit_client_spans(async move {
-                    (
-                        idx,
-                        Self::single_store_handler(clone, backoff, concurrency_permits).await,
-                    )
-                }),
-            )));
+            join_set.spawn(crate::trace::inherit_trace_context(
+                crate::async_util::inherit_background_rpc_context(
+                    crate::trace::inherit_client_spans(async move {
+                        (
+                            idx,
+                            Self::single_store_handler(clone, backoff, concurrency_permits).await,
+                        )
+                    }),
+                ),
+            ));
         }
 
         let results =
@@ -3203,25 +3252,27 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
             let permits = permits.clone();
             let timeout = self.timeout;
             let (store_id, store_addr) = (store.id, store.target.clone());
-            join_set.spawn(crate::trace::inherit_trace_context(crate::async_util::inherit_background_rpc_context(
-                crate::trace::inherit_client_spans(async move {
-                    let _permit = permits.acquire_owned().await;
-                    let result = match tokio::time::timeout(timeout, plan.execute()).await {
-                        Ok(result) => result,
-                        Err(_) => Err(Error::GrpcAPI(tonic::Status::deadline_exceeded(
-                            "context deadline exceeded",
-                        ))),
-                    };
-                    (
-                        idx,
-                        StoreBroadcastResult {
-                            store_id,
-                            store_addr,
-                            result,
-                        },
-                    )
-                }),
-            )));
+            join_set.spawn(crate::trace::inherit_trace_context(
+                crate::async_util::inherit_background_rpc_context(
+                    crate::trace::inherit_client_spans(async move {
+                        let _permit = permits.acquire_owned().await;
+                        let result = match tokio::time::timeout(timeout, plan.execute()).await {
+                            Ok(result) => result,
+                            Err(_) => Err(Error::GrpcAPI(tonic::Status::deadline_exceeded(
+                                "context deadline exceeded",
+                            ))),
+                        };
+                        (
+                            idx,
+                            StoreBroadcastResult {
+                                store_id,
+                                store_addr,
+                                result,
+                            },
+                        )
+                    }),
+                ),
+            ));
         }
         collect_join_set_results(join_set, stores_len, "broadcast_tikv_store").await
     }
@@ -3750,7 +3801,8 @@ where
             let resolver_locks = locks.clone().encode_keyspace(self.keyspace, KeyMode::Txn);
             let pd_client = self.pd_client.clone();
             let charges_detail = resolve_lock_detail_charged();
-            let started = (self.snapshot_runtime_stats.is_some() || charges_detail).then(Instant::now);
+            let started =
+                (self.snapshot_runtime_stats.is_some() || charges_detail).then(Instant::now);
             let lock_result = match &self.read_lock_context {
                 // Boxed: lock resolution is the cold path, and inline its
                 // future is most of every request's plan future.
@@ -3885,13 +3937,17 @@ fn charge_resolve_lock_detail(elapsed: Duration) {
     let context = crate::trace::current_trace_context();
     if let Some(details) = crate::util::lock_keys_details_from_context(&context) {
         let mut details = details.lock().unwrap();
-        details.resolve_lock.resolve_lock_time_ns =
-            details.resolve_lock.resolve_lock_time_ns.wrapping_add(elapsed_ns);
+        details.resolve_lock.resolve_lock_time_ns = details
+            .resolve_lock
+            .resolve_lock_time_ns
+            .wrapping_add(elapsed_ns);
     }
     if let Some(committer) = crate::util::committer_detail_from_context(&context) {
         let mut detail = committer.detail.lock().unwrap();
-        detail.resolve_lock.resolve_lock_time_ns =
-            detail.resolve_lock.resolve_lock_time_ns.wrapping_add(elapsed_ns);
+        detail.resolve_lock.resolve_lock_time_ns = detail
+            .resolve_lock
+            .resolve_lock_time_ns
+            .wrapping_add(elapsed_ns);
     }
 }
 

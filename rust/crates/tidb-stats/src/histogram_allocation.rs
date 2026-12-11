@@ -195,9 +195,15 @@ impl BoundsColumn {
         self.length += 1;
     }
 
-    fn from_bounds<'a>(type_size: i64, capacity: usize, bounds: impl IntoIterator<Item = &'a Datum>) -> Self {
+    fn from_bounds<'a>(
+        type_size: i64,
+        capacity: usize,
+        bounds: impl IntoIterator<Item = &'a Datum>,
+    ) -> Self {
         let mut column = Self::new(type_size, capacity);
-        let bounds = bounds.into_iter().filter(|datum| !matches!(datum, Datum::MinNotNull | Datum::MaxValue));
+        let bounds = bounds
+            .into_iter()
+            .filter(|datum| !matches!(datum, Datum::MinNotNull | Datum::MaxValue));
         if let Some(width) = column.elem_len {
             column.length = bounds.count();
             column.data.append_repeated(width, column.length, 1);
@@ -212,7 +218,9 @@ impl BoundsColumn {
             }
             column.offsets.append_repeated(1, column.length, 8);
         }
-        column.null_bitmap.append_repeated(1, column.length.div_ceil(8), 1);
+        column
+            .null_bitmap
+            .append_repeated(1, column.length.div_ceil(8), 1);
         column
     }
 
@@ -585,8 +593,11 @@ mod tests {
     //! darwin/arm64; `EmptyHistogramSize 112 EmptyBucketSize 24
     //! EmptyScalarSize 24`).
 
-    use tidb_datatype::{BinaryJSON, BinaryLiteral, BinaryLiteralWidth, CoreTime, Datum, Decimal, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum, Time, TimeType};
-use tidb_charset::Collation;
+    use tidb_charset::Collation;
+    use tidb_datatype::{
+        BinaryJSON, BinaryLiteral, BinaryLiteralWidth, CoreTime, Datum, Decimal, FieldType,
+        FieldTypeCode, MySqlDuration, MysqlEnum, Time, TimeType,
+    };
 
     use crate::histogram::merge_histograms;
     use crate::{Bucket, CmsSketch, FmSketch, Histogram, TopN};
@@ -650,7 +661,10 @@ use tidb_charset::Collation;
                 for datum in bounds.clone() {
                     incremental.append_datum(datum);
                 }
-                assert_eq!(BoundsColumn::from_bounds(type_size, capacity, bounds), incremental);
+                assert_eq!(
+                    BoundsColumn::from_bounds(type_size, capacity, bounds),
+                    incremental
+                );
             }
         }
     }
@@ -693,7 +707,8 @@ use tidb_charset::Collation;
             ndv: 3000,
             ..Histogram::default()
         };
-        loaded.load_buckets_from_storage(&tp(FieldTypeCode::LongLong), ints(250, 250).buckets.into());
+        loaded
+            .load_buckets_from_storage(&tp(FieldTypeCode::LongLong), ints(250, 250).buckets.into());
         assert_eq!(loaded.memory_usage(), 10295);
         loaded.load_buckets_from_storage(
             &tp(FieldTypeCode::Varchar),

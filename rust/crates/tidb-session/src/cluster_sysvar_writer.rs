@@ -24,9 +24,9 @@ use tidb_domain::global_sysvars::GlobalSysvars;
 use tidb_domain_core::cluster_sysvar_seam::*;
 use tidb_meta::transaction::Mutator;
 use tidb_pd_client::EtcdClient;
-use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
 use tidb_sqlescape::SqlArg;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
 use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
 
 pub struct RealClusterSysvarWriter<S = tikv_client::PdRpcClient>
@@ -120,9 +120,14 @@ fn switch_mdl<S: StoreClient>(
     };
     let written = tidb_kv::run_in_new_txn(&context, &mut storage, true, |transaction| {
         let mutator = Mutator::new(&mut *transaction);
-        let old_enable = mutator.get_metadata_lock().map_err(MetaTxnError::from)?.unwrap_or(false);
+        let old_enable = mutator
+            .get_metadata_lock()
+            .map_err(MetaTxnError::from)?
+            .unwrap_or(false);
         if old_enable != enable {
-            mutator.set_metadata_lock(enable).map_err(MetaTxnError::from)?;
+            mutator
+                .set_metadata_lock(enable)
+                .map_err(MetaTxnError::from)?;
         }
         Ok(())
     });
@@ -138,7 +143,10 @@ fn switch_mdl<S: StoreClient>(
     }
     tidb_logutil::bg_logger().info(
         "switch metadata lock feature",
-        &[tidb_log::Field::new("enable", tidb_log::Value::Bool(enable))],
+        &[tidb_log::Field::new(
+            "enable",
+            tidb_log::Value::Bool(enable),
+        )],
     );
     Ok(())
 }
@@ -203,7 +211,10 @@ impl PendingSysvarChange for RealPendingSysvarChange {
                 &[],
             )?;
         }
-        let names = changed.into_iter().map(|(variable, _)| variable).collect::<Vec<_>>();
+        let names = changed
+            .into_iter()
+            .map(|(variable, _)| variable)
+            .collect::<Vec<_>>();
         self.notify_update_sys_var_cache(&names, pool);
         Ok(())
     }
@@ -255,8 +266,10 @@ impl RealPendingSysvarChange {
             || tidb_domain_core::cluster_sysvar_seam::fetch_table_values(pool),
         );
         if let Some(error) = refresh_error {
-            tidb_logutil::bg_logger()
-                .error("rebuilding sysvar cache failed", &[tidb_logutil::zap_error(error)]);
+            tidb_logutil::bg_logger().error(
+                "rebuilding sysvar cache failed",
+                &[tidb_logutil::zap_error(error)],
+            );
         }
         notify_sysvar_update(self.notifier.as_deref(), changed);
     }

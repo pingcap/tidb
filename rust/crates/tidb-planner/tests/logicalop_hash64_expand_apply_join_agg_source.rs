@@ -15,18 +15,18 @@
 //! Behavioral tests retained from Go.
 
 use tidb_datatype::{FieldType, FieldTypeCode};
-use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
+use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
 
+use tidb_expr::grouping_sets::{GroupingExprs, GroupingSet, GroupingSets};
 use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::PossiblePropertiesInfo;
 use tidb_planner_core_operator_logicalop::aggregation::LogicalAggregation;
 use tidb_planner_core_operator_logicalop::expand::LogicalExpand;
-use tidb_expr::grouping_sets::{GroupingExprs, GroupingSet, GroupingSets};
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
 use tidb_planner_core_operator_logicalop::BaseLogicalPlan;
-use tidb_planner_core_base::PossiblePropertiesInfo;
 
 /// Go `&expression.Column{ID: n, Index: i, RetType: TypeLonglong}`.
 fn column(unique_id: i64, index: i64) -> Column {
@@ -48,7 +48,10 @@ fn eq(lhs: Column, rhs: Column) -> ScalarFunction {
         "eq",
         FieldType::new(FieldTypeCode::LongLong),
         vec![Expression::Column(lhs), Expression::Column(rhs)],
-    ).unwrap().into_scalar_function().unwrap()
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap()
 }
 
 /// GO PORT of
@@ -377,5 +380,7 @@ fn aggregation_possible_properties_orders_belong_to_the_identity_excluding_has_t
 }
 
 fn grouping_set(ids: &[i64]) -> GroupingSet {
-    GroupingSet(vec![GroupingExprs(ids.iter().map(|id| col_expr(*id, 0)).collect())])
+    GroupingSet(vec![GroupingExprs(
+        ids.iter().map(|id| col_expr(*id, 0)).collect(),
+    )])
 }

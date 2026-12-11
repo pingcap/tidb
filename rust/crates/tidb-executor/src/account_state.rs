@@ -19,12 +19,12 @@
 //! `Next`); what they read of the viewing session is snapshotted when a scan
 //! first asks for one of them.
 
-use tidb_privilege::PrivilegeTypeExt;
-use tidb_datatype::Datum;
 use crate::mem_table_retrieval::{MemTableRead, MemTableRetriever};
+use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
-use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_hack::GoCaseCompare;
+use tidb_infoschema::SessionExtendedInfoSchema;
+use tidb_privilege::PrivilegeTypeExt;
 
 use tidb_privilege;
 use tidb_variable::sysvar;
@@ -231,7 +231,8 @@ impl AccountState {
             false,
         );
 
-        Ok(rows.into_iter()
+        Ok(rows
+            .into_iter()
             .filter(|row| {
                 if row.len() != 3 || can_read_all {
                     return row.len() == 3;
@@ -265,7 +266,6 @@ impl AccountState {
             })
             .collect())
     }
-
 }
 
 /// What the variable tables read of the viewing session: its variables, and
@@ -334,12 +334,13 @@ impl VariablesState {
         rows
     }
 
-
     /// Go `infoschema.GetDataFromSessionVariables`, the rows of
     /// `performance_schema.session_variables`: every variable the viewer may
     /// see, with `GetSessionOrGlobalSystemVar`'s value. Unlike
     /// `VARIABLES_INFO`, a value that cannot be read fails the statement.
-    pub fn get_data_from_session_variables(&self) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
+    pub fn get_data_from_session_variables(
+        &self,
+    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
         let text = |value: &str| tidb_datatype::Datum::Bytes(value.as_bytes().to_vec());
         let mut rows = Vec::with_capacity(sysvar::sys_var_count());
         for definition in sysvar::sys_vars() {
@@ -354,7 +355,6 @@ impl VariablesState {
         }
         Ok(rows)
     }
-
 }
 
 /// The retriever for the account tables.
@@ -411,8 +411,7 @@ impl MemTableRetriever for VariablesRetriever {
         if read.is_cluster_scan {
             return false;
         }
-        read
-            .db_name
+        read.db_name
             .go_lower_eq(tidb_infoschema::infoschema_meta::INFORMATION_SCHEMA)
             && ["VARIABLES_INFO", "PROFILING"]
                 .iter()

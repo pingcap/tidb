@@ -24,8 +24,6 @@
 use tidb_jemalloc as _;
 tidb_planner_init::link!();
 
-#[allow(dead_code)]
-mod support;
 mod check_constraint_write_source;
 mod serial_column_flags_and_limits_source;
 mod serial_create_table_source;
@@ -33,3 +31,5 @@ mod serial_db_integration_config_source;
 mod serial_ddl_ingest_source;
 mod serial_multi_schema_change_config_source;
 mod serial_recover_table_source;
+#[allow(dead_code)]
+mod support;

@@ -213,7 +213,10 @@ fn source_wire_rejects_malformed_inputs() {
     );
     // A leading zero byte is the sampled sketch marker (6e7213df1bb); version
     // 0 is not one Go decodes.
-    assert_eq!(decode_fm_sketch(Some(&[0x00, 0x00])).unwrap_err(), FmSketchCodecError::UnsupportedSampledFormat);
+    assert_eq!(
+        decode_fm_sketch(Some(&[0x00, 0x00])).unwrap_err(),
+        FmSketchCodecError::UnsupportedSampledFormat
+    );
     for wrong_known_wire in [
         &[0x0a, 0x00][..],
         &[0x15, 0x00, 0x00, 0x00, 0x00][..],
@@ -333,7 +336,16 @@ fn source_original_statistics_fixture_pins_typed_ndv_merge_and_coding() {
 }
 
 fn sampled(hashset: &[u64], multi: &[u64], rows: i64, samples: i64, nulls: i64) -> FmSketch {
-    FmSketch::new_sampled(0, hashset, multi, tidb_stats::NdvCounts { rows, samples, nulls })
+    FmSketch::new_sampled(
+        0,
+        hashset,
+        multi,
+        tidb_stats::NdvCounts {
+            rows,
+            samples,
+            nulls,
+        },
+    )
 }
 
 /// Go `SubTestSampledNDV` (c765e5bb969, 6e7213df1bb).
@@ -345,7 +357,9 @@ fn sampled_ndv_matches_source() {
         let mut merged = a.clone();
         merged.merge(b);
         assert_eq!(merged.sorted_hashes(), [1, 2, 3, 4]);
-        assert!(merged.repeated(1) && merged.repeated(2) && !merged.repeated(3) && !merged.repeated(4));
+        assert!(
+            merged.repeated(1) && merged.repeated(2) && !merged.repeated(3) && !merged.repeated(4)
+        );
         assert_eq!(merged.ndv(), 8);
         assert_eq!(merged.ndv_counts().unwrap().nulls, 20);
         assert_eq!(merged.memory_usage(), 80 + 30 * 4 + 24);
@@ -357,7 +371,10 @@ fn sampled_ndv_matches_source() {
         assert_eq!(restored, merged);
         let mut unsupported = data.clone();
         unsupported[1] = 2;
-        assert_eq!(decode_fm_sketch(Some(&unsupported)), Err(FmSketchCodecError::UnsupportedSampledFormat));
+        assert_eq!(
+            decode_fm_sketch(Some(&unsupported)),
+            Err(FmSketchCodecError::UnsupportedSampledFormat)
+        );
     }
 
     // decode invalid payload: header only, missing sketch, sample count or
@@ -368,11 +385,26 @@ fn sampled_ndv_matches_source() {
         vec![0x10, 0x00, 0x40, 0x00],
         [vec![0x10, 0x00], empty_sketch.to_vec()].concat(),
         [empty_sketch.to_vec(), vec![0x40, 0x00]].concat(),
-        [vec![0x10, 0x00], empty_sketch.to_vec(), empty_sketch.to_vec(), vec![0x40, 0x00]].concat(),
-        [vec![0x10, 0x00, 0x10, 0x00], empty_sketch.to_vec(), vec![0x40, 0x00]].concat(),
+        [
+            vec![0x10, 0x00],
+            empty_sketch.to_vec(),
+            empty_sketch.to_vec(),
+            vec![0x40, 0x00],
+        ]
+        .concat(),
+        [
+            vec![0x10, 0x00, 0x10, 0x00],
+            empty_sketch.to_vec(),
+            vec![0x40, 0x00],
+        ]
+        .concat(),
     ] {
         let data = [vec![0, 1], payload].concat();
-        assert_eq!(decode_fm_sketch(Some(&data)), Err(FmSketchCodecError::InvalidSampledPayload), "{data:?}");
+        assert_eq!(
+            decode_fm_sketch(Some(&data)),
+            Err(FmSketchCodecError::InvalidSampledPayload),
+            "{data:?}"
+        );
     }
 
     // ANALYZE merges the responses into sketches it allocated beforehand.
@@ -404,8 +436,19 @@ fn sampled_ndv_matches_source() {
     let mut full = FmSketch::new(MAX_SKETCH_SIZE);
     full.insert_hash(1);
     full.insert_hash(5);
-    let partitions = [sampled(&[1, 2], &[3], 400, 100, 0), sampled(&[2, 4], &[], 900, 100, 0), full.clone()];
-    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+    let partitions = [
+        sampled(&[1, 2], &[3], 400, 100, 0),
+        sampled(&[2, 4], &[], 900, 100, 0),
+        full.clone(),
+    ];
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
         let mut merged = tidb_stats::PartitionNdvMerger::default();
         for i in order {
             merged.merge(Some(partitions[i].clone()));
@@ -426,7 +469,16 @@ fn sampled_ndv_matches_source() {
     leveled.merge(Some(sampled(&[4], &[], 900, 100, 0)));
     assert_eq!(leveled.ndv(), 2 * (2 + 3));
     assert_eq!(leveled.mask(), Some(1));
-    let coarser = FmSketch::new_sampled(3, &[4, 8], &[], tidb_stats::NdvCounts { rows: 1600, samples: 100, nulls: 0 });
+    let coarser = FmSketch::new_sampled(
+        3,
+        &[4, 8],
+        &[],
+        tidb_stats::NdvCounts {
+            rows: 1600,
+            samples: 100,
+            nulls: 0,
+        },
+    );
     leveled.merge(Some(coarser));
     assert_eq!(leveled.mask(), Some(3));
     assert_eq!(leveled.ndv(), 4 * (1 + 4));

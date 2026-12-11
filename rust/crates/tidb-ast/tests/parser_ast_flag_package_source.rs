@@ -21,9 +21,9 @@
 //! the derived word against the Go expectation's bit set.
 
 use tidb_ast::{
-    BinaryOp, Expr, FLAG_CONSTANT, FLAG_HAS_AGGREGATE_FUNC, FLAG_HAS_DEFAULT, FLAG_HAS_FUNC,
-    FLAG_HAS_PARAM_MARKER, FLAG_HAS_REFERENCE, FLAG_HAS_SUBQUERY, FLAG_HAS_VARIABLE,
-    SelectField, SelectStatementKind, SelectStmt, UnaryOp,
+    BinaryOp, Expr, SelectField, SelectStatementKind, SelectStmt, UnaryOp, FLAG_CONSTANT,
+    FLAG_HAS_AGGREGATE_FUNC, FLAG_HAS_DEFAULT, FLAG_HAS_FUNC, FLAG_HAS_PARAM_MARKER,
+    FLAG_HAS_REFERENCE, FLAG_HAS_SUBQUERY, FLAG_HAS_VARIABLE,
 };
 
 fn column(path: &[&str]) -> Expr {
@@ -111,10 +111,7 @@ fn flag() {
 
     let case_with_reference = Expr::Case {
         value: Some(Box::new(int("1"))),
-        when_clauses: vec![(
-            binary(BinaryOp::Gt, column(&["a"]), int("1")),
-            int("1"),
-        )],
+        when_clauses: vec![(binary(BinaryOp::Gt, column(&["a"]), int("1")), int("1"))],
         else_clause: Some(Box::new(int("0"))),
     };
 
@@ -178,11 +175,7 @@ fn flag() {
     // `(1 + a) > ?`
     let reference_with_param = binary(
         BinaryOp::Gt,
-        Expr::Paren(Box::new(binary(
-            BinaryOp::Plus,
-            int("1"),
-            column(&["a"]),
-        ))),
+        Expr::Paren(Box::new(binary(BinaryOp::Plus, int("1"), column(&["a"])))),
         Expr::ParamMarker {
             offset: 0,
             order: 0,
@@ -259,15 +252,31 @@ fn flag() {
 
     let cases: [(Expr, u64, &str); 21] = [
         (between_constants, FLAG_CONSTANT, "1 between 0 and 2"),
-        (simple_case.clone(), FLAG_CONSTANT, "case 1 when 1 then 1 else 0 end"),
-        (simple_case, FLAG_CONSTANT, "case 1 when 1 then 1 else 0 end"),
+        (
+            simple_case.clone(),
+            FLAG_CONSTANT,
+            "case 1 when 1 then 1 else 0 end",
+        ),
+        (
+            simple_case,
+            FLAG_CONSTANT,
+            "case 1 when 1 then 1 else 0 end",
+        ),
         (
             case_with_reference,
             FLAG_CONSTANT | FLAG_HAS_REFERENCE,
             "case 1 when a > 1 then 1 else 0 end",
         ),
-        (any_or_exists, FLAG_HAS_SUBQUERY, "1 = ANY (select 1) OR exists (select 1)"),
-        (predicates, FLAG_CONSTANT, "in/is-null-is-true/like/rlike chain"),
+        (
+            any_or_exists,
+            FLAG_HAS_SUBQUERY,
+            "1 = ANY (select 1) OR exists (select 1)",
+        ),
+        (
+            predicates,
+            FLAG_CONSTANT,
+            "in/is-null-is-true/like/rlike chain",
+        ),
         (row_equality, FLAG_CONSTANT, "row (1, 1) = row (1, 1)"),
         (
             reference_with_param,

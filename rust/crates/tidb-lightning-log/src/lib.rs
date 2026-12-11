@@ -913,8 +913,12 @@ mod tests {
         assert!(super::is_context_canceled_error(Some(&grpc)));
 
         // Go's one `context.Canceled`, as the Go context port returns it.
-        assert!(super::is_context_canceled_error(Some(&tidb_gocontext::CtxError::Canceled)));
-        assert!(!super::is_context_canceled_error(Some(&tidb_gocontext::CtxError::DeadlineExceeded)));
+        assert!(super::is_context_canceled_error(Some(
+            &tidb_gocontext::CtxError::Canceled
+        )));
+        assert!(!super::is_context_canceled_error(Some(
+            &tidb_gocontext::CtxError::DeadlineExceeded
+        )));
 
         let annotated = Annotated {
             source: ContextCanceled,

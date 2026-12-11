@@ -40,7 +40,8 @@ fn plus(column: &Column) -> Expression {
             Expression::Column(column.clone()),
             Expression::Column(column.clone()),
         ],
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 fn argument_ids(expression: &Expression) -> [i64; 2] {

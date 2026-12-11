@@ -60,7 +60,11 @@ mod b64 {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         let v: Option<String> = Option::deserialize(d)?;
-        v.map_or(Ok(Vec::new()), |s| base64::engine::general_purpose::STANDARD.decode(s).map_err(serde::de::Error::custom))
+        v.map_or(Ok(Vec::new()), |s| {
+            base64::engine::general_purpose::STANDARD
+                .decode(s)
+                .map_err(serde::de::Error::custom)
+        })
     }
 }
 
@@ -139,7 +143,8 @@ fn get_lock_meta(ctx: &Context, storage: &dyn Storage, path: &str) -> Result<Loc
     let file = storage
         .read_file(ctx, path)
         .map_err(|e| e.annotate(format!("failed to read existed lock file {path}")))?;
-    serde_json::from_slice(&file).map_err(|e| Error::other(format!("failed to parse lock file {path}: {e}")))
+    serde_json::from_slice(&file)
+        .map_err(|e| Error::other(format!("failed to parse lock file {path}: {e}")))
 }
 
 /// Go `LockBlocker`.
@@ -153,8 +158,16 @@ struct LockBlocker {
 /// Go `lockBlockerFromPath`.
 fn lock_blocker_from_path(ctx: &Context, storage: &dyn Storage, path: &str) -> LockBlocker {
     match get_lock_meta(ctx, storage, path) {
-        Ok(meta) => LockBlocker { path: path.to_owned(), meta, err: None },
-        Err(e) => LockBlocker { path: path.to_owned(), meta: LockMeta::default(), err: Some(e.to_string()) },
+        Ok(meta) => LockBlocker {
+            path: path.to_owned(),
+            meta,
+            err: None,
+        },
+        Err(e) => LockBlocker {
+            path: path.to_owned(),
+            meta: LockMeta::default(),
+            err: Some(e.to_string()),
+        },
     }
 }
 
@@ -228,12 +241,20 @@ struct VerifyWriteContext<'a> {
 impl VerifyWriteContext<'_> {
     /// Go `IntentFileName`.
     fn intent_file_name(&self) -> String {
-        format!("{}.INTENT.{}", self.target, hex::encode(self.txn_id.as_bytes()))
+        format!(
+            "{}.INTENT.{}",
+            self.target,
+            hex::encode(self.txn_id.as_bytes())
+        )
     }
 
     /// Go `conflictingObjectsOfPrefixExpect`: the objects starting with
     /// `pfx` other than `expect`, deleted ones too.
-    fn conflicting_objects_of_prefix_expect(&self, pfx: &str, expect: &str) -> Result<(Vec<LockBlocker>, usize)> {
+    fn conflicting_objects_of_prefix_expect(
+        &self,
+        pfx: &str,
+        expect: &str,
+    ) -> Result<(Vec<LockBlocker>, usize)> {
         let file_name = gopath::base(pfx);
         let mut dir_name = gopath::dir(pfx);
         // Some object stores reject "." as a list prefix component.
@@ -244,7 +265,12 @@ impl VerifyWriteContext<'_> {
         let mut blocker_count = 0;
         self.storage.walk_dir(
             self.ctx,
-            Some(&WalkOption { sub_dir: dir_name, obj_prefix: file_name, include_tombstone: true, ..WalkOption::default() }),
+            Some(&WalkOption {
+                sub_dir: dir_name,
+                obj_prefix: file_name,
+                include_tombstone: true,
+                ..WalkOption::default()
+            }),
             &mut |object_path, _| {
                 if object_path != expect {
                     blocker_count += 1;
@@ -255,13 +281,17 @@ impl VerifyWriteContext<'_> {
                 Ok(())
             },
         )?;
-        let blockers = found.iter().map(|p| lock_blocker_from_path(self.ctx, self.storage, p)).collect();
+        let blockers = found
+            .iter()
+            .map(|p| lock_blocker_from_path(self.ctx, self.storage, p))
+            .collect();
         Ok((blockers, blocker_count))
     }
 
     /// Go `assertOnlyMyIntent`.
     fn assert_only_my_intent(&self) -> std::result::Result<(), LockError> {
-        let (blockers, blocker_count) = self.conflicting_objects_of_prefix_expect(&self.target, &self.intent_file_name())?;
+        let (blockers, blocker_count) =
+            self.conflicting_objects_of_prefix_expect(&self.target, &self.intent_file_name())?;
         if blocker_count > 0 {
             return Err(LockError::Locked(Box::new(ErrLocked {
                 path: self.target.clone(),
@@ -312,8 +342,12 @@ impl ConditionalPut<'_> {
         // Go appends both errors; the lock conflict is reported first.
         let verified = match &self.verify {
             Verify::Nothing => Ok((Vec::new(), 0)),
-            Verify::NoOtherUnder(path) => cx.conflicting_objects_of_prefix_expect(path, &cx.intent_file_name()),
-            Verify::NoWriteLock(write_lock) => cx.conflicting_objects_of_prefix_expect(write_lock, ""),
+            Verify::NoOtherUnder(path) => {
+                cx.conflicting_objects_of_prefix_expect(path, &cx.intent_file_name())
+            }
+            Verify::NoWriteLock(write_lock) => {
+                cx.conflicting_objects_of_prefix_expect(write_lock, "")
+            }
         };
         let (blockers, blocker_count) = verified?;
         if blocker_count > 0 {
@@ -325,21 +359,34 @@ impl ConditionalPut<'_> {
                 ..ErrLocked::default()
             })));
         }
-        cx.assert_only_my_intent().map_err(|e| with_lock_context(e, &self.target, self.local))
+        cx.assert_only_my_intent()
+            .map_err(|e| with_lock_context(e, &self.target, self.local))
     }
 
     /// Go `CommitTo`: writes an intention, verifies, then writes the lock.
-    fn commit_to(&self, ctx: &Context, s: &dyn Storage) -> std::result::Result<uuid::Uuid, LockError> {
+    fn commit_to(
+        &self,
+        ctx: &Context,
+        s: &dyn Storage,
+    ) -> std::result::Result<uuid::Uuid, LockError> {
         // Go warns when the storage lacks strong consistency; this crate has
         // no logger and the warning changes nothing.
         let txn_id = uuid::Uuid::new_v4();
-        let cx = VerifyWriteContext { ctx, target: self.target.clone(), storage: s, txn_id };
+        let cx = VerifyWriteContext {
+            ctx,
+            target: self.target.clone(),
+            storage: s,
+            txn_id,
+        };
         let intent_file_name = cx.intent_file_name();
-        self.check_conflict(&cx).map_err(|e| annotate_lock(e, "during initial check"))?;
-        s.write_file(ctx, &intent_file_name, &[]).map_err(|e| e.annotate("during writing intention file"))?;
+        self.check_conflict(&cx)
+            .map_err(|e| annotate_lock(e, "during initial check"))?;
+        s.write_file(ctx, &intent_file_name, &[])
+            .map_err(|e| e.annotate("during writing intention file"))?;
         let res = (|| {
-            self.check_conflict(&cx)
-                .map_err(|e| annotate_lock(e, "during checking whether there are other intentions"))?;
+            self.check_conflict(&cx).map_err(|e| {
+                annotate_lock(e, "during checking whether there are other intentions")
+            })?;
             let mut meta = make_lock_meta(self.local);
             meta.txn_id = txn_id.as_bytes().to_vec();
             let content = serde_json::to_vec(&meta).expect("a plain object marshals to JSON");
@@ -360,7 +407,14 @@ fn annotate_lock(e: LockError, msg: &str) -> LockError {
 }
 
 /// Go `annotateLockAttemptError`.
-fn annotate_lock_attempt_error(ctx: &Context, storage: &dyn Storage, path: &str, local: &LockMetaInput, err: LockError, message: &str) -> Error {
+fn annotate_lock_attempt_error(
+    ctx: &Context,
+    storage: &dyn Storage,
+    path: &str,
+    local: &LockMetaInput,
+    err: LockError,
+    message: &str,
+) -> Error {
     match err {
         LockError::Locked(mut locked) => {
             if locked.path.is_empty() {
@@ -399,7 +453,13 @@ pub struct RemoteLock {
 
 impl std::fmt::Display for RemoteLock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{{path={},uuid={},storage_uri={}}}", self.path, self.txn_id, self.storage.uri())
+        write!(
+            f,
+            "{{path={},uuid={},storage_uri={}}}",
+            self.path,
+            self.txn_id,
+            self.storage.uri()
+        )
     }
 }
 
@@ -431,14 +491,19 @@ impl RemoteLock {
     /// is done; returns the failure for the caller to log.
     pub fn unlock_on_clean_up(&self, ctx: &Context) -> Option<Error> {
         let res = if ctx.err().is_some() {
-            let (cx, cancel) = Context::with_timeout(&Context::background(), Duration::from_secs(30));
+            let (cx, cancel) =
+                Context::with_timeout(&Context::background(), Duration::from_secs(30));
             let res = self.unlock(&cx);
             cancel.cancel();
             res
         } else {
             self.unlock(ctx)
         };
-        res.err().map(|e| e.annotate(format!("Failed to unlock a lock {self}, you may need to manually delete it")))
+        res.err().map(|e| {
+            e.annotate(format!(
+                "Failed to unlock a lock {self}, you may need to manually delete it"
+            ))
+        })
     }
 }
 
@@ -454,17 +519,38 @@ fn new_read_lock_name(path: &str) -> String {
 }
 
 /// Go `Locker`.
-pub type Locker = fn(&Context, &std::sync::Arc<dyn Storage>, &str, &LockMetaInput) -> Result<RemoteLock>;
+pub type Locker =
+    fn(&Context, &std::sync::Arc<dyn Storage>, &str, &LockMetaInput) -> Result<RemoteLock>;
 
 /// Go `TryLockRemote`: an exclusive lock file at `path`.
 ///
 /// # Errors
 /// Another process holds the lock, or the storage failed.
-pub fn try_lock_remote(ctx: &Context, storage: &std::sync::Arc<dyn Storage>, path: &str, input: &LockMetaInput) -> Result<RemoteLock> {
-    let writer = ConditionalPut { target: path.to_owned(), verify: Verify::Nothing, local: input };
+pub fn try_lock_remote(
+    ctx: &Context,
+    storage: &std::sync::Arc<dyn Storage>,
+    path: &str,
+    input: &LockMetaInput,
+) -> Result<RemoteLock> {
+    let writer = ConditionalPut {
+        target: path.to_owned(),
+        verify: Verify::Nothing,
+        local: input,
+    };
     match writer.commit_to(ctx, storage.as_ref()) {
-        Ok(txn_id) => Ok(RemoteLock { txn_id, storage: std::sync::Arc::clone(storage), path: path.to_owned() }),
-        Err(e) => Err(annotate_lock_attempt_error(ctx, storage.as_ref(), path, input, e, &format!("failed to acquire lock on '{path}'"))),
+        Ok(txn_id) => Ok(RemoteLock {
+            txn_id,
+            storage: std::sync::Arc::clone(storage),
+            path: path.to_owned(),
+        }),
+        Err(e) => Err(annotate_lock_attempt_error(
+            ctx,
+            storage.as_ref(),
+            path,
+            input,
+            e,
+            &format!("failed to acquire lock on '{path}'"),
+        )),
     }
 }
 
@@ -473,12 +559,32 @@ pub fn try_lock_remote(ctx: &Context, storage: &std::sync::Arc<dyn Storage>, pat
 ///
 /// # Errors
 /// The lock is held, or the storage failed.
-pub fn try_lock_remote_write(ctx: &Context, storage: &std::sync::Arc<dyn Storage>, path: &str, input: &LockMetaInput) -> Result<RemoteLock> {
+pub fn try_lock_remote_write(
+    ctx: &Context,
+    storage: &std::sync::Arc<dyn Storage>,
+    path: &str,
+    input: &LockMetaInput,
+) -> Result<RemoteLock> {
     let target = write_lock_name(path);
-    let writer = ConditionalPut { target: target.clone(), verify: Verify::NoOtherUnder(path.to_owned()), local: input };
+    let writer = ConditionalPut {
+        target: target.clone(),
+        verify: Verify::NoOtherUnder(path.to_owned()),
+        local: input,
+    };
     match writer.commit_to(ctx, storage.as_ref()) {
-        Ok(txn_id) => Ok(RemoteLock { txn_id, storage: std::sync::Arc::clone(storage), path: target }),
-        Err(e) => Err(annotate_lock_attempt_error(ctx, storage.as_ref(), &target, input, e, "something wrong about the lock")),
+        Ok(txn_id) => Ok(RemoteLock {
+            txn_id,
+            storage: std::sync::Arc::clone(storage),
+            path: target,
+        }),
+        Err(e) => Err(annotate_lock_attempt_error(
+            ctx,
+            storage.as_ref(),
+            &target,
+            input,
+            e,
+            "something wrong about the lock",
+        )),
     }
 }
 
@@ -487,12 +593,25 @@ pub fn try_lock_remote_write(ctx: &Context, storage: &std::sync::Arc<dyn Storage
 ///
 /// # Errors
 /// The write lock is held, or the storage failed.
-pub fn try_lock_remote_read(ctx: &Context, storage: &std::sync::Arc<dyn Storage>, path: &str, input: &LockMetaInput) -> Result<RemoteLock> {
+pub fn try_lock_remote_read(
+    ctx: &Context,
+    storage: &std::sync::Arc<dyn Storage>,
+    path: &str,
+    input: &LockMetaInput,
+) -> Result<RemoteLock> {
     let target = new_read_lock_name(path);
     let write_lock = write_lock_name(path);
-    let writer = ConditionalPut { target: target.clone(), verify: Verify::NoWriteLock(write_lock.clone()), local: input };
+    let writer = ConditionalPut {
+        target: target.clone(),
+        verify: Verify::NoWriteLock(write_lock.clone()),
+        local: input,
+    };
     match writer.commit_to(ctx, storage.as_ref()) {
-        Ok(txn_id) => Ok(RemoteLock { txn_id, storage: std::sync::Arc::clone(storage), path: target }),
+        Ok(txn_id) => Ok(RemoteLock {
+            txn_id,
+            storage: std::sync::Arc::clone(storage),
+            path: target,
+        }),
         Err(e) => Err(annotate_lock_attempt_error(
             ctx,
             storage.as_ref(),
@@ -517,7 +636,10 @@ pub fn lock_with_retry(
     input: &LockMetaInput,
 ) -> Result<RemoteLock> {
     const JITTER_MS: u64 = 5000;
-    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().subsec_nanos();
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
     let jitter = Duration::from_millis(u64::from(nanos) % JITTER_MS + JITTER_MS / 2);
     let (mut retry_times, mut next_backoff) = (0, Duration::from_secs(1));
     loop {
@@ -526,14 +648,19 @@ pub fn lock_with_retry(
             Err(err) => err,
         };
         if retry_times >= LOCK_RETRY_TIMES {
-            return Err(err.annotate(format!("failed to acquire lock after {LOCK_RETRY_TIMES} retries")));
+            return Err(err.annotate(format!(
+                "failed to acquire lock after {LOCK_RETRY_TIMES} retries"
+            )));
         }
         retry_times += 1;
         let retry_after = next_backoff + jitter;
         next_backoff = (next_backoff * 2).min(Duration::from_secs(60));
         if ctx.sleep(retry_after) {
             let ctx_err = ctx.err().map(|e| e.to_string()).unwrap_or_default();
-            return Err(Error::new(crate::ErrorKind::Canceled, format!("lock retry stopped: {ctx_err}: {err}")));
+            return Err(Error::new(
+                crate::ErrorKind::Canceled,
+                format!("lock retry stopped: {ctx_err}: {err}"),
+            ));
         }
     }
 }
@@ -547,12 +674,16 @@ mod tests {
 
     fn create_mock_storage() -> (Arc<dyn Storage>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let storage: Arc<dyn Storage> = Arc::new(crate::LocalStorage::new(dir.path().to_str().unwrap()).unwrap());
+        let storage: Arc<dyn Storage> =
+            Arc::new(crate::LocalStorage::new(dir.path().to_str().unwrap()).unwrap());
         (storage, dir)
     }
 
     fn input(hint: &str) -> LockMetaInput {
-        LockMetaInput { hint: hint.to_owned(), ..LockMetaInput::default() }
+        LockMetaInput {
+            hint: hint.to_owned(),
+            ..LockMetaInput::default()
+        }
     }
 
     /// Go `TestTryLockRemote`.
@@ -572,7 +703,9 @@ mod tests {
         let ctx = Context::background();
         let (strg, dir) = create_mock_storage();
         let lock = try_lock_remote(&ctx, &strg, "test.lock", &input("This file is mine!")).unwrap();
-        let err = try_lock_remote(&ctx, &strg, "test.lock", &input("This file is mine!")).err().unwrap();
+        let err = try_lock_remote(&ctx, &strg, "test.lock", &input("This file is mine!"))
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("conflict file test.lock"), "{err}");
         assert!(dir.path().join("test.lock").exists());
         lock.unlock(&ctx).unwrap();
@@ -584,12 +717,21 @@ mod tests {
     fn test_rw_lock() {
         let ctx = Context::background();
         let (strg, dir) = create_mock_storage();
-        let lock = try_lock_remote_read(&ctx, &strg, "test.lock", &input("I wanna read it!")).unwrap();
-        let lock2 = try_lock_remote_read(&ctx, &strg, "test.lock", &input("I wanna read it too!")).unwrap();
-        assert!(try_lock_remote_write(&ctx, &strg, "test.lock", &input("I wanna write it, you get out!")).is_err());
+        let lock =
+            try_lock_remote_read(&ctx, &strg, "test.lock", &input("I wanna read it!")).unwrap();
+        let lock2 =
+            try_lock_remote_read(&ctx, &strg, "test.lock", &input("I wanna read it too!")).unwrap();
+        assert!(try_lock_remote_write(
+            &ctx,
+            &strg,
+            "test.lock",
+            &input("I wanna write it, you get out!")
+        )
+        .is_err());
         lock.unlock(&ctx).unwrap();
         lock2.unlock(&ctx).unwrap();
-        let l = try_lock_remote_write(&ctx, &strg, "test.lock", &input("Can I have a write lock?")).unwrap();
+        let l = try_lock_remote_write(&ctx, &strg, "test.lock", &input("Can I have a write lock?"))
+            .unwrap();
         assert!(dir.path().join("test.lock.WRIT").exists());
         l.unlock(&ctx).unwrap();
         assert!(!Path::new(&dir.path().join("test.lock.WRIT")).exists());
@@ -600,10 +742,21 @@ mod tests {
     fn test_conflict_lock_reports_remote_path_and_meta() {
         let ctx = Context::background();
         let (strg, _dir) = create_mock_storage();
-        let remote = LockMetaInput { owner_id: "remote-op".into(), lock_type: "migration-read".into(), hint: "remote".into() };
+        let remote = LockMetaInput {
+            owner_id: "remote-op".into(),
+            lock_type: "migration-read".into(),
+            hint: "remote".into(),
+        };
         let lock = try_lock_remote(&ctx, &strg, "test.lock", &remote).unwrap();
-        let local = LockMetaInput { owner_id: "local-op".into(), lock_type: "migration-write".into(), hint: "local".into() };
-        let err = try_lock_remote(&ctx, &strg, "test.lock", &local).err().unwrap().to_string();
+        let local = LockMetaInput {
+            owner_id: "local-op".into(),
+            lock_type: "migration-write".into(),
+            hint: "local".into(),
+        };
+        let err = try_lock_remote(&ctx, &strg, "test.lock", &local)
+            .err()
+            .unwrap()
+            .to_string();
         for want in ["test.lock", "remote-op", "migration-read", "local-op"] {
             assert!(err.contains(want), "{want} not in {err}");
         }
@@ -615,10 +768,21 @@ mod tests {
     fn test_write_lock_conflict_reports_read_lock_blocker() {
         let ctx = Context::background();
         let (strg, _dir) = create_mock_storage();
-        let read = LockMetaInput { owner_id: "read-op".into(), lock_type: "migration-read".into(), hint: "reader".into() };
+        let read = LockMetaInput {
+            owner_id: "read-op".into(),
+            lock_type: "migration-read".into(),
+            hint: "reader".into(),
+        };
         let lock = try_lock_remote_read(&ctx, &strg, "test.lock", &read).unwrap();
-        let local = LockMetaInput { owner_id: "write-op".into(), lock_type: "migration-write".into(), hint: "writer".into() };
-        let err = try_lock_remote_write(&ctx, &strg, "test.lock", &local).err().unwrap().to_string();
+        let local = LockMetaInput {
+            owner_id: "write-op".into(),
+            lock_type: "migration-write".into(),
+            hint: "writer".into(),
+        };
+        let err = try_lock_remote_write(&ctx, &strg, "test.lock", &local)
+            .err()
+            .unwrap()
+            .to_string();
         assert!(err.contains("path = test.lock.WRIT"), "{err}");
         assert!(err.contains("test.lock.READ."), "{err}");
         assert!(err.contains("read-op"), "{err}");
@@ -629,7 +793,13 @@ mod tests {
     #[test]
     fn test_unlock_on_clean_up() {
         let (strg, dir) = create_mock_storage();
-        let lock = try_lock_remote(&Context::background(), &strg, "test.lock", &input("This file is mine!")).unwrap();
+        let lock = try_lock_remote(
+            &Context::background(),
+            &strg,
+            "test.lock",
+            &input("This file is mine!"),
+        )
+        .unwrap();
         let (ctx, cancel) = Context::with_cancel(&Context::background());
         cancel.cancel();
         assert!(lock.unlock_on_clean_up(&ctx).is_none());

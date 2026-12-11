@@ -24,8 +24,8 @@ use tidb_kv::storage::{StagingHandle, TableStorage};
 use tidb_kv::Key;
 use tidb_tablecodec::table_key::{decode_index_id, decode_row_key, decode_table_id};
 use tidb_tablecodec::{
-    cut_datum_by_prefix_len, decode_column_value, decode_index_handle, decode_index_kv_refs,
-    decode_current_temp_index_value, is_record_key, temp_index_key_to_index_key,
+    cut_datum_by_prefix_len, decode_column_value, decode_current_temp_index_value,
+    decode_index_handle, decode_index_kv_refs, is_record_key, temp_index_key_to_index_key,
     temp_index_value_is_untouched, HandleStatus, INDEX_ID_MASK,
 };
 
@@ -70,14 +70,24 @@ impl TableCommon {
         let index_id_to_info: HashMap<i64, &Index> = self
             .indexes()
             .iter()
-            .chain(self.nonpublic_indexes.iter().map(|nonpublic| &nonpublic.index))
+            .chain(
+                self.nonpublic_indexes
+                    .iter()
+                    .map(|nonpublic| &nonpublic.index),
+            )
             .filter(|index| !(index.read().primary && self.meta().read().is_common_handle))
             .map(|index| (index.read().id, index))
             .collect();
         if !row_insertion.key.is_empty() {
             self.check_handle_consistency(&row_insertion, &index_mutations, &index_id_to_info)?;
         }
-        self.check_index_keys(zone, row_to_insert, row_to_remove, &index_mutations, &index_id_to_info)
+        self.check_index_keys(
+            zone,
+            row_to_insert,
+            row_to_remove,
+            &index_mutations,
+            &index_id_to_info,
+        )
     }
 
     /// Go `checkHandleConsistency`: a PUT of an index implies the PUT of the
@@ -222,7 +232,12 @@ impl TableCommon {
         for (position, decoded) in index_data.iter().enumerate() {
             let offset = index.column_offsets[position];
             let column = self.columns[offset].read();
-            let length = info.columns.get(position).map_or(tidb_datatype::UNSPECIFIED_LENGTH, |column| column.read().length);
+            let length = info
+                .columns
+                .get(position)
+                .map_or(tidb_datatype::UNSPECIFIED_LENGTH, |column| {
+                    column.read().length
+                });
             let mut decoded_mutation_datum = decoded.clone();
             let Some(mut expected_datum) = input.get(offset).cloned() else {
                 continue;
@@ -238,14 +253,15 @@ impl TableCommon {
             )?;
             if comparison != std::cmp::Ordering::Equal {
                 return Err(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
-                    &crate::tables_errors::ERR_INCONSISTENT_INDEXED_VALUE
-                        .gen_with_stack_by_args(&[
+                    &crate::tables_errors::ERR_INCONSISTENT_INDEXED_VALUE.gen_with_stack_by_args(
+                        &[
                             self.meta().read().name.original().to_owned().into(),
                             info.name.original().to_owned().into(),
                             column.name.original().to_owned().into(),
                             decoded_mutation_datum.string().into(),
                             expected_datum.string().into(),
-                        ]),
+                        ],
+                    ),
                 )));
             }
         }
@@ -255,7 +271,10 @@ impl TableCommon {
     /// Go `BuildRowcodecColInfoForIndexColumns`: each key part's column,
     /// Go `tblInfo.Columns[idxCol.Offset]` (which reaches a column a DDL is
     /// adding or changing), at Go's `GetIdxChangingFieldType`.
-    fn build_rowcodec_col_info_for_index_columns(&self, index: &Index) -> Vec<tidb_rowcodec::ColumnInfo> {
+    fn build_rowcodec_col_info_for_index_columns(
+        &self,
+        index: &Index,
+    ) -> Vec<tidb_rowcodec::ColumnInfo> {
         let pk_is_handle = self.meta().read().pk_is_handle;
         let index_id = index.read().id;
         index
@@ -287,7 +306,8 @@ fn corrupt_mutations(
     sh: StagingHandle,
     cmds: &str,
 ) -> Result<(), KvTableError> {
-    let (mut index_mutations, _) = collect_table_mutations_from_buffer_stage(physical_table_id, &*store, sh)?;
+    let (mut index_mutations, _) =
+        collect_table_mutations_from_buffer_stage(physical_table_id, &*store, sh)?;
     // Go's `key[len(key)-1]++` on a byte.
     let bump = |bytes: &mut Vec<u8>| {
         let last = bytes.last_mut().expect("a nonempty key or value");
@@ -323,7 +343,10 @@ fn corrupt_mutations(
                 if index_mutation.value.is_empty() {
                     store.delete(Key::from(index_mutation.key.clone()))?;
                 } else {
-                    store.set(Key::from(index_mutation.key.clone()), index_mutation.value.clone())?;
+                    store.set(
+                        Key::from(index_mutation.key.clone()),
+                        index_mutation.value.clone(),
+                    )?;
                 }
             }
             "corruptIndexValue" => {
@@ -332,13 +355,16 @@ fn corrupt_mutations(
                 };
                 if !index_mutation.value.is_empty() {
                     bump(&mut index_mutation.value);
-                    store.set(Key::from(index_mutation.key.clone()), index_mutation.value.clone())?;
+                    store.set(
+                        Key::from(index_mutation.key.clone()),
+                        index_mutation.value.clone(),
+                    )?;
                 }
             }
             _ => {
-                return Err(KvTableError::Mysql(tidb_terror::MysqlError::unknown(format!(
-                    "unknown command to corrupt mutation: {cmd}"
-                ))));
+                return Err(KvTableError::Mysql(tidb_terror::MysqlError::unknown(
+                    format!("unknown command to corrupt mutation: {cmd}"),
+                )));
             }
         }
     }
@@ -351,7 +377,9 @@ pub(super) fn inject_mutation_error(
     store: &mut dyn TableStorage,
     sh: StagingHandle,
 ) -> Result<(), KvTableError> {
-    if let Some(commands) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/corruptMutations") {
+    if let Some(commands) =
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/corruptMutations")
+    {
         return corrupt_mutations(physical_table_id, store, sh, &commands.string());
     }
     Ok(())

@@ -59,19 +59,19 @@
 //! key at all, so it is never inserted into the table and never probes it.
 //! A NaN `DOUBLE` is treated the same way, because `NaN = NaN` is false.
 
-use tidb_datatype::CollationCollator;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex};
+use tidb_charset::Collation;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_in_disk::DiskError;
 use tidb_chunk::column::{Column, RawCells};
 use tidb_chunk::list::RowPtr;
 use tidb_chunk::row::Row;
 use tidb_chunk::row_container::{RowContainer, SpillDiskAction};
+use tidb_datatype::CollationCollator;
 use tidb_datatype::{Datum, EvalType, FieldType};
-use tidb_charset::Collation;
 use tidb_expr::expression::Expression;
 use tidb_memory::Tracker;
 use tidb_spill_storage::SpillStorage;
@@ -561,7 +561,9 @@ pub fn has_cross_side_equality(conditions: &[Expression], left_width: usize) -> 
                     sides(arg, left_width, has);
                 }
             }
-            Expression::Constant(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {}
+            Expression::Constant(_)
+            | Expression::CorrelatedColumn(_)
+            | Expression::ScalarSubQuery(_) => {}
         }
     }
     conditions.iter().flat_map(split_conjuncts).any(|conjunct| {
@@ -733,7 +735,12 @@ fn key_part(class: KeyClass, datum: &Datum) -> Result<Option<Vec<u8>>, KeyError>
             },
         },
         KeyClass::Time => match datum {
-            Datum::Time(time) => Some(time.to_packed_uint().map_err(|_| KeyError)?.to_be_bytes().to_vec()),
+            Datum::Time(time) => Some(
+                time.to_packed_uint()
+                    .map_err(|_| KeyError)?
+                    .to_be_bytes()
+                    .to_vec(),
+            ),
             _ => return Err(KeyError),
         },
         KeyClass::Duration => match datum {
@@ -1159,11 +1166,7 @@ fn is_raw_string_cell(field_type: &FieldType) -> bool {
 /// Returns the exact signed comparison-domain value for the one-key integer
 /// fast path. The caller has already proved that the key is not NULL-safe, so
 /// NULL is an unmatchable row and can be represented by `None`.
-pub fn exact_int_key_chunk(
-    row: Row<'_>,
-    offset: usize,
-    field_type: &FieldType,
-) -> Option<i128> {
+pub fn exact_int_key_chunk(row: Row<'_>, offset: usize, field_type: &FieldType) -> Option<i128> {
     chunk_int_key(row, offset, field_type)
 }
 
@@ -1543,7 +1546,9 @@ impl GoConcurrentMapShards {
     fn new() -> Self {
         GoConcurrentMapShards {
             shards: Mutex::new(
-                (0..Self::SHARD_COUNT).map(|_| tidb_hack::MemAwareMap::new(0)).collect(),
+                (0..Self::SHARD_COUNT)
+                    .map(|_| tidb_hack::MemAwareMap::new(0))
+                    .collect(),
             ),
             bytes: 0,
         }
@@ -1551,7 +1556,10 @@ impl GoConcurrentMapShards {
 
     /// Go `concurrentMap.Insert`'s `shard.items.Set(key, value)`.
     fn insert(&mut self, hash_key: u64) {
-        let shards = self.shards.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shards = self
+            .shards
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let delta = shards[(hash_key % Self::SHARD_COUNT) as usize].set(hash_key, 0);
         self.bytes = self.bytes.saturating_add(delta);
     }
@@ -2225,7 +2233,8 @@ mod tests {
             let left_datum = Datum::Decimal(Decimal::from_signed_literal(left_text));
             assert_eq!(
                 row_hash_chunk(&[key], chunk.get_row(left_at), &types, |key| key.left).unwrap(),
-                hash_chunk_selected(&[key], std::slice::from_ref(&left_datum), |key| key.left).unwrap(),
+                hash_chunk_selected(&[key], std::slice::from_ref(&left_datum), |key| key.left)
+                    .unwrap(),
                 "{left_text}: chunk hash differs from the datum hash"
             );
             for (right_at, right_text) in cells.iter().enumerate() {

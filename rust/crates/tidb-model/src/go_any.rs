@@ -34,8 +34,8 @@ use serde::{Deserialize, Serialize};
 use tidb_goruntime::GoString;
 
 use crate::go_runtime::{go_64_slice_decode_capacity, GoShared};
-use tidb_goruntime::go_runtime::GoSliceElementLayout;
 use tidb_goruntime::go_runtime::GoSharedSlice;
+use tidb_goruntime::go_runtime::GoSliceElementLayout;
 
 /// The underlying source kind of a dynamic Go type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

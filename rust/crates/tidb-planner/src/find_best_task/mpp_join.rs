@@ -20,8 +20,8 @@ use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_operator_logicalop::{LogicalJoin, LogicalPlan};
 use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalHashJoin, PhysicalPlan};
 use tidb_planner_property::{
-    choose_partition_keys, get_collate_id_by_name_for_partition, MppPartitionColumn, MppPartitionType,
-    PhysicalProperty, TaskType,
+    choose_partition_keys, get_collate_id_by_name_for_partition, MppPartitionColumn,
+    MppPartitionType, PhysicalProperty, TaskType,
 };
 
 use super::dispatch::DispatchContext;
@@ -104,11 +104,32 @@ pub(crate) fn mpp_join_head(
         if can_try_mpp_join_for_join(plan, ctx) {
             if has_mpp_join_hints(*prefer_join_type) {
                 // Both shapes; the attachment picks the hinted one.
-                joins.extend(try_to_get_mpp_hash_join(op, plan, prop, true, *prefer_join_type, ctx));
-                joins.extend(try_to_get_mpp_hash_join(op, plan, prop, false, *prefer_join_type, ctx));
+                joins.extend(try_to_get_mpp_hash_join(
+                    op,
+                    plan,
+                    prop,
+                    true,
+                    *prefer_join_type,
+                    ctx,
+                ));
+                joins.extend(try_to_get_mpp_hash_join(
+                    op,
+                    plan,
+                    prop,
+                    false,
+                    *prefer_join_type,
+                    ctx,
+                ));
             } else {
                 let use_bcj = prefer_mpp_bcj(op, plan, ctx);
-                joins.extend(try_to_get_mpp_hash_join(op, plan, prop, use_bcj, *prefer_join_type, ctx));
+                joins.extend(try_to_get_mpp_hash_join(
+                    op,
+                    plan,
+                    prop,
+                    use_bcj,
+                    *prefer_join_type,
+                    ctx,
+                ));
             }
         } else {
             if *prefer_join_type & join_hint_flags::SHUFFLE_JOIN > 0 {
@@ -131,18 +152,23 @@ pub(crate) fn mpp_join_head(
 fn can_try_mpp_join_for_join(plan: &LogicalPlan, ctx: &DispatchContext<'_>) -> bool {
     let has_tiflash = plan.base().has_tiflash();
     (has_tiflash && ctx.tiflash_in_isolation_read)
-        || (ctx.tiflash_engine_removed_due_to_strict_sql_mode && has_tiflash_replica_for_mpp(plan, ctx))
+        || (ctx.tiflash_engine_removed_due_to_strict_sql_mode
+            && has_tiflash_replica_for_mpp(plan, ctx))
 }
 
 /// Go `hasTiFlashReplicaForMPP`.
 fn has_tiflash_replica_for_mpp(plan: &LogicalPlan, ctx: &DispatchContext<'_>) -> bool {
     use tidb_planner_core_operator_logicalop::data_source::{PREFER_TIFLASH, PREFER_TIKV};
     if let LogicalPlan::DataSource(ds) = plan {
-        let prefer_tikv_only = ds.prefer_store_type & PREFER_TIKV != 0 && ds.prefer_store_type & PREFER_TIFLASH == 0;
+        let prefer_tikv_only =
+            ds.prefer_store_type & PREFER_TIKV != 0 && ds.prefer_store_type & PREFER_TIFLASH == 0;
         return ds.has_tiflash() && !prefer_tikv_only && ctx.mpp_allowed;
     }
     let children = plan.children();
-    !children.is_empty() && children.iter().all(|child| has_tiflash_replica_for_mpp(child, ctx))
+    !children.is_empty()
+        && children
+            .iter()
+            .all(|child| has_tiflash_replica_for_mpp(child, ctx))
 }
 
 /// Go `cardinality.GetAvgRowSize(p.SCtx(), s.HistColl, p.Schema().Columns,
@@ -160,7 +186,14 @@ fn child_avg_row_size(child: &LogicalPlan, ctx: &DispatchContext<'_>) -> Option<
             estimated_width: 0.0,
         })
         .collect();
-    Some(get_avg_row_size(&columns, hist.pseudo(), hist.realtime_count(), false, false, ctx.enable_chunk_rpc))
+    Some(get_avg_row_size(
+        &columns,
+        hist.pseudo(),
+        hist.realtime_count(),
+        false,
+        false,
+        ctx.enable_chunk_rpc,
+    ))
 }
 
 /// Go `checkChildFitBC`: a side small enough to broadcast.
@@ -203,7 +236,11 @@ fn calc_exchange_size(child: &LogicalPlan, row: f64, ctx: &DispatchContext<'_>) 
 }
 
 /// Go `calcBroadcastExchangeSize`.
-fn calc_broadcast_exchange_size(child: &LogicalPlan, mpp_store_cnt: usize, ctx: &DispatchContext<'_>) -> ExchangeSize {
+fn calc_broadcast_exchange_size(
+    child: &LogicalPlan,
+    mpp_store_cnt: usize,
+    ctx: &DispatchContext<'_>,
+) -> ExchangeSize {
     let count = child.stats_info().map_or(0, |stats| stats.count());
     calc_exchange_size(child, count as f64 * (mpp_store_cnt as f64 - 1.0), ctx)
 }
@@ -223,12 +260,19 @@ fn calc_broadcast_exchange_size_by_child(
     // choose the child plan with the maximum approximate value as Probe
     ExchangeSize {
         row: one.row.min(two.row),
-        size: one.size.zip(two.size).map(|(size1, size2)| size1.min(size2)),
+        size: one
+            .size
+            .zip(two.size)
+            .map(|(size1, size2)| size1.min(size2)),
     }
 }
 
 /// Go `calcHashExchangeSize`.
-fn calc_hash_exchange_size(child: &LogicalPlan, mpp_store_cnt: usize, ctx: &DispatchContext<'_>) -> ExchangeSize {
+fn calc_hash_exchange_size(
+    child: &LogicalPlan,
+    mpp_store_cnt: usize,
+    ctx: &DispatchContext<'_>,
+) -> ExchangeSize {
     let count = child.stats_info().map_or(0, |stats| stats.count());
     let row = count as f64 * (mpp_store_cnt as f64 - 1.0) / mpp_store_cnt as f64;
     calc_exchange_size(child, row, ctx)
@@ -267,7 +311,9 @@ fn prefer_mpp_bcj(op: &LogicalJoin, plan: &LogicalPlan, ctx: &DispatchContext<'_
     // Go `onlyCheckChild1` / `onlyCheckChild0`: the one child an outer or
     // semi join may broadcast.
     let only_check_child = match op.join_type {
-        LogicalJoinType::LeftOuter | LogicalJoinType::Semi | LogicalJoinType::AntiSemi => Some(right),
+        LogicalJoinType::LeftOuter | LogicalJoinType::Semi | LogicalJoinType::AntiSemi => {
+            Some(right)
+        }
         LogicalJoinType::RightOuter => Some(left),
         _ => None,
     };
@@ -278,10 +324,11 @@ fn prefer_mpp_bcj(op: &LogicalJoin, plan: &LogicalPlan, ctx: &DispatchContext<'_
         match ((ctx.get_mpp_store_count)(), only_check_child) {
             (Ok(mpp_store_cnt), None) if mpp_store_cnt > 0 => {
                 // Go `isJoinFitMPPBCJ`.
-                return calc_broadcast_exchange_size_by_child(left, right, mpp_store_cnt, ctx).fits(
-                    &calc_hash_exchange_size_by_child(left, right, mpp_store_cnt, ctx),
-                    mpp_store_cnt,
-                );
+                return calc_broadcast_exchange_size_by_child(left, right, mpp_store_cnt, ctx)
+                    .fits(
+                        &calc_hash_exchange_size_by_child(left, right, mpp_store_cnt, ctx),
+                        mpp_store_cnt,
+                    );
             }
             (Ok(mpp_store_cnt), Some(child)) if mpp_store_cnt > 1 => {
                 // Go `isJoinChildFitMPPBCJ`.
@@ -314,7 +361,8 @@ fn can_exprs_in_join_pushdown(op: &LogicalJoin, ctx: &DispatchContext<'_>) -> bo
         .cloned()
         .map(Expression::ScalarFunction)
         .collect();
-    let report = tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink);
+    let report =
+        tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink);
     let pushable = |conditions: &[Expression]| {
         tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
             conditions,
@@ -330,7 +378,9 @@ fn can_exprs_in_join_pushdown(op: &LogicalJoin, ctx: &DispatchContext<'_>) -> bo
 }
 
 /// Go `LogicalJoin.GetPotentialPartitionKeys`.
-fn potential_partition_keys(op: &LogicalJoin) -> (Vec<MppPartitionColumn>, Vec<MppPartitionColumn>) {
+fn potential_partition_keys(
+    op: &LogicalJoin,
+) -> (Vec<MppPartitionColumn>, Vec<MppPartitionColumn>) {
     let mut left = Vec::with_capacity(op.equal_conditions.len());
     let mut right = Vec::with_capacity(op.equal_conditions.len());
     for condition in &op.equal_conditions {
@@ -344,11 +394,19 @@ fn potential_partition_keys(op: &LogicalJoin) -> (Vec<MppPartitionColumn>, Vec<M
             return (Vec::new(), Vec::new());
         };
         let collate_id = get_collate_id_by_name_for_partition(&derived.collation);
-        let Some((l, r)) = tidb_expr::expr_util::extract::extract_columns_from_col_op_col(condition) else {
+        let Some((l, r)) =
+            tidb_expr::expr_util::extract::extract_columns_from_col_op_col(condition)
+        else {
             continue;
         };
-        left.push(MppPartitionColumn { col: l.clone(), collate_id });
-        right.push(MppPartitionColumn { col: r.clone(), collate_id });
+        left.push(MppPartitionColumn {
+            col: l.clone(),
+            collate_id,
+        });
+        right.push(MppPartitionColumn {
+            col: r.clone(),
+            collate_id,
+        });
     }
     (left, right)
 }
@@ -400,7 +458,10 @@ fn try_to_get_mpp_hash_join(
     }
     // Each probe needs all build rows that could produce an UNKNOWN result.
     if op.is_naaj() && !use_bcj {
-        raise(ctx, "MPP mode may be blocked because null-aware joins require a broadcast join.");
+        raise(
+            ctx,
+            "MPP mode may be blocked because null-aware joins require a broadcast join.",
+        );
         return Vec::new();
     }
     if op.equal_conditions.is_empty() && !op.is_naaj() {
@@ -414,13 +475,19 @@ fn try_to_get_mpp_hash_join(
         }
     }
     if !op.left_conditions.is_empty()
-        && !matches!(op.join_type, LogicalJoinType::LeftOuter | LogicalJoinType::FullOuter)
+        && !matches!(
+            op.join_type,
+            LogicalJoinType::LeftOuter | LogicalJoinType::FullOuter
+        )
     {
         raise(ctx, "MPP mode may be blocked because left conditions are only supported for `left outer join` and `full outer join` now.");
         return Vec::new();
     }
     if !op.right_conditions.is_empty()
-        && !matches!(op.join_type, LogicalJoinType::RightOuter | LogicalJoinType::FullOuter)
+        && !matches!(
+            op.join_type,
+            LogicalJoinType::RightOuter | LogicalJoinType::FullOuter
+        )
     {
         raise(ctx, "MPP mode may be blocked because right conditions are only supported for `right outer join` and `full outer join` now.");
         return Vec::new();
@@ -437,12 +504,17 @@ fn try_to_get_mpp_hash_join(
     let count = |child: &LogicalPlan| child.stats_info().map_or(0, |stats| stats.count());
     let (count0, count1) = (count(left), count(right));
 
-    let mut force_left_to_build =
-        prefer_join_type & (join_hint_flags::LEFT_AS_HJ_BUILD | join_hint_flags::RIGHT_AS_HJ_PROBE) > 0;
-    let mut force_right_to_build =
-        prefer_join_type & (join_hint_flags::RIGHT_AS_HJ_BUILD | join_hint_flags::LEFT_AS_HJ_PROBE) > 0;
+    let mut force_left_to_build = prefer_join_type
+        & (join_hint_flags::LEFT_AS_HJ_BUILD | join_hint_flags::RIGHT_AS_HJ_PROBE)
+        > 0;
+    let mut force_right_to_build = prefer_join_type
+        & (join_hint_flags::RIGHT_AS_HJ_BUILD | join_hint_flags::LEFT_AS_HJ_PROBE)
+        > 0;
     if force_left_to_build && force_right_to_build {
-        hint_warning(ctx, "Some HASH_JOIN_BUILD and HASH_JOIN_PROBE hints are conflicts, please check the hints");
+        hint_warning(
+            ctx,
+            "Some HASH_JOIN_BUILD and HASH_JOIN_PROBE hints are conflicts, please check the hints",
+        );
         force_left_to_build = false;
         force_right_to_build = false;
     }
@@ -463,7 +535,10 @@ fn try_to_get_mpp_hash_join(
         if !use_bcj
             && !op.is_naaj()
             && !op.equal_conditions.is_empty()
-            && matches!(op.join_type, LogicalJoinType::Semi | LogicalJoinType::AntiSemi)
+            && matches!(
+                op.join_type,
+                LogicalJoinType::Semi | LogicalJoinType::AntiSemi
+            )
         {
             // TiFlash builds either side of a non-null-aware, non-cross
             // semi/anti-semi join.
@@ -476,8 +551,15 @@ fn try_to_get_mpp_hash_join(
             fixed_build_side = true;
         }
     }
-    if matches!(op.join_type, LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter | LogicalJoinType::FullOuter) {
-        if use_bcj || op.is_naaj() || op.equal_conditions.is_empty() || ctx.mpp_join.outer_join_fixed_build_side {
+    if matches!(
+        op.join_type,
+        LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter | LogicalJoinType::FullOuter
+    ) {
+        if use_bcj
+            || op.is_naaj()
+            || op.equal_conditions.is_empty()
+            || ctx.mpp_join.outer_join_fixed_build_side
+        {
             if !ctx.mpp_join.outer_join_fixed_build_side {
                 fixed_build_side = true;
             }
@@ -504,45 +586,74 @@ fn try_to_get_mpp_hash_join(
     }
 
     // set preferredBuildIndex for test
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/mockPreferredBuildIndex", |value| {
-        if !ctx.in_restricted_sql {
-            preferred_build_index = usize::try_from(value.int()).unwrap_or(0);
-        }
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/planner/core/mockPreferredBuildIndex",
+        |value| {
+            if !ctx.in_restricted_sql {
+                preferred_build_index = usize::try_from(value.int()).unwrap_or(0);
+            }
+        },
+    );
 
-    let mpp_prop = |partition_tp, partition_cols, expected_cnt, can_add_enforcer| PhysicalProperty {
-        task_tp: TaskType::Mpp,
-        expected_cnt,
-        mpp_partition_tp: partition_tp,
-        mpp_partition_cols: partition_cols,
-        can_add_enforcer,
-        cte_producer_status: prop.cte_producer_status,
-        ..PhysicalProperty::default()
-    };
+    let mpp_prop =
+        |partition_tp, partition_cols, expected_cnt, can_add_enforcer| PhysicalProperty {
+            task_tp: TaskType::Mpp,
+            expected_cnt,
+            mpp_partition_tp: partition_tp,
+            mpp_partition_cols: partition_cols,
+            can_add_enforcer,
+            cte_producer_status: prop.cte_producer_status,
+            ..PhysicalProperty::default()
+        };
     let mut children_props: [Option<PhysicalProperty>; 2] = [None, None];
     let (mut left_keys, mut right_keys) = potential_partition_keys(op);
     if use_bcj {
-        children_props[preferred_build_index] =
-            Some(mpp_prop(MppPartitionType::Broadcast, Vec::new(), f64::MAX, true));
-        let join_rows = op.base.base.stats_info().map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count);
+        children_props[preferred_build_index] = Some(mpp_prop(
+            MppPartitionType::Broadcast,
+            Vec::new(),
+            f64::MAX,
+            true,
+        ));
+        let join_rows = op
+            .base
+            .base
+            .stats_info()
+            .map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count);
         let mut expected_cnt = f64::MAX;
         if prop.expected_cnt < join_rows {
             let scale = prop.expected_cnt / join_rows;
-            let target = if preferred_build_index == 1 { left } else { right };
+            let target = if preferred_build_index == 1 {
+                left
+            } else {
+                right
+            };
             expected_cnt = target
                 .stats_info()
                 .map_or(0.0, tidb_planner_property::stats_info::StatsInfo::row_count)
                 * scale;
         }
-        children_props[1 - preferred_build_index] = Some(if prop.mpp_partition_tp == MppPartitionType::Hash {
-            let hash_keys = if preferred_build_index == 1 { &left_keys } else { &right_keys };
-            if prop.is_subset_of(hash_keys).is_none_or(|matches| matches.is_empty()) {
-                return Vec::new();
-            }
-            mpp_prop(MppPartitionType::Hash, prop.mpp_partition_cols.clone(), expected_cnt, false)
-        } else {
-            mpp_prop(MppPartitionType::Any, Vec::new(), expected_cnt, false)
-        });
+        children_props[1 - preferred_build_index] =
+            Some(if prop.mpp_partition_tp == MppPartitionType::Hash {
+                let hash_keys = if preferred_build_index == 1 {
+                    &left_keys
+                } else {
+                    &right_keys
+                };
+                if prop
+                    .is_subset_of(hash_keys)
+                    .is_none_or(|matches| matches.is_empty())
+                {
+                    return Vec::new();
+                }
+                mpp_prop(
+                    MppPartitionType::Hash,
+                    prop.mpp_partition_cols.clone(),
+                    expected_cnt,
+                    false,
+                )
+            } else {
+                mpp_prop(MppPartitionType::Any, Vec::new(), expected_cnt, false)
+            });
     } else {
         if prop.mpp_partition_tp == MppPartitionType::Hash {
             // Go: both sides of a full outer join are NULL-padded at random,
@@ -572,7 +683,8 @@ fn try_to_get_mpp_hash_join(
 
     let (left_join_keys, right_join_keys, is_null_eq, _) = op.get_join_keys();
     // Go `PhysicalHashJoin.Init` stores the physical join's own TP.
-    let mut base = BasePhysicalPlan::new(ctx.allocator, "HashJoin", op.base.base.query_block_offset());
+    let mut base =
+        BasePhysicalPlan::new(ctx.allocator, "HashJoin", op.base.base.query_block_offset());
     // An MPP join's cost is heavy; a limit above cannot stop it in time, so
     // the count is not scaled.
     base.base.set_stats(op.base.base.stats_info().cloned());

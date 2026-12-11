@@ -55,21 +55,26 @@ fn data_source_orders(source: &super::DataSource, inherited_fixed: &[i64]) -> Ve
         // Go `IndexInfo2PrefixCols`: the index columns up to the first one
         // the schema lacks, a prefix-length column included.
         let mut order: Vec<Column> = index
-            .read().columns
+            .read()
+            .columns
             .iter_deref()
-            .map_while(|column| source.schema_column_for_index_column(&column.read()).cloned())
+            .map_while(|column| {
+                source
+                    .schema_column_for_index_column(&column.read())
+                    .cloned()
+            })
             .collect();
         // Go `fillIndexPath`: a secondary (non-unique, non-primary) index
         // whose columns are all resolved also orders by the signed integer
         // primary-key handle it carries.
-        if !index.read().unique && !index.read().primary && order.len() == index.read().columns.len() {
+        if !index.read().unique
+            && !index.read().primary
+            && order.len() == index.read().columns.len()
+        {
             if let Some(handle) = source.handle_cols.first().filter(|_| source.pk_is_handle()) {
-                let unsigned = handle
-                    .ret_type
-                    .as_ref()
-                    .is_some_and(|field_type| {
-                        field_type.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED)
-                    });
+                let unsigned = handle.ret_type.as_ref().is_some_and(|field_type| {
+                    field_type.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED)
+                });
                 let already = order.iter().any(|column| {
                     column.id == tidb_model::column::EXTRA_HANDLE_ID
                         || column.unique_id == handle.unique_id
@@ -147,7 +152,9 @@ impl OwnedRewrite for Prepare {
             let parent_schema = node.schema().cloned();
             for child in node.base_mut().children_mut() {
                 if let LogicalPlan::DataSource(source) = child {
-                    source.partial_index_parent_schema.clone_from(&parent_schema);
+                    source
+                        .partial_index_parent_schema
+                        .clone_from(&parent_schema);
                 }
             }
         }
@@ -194,7 +201,11 @@ impl OwnedRewrite for Prepare {
             },
             LogicalPlan::DataSource(operator) => {
                 let orders = data_source_orders(operator, &[]);
-                operator.prepare_possible_properties(orders, self.tiflash_in_isolation_read, self.mpp_allowed)
+                operator.prepare_possible_properties(
+                    orders,
+                    self.tiflash_in_isolation_read,
+                    self.mpp_allowed,
+                )
             }
             LogicalPlan::Sort(operator) => operator.prepare_possible_properties(first),
             LogicalPlan::TopN(operator) => operator.prepare_possible_properties(first),
@@ -216,7 +227,9 @@ impl OwnedRewrite for Prepare {
             // TiFlash capability, else its seed plan's (`GetHasTiFlash`).
             LogicalPlan::CTE(operator) => {
                 let seed_has_tiflash = operator.cte.as_ref().is_some_and(|class| {
-                    crate::cte::get_has_tiflash(class.read().unwrap().seed_part_logical_plan.as_deref())
+                    crate::cte::get_has_tiflash(
+                        class.read().unwrap().seed_part_logical_plan.as_deref(),
+                    )
                 });
                 operator.prepare_possible_properties(
                     &children.iter().cloned().map(Some).collect::<Vec<_>>(),

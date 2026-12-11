@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 
 use tidb_datatype::Datum;
 
-use crate::{SessionExtendedInfoSchema, DriverError, StmtContext};
+use crate::{DriverError, SessionExtendedInfoSchema, StmtContext};
 
 /// Reads every persisted lock ID, the query Go's `QueryLockedTables` runs.
 pub fn query_locked_tables(

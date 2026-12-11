@@ -32,20 +32,20 @@
 use std::collections::{HashMap, HashSet};
 
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
+use tidb_expr::column::Column;
+use tidb_expr::constant::Constant;
+use tidb_expr::expression::Expression;
+use tidb_expr::grouping_sets::{GroupingExprs, GroupingSet, GroupingSets};
+use tidb_expr::schema::Schema;
+use tidb_exprctx::Columns;
 use tidb_expression_aggregation::{
     names, need_count, need_value, AggFuncDesc, AggFunctionMode, ByItems,
 };
-use tidb_expr::column::Column;
-use tidb_expr::grouping_sets::{GroupingExprs, GroupingSet, GroupingSets};
-use tidb_expr::constant::Constant;
-use tidb_expr::expression::Expression;
-use tidb_expr::schema::Schema;
-use tidb_exprctx::Columns;
 
-use tidb_planner_property::stats_info::GroupNdv;
-use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_planner_property::stats_info::StatsInfo;
 use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_core_base::ColumnIdAllocator;
+use tidb_planner_property::stats_info::GroupNdv;
+use tidb_planner_property::stats_info::StatsInfo;
 
 /// Go `AggInfo` (`base_physical_agg.go:592`): the descriptor triple either
 /// half of a split carries.
@@ -168,7 +168,10 @@ pub fn can_use_3_stage_4_multi_distinct_agg(
     enable_3_stage_multi_distinct_agg: bool,
     append_warning: &mut dyn FnMut(&str),
 ) -> Option<GroupingSets> {
-    if !enable_3_stage_distinct_agg || !enable_3_stage_multi_distinct_agg || !group_by_items.is_empty() {
+    if !enable_3_stage_distinct_agg
+        || !enable_3_stage_multi_distinct_agg
+        || !group_by_items.is_empty()
+    {
         return None;
     }
     let grouping_sets = can_use_3_stage_4_multi_distinct_agg_inner(agg_funcs, append_warning);
@@ -193,7 +196,12 @@ fn can_use_3_stage_4_multi_distinct_agg_inner(
                 return None;
             }
             // bail out when args are not simple column, see GitHub issue #35417
-            if fun.base.args.iter().any(|arg| !matches!(arg, Expression::Column(_))) {
+            if fun
+                .base
+                .args
+                .iter()
+                .any(|arg| !matches!(arg, Expression::Column(_)))
+            {
                 return None;
             }
             // here it's a valid count distinct agg with normal column args, collecting its distinct expr.
@@ -235,7 +243,6 @@ fn can_use_3_stage_4_multi_distinct_agg_inner(
     }
     None
 }
-
 
 /// Go `adjust3StagePhaseAgg`'s single-distinct branch (`task.go:1840`).
 ///
@@ -282,7 +289,9 @@ pub fn adjust_three_stage_single_distinct(
         let collate_id = column
             .get_static_type()
             .map(|field_type| {
-                tidb_planner_property::get_collate_id_by_name_for_partition(field_type.collation_name())
+                tidb_planner_property::get_collate_id_by_name_for_partition(
+                    field_type.collation_name(),
+                )
             })
             .unwrap_or(-1);
         partition_cols.push(tidb_planner_property::MppPartitionColumn {
@@ -420,11 +429,7 @@ pub fn adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio(
     let mut expand_schema_columns = child_schema.columns.clone();
     expand_schema_columns.push(grouping_id_col.clone());
     let expand_schema = Schema::new(expand_schema_columns.clone());
-    let mut expand_base = BasePhysicalPlan::new(
-        plan_ids,
-        "Expand",
-        child.query_block_offset(),
-    );
+    let mut expand_base = BasePhysicalPlan::new(plan_ids, "Expand", child.query_block_offset());
     // Go adjust3StagePhaseAgg clones via Scale(1), then changes only rows:
     // replicated grouping-set rows do not introduce new distinct values.
     let expanded_stats = child.stats_info().map(|stats| {
@@ -512,11 +517,8 @@ pub fn adjust_three_stage_multi_distinct_with_group_ndv_skew_ratio(
         projection_columns.push(case_column.clone());
         function.base.args[0] = Expression::Column(case_column);
     }
-    let mut projection_base = BasePhysicalPlan::new(
-        plan_ids,
-        "Projection",
-        child.query_block_offset(),
-    );
+    let mut projection_base =
+        BasePhysicalPlan::new(plan_ids, "Projection", child.query_block_offset());
     projection_base.base.set_stats(expanded_stats);
     projection_base
         .base
@@ -734,8 +736,8 @@ pub fn convert_avg_for_mpp(
     plan_ids: &tidb_planner_core_base::PlanIdAllocator,
 ) -> Result<Option<crate::PhysicalProjection>, tidb_planner_core_base::PlanError> {
     use crate::{BasePhysicalPlan, PhysicalPlan, PhysicalProjection};
-    use tidb_expression_aggregation::names;
     use tidb_expr::expr_util::{FunctionBuilder, RealFunctionBuilder};
+    use tidb_expression_aggregation::names;
 
     let PhysicalPlan::HashAgg(agg) = plan else {
         return Ok(None);
@@ -748,7 +750,10 @@ pub fn convert_avg_for_mpp(
     // TiFlash's aggregation output (aggregates plus group-by columns) is not
     // TiDB's final schema.
     let is_final_agg = agg.agg_funcs.first().is_some_and(|function| {
-        matches!(function.mode, AggFunctionMode::Final | AggFunctionMode::Complete)
+        matches!(
+            function.mode,
+            AggFunctionMode::Final | AggFunctionMode::Complete
+        )
     });
     if !is_final_agg
         && !agg
@@ -1310,8 +1315,6 @@ pub fn build_final_mode_aggregation(
     })
 }
 
-
-
 /// Go `CheckAggCanPushCop` (`base_physical_agg.go:522`) for the TiKV store.
 ///
 /// Ported checks, in Go's order: virtual/correlated columns in arguments,
@@ -1376,7 +1379,10 @@ pub fn check_agg_can_push_cop(
             agg_func.name() == "sum",
             report,
         ) {
-            reason = format!("arguments of AggFunc `{}` contains unsupported exprs", agg_func.name());
+            reason = format!(
+                "arguments of AggFunc `{}` contains unsupported exprs",
+                agg_func.name()
+            );
             ret = false;
             break;
         }
@@ -1386,7 +1392,9 @@ pub fn check_agg_can_push_cop(
                 .iter()
                 .map(|item| item.expr.clone())
                 .collect();
-            if !tidb_expr::infer_pushdown::can_exprs_push_down_reporting(&exprs, store, blacklist, report) {
+            if !tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
+                &exprs, store, blacklist, report,
+            ) {
                 reason = format!(
                     "arguments of AggFunc `{}` contains unsupported exprs in order-by clause",
                     agg_func.name()
@@ -1414,7 +1422,10 @@ pub fn check_agg_can_push_cop(
                 | names::APPROX_COUNT_DISTINCT
                 | names::GROUP_CONCAT
         ) {
-            reason = format!("AggFunc `{}` can not be converted to pb expr", agg_func.name());
+            reason = format!(
+                "AggFunc `{}` can not be converted to pb expr",
+                agg_func.name()
+            );
             ret = false;
             break;
         }
@@ -1423,7 +1434,14 @@ pub fn check_agg_can_push_cop(
         reason = "groupByItems contain virtual columns, which is not supported now".to_owned();
         ret = false;
     }
-    if ret && !tidb_expr::infer_pushdown::can_exprs_push_down_reporting(group_by_items, store, blacklist, report) {
+    if ret
+        && !tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
+            group_by_items,
+            store,
+            blacklist,
+            report,
+        )
+    {
         reason = "groupByItems contain unsupported exprs".to_owned();
         ret = false;
     }
@@ -1433,7 +1451,9 @@ pub fn check_agg_can_push_cop(
         } else {
             store.name()
         };
-        report(format!("Aggregation can not be pushed to {storage_name} because {reason}"));
+        report(format!(
+            "Aggregation can not be pushed to {storage_name} because {reason}"
+        ));
     }
     ret
 }
@@ -1461,7 +1481,13 @@ pub fn check_can_push_down_to_mpp(
         );
         return false;
     }
-    check_agg_can_push_cop(agg_funcs, group_by_items, tidb_kv::store_type::StoreType::TiFlash, blacklist, report)
+    check_agg_can_push_cop(
+        agg_funcs,
+        group_by_items,
+        tidb_kv::store_type::StoreType::TiFlash,
+        blacklist,
+        report,
+    )
 }
 
 /// Go `BasePhysicalAgg.NewPartialAggregate` (`base_physical_agg.go:279`) for
@@ -1481,13 +1507,7 @@ pub fn new_partial_aggregate(
     plan_ids: &tidb_planner_core_base::PlanIdAllocator,
     blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
     report: &dyn Fn(String),
-) -> Result<
-    (
-        Option<crate::PhysicalPlan>,
-        crate::PhysicalPlan,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
+) -> Result<(Option<crate::PhysicalPlan>, crate::PhysicalPlan), tidb_planner_core_base::PlanError> {
     new_partial_aggregate_with_mode(ctx, alloc, plan, plan_ids, false, blacklist, report)
 }
 
@@ -1502,14 +1522,17 @@ pub fn new_partial_aggregate_mpp(
     plan_ids: &tidb_planner_core_base::PlanIdAllocator,
     blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
     report: &dyn Fn(String),
-) -> Result<
-    (
-        Option<crate::PhysicalPlan>,
-        crate::PhysicalPlan,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
-    new_partial_aggregate_for_store(ctx, alloc, plan, plan_ids, tidb_kv::store_type::StoreType::TiFlash, true, blacklist, report)
+) -> Result<(Option<crate::PhysicalPlan>, crate::PhysicalPlan), tidb_planner_core_base::PlanError> {
+    new_partial_aggregate_for_store(
+        ctx,
+        alloc,
+        plan,
+        plan_ids,
+        tidb_kv::store_type::StoreType::TiFlash,
+        true,
+        blacklist,
+        report,
+    )
 }
 
 /// Go `BasePhysicalAgg.NewPartialAggregate(kv.TiDB, false)` for a cop task
@@ -1521,14 +1544,17 @@ pub fn new_partial_aggregate_tidb(
     plan_ids: &tidb_planner_core_base::PlanIdAllocator,
     blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
     report: &dyn Fn(String),
-) -> Result<
-    (
-        Option<crate::PhysicalPlan>,
-        crate::PhysicalPlan,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
-    new_partial_aggregate_for_store(ctx, alloc, plan, plan_ids, tidb_kv::store_type::StoreType::TiDb, false, blacklist, report)
+) -> Result<(Option<crate::PhysicalPlan>, crate::PhysicalPlan), tidb_planner_core_base::PlanError> {
+    new_partial_aggregate_for_store(
+        ctx,
+        alloc,
+        plan,
+        plan_ids,
+        tidb_kv::store_type::StoreType::TiDb,
+        false,
+        blacklist,
+        report,
+    )
 }
 
 /// Go `NewPartialAggregate(kv.TiFlash, false)` for the MPP-TiDB mode: the
@@ -1541,14 +1567,17 @@ pub fn new_partial_aggregate_mpp_tidb(
     plan_ids: &tidb_planner_core_base::PlanIdAllocator,
     blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
     report: &dyn Fn(String),
-) -> Result<
-    (
-        Option<crate::PhysicalPlan>,
-        crate::PhysicalPlan,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
-    new_partial_aggregate_for_store(ctx, alloc, plan, plan_ids, tidb_kv::store_type::StoreType::TiFlash, false, blacklist, report)
+) -> Result<(Option<crate::PhysicalPlan>, crate::PhysicalPlan), tidb_planner_core_base::PlanError> {
+    new_partial_aggregate_for_store(
+        ctx,
+        alloc,
+        plan,
+        plan_ids,
+        tidb_kv::store_type::StoreType::TiFlash,
+        false,
+        blacklist,
+        report,
+    )
 }
 
 fn new_partial_aggregate_with_mode(
@@ -1559,14 +1588,17 @@ fn new_partial_aggregate_with_mode(
     is_mpp: bool,
     blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
     report: &dyn Fn(String),
-) -> Result<
-    (
-        Option<crate::PhysicalPlan>,
-        crate::PhysicalPlan,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
-    new_partial_aggregate_for_store(ctx, alloc, plan, plan_ids, tidb_kv::store_type::StoreType::TiKv, is_mpp, blacklist, report)
+) -> Result<(Option<crate::PhysicalPlan>, crate::PhysicalPlan), tidb_planner_core_base::PlanError> {
+    new_partial_aggregate_for_store(
+        ctx,
+        alloc,
+        plan,
+        plan_ids,
+        tidb_kv::store_type::StoreType::TiKv,
+        is_mpp,
+        blacklist,
+        report,
+    )
 }
 
 fn new_partial_aggregate_for_store(
@@ -1578,13 +1610,7 @@ fn new_partial_aggregate_for_store(
     is_mpp: bool,
     blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
     report: &dyn Fn(String),
-) -> Result<
-    (
-        Option<crate::PhysicalPlan>,
-        crate::PhysicalPlan,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
+) -> Result<(Option<crate::PhysicalPlan>, crate::PhysicalPlan), tidb_planner_core_base::PlanError> {
     use crate::PhysicalPlan;
     let (agg_funcs, group_by_items, is_stream, mpp_run_mode) = match &plan {
         PhysicalPlan::HashAgg(agg) => (
@@ -1688,8 +1714,8 @@ fn new_partial_aggregate_for_store(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_exprctx::ZonedNoColumns;
     use tidb_datatype::SessionTimeZone;
+    use tidb_exprctx::ZonedNoColumns;
 
     fn ctx() -> ZonedNoColumns {
         ZonedNoColumns(SessionTimeZone::utc())
@@ -1715,22 +1741,60 @@ mod tests {
         let a = bigint_col(1);
         let sum = agg(names::SUM, &a, false);
         let blacklist = HashMap::from([("sum".into(), blacklist_store_mask("tikv"))]);
-        assert!(!check_agg_can_push_cop_tikv(std::slice::from_ref(&sum), &[], &blacklist, &|_| {}));
-        assert!(check_can_push_down_to_mpp(std::slice::from_ref(&sum), &[], &blacklist, &|_| {}));
+        assert!(!check_agg_can_push_cop_tikv(
+            std::slice::from_ref(&sum),
+            &[],
+            &blacklist,
+            &|_| {}
+        ));
+        assert!(check_can_push_down_to_mpp(
+            std::slice::from_ref(&sum),
+            &[],
+            &blacklist,
+            &|_| {}
+        ));
         let blacklist = HashMap::from([("sum".into(), blacklist_store_mask("tiflash"))]);
-        assert!(check_agg_can_push_cop_tikv(std::slice::from_ref(&sum), &[], &blacklist, &|_| {}));
-        assert!(!check_can_push_down_to_mpp(std::slice::from_ref(&sum), &[], &blacklist, &|_| {}));
+        assert!(check_agg_can_push_cop_tikv(
+            std::slice::from_ref(&sum),
+            &[],
+            &blacklist,
+            &|_| {}
+        ));
+        assert!(!check_can_push_down_to_mpp(
+            std::slice::from_ref(&sum),
+            &[],
+            &blacklist,
+            &|_| {}
+        ));
         let expr = tidb_expr::new_function_base(
             &tidb_exprctx::NoColumns,
-            "gt", FieldType::new(FieldTypeCode::LongLong),
+            "gt",
+            FieldType::new(FieldTypeCode::LongLong),
             vec![Expression::Column(a.clone()), Expression::Column(a.clone())],
-        ).unwrap();
+        )
+        .unwrap();
         let count = AggFuncDesc::new(&ctx(), names::COUNT, vec![expr.clone()], false).unwrap();
-        let blacklist = HashMap::from([("gt.gtint".into(), blacklist_store_mask("tikv,tiflash,tidb"))]);
+        let blacklist =
+            HashMap::from([("gt.gtint".into(), blacklist_store_mask("tikv,tiflash,tidb"))]);
         for check in [check_agg_can_push_cop_tikv, check_can_push_down_to_mpp] {
-            assert!(check(std::slice::from_ref(&count), &[], &Default::default(), &|_| {}));
-            assert!(!check(std::slice::from_ref(&count), &[], &blacklist, &|_| {}));
-            assert!(!check(std::slice::from_ref(&sum), std::slice::from_ref(&expr), &blacklist, &|_| {}));
+            assert!(check(
+                std::slice::from_ref(&count),
+                &[],
+                &Default::default(),
+                &|_| {}
+            ));
+            assert!(!check(
+                std::slice::from_ref(&count),
+                &[],
+                &blacklist,
+                &|_| {}
+            ));
+            assert!(!check(
+                std::slice::from_ref(&sum),
+                std::slice::from_ref(&expr),
+                &blacklist,
+                &|_| {}
+            ));
         }
     }
 
@@ -1751,11 +1815,19 @@ mod tests {
                 vec![Expression::Column(a.clone())]
             };
             let descriptor = AggFuncDesc::new(&ctx(), name, args, false).unwrap();
-            assert!(!check_agg_can_push_cop_tikv(&[descriptor], &[], &Default::default(), &|_| {}), "{name}");
+            assert!(
+                !check_agg_can_push_cop_tikv(&[descriptor], &[], &Default::default(), &|_| {}),
+                "{name}"
+            );
         }
         for name in [names::COUNT, names::SUM, names::AVG, names::MIN, names::MAX] {
             assert!(
-                check_agg_can_push_cop_tikv(&[agg(name, &a, false)], &[], &Default::default(), &|_| {}),
+                check_agg_can_push_cop_tikv(
+                    &[agg(name, &a, false)],
+                    &[],
+                    &Default::default(),
+                    &|_| {}
+                ),
                 "{name}"
             );
         }
@@ -1980,8 +2052,9 @@ mod tests {
         ];
         let no_warning = &mut |message: &str| panic!("unexpected warning {message}");
         let mut marked = funcs.clone();
-        let grouping_sets = can_use_3_stage_4_multi_distinct_agg(&mut marked, &[], true, true, no_warning)
-            .expect("two independent distinct layouts are admissible");
+        let grouping_sets =
+            can_use_3_stage_4_multi_distinct_agg(&mut marked, &[], true, true, no_warning)
+                .expect("two independent distinct layouts are admissible");
         assert_eq!(grouping_sets.len(), 2);
         assert_eq!(
             marked
@@ -1990,8 +2063,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1, 2, 1]
         );
-        assert!(can_use_3_stage_4_multi_distinct_agg(&mut funcs.clone(), &[], false, true, no_warning).is_none());
-        assert!(can_use_3_stage_4_multi_distinct_agg(&mut funcs.clone(), &[], true, false, no_warning).is_none());
+        assert!(can_use_3_stage_4_multi_distinct_agg(
+            &mut funcs.clone(),
+            &[],
+            false,
+            true,
+            no_warning
+        )
+        .is_none());
+        assert!(can_use_3_stage_4_multi_distinct_agg(
+            &mut funcs.clone(),
+            &[],
+            true,
+            false,
+            no_warning
+        )
+        .is_none());
 
         let overlapping = vec![
             AggFuncDesc::new(
@@ -2007,9 +2094,13 @@ mod tests {
         // the grouping ids it set.
         let mut warnings = Vec::new();
         let mut overlapping = overlapping;
-        assert!(can_use_3_stage_4_multi_distinct_agg(&mut overlapping, &[], true, true, &mut |message: &str| {
-            warnings.push(message.to_owned())
-        })
+        assert!(can_use_3_stage_4_multi_distinct_agg(
+            &mut overlapping,
+            &[],
+            true,
+            true,
+            &mut |message: &str| { warnings.push(message.to_owned()) }
+        )
         .is_none());
         assert_eq!(warnings, ["Some grouping sets should be merged"]);
         assert!(overlapping.iter().all(|function| function.grouping_id == 0));

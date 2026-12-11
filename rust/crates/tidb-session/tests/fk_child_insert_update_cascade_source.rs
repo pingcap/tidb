@@ -25,7 +25,10 @@ fn orphan_insert_and_update_cascade() {
         rendered.contains("Cannot add or update a child row: a foreign key constraint fails"),
         "{rendered}"
     );
-    assert!(rendered.contains("`test`.`c`") && rendered.contains("`fk_1`"), "{rendered}");
+    assert!(
+        rendered.contains("`test`.`c`") && rendered.contains("`fk_1`"),
+        "{rendered}"
+    );
 
     // ON UPDATE CASCADE re-points dependents when the parent key moves.
     session
@@ -33,5 +36,8 @@ fn orphan_insert_and_update_cascade() {
         .unwrap();
     session.run("insert into c2 values (10, 1)").unwrap();
     session.run("update p set a = 7 where a = 1").unwrap();
-    assert_eq!(rows(&mut session, "select x, pa from c2 order by x"), "10|7");
+    assert_eq!(
+        rows(&mut session, "select x, pa from c2 order by x"),
+        "10|7"
+    );
 }

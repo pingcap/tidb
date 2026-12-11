@@ -46,7 +46,10 @@ pub struct CumeDist {
 
 impl AggFunc for CumeDist {
     fn alloc_partial_result(&self) -> (PartialResult, i64) {
-        (Box::new(PartialResult4CumeDist::default()), DEF_PARTIAL_RESULT_4_CUME_DIST_SIZE)
+        (
+            Box::new(PartialResult4CumeDist::default()),
+            DEF_PARTIAL_RESULT_4_CUME_DIST_SIZE,
+        )
     }
 
     fn reset_partial_result(&self, pr: &mut PartialResult) {
@@ -56,14 +59,32 @@ impl AggFunc for CumeDist {
         p.rows.clear();
     }
 
-    fn update_partial_result(&self, _sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
-        Ok(keep_rows(&mut partial::<PartialResult4CumeDist>(pr).rows, rows_in_group))
+    fn update_partial_result(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
+        Ok(keep_rows(
+            &mut partial::<PartialResult4CumeDist>(pr).rows,
+            rows_in_group,
+        ))
     }
 
-    fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+    fn append_final_result_2_chunk(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        pr: &mut PartialResult,
+        chk: &mut Chunk,
+    ) -> Result<(), ExecError> {
         let p = partial::<PartialResult4CumeDist>(pr);
         let num_rows = p.rows.len();
-        while p.last_rank < num_rows && self.row_comparer.compare_rows(&p.rows[p.cur_idx], &p.rows[p.last_rank]) == Ordering::Equal {
+        while p.last_rank < num_rows
+            && self
+                .row_comparer
+                .compare_rows(&p.rows[p.cur_idx], &p.rows[p.last_rank])
+                == Ordering::Equal
+        {
             p.last_rank += 1;
         }
         p.cur_idx += 1;

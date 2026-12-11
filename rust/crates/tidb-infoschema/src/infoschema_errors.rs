@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `infoschema.ErrDatabaseExists` (`pkg/infoschema/error.go:24`).
 pub static ERR_DATABASE_EXISTS: LazyLock<TerrorError> =
@@ -226,9 +226,7 @@ mod go_class_code_tests {
             "infoschema::ERR_PLACEMENT_POLICY_EXISTS"
         );
         assert_eq!(
-            super::ERR_PLACEMENT_POLICY_EXISTS
-                .code()
-                .value(),
+            super::ERR_PLACEMENT_POLICY_EXISTS.code().value(),
             errcode::ErrPlacementPolicyExists as isize,
             "infoschema::ERR_PLACEMENT_POLICY_EXISTS"
         );
@@ -238,9 +236,7 @@ mod go_class_code_tests {
             "infoschema::ERR_PLACEMENT_POLICY_NOT_EXISTS"
         );
         assert_eq!(
-            super::ERR_PLACEMENT_POLICY_NOT_EXISTS
-                .code()
-                .value(),
+            super::ERR_PLACEMENT_POLICY_NOT_EXISTS.code().value(),
             errcode::ErrPlacementPolicyNotExists as isize,
             "infoschema::ERR_PLACEMENT_POLICY_NOT_EXISTS"
         );
@@ -250,9 +246,7 @@ mod go_class_code_tests {
             "infoschema::ERR_RESOURCE_GROUP_EXISTS"
         );
         assert_eq!(
-            super::ERR_RESOURCE_GROUP_EXISTS
-                .code()
-                .value(),
+            super::ERR_RESOURCE_GROUP_EXISTS.code().value(),
             errcode::ErrResourceGroupExists as isize,
             "infoschema::ERR_RESOURCE_GROUP_EXISTS"
         );
@@ -262,9 +256,7 @@ mod go_class_code_tests {
             "infoschema::ERR_RESOURCE_GROUP_NOT_EXISTS"
         );
         assert_eq!(
-            super::ERR_RESOURCE_GROUP_NOT_EXISTS
-                .code()
-                .value(),
+            super::ERR_RESOURCE_GROUP_NOT_EXISTS.code().value(),
             errcode::ErrResourceGroupNotExists as isize,
             "infoschema::ERR_RESOURCE_GROUP_NOT_EXISTS"
         );
@@ -286,9 +278,7 @@ mod go_class_code_tests {
             "infoschema::ERR_RESOURCE_GROUP_INVALID_FOR_ROLE"
         );
         assert_eq!(
-            super::ERR_RESOURCE_GROUP_INVALID_FOR_ROLE
-                .code()
-                .value(),
+            super::ERR_RESOURCE_GROUP_INVALID_FOR_ROLE.code().value(),
             errcode::ErrResourceGroupInvalidForRole as isize,
             "infoschema::ERR_RESOURCE_GROUP_INVALID_FOR_ROLE"
         );
@@ -398,9 +388,7 @@ mod go_class_code_tests {
             "infoschema::ERR_FOREIGN_KEY_NOT_EXISTS"
         );
         assert_eq!(
-            super::ERR_FOREIGN_KEY_NOT_EXISTS
-                .code()
-                .value(),
+            super::ERR_FOREIGN_KEY_NOT_EXISTS.code().value(),
             errcode::ErrCantDropFieldOrKey as isize,
             "infoschema::ERR_FOREIGN_KEY_NOT_EXISTS"
         );
@@ -410,9 +398,7 @@ mod go_class_code_tests {
             "infoschema::ERR_TABLE_NOT_LOCKED_FOR_WRITE"
         );
         assert_eq!(
-            super::ERR_TABLE_NOT_LOCKED_FOR_WRITE
-                .code()
-                .value(),
+            super::ERR_TABLE_NOT_LOCKED_FOR_WRITE.code().value(),
             errcode::ErrTableNotLockedForWrite as isize,
             "infoschema::ERR_TABLE_NOT_LOCKED_FOR_WRITE"
         );
@@ -462,9 +448,7 @@ mod go_class_code_tests {
             "infoschema::ERR_FOREIGN_KEY_ON_PARTITIONED"
         );
         assert_eq!(
-            super::ERR_FOREIGN_KEY_ON_PARTITIONED
-                .code()
-                .value(),
+            super::ERR_FOREIGN_KEY_ON_PARTITIONED.code().value(),
             errcode::ErrForeignKeyOnPartitioned as isize,
             "infoschema::ERR_FOREIGN_KEY_ON_PARTITIONED"
         );
@@ -474,9 +458,7 @@ mod go_class_code_tests {
             "infoschema::ERR_FOREIGN_KEY_NOT_MATCH"
         );
         assert_eq!(
-            super::ERR_FOREIGN_KEY_NOT_MATCH
-                .code()
-                .value(),
+            super::ERR_FOREIGN_KEY_NOT_MATCH.code().value(),
             errcode::ErrWrongFkDef as isize,
             "infoschema::ERR_FOREIGN_KEY_NOT_MATCH"
         );
@@ -566,9 +548,7 @@ mod go_class_code_tests {
             "infoschema::ERR_TABLE_WITHOUT_PRIMARY_KEY"
         );
         assert_eq!(
-            super::ERR_TABLE_WITHOUT_PRIMARY_KEY
-                .code()
-                .value(),
+            super::ERR_TABLE_WITHOUT_PRIMARY_KEY.code().value(),
             errcode::ErrTableWithoutPrimaryKey as isize,
             "infoschema::ERR_TABLE_WITHOUT_PRIMARY_KEY"
         );
@@ -590,9 +570,7 @@ mod go_class_code_tests {
             "infoschema::ERR_FOREIGN_KEY_CANNOT_OPEN_PARENT"
         );
         assert_eq!(
-            super::ERR_FOREIGN_KEY_CANNOT_OPEN_PARENT
-                .code()
-                .value(),
+            super::ERR_FOREIGN_KEY_CANNOT_OPEN_PARENT.code().value(),
             errcode::ErrForeignKeyCannotOpenParent as isize,
             "infoschema::ERR_FOREIGN_KEY_CANNOT_OPEN_PARENT"
         );
@@ -602,9 +580,7 @@ mod go_class_code_tests {
             "infoschema::ERR_FOREIGN_KEY_NO_COLUMN_IN_PARENT"
         );
         assert_eq!(
-            super::ERR_FOREIGN_KEY_NO_COLUMN_IN_PARENT
-                .code()
-                .value(),
+            super::ERR_FOREIGN_KEY_NO_COLUMN_IN_PARENT.code().value(),
             errcode::ErrForeignKeyNoColumnInParent as isize,
             "infoschema::ERR_FOREIGN_KEY_NO_COLUMN_IN_PARENT"
         );
@@ -614,9 +590,7 @@ mod go_class_code_tests {
             "infoschema::ERR_FOREIGN_KEY_NO_INDEX_IN_PARENT"
         );
         assert_eq!(
-            super::ERR_FOREIGN_KEY_NO_INDEX_IN_PARENT
-                .code()
-                .value(),
+            super::ERR_FOREIGN_KEY_NO_INDEX_IN_PARENT.code().value(),
             errcode::ErrForeignKeyNoIndexInParent as isize,
             "infoschema::ERR_FOREIGN_KEY_NO_INDEX_IN_PARENT"
         );
@@ -626,9 +600,7 @@ mod go_class_code_tests {
             "infoschema::ERR_FOREIGN_KEY_COLUMN_NOT_NULL"
         );
         assert_eq!(
-            super::ERR_FOREIGN_KEY_COLUMN_NOT_NULL
-                .code()
-                .value(),
+            super::ERR_FOREIGN_KEY_COLUMN_NOT_NULL.code().value(),
             errcode::ErrForeignKeyColumnNotNull as isize,
             "infoschema::ERR_FOREIGN_KEY_COLUMN_NOT_NULL"
         );
@@ -638,9 +610,7 @@ mod go_class_code_tests {
             "infoschema::ERR_RESOURCE_GROUP_SUPPORT_DISABLED"
         );
         assert_eq!(
-            super::ERR_RESOURCE_GROUP_SUPPORT_DISABLED
-                .code()
-                .value(),
+            super::ERR_RESOURCE_GROUP_SUPPORT_DISABLED.code().value(),
             errcode::ErrResourceGroupSupportDisabled as isize,
             "infoschema::ERR_RESOURCE_GROUP_SUPPORT_DISABLED"
         );
@@ -650,9 +620,7 @@ mod go_class_code_tests {
             "infoschema::ERR_CHECK_CONSTRAINT_DUP_NAME"
         );
         assert_eq!(
-            super::ERR_CHECK_CONSTRAINT_DUP_NAME
-                .code()
-                .value(),
+            super::ERR_CHECK_CONSTRAINT_DUP_NAME.code().value(),
             errcode::ErrCheckConstraintDupName as isize,
             "infoschema::ERR_CHECK_CONSTRAINT_DUP_NAME"
         );
@@ -672,9 +640,7 @@ mod go_class_code_tests {
             "infoschema::ERR_INVALID_TABLE_MODE_SET"
         );
         assert_eq!(
-            super::ERR_INVALID_TABLE_MODE_SET
-                .code()
-                .value(),
+            super::ERR_INVALID_TABLE_MODE_SET.code().value(),
             errcode::ErrInvalidTableModeSet as isize,
             "infoschema::ERR_INVALID_TABLE_MODE_SET"
         );

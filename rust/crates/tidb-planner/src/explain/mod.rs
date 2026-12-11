@@ -519,15 +519,21 @@ fn render_operator(
         ));
     }
     if matches!(format, ExplainFormat::Verbose | ExplainFormat::CostTrace) {
-        row.push(operator.estimated_cost.map_or_else(
-            || "N/A".to_owned(),
-            |cost| format!("{cost:.2}"),
-        ));
+        row.push(
+            operator
+                .estimated_cost
+                .map_or_else(|| "N/A".to_owned(), |cost| format!("{cost:.2}")),
+        );
     }
     if format == ExplainFormat::CostTrace {
         // Go `getOperatorInfo`: `costFormula = "N/A"` unless the cost
         // carries a trace (a fast-path Point_Get's `ZeroCostVer2` has none).
-        row.push(operator.cost_formula.clone().unwrap_or_else(|| "N/A".to_owned()));
+        row.push(
+            operator
+                .cost_formula
+                .clone()
+                .unwrap_or_else(|| "N/A".to_owned()),
+        );
     }
     if runtime {
         row.push(

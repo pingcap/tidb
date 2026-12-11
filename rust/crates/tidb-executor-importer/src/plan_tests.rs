@@ -19,7 +19,8 @@ fn session(rec: &Value) -> ImportSessionInfo {
     let plan = &rec["plan"];
     ImportSessionInfo {
         sql_mode: plan["SQLMode"].as_i64().unwrap_or(1_436_549_152),
-        important_sys_vars: serde_json::from_value(plan["ImportantSysVars"].clone()).unwrap_or_default(),
+        important_sys_vars: serde_json::from_value(plan["ImportantSysVars"].clone())
+            .unwrap_or_default(),
         location_id: "Asia/Shanghai".to_owned(),
         distsql_scan_concurrency: 15,
         user: String::new(),
@@ -34,7 +35,8 @@ fn session(rec: &Value) -> ImportSessionInfo {
 fn plan_matches_go_capture() {
     let mut lines = include_str!("../testdata/import_into_plan_go.jsonl").lines();
     let header: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
-    let meta = tidb_meta::value::parse_table_info(header["table_info"].to_string().as_bytes(), 0).unwrap();
+    let meta =
+        tidb_meta::value::parse_table_info(header["table_info"].to_string().as_bytes(), 0).unwrap();
     let cpu = header["cpu"].as_u64().unwrap() as usize;
     let dir = tempfile::tempdir().unwrap();
     let dir_text = dir.path().to_str().unwrap().to_owned();
@@ -50,28 +52,59 @@ fn plan_matches_go_capture() {
         let sql_template = rec["sql"].as_str().unwrap();
         let sql = sql_template.replace("$DIR", &dir_text);
         let unsubst = |s: &str| s.replace(&dir_text, "$DIR");
-        let tidb_ast::Stmt::Dml(dml) = tidb_parser::parse(&sql).unwrap() else { panic!() };
-        let tidb_ast::DmlStmt::ImportInto(stmt) = dml.as_ref() else { panic!() };
+        let tidb_ast::Stmt::Dml(dml) = tidb_parser::parse(&sql).unwrap() else {
+            panic!()
+        };
+        let tidb_ast::DmlStmt::ImportInto(stmt) = dml.as_ref() else {
+            panic!()
+        };
         let want_err = rec["err"].as_str();
         let db_id = rec["plan"]["DBID"].as_i64().unwrap_or(1);
-        let plan = Plan::new_import_plan_from_input(stmt, "test", db_id, meta.clone(), &session(&rec), cpu, "");
+        let plan = Plan::new_import_plan_from_input(
+            stmt,
+            "test",
+            db_id,
+            meta.clone(),
+            &session(&rec),
+            cpu,
+            "",
+        );
         let plan = match plan {
             Ok(plan) => plan,
             Err(e) => {
-                assert_eq!(Some(unsubst(&e.to_mysql_error().error_string()).as_str()), want_err, "{sql_template}");
+                assert_eq!(
+                    Some(unsubst(&e.to_mysql_error().error_string()).as_str()),
+                    want_err,
+                    "{sql_template}"
+                );
                 continue;
             }
         };
-        let table = tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).unwrap();
-        let args = ASTArgs { columns_and_user_vars: stmt.columns_and_user_vars.clone(), column_assignments: stmt.column_assignments.clone() };
+        let table = tidb_table::table_from_meta::table_from_meta(
+            &meta,
+            &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+        )
+        .unwrap();
+        let args = ASTArgs {
+            columns_and_user_vars: stmt.columns_and_user_vars.clone(),
+            column_assignments: stmt.column_assignments.clone(),
+        };
         let mut ctrl = LoadDataController::new(plan, table, args).unwrap();
         assert_eq!(
-            ctrl.plan.parameters.as_ref().map(|p| unsubst(&p.to_string())).as_deref(),
+            ctrl.plan
+                .parameters
+                .as_ref()
+                .map(|p| unsubst(&p.to_string()))
+                .as_deref(),
             rec["parameters"].as_str().filter(|s| !s.is_empty()),
             "{sql_template}: parameters"
         );
         match ctrl.init_data_files(&ctx) {
-            Err(e) => assert_eq!(Some(unsubst(&e.to_mysql_error().error_string()).as_str()), want_err, "{sql_template}"),
+            Err(e) => assert_eq!(
+                Some(unsubst(&e.to_mysql_error().error_string()).as_str()),
+                want_err,
+                "{sql_template}"
+            ),
             Ok(()) => {
                 let files: Vec<Value> = ctrl
                     .data_files
@@ -80,14 +113,32 @@ fn plan_matches_go_capture() {
                     .collect();
                 let want_files = rec["data_files"].as_array().cloned().unwrap_or_default();
                 assert_eq!(files, want_files, "{sql_template}: data files");
-                assert_eq!(ctrl.plan.total_file_size, rec["total_size"].as_i64().unwrap(), "{sql_template}");
-                assert_eq!(ctrl.total_real_size, rec["real_size"].as_i64().unwrap(), "{sql_template}");
-                assert_eq!(ctrl.plan.format, rec["format"].as_str().unwrap(), "{sql_template}");
+                assert_eq!(
+                    ctrl.plan.total_file_size,
+                    rec["total_size"].as_i64().unwrap(),
+                    "{sql_template}"
+                );
+                assert_eq!(
+                    ctrl.total_real_size,
+                    rec["real_size"].as_i64().unwrap(),
+                    "{sql_template}"
+                );
+                assert_eq!(
+                    ctrl.plan.format,
+                    rec["format"].as_str().unwrap(),
+                    "{sql_template}"
+                );
                 let mut chunks = ctrl.populate_chunks(&ctx).unwrap();
                 chunks.values_mut().flatten().for_each(|c| c.timestamp = 0);
-                let chunks: serde_json::Map<String, Value> =
-                    chunks.into_iter().map(|(k, v)| (k.to_string(), serde_json::to_value(v).unwrap())).collect();
-                assert_eq!(Value::Object(chunks), rec["chunks"], "{sql_template}: chunks");
+                let chunks: serde_json::Map<String, Value> = chunks
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), serde_json::to_value(v).unwrap()))
+                    .collect();
+                assert_eq!(
+                    Value::Object(chunks),
+                    rec["chunks"],
+                    "{sql_template}: chunks"
+                );
                 assert_eq!(want_err, None, "{sql_template}");
             }
         }

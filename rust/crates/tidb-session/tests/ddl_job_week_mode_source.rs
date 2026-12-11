@@ -64,7 +64,10 @@ fn prepared_statement_reuse_records_each_execution_mode() {
         tk.must_exec(&format!("set default_week_format={mode}"));
         tk.must_exec("execute week_ddl");
         check_job(&mut tk, query, mode);
-        assert_eq!(generated_texts(&mut tk), [("w".to_owned(), format!("week(`d`, {mode})"))]);
+        assert_eq!(
+            generated_texts(&mut tk),
+            [("w".to_owned(), format!("week(`d`, {mode})"))]
+        );
     }
     tk.must_exec("deallocate prepare week_ddl");
 }

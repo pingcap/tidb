@@ -12,14 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/executor/aggfuncs/func_varsamp.go`: `VAR_SAMP`, the variance of
 //! `func_varpop.rs` with its own final result.
 
 use crate::func_varpop::{var_pop, var_pop_distinct, VarianceFinal};
 
 /// `VAR_SAMP`'s final result.
-const VAR_SAMP: VarianceFinal = VarianceFinal { sample: true, sqrt: false };
+const VAR_SAMP: VarianceFinal = VarianceFinal {
+    sample: true,
+    sqrt: false,
+};
 
 var_pop!(VarSamp4Float64, VAR_SAMP);
 var_pop_distinct!(VarSampOriginal4DistinctFloat64, VAR_SAMP, merges: false);

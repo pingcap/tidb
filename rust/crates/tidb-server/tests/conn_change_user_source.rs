@@ -38,7 +38,8 @@ struct Session;
 
 impl QuerySession for Session {
     fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
-        Ok(tidb_parser::parse(sql).unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+        Ok(tidb_parser::parse(sql)
+            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
     }
 
     fn execute_stmt<'a>(
@@ -72,7 +73,11 @@ fn write_packet(stream: &mut TcpStream, sequence: u8, payload: &[u8]) {
 
 fn handshake_salt(initial: &[u8]) -> Vec<u8> {
     assert_eq!(initial[0], 10);
-    let version_end = initial[1..].iter().position(|byte| *byte == 0).map(|offset| offset + 1).unwrap();
+    let version_end = initial[1..]
+        .iter()
+        .position(|byte| *byte == 0)
+        .map(|offset| offset + 1)
+        .unwrap();
     let first = version_end + 1 + 4;
     let second = first + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10;
     let mut salt = initial[first..first + 8].to_vec();
@@ -94,7 +99,11 @@ fn scramble(plugin: &str, password: &str, salt: &[u8]) -> Vec<u8> {
         challenge.update(salt);
         challenge.update(stage_two);
         let challenge = challenge.finalize();
-        return stage_one.iter().zip(challenge.iter()).map(|(a, b)| a ^ b).collect();
+        return stage_one
+            .iter()
+            .zip(challenge.iter())
+            .map(|(a, b)| a ^ b)
+            .collect();
     }
     // Any non-empty response drives the same next step for the hashing
     // plugins.
@@ -104,7 +113,8 @@ fn scramble(plugin: &str, password: &str, salt: &[u8]) -> Vec<u8> {
 /// The account `CREATE USER '<user>' IDENTIFIED WITH <plugin> BY
 /// '<password>'` writes (Go stores a hash for SHA-2/SM3 even of '').
 fn account(user: &str, plugin: &str, password: &str) -> LoadedUser {
-    let stored = encode_password_for_plugin(plugin, &PluginCredential::By(password)).expect("a valid credential");
+    let stored = encode_password_for_plugin(plugin, &PluginCredential::By(password))
+        .expect("a valid credential");
     LoadedUser::new(user, "%", plugin, &stored)
 }
 
@@ -124,7 +134,11 @@ impl Wire {
 /// Serves one connection and logs in as `low_priv` (native, no password).
 fn serve_low_priv(
     accounts: Vec<LoadedUser>,
-) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
+) -> (
+    Wire,
+    Arc<RecordingFactory>,
+    std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>,
+) {
     let users = ConfiguredUserStore::from_accounts(registry_from_user_rows(accounts));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -148,7 +162,8 @@ fn serve_low_priv(
     reader.set_sequence(0);
     let greeting = reader.read_packet().unwrap();
     let salt = handshake_salt(&greeting);
-    let capabilities = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_DEPRECATE_EOF;
+    let capabilities =
+        CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_DEPRECATE_EOF;
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
     response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
@@ -159,7 +174,11 @@ fn serve_low_priv(
     response.extend_from_slice(NATIVE.as_bytes());
     response.push(0);
     write_packet(&mut client, 1, &response);
-    let mut wire = Wire { client, reader, salt };
+    let mut wire = Wire {
+        client,
+        reader,
+        salt,
+    };
     assert_eq!(wire.read(2)[0], 0, "low_priv logs in");
     (wire, factory, worker)
 }
@@ -180,7 +199,10 @@ fn change_user_packet(user: &str, auth: &[u8], plugin: Option<&str>) -> Vec<u8> 
     data
 }
 
-fn quit(mut wire: Wire, worker: std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
+fn quit(
+    mut wire: Wire,
+    worker: std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>,
+) {
     write_packet(&mut wire.client, 0, &[COM_QUIT]);
     worker.join().unwrap().unwrap();
 }
@@ -189,15 +211,32 @@ fn quit(mut wire: Wire, worker: std::thread::JoinHandle<Result<tidb_server::Conn
 /// answers its error and keeps the connection's session and user.
 #[test]
 fn test_change_user_auth() {
-    let (mut wire, factory, worker) = serve_low_priv(vec![account("low_priv", NATIVE, ""), account("user1", NATIVE, "")]);
+    let (mut wire, factory, worker) = serve_low_priv(vec![
+        account("low_priv", NATIVE, ""),
+        account("user1", NATIVE, ""),
+    ]);
     {
-        let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/ChangeUserAuthSwitch", r#"return("TestChangeUserAuth")"#);
-        write_packet(&mut wire.client, 0, &change_user_packet("user1", &[], Some("unknown")));
+        let _fp = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/server/ChangeUserAuthSwitch",
+            r#"return("TestChangeUserAuth")"#,
+        );
+        write_packet(
+            &mut wire.client,
+            0,
+            &change_user_packet("user1", &[], Some("unknown")),
+        );
         let error = wire.read(1);
         assert_eq!(error[0], 0xff, "an error packet");
-        assert!(String::from_utf8_lossy(&error).ends_with("TestChangeUserAuth"), "{error:?}");
+        assert!(
+            String::from_utf8_lossy(&error).ends_with("TestChangeUserAuth"),
+            "{error:?}"
+        );
     }
-    assert_eq!(factory.contexts.lock().unwrap().len(), 1, "the old session stays");
+    assert_eq!(
+        factory.contexts.lock().unwrap().len(),
+        1,
+        "the old session stays"
+    );
     // The connection still answers commands.
     write_packet(&mut wire.client, 0, &[0x0e]); // COM_PING
     assert_eq!(wire.read(1)[0], 0);
@@ -215,7 +254,15 @@ struct Case {
 }
 
 const fn case(name: &'static str, plugin: &'static str, password: &'static str) -> Case {
-    Case { name, plugin, password, empty_switch: false, no_switch: false, wrong_password: false, omit_continuation: false }
+    Case {
+        name,
+        plugin,
+        password,
+        empty_switch: false,
+        no_switch: false,
+        wrong_password: false,
+        omit_continuation: false,
+    }
 }
 
 /// Go `TestChangeUserAuthSwitch`: the change switches to the new account's
@@ -226,15 +273,30 @@ const fn case(name: &'static str, plugin: &'static str, password: &'static str) 
 fn test_change_user_auth_switch() {
     let cases = [
         case("native_empty", NATIVE, ""),
-        Case { empty_switch: true, ..case("native_empty_response", NATIVE, "password") },
-        Case { no_switch: true, ..case("native_no_switch", NATIVE, "password") },
+        Case {
+            empty_switch: true,
+            ..case("native_empty_response", NATIVE, "password")
+        },
+        Case {
+            no_switch: true,
+            ..case("native_no_switch", NATIVE, "password")
+        },
         case("sha2", CACHING_SHA2, "password"),
         case("sha2_empty", CACHING_SHA2, ""),
-        Case { wrong_password: true, ..case("sha2_wrong_password", CACHING_SHA2, "password") },
-        Case { omit_continuation: true, ..case("sha2_read_error", CACHING_SHA2, "password") },
+        Case {
+            wrong_password: true,
+            ..case("sha2_wrong_password", CACHING_SHA2, "password")
+        },
+        Case {
+            omit_continuation: true,
+            ..case("sha2_read_error", CACHING_SHA2, "password")
+        },
         case("sm3", TIDB_SM3, "password"),
         case("sm3_empty", TIDB_SM3, ""),
-        Case { omit_continuation: true, ..case("sm3_read_error", TIDB_SM3, "password") },
+        Case {
+            omit_continuation: true,
+            ..case("sm3_read_error", TIDB_SM3, "password")
+        },
     ];
     for case in &cases {
         for empty_plugin in [false, true] {
@@ -254,13 +316,21 @@ fn test_change_user_auth_switch() {
             } else {
                 None
             };
-            write_packet(&mut wire.client, 0, &change_user_packet(case.name, &initial_auth, plugin));
+            write_packet(
+                &mut wire.client,
+                0,
+                &change_user_packet(case.name, &initial_auth, plugin),
+            );
             let mut sequence = 1;
             if !case.no_switch {
                 let switch = AuthSwitchRequest::parse_payload(&wire.read(sequence)).unwrap();
                 assert_eq!(switch.client_plugin, case.plugin, "{label}");
                 assert_eq!(switch.auth_data, wire.salt, "{label}");
-                let response = if case.empty_switch { Vec::new() } else { scramble(case.plugin, case.password, &wire.salt) };
+                let response = if case.empty_switch {
+                    Vec::new()
+                } else {
+                    scramble(case.plugin, case.password, &wire.salt)
+                };
                 write_packet(&mut wire.client, sequence + 1, &response);
                 sequence += 2;
                 if need_full_auth {
@@ -272,8 +342,16 @@ fn test_change_user_auth_switch() {
                         assert_eq!(factory.contexts.lock().unwrap().len(), 1, "{label}");
                         continue;
                     }
-                    let password = if case.wrong_password { "wrong_password" } else { case.password };
-                    write_packet(&mut wire.client, sequence + 1, &[password.as_bytes(), &[0]].concat());
+                    let password = if case.wrong_password {
+                        "wrong_password"
+                    } else {
+                        case.password
+                    };
+                    write_packet(
+                        &mut wire.client,
+                        sequence + 1,
+                        &[password.as_bytes(), &[0]].concat(),
+                    );
                     sequence += 2;
                 }
             }
@@ -281,8 +359,15 @@ fn test_change_user_auth_switch() {
             let denied = case.empty_switch || case.wrong_password;
             if denied {
                 assert_eq!(answer[0], 0xff, "{label}");
-                assert!(String::from_utf8_lossy(&answer).contains("Access denied"), "{label}: {answer:?}");
-                assert_eq!(factory.contexts.lock().unwrap().len(), 1, "{label}: the old session stays");
+                assert!(
+                    String::from_utf8_lossy(&answer).contains("Access denied"),
+                    "{label}: {answer:?}"
+                );
+                assert_eq!(
+                    factory.contexts.lock().unwrap().len(),
+                    1,
+                    "{label}: the old session stays"
+                );
                 quit(wire, worker);
                 continue;
             }
@@ -299,15 +384,31 @@ fn test_change_user_auth_switch() {
             // The next change uses the negotiated plugin and must
             // authenticate without another plugin switch.
             let initial_auth = scramble(case.plugin, case.password, &wire.salt);
-            write_packet(&mut wire.client, 0, &change_user_packet(&next_user, &initial_auth, Some(case.plugin)));
+            write_packet(
+                &mut wire.client,
+                0,
+                &change_user_packet(&next_user, &initial_auth, Some(case.plugin)),
+            );
             let mut sequence = 1;
             if need_full_auth {
-                assert_eq!(wire.read(sequence), vec![1, 4], "{label}: next fastAuthFail");
-                write_packet(&mut wire.client, sequence + 1, &[case.password.as_bytes(), &[0]].concat());
+                assert_eq!(
+                    wire.read(sequence),
+                    vec![1, 4],
+                    "{label}: next fastAuthFail"
+                );
+                write_packet(
+                    &mut wire.client,
+                    sequence + 1,
+                    &[case.password.as_bytes(), &[0]].concat(),
+                );
                 sequence += 2;
             }
             assert_eq!(wire.read(sequence)[0], 0, "{label}: next OK");
-            assert_eq!(factory.contexts.lock().unwrap()[2].identity.username(), next_user, "{label}");
+            assert_eq!(
+                factory.contexts.lock().unwrap()[2].identity.username(),
+                next_user,
+                "{label}"
+            );
             quit(wire, worker);
         }
     }

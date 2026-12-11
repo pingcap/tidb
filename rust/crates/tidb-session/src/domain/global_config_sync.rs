@@ -39,9 +39,7 @@ pub struct GlobalConfigKeeper {
 }
 
 impl GlobalConfigKeeper {
-    pub fn start(
-        pd: Option<tidb_kv::driver::tikv_store::TikvStore>,
-    ) -> std::io::Result<Self> {
+    pub fn start(pd: Option<tidb_kv::driver::tikv_store::TikvStore>) -> std::io::Result<Self> {
         Self::with_store(pd.map(|pd| Arc::new(PdStore(pd)) as Arc<dyn GlobalConfigStore>))
     }
 

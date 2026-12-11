@@ -35,7 +35,9 @@ impl GcsToken {
     pub(crate) async fn load(&self) -> anyhow::Result<Option<reqsign::GoogleToken>> {
         match self {
             Self::Reqsign(loader) => loader.load().await,
-            Self::AuthorizedUser(user, http) => reqsign::GoogleTokenLoad::load(user, http.clone()).await,
+            Self::AuthorizedUser(user, http) => {
+                reqsign::GoogleTokenLoad::load(user, http.clone()).await
+            }
         }
     }
 }
@@ -52,7 +54,10 @@ impl std::fmt::Debug for SharedTokenLoader {
 
 #[async_trait::async_trait]
 impl reqsign::GoogleTokenLoad for SharedTokenLoader {
-    async fn load(&self, _client: reqwest12::Client) -> anyhow::Result<Option<reqsign::GoogleToken>> {
+    async fn load(
+        &self,
+        _client: reqwest12::Client,
+    ) -> anyhow::Result<Option<reqsign::GoogleToken>> {
         self.0.load().await
     }
 }
@@ -79,8 +84,15 @@ impl std::fmt::Debug for AuthorizedUser {
 impl reqsign::GoogleTokenLoad for AuthorizedUser {
     /// Go `google.credentialsFile.tokenSource` for `authorized_user`: the
     /// OAuth2 refresh-token grant.
-    async fn load(&self, client: reqwest12::Client) -> anyhow::Result<Option<reqsign::GoogleToken>> {
-        let endpoint = if self.token_uri.is_empty() { "https://oauth2.googleapis.com/token" } else { &self.token_uri };
+    async fn load(
+        &self,
+        client: reqwest12::Client,
+    ) -> anyhow::Result<Option<reqsign::GoogleToken>> {
+        let endpoint = if self.token_uri.is_empty() {
+            "https://oauth2.googleapis.com/token"
+        } else {
+            &self.token_uri
+        };
         let response = client
             .post(endpoint)
             .form(&[
@@ -93,17 +105,27 @@ impl reqsign::GoogleTokenLoad for AuthorizedUser {
             .await
             .map_err(|_| anyhow::anyhow!("GCS credential refresh failed"))?;
         if !response.status().is_success() {
-            return Err(anyhow::anyhow!("GCS credential refresh: HTTP {}", response.status().as_u16()));
+            return Err(anyhow::anyhow!(
+                "GCS credential refresh: HTTP {}",
+                response.status().as_u16()
+            ));
         }
         #[derive(serde::Deserialize)]
         struct Token {
             access_token: String,
             expires_in: usize,
         }
-        let bytes = response.bytes().await.map_err(|_| anyhow::anyhow!("invalid GCS credential response"))?;
-        let token: Token =
-            serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("invalid GCS credential response"))?;
-        Ok(Some(reqsign::GoogleToken::new(&token.access_token, token.expires_in, GCS_SCOPE)))
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| anyhow::anyhow!("invalid GCS credential response"))?;
+        let token: Token = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid GCS credential response"))?;
+        Ok(Some(reqsign::GoogleToken::new(
+            &token.access_token,
+            token.expires_in,
+            GCS_SCOPE,
+        )))
     }
 }
 
@@ -120,8 +142,8 @@ pub(crate) fn token_loader(
         return Ok(None);
     }
     if !credentials_blob.is_empty() {
-        let value: serde_json::Value =
-            serde_json::from_str(credentials_blob).map_err(|_| Error::other("invalid GCS credentials JSON"))?;
+        let value: serde_json::Value = serde_json::from_str(credentials_blob)
+            .map_err(|_| Error::other("invalid GCS credentials JSON"))?;
         if value["type"] == "authorized_user" {
             let user: AuthorizedUser = serde_json::from_value(value)
                 .map_err(|_| Error::other("invalid GCS authorized_user credentials"))?;
@@ -131,7 +153,8 @@ pub(crate) fn token_loader(
     let mut credentials = reqsign::GoogleCredentialLoader::default();
     if !credentials_blob.is_empty() {
         use base64::Engine as _;
-        credentials = credentials.with_content(&base64::engine::general_purpose::STANDARD.encode(credentials_blob));
+        credentials = credentials
+            .with_content(&base64::engine::general_purpose::STANDARD.encode(credentials_blob));
     }
     let mut loader = reqsign::GoogleTokenLoader::new(GCS_SCOPE, http.clone());
     match credentials.load() {
@@ -166,7 +189,10 @@ fn on_gce(http: &reqwest12::Client) -> bool {
             .await
     };
     crate::cloud::RUNTIME.block_on(probe).is_ok_and(|response| {
-        response.headers().get("Metadata-Flavor").is_some_and(|value| value == "Google")
+        response
+            .headers()
+            .get("Metadata-Flavor")
+            .is_some_and(|value| value == "Google")
     })
 }
 
@@ -183,7 +209,12 @@ pub(crate) struct GcsClient {
 fn escape_segment(segment: &str) -> String {
     let mut escaped = String::with_capacity(segment.len());
     for byte in segment.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'$' | b'&' | b'+' | b':' | b'=' | b'@') {
+        if byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.' | b'_' | b'~' | b'$' | b'&' | b'+' | b':' | b'=' | b'@'
+            )
+        {
             escaped.push(byte as char);
         } else {
             escaped.push_str(&format!("%{byte:02X}"));
@@ -197,7 +228,10 @@ mod tests {
     /// Go `url.PathEscape("p/a b+c=d;e?f")`.
     #[test]
     fn escape_segment_is_go_path_escape() {
-        assert_eq!(super::escape_segment("p/a b+c=d;e?f,g@h"), "p%2Fa%20b+c=d%3Be%3Ff%2Cg@h");
+        assert_eq!(
+            super::escape_segment("p/a b+c=d;e?f,g@h"),
+            "p%2Fa%20b+c=d%3Be%3Ff%2Cg@h"
+        );
     }
 }
 
@@ -205,7 +239,13 @@ impl GcsClient {
     /// Go `ObjectHandle.CopierFrom(src).Run`: the rewrite of `src_bucket` /
     /// `src_name` to `dst_bucket` / `dst_name`, repeated with its rewrite
     /// token until the service reports it done.
-    pub(crate) async fn rewrite(&self, src_bucket: &str, src_name: &str, dst_bucket: &str, dst_name: &str) -> Result<()> {
+    pub(crate) async fn rewrite(
+        &self,
+        src_bucket: &str,
+        src_name: &str,
+        dst_bucket: &str,
+        dst_name: &str,
+    ) -> Result<()> {
         let base = format!(
             "{}/storage/v1/b/{}/o/{}/rewriteTo/b/{}/o/{}",
             self.endpoint.trim_end_matches('/'),
@@ -225,30 +265,52 @@ impl GcsClient {
                 .body(b"{}".to_vec())
                 .map_err(|_| Error::other("invalid GCS rewrite request"))?;
             if let Some(loader) = &self.token {
-                let token = loader.load().await.map_err(|_| Error::other("cannot load the GCS token"))?;
+                let token = loader
+                    .load()
+                    .await
+                    .map_err(|_| Error::other("cannot load the GCS token"))?;
                 if let Some(token) = token {
                     reqsign::GoogleSigner::new("storage")
                         .sign(&mut req, &token)
                         .map_err(|_| Error::other("cannot sign the GCS request"))?;
                 }
             }
-            let req = reqwest12::Request::try_from(req).map_err(|_| Error::other("invalid GCS rewrite request"))?;
-            let resp = self.http.execute(req).await.map_err(|e| Error::other(format!("GCS rewrite: {}", e.without_url())))?;
+            let req = reqwest12::Request::try_from(req)
+                .map_err(|_| Error::other("invalid GCS rewrite request"))?;
+            let resp = self
+                .http
+                .execute(req)
+                .await
+                .map_err(|e| Error::other(format!("GCS rewrite: {}", e.without_url())))?;
             let status = resp.status();
             let body = resp.bytes().await.unwrap_or_default();
             if !status.is_success() {
                 let reason = serde_json::from_slice::<serde_json::Value>(&body)
                     .ok()
-                    .and_then(|v| v.pointer("/error/message").and_then(|m| m.as_str()).map(str::to_owned))
+                    .and_then(|v| {
+                        v.pointer("/error/message")
+                            .and_then(|m| m.as_str())
+                            .map(str::to_owned)
+                    })
                     .unwrap_or_default();
-                return Err(Error::other(format!("GCS rewrite: status {}, {reason}", status.as_u16())));
+                return Err(Error::other(format!(
+                    "GCS rewrite: status {}, {reason}",
+                    status.as_u16()
+                )));
             }
-            let response: serde_json::Value =
-                serde_json::from_slice(&body).map_err(|_| Error::other("GCS rewrite: an unreadable response"))?;
-            if response.get("done").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+            let response: serde_json::Value = serde_json::from_slice(&body)
+                .map_err(|_| Error::other("GCS rewrite: an unreadable response"))?;
+            if response
+                .get("done")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
                 return Ok(());
             }
-            let Some(token) = response.get("rewriteToken").and_then(serde_json::Value::as_str) else {
+            let Some(token) = response
+                .get("rewriteToken")
+                .and_then(serde_json::Value::as_str)
+            else {
                 return Err(Error::other("GCS rewrite: not done and no rewrite token"));
             };
             rewrite_token = Some(token.to_owned());

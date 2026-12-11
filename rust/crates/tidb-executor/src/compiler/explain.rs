@@ -223,67 +223,73 @@ pub trait ExplainCompile: super::CompilerSession {
                 }
             }
             let (columns, rows) = match target {
-                Stmt::Query(query) => self.with_catalog_retrieving(&ctx, |catalog| match &**query {
-                    tidb_ast::QueryStmt::Select(select) => {
-                        crate::explain_analyze_select_stmt(
+                Stmt::Query(query) => {
+                    self.with_catalog_retrieving(&ctx, |catalog| match &**query {
+                        tidb_ast::QueryStmt::Select(select) => crate::explain_analyze_select_stmt(
                             select,
                             catalog,
                             &current_db,
                             &ctx,
                             format,
-                        )
-                    }
-                    tidb_ast::QueryStmt::SetOpr(set_opr) => {
-                        crate::explain_analyze_set_opr_stmt(
-                            set_opr,
-                            catalog,
-                            &current_db,
-                            &ctx,
-                            format,
-                        )
-                    }
-                })?,
+                        ),
+                        tidb_ast::QueryStmt::SetOpr(set_opr) => {
+                            crate::explain_analyze_set_opr_stmt(
+                                set_opr,
+                                catalog,
+                                &current_db,
+                                &ctx,
+                                format,
+                            )
+                        }
+                    })?
+                }
                 Stmt::Dml(dml) => {
                     let analyzed = match &**dml {
-                    tidb_ast::DmlStmt::Insert(insert) => self.retrieving_memory_tables(&ctx, |session| {
-                        session.with_staged_catalog(|catalog| {
-                            crate::explain_analyze_insert_stmt(
-                                insert,
-                                catalog,
-                                &current_db,
-                                &ctx,
-                                format,
-                            )
-                        })
-                    })?,
-                    tidb_ast::DmlStmt::Update(update) => self.retrieving_memory_tables(&ctx, |session| {
-                        session.with_staged_catalog(|catalog| {
-                            crate::explain_analyze_update_stmt(
-                                update,
-                                catalog,
-                                &current_db,
-                                &ctx,
-                                format,
-                            )
-                        })
-                    })?,
-                    tidb_ast::DmlStmt::Delete(delete) => self.retrieving_memory_tables(&ctx, |session| {
-                        session.with_staged_catalog(|catalog| {
-                            crate::explain_analyze_delete_stmt(
-                                delete,
-                                catalog,
-                                &current_db,
-                                &ctx,
-                                format,
-                            )
-                        })
-                    })?,
-                    other => {
-                        return Err(DriverError::unsupported(format!(
-                            "EXPLAIN ANALYZE of {} is not supported yet",
-                            variant_name(other)
-                        )));
-                    }
+                        tidb_ast::DmlStmt::Insert(insert) => {
+                            self.retrieving_memory_tables(&ctx, |session| {
+                                session.with_staged_catalog(|catalog| {
+                                    crate::explain_analyze_insert_stmt(
+                                        insert,
+                                        catalog,
+                                        &current_db,
+                                        &ctx,
+                                        format,
+                                    )
+                                })
+                            })?
+                        }
+                        tidb_ast::DmlStmt::Update(update) => {
+                            self.retrieving_memory_tables(&ctx, |session| {
+                                session.with_staged_catalog(|catalog| {
+                                    crate::explain_analyze_update_stmt(
+                                        update,
+                                        catalog,
+                                        &current_db,
+                                        &ctx,
+                                        format,
+                                    )
+                                })
+                            })?
+                        }
+                        tidb_ast::DmlStmt::Delete(delete) => {
+                            self.retrieving_memory_tables(&ctx, |session| {
+                                session.with_staged_catalog(|catalog| {
+                                    crate::explain_analyze_delete_stmt(
+                                        delete,
+                                        catalog,
+                                        &current_db,
+                                        &ctx,
+                                        format,
+                                    )
+                                })
+                            })?
+                        }
+                        other => {
+                            return Err(DriverError::unsupported(format!(
+                                "EXPLAIN ANALYZE of {} is not supported yet",
+                                variant_name(other)
+                            )));
+                        }
                     };
                     // Go `runStmt` commits an autocommit `IsExplainAnalyzeDML`
                     // statement before its record set renders, so the RU
@@ -338,15 +344,21 @@ pub trait ExplainCompile: super::CompilerSession {
             // read or written -- which is also what Go does (`EXPLAIN
             // INSERT` inserts no row, captured).
             Stmt::Dml(dml) => match &**dml {
-                tidb_ast::DmlStmt::Insert(insert) => self.with_catalog_retrieving(&ctx, |catalog| {
-                    crate::explain_insert_stmt(insert, catalog, &current_db, &ctx, format)
-                })?,
-                tidb_ast::DmlStmt::Update(update) => self.with_catalog_retrieving(&ctx, |catalog| {
-                    crate::explain_update_stmt(update, catalog, &current_db, &ctx, format)
-                })?,
-                tidb_ast::DmlStmt::Delete(delete) => self.with_catalog_retrieving(&ctx, |catalog| {
-                    crate::explain_delete_stmt(delete, catalog, &current_db, &ctx, format)
-                })?,
+                tidb_ast::DmlStmt::Insert(insert) => {
+                    self.with_catalog_retrieving(&ctx, |catalog| {
+                        crate::explain_insert_stmt(insert, catalog, &current_db, &ctx, format)
+                    })?
+                }
+                tidb_ast::DmlStmt::Update(update) => {
+                    self.with_catalog_retrieving(&ctx, |catalog| {
+                        crate::explain_update_stmt(update, catalog, &current_db, &ctx, format)
+                    })?
+                }
+                tidb_ast::DmlStmt::Delete(delete) => {
+                    self.with_catalog_retrieving(&ctx, |catalog| {
+                        crate::explain_delete_stmt(delete, catalog, &current_db, &ctx, format)
+                    })?
+                }
                 other => {
                     return Err(DriverError::unsupported(format!(
                         "EXPLAIN of {} is not supported yet",
@@ -395,7 +407,9 @@ pub trait ExplainCompile: super::CompilerSession {
             return Ok(None);
         }
         if self.non_prepared_hint_only_refuses(target) {
-            self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105,
+            self.append_sql_warning(tidb_context::SqlWarn::with_code(
+                tidb_context::WarningLevel::Warning,
+                1105,
                 "skip non-prepared plan-cache: plan cache strategy is hint_only and \
                  use_plan_cache hint is absent"
                     .to_owned(),
@@ -405,7 +419,9 @@ pub trait ExplainCompile: super::CompilerSession {
         let parameterized = match self.parameterize_non_prepared_select_or_refusal(target) {
             Ok(parameterized) => parameterized,
             Err(refusal) => {
-                self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105,
+                self.append_sql_warning(tidb_context::SqlWarn::with_code(
+                    tidb_context::WarningLevel::Warning,
+                    1105,
                     format!("skip non-prepared plan-cache: {}", refusal.reason),
                 ));
                 return Ok(None);
@@ -496,7 +512,10 @@ fn explore_output(plans: &[tidb_bindinfo::binding_auto::BindingPlanInfo]) -> Stm
         "binding",
     ];
     let field_type = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString);
-    let columns = COLUMNS.iter().map(|name| ((*name).to_owned(), field_type.clone())).collect();
+    let columns = COLUMNS
+        .iter()
+        .map(|name| ((*name).to_owned(), field_type.clone()))
+        .collect();
     // Go `strconv.FormatFloat(f, 'f', -1, 64)`.
     let float = |value: f64| value.to_string();
     let rows = plans

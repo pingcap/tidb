@@ -118,7 +118,14 @@ impl MockServer {
                     }
                 }
                 let request = String::from_utf8_lossy(&request);
-                let path = request.split(' ').nth(1).unwrap_or("").split('?').next().unwrap_or("").to_owned();
+                let path = request
+                    .split(' ')
+                    .nth(1)
+                    .unwrap_or("")
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
                 let (status, body) = match routes.get(path.as_str()) {
                     Some(body) => {
                         seen.lock().unwrap().insert(path);
@@ -126,7 +133,10 @@ impl MockServer {
                     }
                     None => ("404 Not Found", Vec::new()),
                 };
-                let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.write_all(&body);
             }
@@ -151,9 +161,15 @@ fn test_tikv_profile_cpu() {
         ("/pd/api/v1/debug/pprof/block", testdata("test.pprof")),
         ("/pd/api/v1/debug/pprof/goroutine", goroutines),
     ]));
-    let _serial = FAILPOINT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = FAILPOINT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mock_addr = server.addr.clone();
-    let fp_expr = [format!("tikv,{mock_addr},{mock_addr}"), format!("pd,{mock_addr},{mock_addr}")].join(";");
+    let fp_expr = [
+        format!("tikv,{mock_addr},{mock_addr}"),
+        format!("pd,{mock_addr},{mock_addr}"),
+    ]
+    .join(";");
     let _fp = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/infoschema/perfschema/mockRemoteNodeStatusAddress",
         &format!("return(\"{fp_expr}\")"),
@@ -161,7 +177,11 @@ fn test_tikv_profile_cpu() {
 
     let sctx = MockContext::default();
     let rows = get_rows(TABLE_NAME_TIKV_PROFILE_CPU, &sctx).expect("tikv_profile_cpu");
-    assert!(sctx.warnings.lock().unwrap().is_empty(), "{:?}", sctx.warnings.lock().unwrap());
+    assert!(
+        sctx.warnings.lock().unwrap().is_empty(),
+        "{:?}",
+        sctx.warnings.lock().unwrap()
+    );
     // `select function, percent_abs, percent_rel from tikv_profile_cpu where depth < 3`
     let result: Vec<String> = rows
         .iter()
@@ -210,12 +230,19 @@ fn test_tikv_profile_cpu() {
     ] {
         let sctx = MockContext::default();
         let rows = get_rows(table, &sctx).expect(table);
-        assert!(sctx.warnings.lock().unwrap().is_empty(), "{table}: {:?}", sctx.warnings.lock().unwrap());
+        assert!(
+            sctx.warnings.lock().unwrap().is_empty(),
+            "{table}: {:?}",
+            sctx.warnings.lock().unwrap()
+        );
         assert!(!rows.is_empty(), "{table}");
     }
     let accessed = server.accessed.lock().unwrap();
     for name in ["heap", "mutex", "allocs", "block", "goroutine"] {
-        assert!(accessed.contains(&format!("/pd/api/v1/debug/pprof/{name}")), "{name}: {accessed:?}");
+        assert!(
+            accessed.contains(&format!("/pd/api/v1/debug/pprof/{name}")),
+            "{name}: {accessed:?}"
+        );
     }
 }
 
@@ -224,7 +251,9 @@ fn test_tikv_profile_cpu() {
 #[test]
 fn remote_profile_failure_is_a_warning() {
     let server = MockServer::start(HashMap::new());
-    let _serial = FAILPOINT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = FAILPOINT_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fp_expr = format!("tikv,{0},{0}", server.addr);
     let _fp = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/infoschema/perfschema/mockRemoteNodeStatusAddress",
@@ -235,18 +264,30 @@ fn remote_profile_failure_is_a_warning() {
     assert!(rows.is_empty());
     let warnings = sctx.warnings.lock().unwrap();
     assert_eq!(warnings.len(), 1);
-    assert!(warnings[0].ends_with("failed: 404 Not Found"), "{warnings:?}");
+    assert!(
+        warnings[0].ends_with("failed: 404 Not Found"),
+        "{warnings:?}"
+    );
 }
 
 /// Go `TestSessionConnectAttrs`.
 #[test]
 fn test_session_connect_attrs() {
     let sm = MockSessionManager {
-        con_attrs: HashMap::from([(123_456, BTreeMap::from([("_client_name".to_owned(), "libmysql".to_owned())]))]),
+        con_attrs: HashMap::from([(
+            123_456,
+            BTreeMap::from([("_client_name".to_owned(), "libmysql".to_owned())]),
+        )]),
     };
-    let sctx = MockContext { session_manager: Some(Arc::new(sm)), ..MockContext::default() };
+    let sctx = MockContext {
+        session_manager: Some(Arc::new(sm)),
+        ..MockContext::default()
+    };
     let rows = get_rows(TABLE_NAME_SESSION_CONNECT_ATTRS, &sctx).expect("session_connect_attrs");
-    let rows: Vec<Vec<String>> = rows.iter().map(|row| row.iter().map(text).collect()).collect();
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| row.iter().map(text).collect())
+        .collect();
     assert_eq!(rows, vec![vec!["123456", "_client_name", "libmysql", "0"]]);
 }
 

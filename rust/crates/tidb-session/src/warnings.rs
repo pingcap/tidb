@@ -19,9 +19,9 @@
 //! statements that REPORT it must be handed the previous statement's entries --
 //! see [`reports_warnings`].
 
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
-use tidb_executor::compiler::PrepareExec;
 use std::borrow::Cow;
+use tidb_executor::compiler::PrepareExec;
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 
 use tidb_ast::{AdminStmt, Stmt};
 use tidb_datatype::Datum;
@@ -215,7 +215,9 @@ impl Session {
         )
         .map_err(|error| match error.terror {
             Some(proto) => DriverError::from(proto.gen_with_stack(error.message)),
-            None => DriverError::from(tidb_util::misc::syntax_error(error.compatibility_message(sql))),
+            None => DriverError::from(tidb_util::misc::syntax_error(
+                error.compatibility_message(sql),
+            )),
         })
     }
 
@@ -303,7 +305,12 @@ impl Session {
     ) {
         let mut carried = self.statement_parse_warnings.clone();
         carried.extend(fallback_error.map(|error| {
-            SqlWarn::from_error(WarningLevel::Error, error.code, error.message.clone(), error.identity)
+            SqlWarn::from_error(
+                WarningLevel::Error,
+                error.code,
+                error.message.clone(),
+                error.identity,
+            )
         }));
         self.warnings.clone_from(&carried);
         self.parse_warnings = (!carried.is_empty()).then_some((0, carried));
@@ -312,7 +319,10 @@ impl Session {
 
     /// Go `StatementContext.AppendError(prevErr)`: the binary protocol's TiFlash
     /// fallback files the timeout after its re-run.
-    pub fn append_statement_error(&mut self, error: &tidb_store_driver_error::sql_query_error::SqlQueryError) {
+    pub fn append_statement_error(
+        &mut self,
+        error: &tidb_store_driver_error::sql_query_error::SqlQueryError,
+    ) {
         self.append_sql_warning(SqlWarn::from_error(
             WarningLevel::Error,
             error.code,
@@ -336,7 +346,9 @@ impl Session {
                 .vars
                 .get_system(tidb_vardef::tidb_vars::TIDB_ALLOW_FALLBACK_TO_TIKV)
                 .is_ok_and(|value| {
-                    value.split(',').any(|engine| engine.trim().eq_ignore_ascii_case("tiflash"))
+                    value
+                        .split(',')
+                        .any(|engine| engine.trim().eq_ignore_ascii_case("tiflash"))
                 })
     }
 

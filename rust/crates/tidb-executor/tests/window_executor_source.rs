@@ -28,8 +28,8 @@ use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_expression_aggregation::WindowFuncDesc;
 use tidb_exprctx::{Columns, NoColumns};
+use tidb_expression_aggregation::WindowFuncDesc;
 use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameType, WindowFrame};
 
 fn long() -> FieldType {
@@ -70,11 +70,19 @@ fn desc(name: &str, args: Vec<Expression>) -> WindowFuncDesc {
 }
 
 fn bound(bound_type: BoundType, num: u64) -> FrameBound {
-    FrameBound { bound_type, num, ..FrameBound::default() }
+    FrameBound {
+        bound_type,
+        num,
+        ..FrameBound::default()
+    }
 }
 
 fn unbounded(bound_type: BoundType) -> FrameBound {
-    FrameBound { bound_type, unbounded: true, ..FrameBound::default() }
+    FrameBound {
+        bound_type,
+        unbounded: true,
+        ..FrameBound::default()
+    }
 }
 
 fn current_row() -> FrameBound {
@@ -91,11 +99,18 @@ fn offset(offset: i64) -> FrameBound {
 }
 
 fn rows_frame(start: FrameBound, end: FrameBound) -> WindowFrame {
-    WindowFrame { frame_type: FrameType::Rows, start: Some(start), end: Some(end) }
+    WindowFrame {
+        frame_type: FrameType::Rows,
+        start: Some(start),
+        end: Some(end),
+    }
 }
 
 fn unbounded_rows_frame() -> WindowFrame {
-    rows_frame(unbounded(BoundType::Preceding), unbounded(BoundType::Following))
+    rows_frame(
+        unbounded(BoundType::Preceding),
+        unbounded(BoundType::Following),
+    )
 }
 
 /// Go `windows.Build(sctx, v, childExec, forcePipelined)`.
@@ -114,7 +129,10 @@ fn window<C: Columns + Send + 'static>(
         ctx,
         WindowPlan {
             partition_by,
-            order_by: order_by.into_iter().map(|index| (col(index), false)).collect(),
+            order_by: order_by
+                .into_iter()
+                .map(|index| (col(index), false))
+                .collect(),
             window_func_descs,
             frame,
         },
@@ -184,7 +202,6 @@ impl Executor for ChunkedSource {
         self.inner.new_chunk()
     }
 }
-
 
 #[test]
 fn completed_output_chunk_precedes_later_child_error() {
@@ -605,7 +622,11 @@ fn pipelined_ready_chunk_precedes_later_same_partition_error() {
         };
         let meta = ExecutorMeta::new(schema(2), 2, 1, 1);
         let ctx = tidb_sessionctx::StmtContext::for_query().with_pipelined_window_exec(false);
-        let start = if unbounded_start { unbounded(BoundType::Preceding) } else { current_row() };
+        let start = if unbounded_start {
+            unbounded(BoundType::Preceding)
+        } else {
+            current_row()
+        };
         let plan = WindowPlan {
             partition_by: vec![],
             order_by: vec![],
@@ -613,9 +634,20 @@ fn pipelined_ready_chunk_precedes_later_same_partition_error() {
             frame: Some(rows_frame(start, current_row())),
         };
         let mut executor: Box<dyn Executor> = if ordered {
-            Box::new(tidb_executor_windows::build_ordered(meta, ctx, plan, Box::new(child)).unwrap())
+            Box::new(
+                tidb_executor_windows::build_ordered(meta, ctx, plan, Box::new(child)).unwrap(),
+            )
         } else {
-            tidb_executor_windows::build(meta, ctx, plan, Box::new(child), true, false, Default::default()).unwrap()
+            tidb_executor_windows::build(
+                meta,
+                ctx,
+                plan,
+                Box::new(child),
+                true,
+                false,
+                Default::default(),
+            )
+            .unwrap()
         };
         executor.open().unwrap();
         let mut output = executor.new_chunk();
@@ -850,7 +882,12 @@ fn partition_update_error_precedes_aggregate_finalization_error() {
 fn go_window_leaf_vectors_use_the_live_chunk_executor() {
     // Go aggfuncs TestWindowFunctions/TestLeadLag and func_value.go, through
     // the executor that drives them.
-    fn check(input: &[Option<i64>], function: impl Fn() -> WindowFuncDesc, ordered: bool, expected: &[Datum]) {
+    fn check(
+        input: &[Option<i64>],
+        function: impl Fn() -> WindowFuncDesc,
+        ordered: bool,
+        expected: &[Datum],
+    ) {
         for chunk_size in [1, 2] {
             for pipelined in [false, true] {
                 let function = function();
@@ -1046,7 +1083,16 @@ fn window_tracks_memory_usage() {
             tracker: Some(std::sync::Arc::clone(&tracker)),
             stmt_tracker: Some(std::sync::Arc::clone(&stmt)),
         };
-        let mut executor = tidb_executor_windows::build(meta, ctx, plan, Box::new(child), pipelined, false, trackers).unwrap();
+        let mut executor = tidb_executor_windows::build(
+            meta,
+            ctx,
+            plan,
+            Box::new(child),
+            pipelined,
+            false,
+            trackers,
+        )
+        .unwrap();
         executor.open().unwrap();
         // Open charges the window functions' initial partial results.
         assert!(tracker.bytes_consumed() > 0, "pipelined={pipelined}");
@@ -1063,7 +1109,11 @@ fn window_tracks_memory_usage() {
         executor.close().unwrap();
         // The retained result chunks and row slices reach the peak; the exact
         // bytes depend on this port's container growth, unlike Go's.
-        assert_eq!(tracker.max_consumed(), if pipelined { 3464 } else { 3432 }, "pipelined={pipelined}");
+        assert_eq!(
+            tracker.max_consumed(),
+            if pipelined { 3464 } else { 3432 },
+            "pipelined={pipelined}"
+        );
         assert!(stmt.max_consumed() > 0, "pipelined={pipelined}");
         assert_eq!(stmt.bytes_consumed(), 0, "pipelined={pipelined}");
     }

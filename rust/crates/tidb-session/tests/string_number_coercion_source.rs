@@ -19,6 +19,12 @@ fn leading_prefix_coercion() {
 
     session.run("create table t (v varchar(8))").unwrap();
     session.run("insert into t values ('12'), ('abc')").unwrap();
-    assert_eq!(rows(&mut session, "select count(*) from t where v = 12"), "Int(1)");
-    assert_eq!(rows(&mut session, "select count(*) from t where v = 0"), "Int(1)");
+    assert_eq!(
+        rows(&mut session, "select count(*) from t where v = 12"),
+        "Int(1)"
+    );
+    assert_eq!(
+        rows(&mut session, "select count(*) from t where v = 0"),
+        "Int(1)"
+    );
 }

@@ -267,7 +267,11 @@ fn vectorized_arithmetic_overflow_leaves_go_partial_results() {
             assert_eq!(error.code, 1690);
             assert_eq!(error.message, message);
             for (row, bits) in [u64::MAX - 4, min + 1, 8, min].into_iter().enumerate() {
-                assert_eq!(result.get_uint64(row), bits, "selected unaryminus row {row}");
+                assert_eq!(
+                    result.get_uint64(row),
+                    bits,
+                    "selected unaryminus row {row}"
+                );
                 assert!(!result.is_null(row));
             }
         }
@@ -345,9 +349,10 @@ fn types() -> Vec<FieldType> {
 /// column's `GetString(i)`.
 fn go_vec(value: Datum) -> Datum {
     match value {
-        Datum::Duration(duration) => {
-            Datum::Duration(tidb_datatype::MySqlDuration::from_raw_parts(duration.nanoseconds(), 0))
-        }
+        Datum::Duration(duration) => Datum::Duration(tidb_datatype::MySqlDuration::from_raw_parts(
+            duration.nanoseconds(),
+            0,
+        )),
         // `GetString(i)` against the row's string: bytes, no collation.
         Datum::String(value) => Datum::Bytes(value.bytes().to_vec()),
         value => value,
@@ -502,9 +507,13 @@ fn vectorized_real_comparisons_match_go_nan_and_null_rules() {
         } else {
             (name, vec![column(0, &real), column(1, &real)])
         };
-        let expression =
-            crate::new_function::new_function_base(&NoColumns, function, integer.clone(), arguments)
-                .unwrap();
+        let expression = crate::new_function::new_function_base(
+            &NoColumns,
+            function,
+            integer.clone(),
+            arguments,
+        )
+        .unwrap();
         let mut result = Column::default();
         eval_into(&expression, EvalType::Int, &NoColumns, &input, &mut result).unwrap();
         for (row, want) in expected.into_iter().enumerate() {
@@ -560,7 +569,7 @@ fn test_vectorized_builtin_control_func_generated() {
 
 #[test]
 fn vectorized_control_fallback_preserves_go_warnings_and_partial_rows() {
-    use crate::{EvalErrorSql, builtin::ColumnsBuildContext};
+    use crate::{builtin::ColumnsBuildContext, EvalErrorSql};
     use std::cell::RefCell;
 
     #[derive(Default)]
@@ -726,7 +735,7 @@ fn test_vectorized_builtin_op_func() {
 
 #[test]
 fn vectorized_integer_cast_overflow_preserves_go_result_cells() {
-    use crate::{ErrorLevel, EvalErrorSql, builtin::ColumnsBuildContext};
+    use crate::{builtin::ColumnsBuildContext, ErrorLevel, EvalErrorSql};
     use std::cell::RefCell;
 
     struct CastContext {
@@ -895,7 +904,11 @@ fn vectorized_math_overflow_leaves_go_partial_results() {
         "BIGINT value is out of range in 'abs(-9223372036854775808)'"
     );
     assert_eq!(
-        [result.get_int64(0), result.get_int64(1), result.get_int64(2)],
+        [
+            result.get_int64(0),
+            result.get_int64(1),
+            result.get_int64(2)
+        ],
         [3, i64::MIN, -9]
     );
     assert!(result.is_null(3));
@@ -905,7 +918,10 @@ fn vectorized_math_overflow_leaves_go_partial_results() {
     decimal.set_decimal(3);
     let mut input = Chunk::new_chunk_with_capacity(&[decimal.clone()], 4);
     for literal in ["-1.200", "9223372036854775808.200", "9.200"] {
-        input.append_my_decimal(0, &Decimal::from_literal(literal).to_chunk_my_decimal_lossy());
+        input.append_my_decimal(
+            0,
+            &Decimal::from_literal(literal).to_chunk_my_decimal_lossy(),
+        );
     }
     input.append_null(0);
     for (name, first) in [("ceil", -1), ("floor", -2)] {
@@ -922,7 +938,11 @@ fn vectorized_math_overflow_leaves_go_partial_results() {
         assert_eq!(error.code, 1690);
         assert_eq!(error.message, "%s value is out of range in '%s'");
         assert_eq!(
-            [result.get_int64(0), result.get_int64(1), result.get_int64(2)],
+            [
+                result.get_int64(0),
+                result.get_int64(1),
+                result.get_int64(2)
+            ],
             [first, i64::MAX, 0]
         );
         assert!(result.is_null(3));
@@ -1070,7 +1090,10 @@ fn vectorized_format_matches_go_signs_rounding_and_locale_warnings() {
     {
         assert_eq!(result.get_raw(row + 1).as_ref(), expected.as_bytes());
     }
-    assert_eq!(*context.0.borrow(), [(1649, "Unknown locale: 'NULL'".to_owned())]);
+    assert_eq!(
+        *context.0.borrow(),
+        [(1649, "Unknown locale: 'NULL'".to_owned())]
+    );
 }
 
 #[test]
@@ -1111,8 +1134,14 @@ fn vectorized_json_contains_path_short_circuits_in_source_order() {
             }
         }
     }
-    for (row, want) in [Datum::Int(1), Datum::Int(0), Datum::Null].into_iter().enumerate() {
-        assert_eq!(expression.eval(&NoColumns, input.get_row(row)).unwrap(), want);
+    for (row, want) in [Datum::Int(1), Datum::Int(0), Datum::Null]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            expression.eval(&NoColumns, input.get_row(row)).unwrap(),
+            want
+        );
     }
     let mut result = Column::default();
     let err = eval_into(&expression, EvalType::Int, &NoColumns, &input, &mut result).unwrap_err();
@@ -1158,9 +1187,18 @@ fn literal_json_contains_path_reports_only_reached_path_errors() {
             &NoColumns,
             "json_contains_path",
             FieldType::new(FieldTypeCode::LongLong),
-            vec![column(0, &json), literal(mode), literal(first), literal("$[")],
-        ).unwrap();
-        assert_eq!(expr.eval(&NoColumns, input.get_row(0)).unwrap(), Datum::Null);
+            vec![
+                column(0, &json),
+                literal(mode),
+                literal(first),
+                literal("$["),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            expr.eval(&NoColumns, input.get_row(0)).unwrap(),
+            Datum::Null
+        );
         let scalar = expr.eval(&NoColumns, input.get_row(1));
         let mut result = Column::default();
         let vector = eval_into(&expr, EvalType::Int, &NoColumns, &input, &mut result);
@@ -1170,8 +1208,14 @@ fn literal_json_contains_path_reports_only_reached_path_errors() {
             vector.unwrap();
             assert_eq!(result.get_int64(1), expected);
         } else {
-            assert!(matches!(scalar, Err(EvalError::Json(crate::JsonError::InvalidPath(_)))));
-            assert!(matches!(vector, Err(EvalError::Json(crate::JsonError::InvalidPath(_)))));
+            assert!(matches!(
+                scalar,
+                Err(EvalError::Json(crate::JsonError::InvalidPath(_)))
+            ));
+            assert!(matches!(
+                vector,
+                Err(EvalError::Json(crate::JsonError::InvalidPath(_)))
+            ));
         }
     }
 }
@@ -1197,17 +1241,27 @@ fn vectorized_json_extract_remembers_the_layout_of_a_wide_match() {
     let mut result = Column::default();
     eval_into(&expression, EvalType::Json, &NoColumns, &input, &mut result).unwrap();
     let extracted = result.get_json(0);
-    assert!(extracted.known_layout().is_some_and(|layout| layout.is_canonical()));
+    assert!(extracted
+        .known_layout()
+        .is_some_and(|layout| layout.is_canonical()));
     assert_eq!(extracted.as_string(), Some(payload.as_bytes()));
 
     let Datum::Json(scalar) = expression.eval(&NoColumns, input.get_row(0)).unwrap() else {
         panic!("expected the selected JSON string");
     };
-    assert!(scalar.known_layout().is_some_and(|layout| layout.is_canonical()));
+    assert!(scalar
+        .known_layout()
+        .is_some_and(|layout| layout.is_canonical()));
     {
         let raw = input.get_row(0).get_raw(0);
-        let start = raw.windows(3).position(|bytes| bytes == "界".as_bytes()).unwrap();
-        assert_eq!(scalar.as_string().unwrap().as_ptr(), raw.as_ptr().wrapping_add(start));
+        let start = raw
+            .windows(3)
+            .position(|bytes| bytes == "界".as_bytes())
+            .unwrap();
+        assert_eq!(
+            scalar.as_string().unwrap().as_ptr(),
+            raw.as_ptr().wrapping_add(start)
+        );
     }
     input.reset();
     assert_eq!(scalar.as_string(), Some(payload.as_bytes()));
@@ -1246,9 +1300,11 @@ fn vectorized_json_length_merges_nulls_before_a_path_error() {
         }
     }
     let mut result = Column::default();
-    assert_eq!(expression.eval(&NoColumns, input.get_row(0)).unwrap(), Datum::Int(2));
-    let error = eval_into(&expression, EvalType::Int, &NoColumns, &input, &mut result)
-        .unwrap_err();
+    assert_eq!(
+        expression.eval(&NoColumns, input.get_row(0)).unwrap(),
+        Datum::Int(2)
+    );
+    let error = eval_into(&expression, EvalType::Int, &NoColumns, &input, &mut result).unwrap_err();
     assert!(matches!(
         error,
         EvalError::Json(crate::JsonError::InvalidPathMultipleSelection)
@@ -1278,9 +1334,18 @@ fn vectorized_json_unquote_preserves_bytes_and_keeps_rows_before_an_error() {
     input.append_bytes(0, b"after");
     input.set_sel(Some(vec![2, 1, 0, 1, 3, 4]));
     let mut result = Column::default();
-    let error = eval_into(&expression, EvalType::String, &NoColumns, &input, &mut result)
-        .unwrap_err();
-    assert!(matches!(error, EvalError::Json(crate::JsonError::InvalidText)));
+    let error = eval_into(
+        &expression,
+        EvalType::String,
+        &NoColumns,
+        &input,
+        &mut result,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        EvalError::Json(crate::JsonError::InvalidText)
+    ));
     assert_eq!(result.rows(), 4);
     assert!(result.is_null(0));
     assert_eq!(result.get_raw(1).as_ref(), b"\xe2\x82\n");
@@ -1395,10 +1460,7 @@ fn vectorized_field_uses_int64_carriers_for_signed_and_unsigned_arguments() {
         input.append_int64(2, if row == 2 { 1 } else { -1 });
     }
     let mut result = Column::default();
-    for (selection, expected) in [
-        (None, [1, 2, 0, 0]),
-        (Some(vec![3, 0, 1, 0]), [0, 1, 2, 1]),
-    ] {
+    for (selection, expected) in [(None, [1, 2, 0, 0]), (Some(vec![3, 0, 1, 0]), [0, 1, 2, 1])] {
         input.set_sel(selection);
         eval_into(&expression, EvalType::Int, &NoColumns, &input, &mut result).unwrap();
         for (row, index) in expected.into_iter().enumerate() {
@@ -1474,7 +1536,8 @@ fn vectorized_json_depth_reads_structure_without_validating_text() {
         "json_depth",
         FieldType::new(FieldTypeCode::LongLong),
         vec![column(0, &field)],
-    ).unwrap();
+    )
+    .unwrap();
     let string = BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_STRING, [1, 0xff]);
     let array = BinaryJSON::parse(r#"[["a"]]"#).unwrap();
     let mut bytes = array.value().to_vec();
@@ -1517,18 +1580,24 @@ fn json_keys_uses_selected_key_entries_on_both_sql_paths() {
                 FieldType::new(FieldTypeCode::VarString),
             )));
         }
-        let expression = crate::new_function::new_function_base(
-            &NoColumns, "json_keys", field.clone(), args,
-        ).unwrap();
+        let expression =
+            crate::new_function::new_function_base(&NoColumns, "json_keys", field.clone(), args)
+                .unwrap();
         let keys = BinaryJSON::parse(keys).unwrap();
         let mut result = Column::default();
         eval_into(&expression, EvalType::Json, &NoColumns, &input, &mut result).unwrap();
         for row in [0, 2] {
-            assert_eq!(expression.eval(&NoColumns, input.get_row(row)).unwrap(), Datum::Null);
+            assert_eq!(
+                expression.eval(&NoColumns, input.get_row(row)).unwrap(),
+                Datum::Null
+            );
             assert!(result.is_null(row));
         }
         for row in [1, 3] {
-            assert_eq!(expression.eval(&NoColumns, input.get_row(row)).unwrap(), Datum::Json(keys.clone()));
+            assert_eq!(
+                expression.eval(&NoColumns, input.get_row(row)).unwrap(),
+                Datum::Json(keys.clone())
+            );
             assert_eq!(result.get_json(row), keys);
         }
     }
@@ -1646,7 +1715,14 @@ fn vec_from_text_reads_selected_rows_in_order() {
     input.append_null(0);
     input.set_sel(Some(vec![2, 3, 0, 2]));
     let mut output = Column::default();
-    eval_into(&expression, EvalType::VectorFloat32, &NoColumns, &input, &mut output).unwrap();
+    eval_into(
+        &expression,
+        EvalType::VectorFloat32,
+        &NoColumns,
+        &input,
+        &mut output,
+    )
+    .unwrap();
     assert_eq!(output.rows(), 4);
     assert_eq!(output.get_vector_float32(0).elements(), [3.0, 4.0]);
     assert!(output.is_null(1));
@@ -2027,7 +2103,12 @@ fn test_vectorized_builtin_date_arithmetic() {
                     .unwrap();
                     for row in 0..input.num_rows() {
                         assert_eq!(
-                            go_vec(value(&result, row, result_field.eval_type(), Some(result_field))),
+                            go_vec(value(
+                                &result,
+                                row,
+                                result_field.eval_type(),
+                                Some(result_field)
+                            )),
                             go_vec(expression.eval(&StmtClock, input.get_row(row)).unwrap()),
                             "{name} {date_code:?} {amount_code:?} {unit} row {row}"
                         );
@@ -2253,7 +2334,14 @@ fn vectorized_quote_replaces_each_invalid_utf8_byte() {
     input.set_sel(Some(vec![1, 0, 2, 0]));
 
     let mut result = Column::default();
-    eval_into(&expression, EvalType::String, &NoColumns, &input, &mut result).unwrap();
+    eval_into(
+        &expression,
+        EvalType::String,
+        &NoColumns,
+        &input,
+        &mut result,
+    )
+    .unwrap();
     for (row, expected) in ["NULL", "'���\\'\\0'", "''", "'���\\'\\0'"]
         .into_iter()
         .enumerate()
@@ -2666,7 +2754,10 @@ fn vectorized_concat_checks_packets_in_argument_order() {
     assert_eq!(result.get_bytes(5).as_ref(), b"bbc");
     let warnings = ctx.warnings.into_inner();
     assert_eq!(warnings.len(), 4);
-    for ((code, message), op) in warnings.iter().zip(["concat", "repeat", "repeat", "concat"]) {
+    for ((code, message), op) in warnings
+        .iter()
+        .zip(["concat", "repeat", "repeat", "concat"])
+    {
         assert_eq!(*code, 1301);
         assert_eq!(
             message,
@@ -3216,13 +3307,25 @@ fn substring_index_large_counts_find_the_requested_delimiter() {
     let dense = b"x|".repeat(1024);
     for count in [511, 512, 700, 1024] {
         let bytes = count as usize * 2;
-        assert_eq!(substring_index_byte_slice(&dense, b"|", count, false), &dense[..bytes - 1]);
-        assert_eq!(substring_index_byte_slice(&dense, b"|", -count, false), &dense[dense.len() - bytes + 2..]);
+        assert_eq!(
+            substring_index_byte_slice(&dense, b"|", count, false),
+            &dense[..bytes - 1]
+        );
+        assert_eq!(
+            substring_index_byte_slice(&dense, b"|", -count, false),
+            &dense[dense.len() - bytes + 2..]
+        );
     }
 
     let sparse = b"abcdefg|".repeat(64);
-    assert_eq!(substring_index_byte_slice(&sparse, b"|", 200, false), sparse);
-    assert_eq!(substring_index_byte_slice(&sparse, b"|", -200, false), sparse);
+    assert_eq!(
+        substring_index_byte_slice(&sparse, b"|", 200, false),
+        sparse
+    );
+    assert_eq!(
+        substring_index_byte_slice(&sparse, b"|", -200, false),
+        sparse
+    );
 }
 
 /// Go `vecBuiltinTimeCases` and generated add/sub/time-diff cases: typed
@@ -3393,7 +3496,14 @@ fn vec_cells(name: &str, fields: &[FieldType], rows: &[Vec<Datum>]) -> (Expressi
         }
     }
     let mut result = Column::default();
-    eval_into(&expression, field.eval_type(), &NoColumns, &input, &mut result).unwrap();
+    eval_into(
+        &expression,
+        field.eval_type(),
+        &NoColumns,
+        &input,
+        &mut result,
+    )
+    .unwrap();
     let cells = (0..rows.len())
         .map(|i| go_vec(value(&result, i, field.eval_type(), Some(&field))))
         .collect();
@@ -3435,7 +3545,11 @@ fn inet_aton_vector_kernel_nulls_what_the_row_form_refuses() {
     assert_eq!(cells[0], Datum::Null);
     assert_eq!(cells[1], Datum::Null);
     assert_eq!(cells[3], Datum::Null);
-    assert!(matches!(cells[2], Datum::UInt(2130706433) | Datum::Int(2130706433)), "{:?}", cells[2]);
+    assert!(
+        matches!(cells[2], Datum::UInt(2130706433) | Datum::Int(2130706433)),
+        "{:?}",
+        cells[2]
+    );
     let row = row_of(&[Datum::new_string_datum("0.0.0.256")]);
     assert!(matches!(
         expression.eval(&NoColumns, row.get_row(0)),
@@ -3458,7 +3572,10 @@ fn inet6_aton_vector_and_row_forms_null_a_bad_address() {
     loopback[15] = 1;
     assert_eq!(cells[2], Datum::Bytes(loopback.to_vec()));
     let row = row_of(&[Datum::new_string_datum("zzz")]);
-    assert_eq!(expression.eval(&NoColumns, row.get_row(0)).unwrap(), Datum::Null);
+    assert_eq!(
+        expression.eval(&NoColumns, row.get_row(0)).unwrap(),
+        Datum::Null
+    );
 }
 
 /// Go `builtinPasswordSig.vecEvalString` hashes a NULL to "" where
@@ -3468,7 +3585,10 @@ fn password_vector_kernel_hashes_null_to_the_empty_string() {
     let (expression, cells) = vec_cells("password", &[text_field()], &[vec![Datum::Null]]);
     assert_eq!(cells[0], Datum::Bytes(Vec::new()));
     let row = row_of(&[Datum::Null]);
-    assert_eq!(expression.eval(&NoColumns, row.get_row(0)).unwrap(), Datum::Null);
+    assert_eq!(
+        expression.eval(&NoColumns, row.get_row(0)).unwrap(),
+        Datum::Null
+    );
 }
 
 /// Go `builtinRepeatSig.vecEvalString`: past the packet check, a cell longer
@@ -3483,12 +3603,17 @@ fn repeat_vector_kernel_nulls_a_cell_past_flen_over_count() {
         &[vec![Datum::new_string_datum("a"), Datum::Int(count)]],
     );
     let flen = expression.static_type().unwrap().flen();
-    assert!(flen / count < 1, "the fixture must cross flen/num: flen {flen}");
+    assert!(
+        flen / count < 1,
+        "the fixture must cross flen/num: flen {flen}"
+    );
     assert_eq!(cells[0], Datum::Null);
     let row = row_of(&[Datum::new_string_datum("a"), Datum::Int(count)]);
     let value = expression.eval(&NoColumns, row.get_row(0)).unwrap();
     assert_eq!(
-        crate::arg_eval_type::eval_string(&value).unwrap().map(|bytes| bytes.len()),
+        crate::arg_eval_type::eval_string(&value)
+            .unwrap()
+            .map(|bytes| bytes.len()),
         Some(count as usize)
     );
 }
@@ -3501,7 +3626,10 @@ fn greatest_string_vector_kernel_answers_the_later_of_equal_arguments() {
     let (expression, cells) = vec_cells(
         "greatest",
         &[text_field(), text_field()],
-        &[vec![Datum::new_string_datum("a"), Datum::new_string_datum("a ")]],
+        &[vec![
+            Datum::new_string_datum("a"),
+            Datum::new_string_datum("a "),
+        ]],
     );
     assert_eq!(cells[0], Datum::Bytes(b"a ".to_vec()));
     let row = row_of(&[Datum::new_string_datum("a"), Datum::new_string_datum("a ")]);
@@ -3539,9 +3667,24 @@ fn week_vector_kernels_compute_on_an_invalid_zero_date() {
     let int = FieldType::new(FieldTypeCode::LongLong);
     let date = zero_month_datetime();
     for (name, fields, row, vector) in [
-        ("weekday", vec![datetime_field()], vec![date.clone()], Datum::Int(1)),
-        ("weekofyear", vec![datetime_field()], vec![date.clone()], Datum::Int(0)),
-        ("week", vec![datetime_field(), int.clone()], vec![date.clone(), Datum::Int(0)], Datum::Int(0)),
+        (
+            "weekday",
+            vec![datetime_field()],
+            vec![date.clone()],
+            Datum::Int(1),
+        ),
+        (
+            "weekofyear",
+            vec![datetime_field()],
+            vec![date.clone()],
+            Datum::Int(0),
+        ),
+        (
+            "week",
+            vec![datetime_field(), int.clone()],
+            vec![date.clone(), Datum::Int(0)],
+            Datum::Int(0),
+        ),
     ] {
         let (expression, cells) = vec_cells(name, &fields, &[row.clone()]);
         assert_eq!(cells[0], vector, "{name} vector");
@@ -3577,14 +3720,20 @@ fn str_to_date_vector_kernel_names_the_parsed_time() {
         FieldType::new(FieldTypeCode::LongLong),
         vec![
             column(0, &text_field()),
-            Expression::Constant(crate::constant::Constant::new(Datum::new_string_datum("%Y"), text_field())),
+            Expression::Constant(crate::constant::Constant::new(
+                Datum::new_string_datum("%Y"),
+                text_field(),
+            )),
         ],
     )
     .unwrap();
     let Expression::ScalarFunction(function) = &expression else {
         panic!("unfolded signature");
     };
-    assert_eq!(function.pb_code(), tidb_proto::tipb::ScalarFuncSig::StrToDateDate);
+    assert_eq!(
+        function.pb_code(),
+        tidb_proto::tipb::ScalarFuncSig::StrToDateDate
+    );
     let field = expression.static_type().unwrap().clone();
     let mut input = Chunk::new_chunk_with_capacity(&[text_field()], 1);
     input.append_datum(0, &Datum::new_string_datum("2020"));
@@ -3595,14 +3744,23 @@ fn str_to_date_vector_kernel_names_the_parsed_time() {
     assert!(result.is_null(0));
     assert_eq!(
         *vector.0.borrow(),
-        [(1292, "Incorrect datetime value: '2020-00-00 00:00:00'".to_owned())]
+        [(
+            1292,
+            "Incorrect datetime value: '2020-00-00 00:00:00'".to_owned()
+        )]
     );
 
     let row = Warnings(Default::default());
-    assert_eq!(expression.eval(&row, input.get_row(0)).unwrap(), Datum::Null);
+    assert_eq!(
+        expression.eval(&row, input.get_row(0)).unwrap(),
+        Datum::Null
+    );
     assert_eq!(
         *row.0.borrow(),
-        [(1411, "Incorrect datetime value: '2020' for function str_to_date".to_owned())]
+        [(
+            1411,
+            "Incorrect datetime value: '2020' for function str_to_date".to_owned()
+        )]
     );
 }
 
@@ -3635,7 +3793,14 @@ fn cast_string_as_time_vector_kernel_warns_where_the_row_form_fails() {
 
     let vector = Warnings(Default::default());
     let mut result = Column::default();
-    eval_into(&expression, EvalType::Datetime, &vector, &input, &mut result).unwrap();
+    eval_into(
+        &expression,
+        EvalType::Datetime,
+        &vector,
+        &input,
+        &mut result,
+    )
+    .unwrap();
     assert!(result.is_null(0));
     assert_eq!(
         *vector.0.borrow(),
@@ -3645,7 +3810,9 @@ fn cast_string_as_time_vector_kernel_warns_where_the_row_form_fails() {
     let row = Warnings(Default::default());
     assert_eq!(
         expression.eval(&row, input.get_row(0)),
-        Err(EvalError::Raw("strconv.Atoi: parsing \"0a\": invalid syntax".to_owned()))
+        Err(EvalError::Raw(
+            "strconv.Atoi: parsing \"0a\": invalid syntax".to_owned()
+        ))
     );
     assert!(row.0.borrow().is_empty());
 }
@@ -3676,16 +3843,34 @@ fn cast_json_as_duration_vector_kernel_names_the_type_in_lowercase() {
     )
     .unwrap();
     let mut input = Chunk::new_chunk_with_capacity(&[json], 1);
-    input.append_datum(0, &Datum::Json(tidb_datatype::BinaryJSON::parse("[1]").unwrap()));
+    input.append_datum(
+        0,
+        &Datum::Json(tidb_datatype::BinaryJSON::parse("[1]").unwrap()),
+    );
 
     let vector = Warnings(Default::default());
     let mut result = Column::default();
-    eval_into(&expression, EvalType::Duration, &vector, &input, &mut result).unwrap();
+    eval_into(
+        &expression,
+        EvalType::Duration,
+        &vector,
+        &input,
+        &mut result,
+    )
+    .unwrap();
     assert!(result.is_null(0));
-    let messages = |w: &Warnings| w.0.borrow().iter().map(|(_, m)| m.clone()).collect::<Vec<_>>();
+    let messages = |w: &Warnings| {
+        w.0.borrow()
+            .iter()
+            .map(|(_, m)| m.clone())
+            .collect::<Vec<_>>()
+    };
     assert_eq!(messages(&vector), ["Truncated incorrect time value: '[1]'"]);
 
     let row = Warnings(Default::default());
-    assert_eq!(expression.eval(&row, input.get_row(0)).unwrap(), Datum::Null);
+    assert_eq!(
+        expression.eval(&row, input.get_row(0)).unwrap(),
+        Datum::Null
+    );
     assert_eq!(messages(&row), ["Truncated incorrect TIME value: '[1]'"]);
 }

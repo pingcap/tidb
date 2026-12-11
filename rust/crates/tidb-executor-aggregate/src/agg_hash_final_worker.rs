@@ -43,7 +43,8 @@ pub(crate) struct HashAggFinalWorker<C: Columns + Send + Sync + 'static> {
     /// released before the next partition is restored.
     pub(crate) restored_agg_result_mapper_mem: i64,
     /// Go `hashStateStats`, the executor's, shared by every final worker.
-    pub(crate) hash_state_stats: Option<Arc<tidb_execdetails::runtime_stats::HashStateRuntimeStats>>,
+    pub(crate) hash_state_stats:
+        Option<Arc<tidb_execdetails::runtime_stats::HashStateRuntimeStats>>,
 }
 
 impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
@@ -59,7 +60,10 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
     }
 
     /// Go `mergeInputIntoResultMap`.
-    fn merge_input_into_result_map(&mut self, input: AggPartialResultMapper) -> Result<(), ExecError> {
+    fn merge_input_into_result_map(
+        &mut self,
+        input: AggPartialResultMapper,
+    ) -> Result<(), ExecError> {
         // Publishing output may be skipped after LIMIT; construction is
         // chargeable as soon as the groups are admitted to this worker's
         // result map (Go's deferred AddRows).
@@ -71,7 +75,10 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
         result
     }
 
-    fn merge_input_into_result_map_rows(&mut self, input: AggPartialResultMapper) -> Result<(), ExecError> {
+    fn merge_input_into_result_map_rows(
+        &mut self,
+        input: AggPartialResultMapper,
+    ) -> Result<(), ExecError> {
         // The first input becomes the result map.
         if self.partial_result_map.is_empty() {
             self.partial_result_map = input;
@@ -89,7 +96,8 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
                 }
                 Some(dst_val) => {
                     for (j, af) in self.base.agg_funcs.iter().enumerate() {
-                        all_mem_delta += af.merge_partial_result(&*self.ctx, &mut value[j], &mut dst_val[j])?;
+                        all_mem_delta +=
+                            af.merge_partial_result(&*self.ctx, &mut value[j], &mut dst_val[j])?;
                     }
                 }
             }
@@ -115,7 +123,10 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
     /// `Ok(None)` is Go's `finished`; an `AppendFinalResult2Chunk` error is
     /// returned (Go master 65cf2f0a62d) for the caller to send.
     fn generate_result_and_send(&mut self, mut result: Chunk) -> Result<Option<Chunk>, ExecError> {
-        let map = std::mem::replace(&mut self.partial_result_map, new_agg_partial_result_mapper());
+        let map = std::mem::replace(
+            &mut self.partial_result_map,
+            new_agg_partial_result_mapper(),
+        );
         for (_, mut results) in map.into_iter() {
             for (j, af) in self.base.agg_funcs.iter().enumerate() {
                 af.append_final_result_2_chunk(&*self.ctx, &mut results[j], &mut result)?;
@@ -124,7 +135,11 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
                 result.set_num_virtual_rows(result.num_rows() + 1);
             }
             if result.is_full() {
-                let _ = self.output_ch.send(AfFinalResult { chk: Some(result), err: None, give_back_ch: Some(self.final_result_holder_sender.clone()) });
+                let _ = self.output_ch.send(AfFinalResult {
+                    chk: Some(result),
+                    err: None,
+                    give_back_ch: Some(self.final_result_holder_sender.clone()),
+                });
                 let Some(next) = self.receive_final_result_holder() else {
                     return Ok(None);
                 };
@@ -153,7 +168,11 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
                 Ok(Some(next)) => result = next,
                 Ok(None) => return,
                 Err(error) => {
-                    let _ = self.output_ch.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
+                    let _ = self.output_ch.send(AfFinalResult {
+                        chk: None,
+                        err: Some(error),
+                        give_back_ch: None,
+                    });
                     return;
                 }
             }
@@ -173,19 +192,30 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
                     Ok(Some(next)) => result = next,
                     Ok(None) => return,
                     Err(error) => {
-                        let _ = self.output_ch.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
+                        let _ = self.output_ch.send(AfFinalResult {
+                            chk: None,
+                            err: Some(error),
+                            give_back_ch: None,
+                        });
                         return;
                     }
                 }
             }
         }
-        let _ = self.output_ch.send(AfFinalResult { chk: Some(result), err: None, give_back_ch: Some(self.final_result_holder_sender.clone()) });
+        let _ = self.output_ch.send(AfFinalResult {
+            chk: Some(result),
+            err: None,
+            give_back_ch: Some(self.final_result_holder_sender.clone()),
+        });
     }
 
     /// Go `restoreDataFromDisk`: one partition at a time, releasing the
     /// previous one's memory first.
     fn restore_data_from_disk(&mut self) -> (bool, bool) {
-        let _ = self.spill_helper.mem_tracker.consume(-self.restored_agg_result_mapper_mem);
+        let _ = self
+            .spill_helper
+            .mem_tracker
+            .consume(-self.restored_agg_result_mapper_mem);
         // Go `getInputFromDisk`.
         let mut restored = self.spill_helper.restore_one_partition(&*self.ctx);
         if let (Some(stats), Ok((Some(map), _))) = (&self.hash_state_stats, &restored) {
@@ -194,7 +224,11 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
         self.intest_during_final_worker_run(&mut restored);
         match restored {
             Err(error) => {
-                let _ = self.output_ch.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
+                let _ = self.output_ch.send(AfFinalResult {
+                    chk: None,
+                    err: Some(error),
+                    give_back_ch: None,
+                });
                 (false, true)
             }
             Ok((None, restored_mem)) => {
@@ -255,7 +289,11 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
         intest_before_final_worker_start();
         if self.spill_helper.is_spilled_chunks_io_empty() {
             if let Err(error) = self.consume_interm_data() {
-                let _ = self.output_ch.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
+                let _ = self.output_ch.send(AfFinalResult {
+                    chk: None,
+                    err: Some(error),
+                    give_back_ch: None,
+                });
                 return;
             }
         } else if self.spill_helper.check_error() {

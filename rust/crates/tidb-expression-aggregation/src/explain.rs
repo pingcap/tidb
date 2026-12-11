@@ -18,17 +18,18 @@
 
 use super::names;
 use super::AggFuncDesc;
+use std::fmt::Write as _;
 use tidb_expr::explain::{physical_expression_text_with_columns, ExpressionTextStyle};
 use tidb_expr::expr_util::explain_normalized_info;
 use tidb_expr::expression::Expression;
 use tidb_exprctx::context::Columns;
-use std::fmt::Write as _;
 
 /// Go `ExplainAggFunc`'s `showMode`: whether the `show-agg-mode` failpoint is
 /// enabled.
 #[must_use]
 pub fn show_agg_mode() -> bool {
-    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/expression/aggregation/show-agg-mode").is_some_and(|val| val.bool())
+    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/expression/aggregation/show-agg-mode")
+        .is_some_and(|val| val.bool())
 }
 
 /// Go `ExplainAggFunc(ctx, agg, normalized)` (`explain.go:27`): the
@@ -40,7 +41,8 @@ pub fn explain_agg_func(ctx: &dyn Columns, agg: &AggFuncDesc, normalized: bool) 
         if normalized {
             explain_normalized_info(expr)
         } else {
-            physical_expression_text_with_columns(ctx, expr, &[], ExpressionTextStyle::Explain).unwrap_or_default()
+            physical_expression_text_with_columns(ctx, expr, &[], ExpressionTextStyle::Explain)
+                .unwrap_or_default()
         }
     };
     let mut buffer = String::new();

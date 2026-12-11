@@ -24,7 +24,8 @@ use tidb_datatype::{Datum, FieldType};
 use tidb_proto::{errorpb, metapb, KvrpcMutation, KvrpcOp};
 use tidb_tablecodec::table_key::{encode_row_key, encode_row_key_with_handle, RecordHandle};
 use tidb_unistore_dbreader::{
-    DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult, ScanReq,
+    DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult,
+    ScanReq,
 };
 use tidb_unistore_tikv::mvcc_store::MvccStore;
 
@@ -148,7 +149,9 @@ impl<'s> RegionStore<'s> {
     fn region(&self, idx: usize) -> metapb::Region {
         metapb::Region {
             id: idx as u64 + 1,
-            start_key: idx.checked_sub(1).map_or_else(Vec::new, |prev| self.splits[prev].clone()),
+            start_key: idx
+                .checked_sub(1)
+                .map_or_else(Vec::new, |prev| self.splits[prev].clone()),
             end_key: self.splits.get(idx).cloned().unwrap_or_default(),
             ..metapb::Region::default()
         }
@@ -248,7 +251,10 @@ fn index_look_up(common: bool) -> tipb::Executor {
 
 fn index_range() -> coprocessor::KeyRange {
     let (start, end) = tidb_tablecodec::get_table_index_key_range(TABLE_ID, INDEX_ID);
-    coprocessor::KeyRange { start: physical_key(&start).into(), end: physical_key(&end).into() }
+    coprocessor::KeyRange {
+        start: physical_key(&start).into(),
+        end: physical_key(&end).into(),
+    }
 }
 
 fn request(root: tipb::Executor) -> coprocessor::Request {
@@ -297,17 +303,26 @@ fn run(store: &RegionStore<'_>, root: tipb::Executor) -> (Vec<Vec<Datum>>, Vec<V
 }
 
 fn table_rows(handles: &[i64]) -> Vec<Vec<Datum>> {
-    handles.iter().map(|a| vec![Datum::Int(*a), Datum::Int(a * 10)]).collect()
+    handles
+        .iter()
+        .map(|a| vec![Datum::Int(*a), Datum::Int(a * 10)])
+        .collect()
 }
 
 fn index_rows(handles: &[i64]) -> Vec<Vec<Datum>> {
-    handles.iter().map(|a| vec![Datum::Int(a * 10), Datum::Int(*a)]).collect()
+    handles
+        .iter()
+        .map(|a| vec![Datum::Int(a * 10), Datum::Int(*a)])
+        .collect()
 }
 
 fn range(start: Vec<u8>, last: &[u8]) -> coprocessor::KeyRange {
     let mut end = last.to_vec();
     end.push(0);
-    coprocessor::KeyRange { start: physical_key(&start).into(), end: physical_key(&end).into() }
+    coprocessor::KeyRange {
+        start: physical_key(&start).into(),
+        end: physical_key(&end).into(),
+    }
 }
 
 /// Every handle is in the one local region: the response is the table rows,
@@ -379,8 +394,17 @@ fn handles_are_looked_up_in_handle_order() {
     let (rows, left) = run(&regions, index_look_up(false));
     let row = |a: i64| vec![Datum::Int(a), Datum::Int(-a)];
     assert_eq!(rows, [row(1), row(2), row(3)]);
-    assert_eq!(left, [vec![Datum::Int(-5), Datum::Int(5)], vec![Datum::Int(-4), Datum::Int(4)]]);
-    assert_eq!(*regions.read_ranges.borrow(), [vec![range(row_key(1), &row_key(3))]]);
+    assert_eq!(
+        left,
+        [
+            vec![Datum::Int(-5), Datum::Int(5)],
+            vec![Datum::Int(-4), Datum::Int(4)]
+        ]
+    );
+    assert_eq!(
+        *regions.read_ranges.borrow(),
+        [vec![range(row_key(1), &row_key(3))]]
+    );
 }
 
 /// More index rows than one batch: every `next` looks a batch up, and the
@@ -415,7 +439,13 @@ fn a_common_handle_lookup_reads_one_range_per_handle() {
     let regions = RegionStore::split(&store, vec![mvcc_key(&key("z"))], vec![true, false]);
     let (rows, left) = run(&regions, index_look_up(true));
     let bytes = |a: &str| Datum::Bytes(a.as_bytes().to_vec());
-    assert_eq!(rows, [vec![bytes("x"), Datum::Int(1)], vec![bytes("y"), Datum::Int(2)]]);
+    assert_eq!(
+        rows,
+        [
+            vec![bytes("x"), Datum::Int(1)],
+            vec![bytes("y"), Datum::Int(2)]
+        ]
+    );
     assert_eq!(left, [vec![Datum::Int(3), bytes("z")]]);
     assert_eq!(
         *regions.read_ranges.borrow(),
@@ -442,8 +472,13 @@ fn rows_left_to_the_client_carry_the_index_scans_columns() {
     let output = &select.intermediate_outputs[0];
     assert_eq!(output.encode_type(), tipb::EncodeType::TypeChunk);
     let varchar = || FieldType::new(tidb_datatype::FieldTypeCode::Varchar);
-    let fields = [FieldType::new(tidb_datatype::FieldTypeCode::Long), varchar(), varchar()];
-    let (chunk, rest) = tidb_chunk::codec::Codec::new(fields.to_vec()).decode(output.chunks[0].rows_data());
+    let fields = [
+        FieldType::new(tidb_datatype::FieldTypeCode::Long),
+        varchar(),
+        varchar(),
+    ];
+    let (chunk, rest) =
+        tidb_chunk::codec::Codec::new(fields.to_vec()).decode(output.chunks[0].rows_data());
     assert!(rest.is_empty());
     assert_eq!(chunk.num_rows(), 1);
     let row = chunk.get_row(0);
@@ -469,7 +504,10 @@ fn a_plain_index_scan_returns_no_common_handle_key() {
     assert!(resp.other_error.is_empty(), "{}", resp.other_error);
     let select = tipb::SelectResponse::decode(resp.data.as_ref()).unwrap();
     assert_eq!(select.error, None);
-    assert_eq!(decode_rows(&select.chunks), [vec![Datum::Int(1), Datum::Bytes(b"x".to_vec())]]);
+    assert_eq!(
+        decode_rows(&select.chunks),
+        [vec![Datum::Int(1), Datum::Bytes(b"x".to_vec())]]
+    );
 }
 
 /// An index entry without its row: Go panics on the count mismatch.
@@ -496,7 +534,10 @@ fn build_index_look_up_refuses_like_go() {
 
     let mut one_child = index_look_up(false);
     one_child.index_lookup.as_mut().unwrap().children.pop();
-    assert_eq!(other_error(one_child, 0), "IndexLookUp should have two children");
+    assert_eq!(
+        other_error(one_child, 0),
+        "IndexLookUp should have two children"
+    );
 
     let mut two_index_scans = index_look_up(false);
     let children = &mut two_index_scans.index_lookup.as_mut().unwrap().children;

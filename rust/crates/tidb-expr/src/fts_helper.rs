@@ -37,7 +37,8 @@ pub struct FtsInfo {
 pub fn contains_full_text_search_fn(expr: &Expression) -> bool {
     match expr {
         Expression::ScalarFunction(x) => {
-            x.func_name.lowercase() == FTS_MATCH_WORD || x.args.iter().any(contains_full_text_search_fn)
+            x.func_name.lowercase() == FTS_MATCH_WORD
+                || x.args.iter().any(contains_full_text_search_fn)
         }
         _ => false,
     }

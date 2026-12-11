@@ -23,8 +23,8 @@ use tidb_ast::{
     AdminAlterDdlJobsStmt, AdminBindingControlKind, AdminCheckHandleRange, AdminCheckStmt,
     AdminChecksumStmt, AdminDdlJobControlKind, AdminDdlJobControlStmt, AdminPlanCacheScope,
     AdminRecoverIndexStmt, AdminReloadKind, AdminShowDdlJobQueriesStmt, AdminShowDdlJobsStmt,
-    AdminShowNextRowIdStmt, AdminShowSlowMode, AdminShowSlowStmt, AdminStmt, BdrRole,
-    BrieKind, BrieStmt, NodeBox, Stmt, UserSpec,
+    AdminShowNextRowIdStmt, AdminShowSlowMode, AdminShowSlowStmt, AdminStmt, BdrRole, BrieKind,
+    BrieStmt, NodeBox, Stmt, UserSpec,
 };
 
 fn unknown_command() -> &'static str {
@@ -55,56 +55,32 @@ fn show(tp: tidb_ast::ShowStmtType) -> AdminStmt {
 #[test]
 fn show_command() {
     let cases: Vec<(AdminStmt, &str)> = vec![
-        (
-            show(tidb_ast::ShowStmtType::Engines),
-            "SHOW ENGINES",
-        ),
-        (
-            show(tidb_ast::ShowStmtType::Databases),
-            "SHOW DATABASES",
-        ),
-        (
-            show(tidb_ast::ShowStmtType::Tables),
-            "SHOW TABLE",
-        ),
+        (show(tidb_ast::ShowStmtType::Engines), "SHOW ENGINES"),
+        (show(tidb_ast::ShowStmtType::Databases), "SHOW DATABASES"),
+        (show(tidb_ast::ShowStmtType::Tables), "SHOW TABLE"),
         (
             show(tidb_ast::ShowStmtType::TableStatus),
             "SHOW TABLE STATUS",
         ),
-        (
-            show(tidb_ast::ShowStmtType::Columns),
-            "SHOW COLUMNS",
-        ),
-        (
-            show(tidb_ast::ShowStmtType::Warnings),
-            "SHOW WARNINGS",
-        ),
-        (
-            show(tidb_ast::ShowStmtType::Charset),
-            "SHOW CHARSET",
-        ),
-        (
-            show(tidb_ast::ShowStmtType::Variables),
-            "SHOW VARIABLES",
-        ),
-        (
-            show(tidb_ast::ShowStmtType::Status),
-            "SHOW STATUS",
-        ),
-        (
-            show(tidb_ast::ShowStmtType::Collation),
-            "SHOW COLLATION",
-        ),
+        (show(tidb_ast::ShowStmtType::Columns), "SHOW COLUMNS"),
+        (show(tidb_ast::ShowStmtType::Warnings), "SHOW WARNINGS"),
+        (show(tidb_ast::ShowStmtType::Charset), "SHOW CHARSET"),
+        (show(tidb_ast::ShowStmtType::Variables), "SHOW VARIABLES"),
+        (show(tidb_ast::ShowStmtType::Status), "SHOW STATUS"),
+        (show(tidb_ast::ShowStmtType::Collation), "SHOW COLLATION"),
         (
             show(tidb_ast::ShowStmtType::CreateTable),
             "SHOW CREATE TABLE",
         ),
         (show(tidb_ast::ShowStmtType::CreateView), "SHOW CREATE VIEW"),
-        ({
+        (
+            {
                 let mut show = tidb_ast::ShowStmt::new(tidb_ast::ShowStmtType::CreateUser);
                 show.user = Some(user());
                 AdminStmt::Show(Box::new(show))
-            }, "SHOW CREATE USER"),
+            },
+            "SHOW CREATE USER",
+        ),
         (
             show(tidb_ast::ShowStmtType::CreateSequence),
             "SHOW CREATE SEQUENCE",
@@ -113,18 +89,12 @@ fn show_command() {
             show(tidb_ast::ShowStmtType::CreatePlacementPolicy),
             "SHOW CREATE PLACEMENT POLICY",
         ),
-        (
-            show(tidb_ast::ShowStmtType::Grants),
-            "SHOW GRANTS",
-        ),
+        (show(tidb_ast::ShowStmtType::Grants), "SHOW GRANTS"),
         (
             show(tidb_ast::ShowStmtType::MaskingPolicies),
             "SHOW MASKING POLICIES",
         ),
-        (
-            show(tidb_ast::ShowStmtType::Triggers),
-            "SHOW TRIGGERS",
-        ),
+        (show(tidb_ast::ShowStmtType::Triggers), "SHOW TRIGGERS"),
         (
             show(tidb_ast::ShowStmtType::ProcedureStatus),
             "SHOW PROCEDURE STATUS",
@@ -133,10 +103,7 @@ fn show_command() {
             show(tidb_ast::ShowStmtType::FunctionStatus),
             "SHOW FUNCTION STATUS",
         ),
-        (
-            show(tidb_ast::ShowStmtType::Index),
-            "SHOW INDEX",
-        ),
+        (show(tidb_ast::ShowStmtType::Index), "SHOW INDEX"),
         (
             show(tidb_ast::ShowStmtType::ProcessList),
             "SHOW PROCESSLIST",
@@ -145,30 +112,18 @@ fn show_command() {
             show(tidb_ast::ShowStmtType::CreateDatabase),
             "SHOW CREATE DATABASE",
         ),
-        (
-            show(tidb_ast::ShowStmtType::Config),
-            "SHOW CONFIG",
-        ),
-        (
-            show(tidb_ast::ShowStmtType::Events),
-            "SHOW EVENTS",
-        ),
+        (show(tidb_ast::ShowStmtType::Config), "SHOW CONFIG"),
+        (show(tidb_ast::ShowStmtType::Events), "SHOW EVENTS"),
         (
             show(tidb_ast::ShowStmtType::StatsExtended),
             "SHOW STATS_EXTENDED",
         ),
-        (
-            show(tidb_ast::ShowStmtType::StatsMeta),
-            "SHOW STATS_META",
-        ),
+        (show(tidb_ast::ShowStmtType::StatsMeta), "SHOW STATS_META"),
         (
             show(tidb_ast::ShowStmtType::StatsHistograms),
             "SHOW STATS_HISTOGRAMS",
         ),
-        (
-            show(tidb_ast::ShowStmtType::StatsTopN),
-            "SHOW STATS_TOPN",
-        ),
+        (show(tidb_ast::ShowStmtType::StatsTopN), "SHOW STATS_TOPN"),
         (
             show(tidb_ast::ShowStmtType::StatsBuckets),
             "SHOW STATS_BUCKETS",
@@ -189,65 +144,35 @@ fn show_command() {
             show(tidb_ast::ShowStmtType::ColumnStatsUsage),
             "SHOW COLUMN_STATS_USAGE",
         ),
+        (show(tidb_ast::ShowStmtType::Plugins), "SHOW PLUGINS"),
+        (show(tidb_ast::ShowStmtType::Profile), "SHOW PROFILE"),
+        (show(tidb_ast::ShowStmtType::Profiles), "SHOW PROFILES"),
         (
-            show(tidb_ast::ShowStmtType::Plugins),
-            "SHOW PLUGINS",
+            show(tidb_ast::ShowStmtType::MasterStatus),
+            "SHOW MASTER STATUS",
         ),
-        (
-            show(tidb_ast::ShowStmtType::Profile),
-            "SHOW PROFILE",
-        ),
-        (
-            show(tidb_ast::ShowStmtType::Profiles),
-            "SHOW PROFILES",
-        ),
-        (show(tidb_ast::ShowStmtType::MasterStatus), "SHOW MASTER STATUS"),
         (show(tidb_ast::ShowStmtType::Privileges), "SHOW PRIVILEGES"),
-        (
-            show(tidb_ast::ShowStmtType::Errors),
-            "SHOW ERRORS",
-        ),
-        (
-            show(tidb_ast::ShowStmtType::Bindings),
-            "SHOW BINDINGS",
-        ),
+        (show(tidb_ast::ShowStmtType::Errors), "SHOW ERRORS"),
+        (show(tidb_ast::ShowStmtType::Bindings), "SHOW BINDINGS"),
         (
             show(tidb_ast::ShowStmtType::BindingCacheStatus),
             "SHOW BINDING_CACHE STATUS",
         ),
-        (
-            show(tidb_ast::ShowStmtType::OpenTables),
-            "SHOW OPEN TABLES",
-        ),
+        (show(tidb_ast::ShowStmtType::OpenTables), "SHOW OPEN TABLES"),
         (
             show(tidb_ast::ShowStmtType::AnalyzeStatus),
             "SHOW ANALYZE STATUS",
         ),
-        (
-            show(tidb_ast::ShowStmtType::Regions),
-            "SHOW TABLE REGIONS",
-        ),
+        (show(tidb_ast::ShowStmtType::Regions), "SHOW TABLE REGIONS"),
         (show(tidb_ast::ShowStmtType::Builtins), "SHOW BUILTINS"),
         (
             show(tidb_ast::ShowStmtType::TableNextRowId),
             "SHOW TABLE NEXT_ROW_ID",
         ),
-        (
-            show(tidb_ast::ShowStmtType::Backups),
-            "SHOW BACKUPS",
-        ),
-        (
-            show(tidb_ast::ShowStmtType::Restores),
-            "SHOW RESTORES",
-        ),
-        (
-            show(tidb_ast::ShowStmtType::Imports),
-            "SHOW IMPORTS",
-        ),
-        (
-            show(tidb_ast::ShowStmtType::Placement),
-            "SHOW PLACEMENT",
-        ),
+        (show(tidb_ast::ShowStmtType::Backups), "SHOW BACKUPS"),
+        (show(tidb_ast::ShowStmtType::Restores), "SHOW RESTORES"),
+        (show(tidb_ast::ShowStmtType::Imports), "SHOW IMPORTS"),
+        (show(tidb_ast::ShowStmtType::Placement), "SHOW PLACEMENT"),
         (
             show(tidb_ast::ShowStmtType::PlacementForDatabase),
             "SHOW PLACEMENT FOR DATABASE",
@@ -272,10 +197,7 @@ fn show_command() {
             show(tidb_ast::ShowStmtType::CreateResourceGroup),
             "SHOW CREATE RESOURCE GROUP",
         ),
-        (
-            show(tidb_ast::ShowStmtType::ImportJobs),
-            "SHOW IMPORT JOBS",
-        ),
+        (show(tidb_ast::ShowStmtType::ImportJobs), "SHOW IMPORT JOBS"),
         (
             show(tidb_ast::ShowStmtType::ImportGroups),
             "SHOW IMPORT GROUPS",
@@ -288,10 +210,7 @@ fn show_command() {
             show(tidb_ast::ShowStmtType::BinlogStatus),
             "SHOW BINARY LOG STATUS",
         ),
-        (
-            show(tidb_ast::ShowStmtType::ReplicaStatus),
-            "SHOW",
-        ),
+        (show(tidb_ast::ShowStmtType::ReplicaStatus), "SHOW"),
         (
             show(tidb_ast::ShowStmtType::Distributions),
             "SHOW DISTRIBUTIONS",
@@ -300,10 +219,7 @@ fn show_command() {
             show(tidb_ast::ShowStmtType::DistributionJobs),
             "SHOW DISTRIBUTION JOB",
         ),
-        (
-            show(tidb_ast::ShowStmtType::Affinity),
-            "SHOW AFFINITY",
-        ),
+        (show(tidb_ast::ShowStmtType::Affinity), "SHOW AFFINITY"),
     ];
 
     for (stmt, expected) in cases {

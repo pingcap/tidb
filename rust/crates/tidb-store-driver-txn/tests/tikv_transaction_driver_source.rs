@@ -31,8 +31,8 @@ use tikv_client::transaction::Transaction;
 use tikv_client::PdClient;
 use tikv_client::TransactionOptions;
 
-use tidb_store_driver_txn::transaction::client::TikvTxn;
 use tidb_kv::{FlagsOp, Key};
+use tidb_store_driver_txn::transaction::client::TikvTxn;
 
 fn runtime() -> Arc<tokio::runtime::Runtime> {
     Arc::new(
@@ -71,10 +71,7 @@ fn begin(
     })
 }
 
-fn driver(
-    pd: &Arc<MockPdClient>,
-    runtime: &Arc<tokio::runtime::Runtime>,
-) -> TikvTxn<MockPdClient> {
+fn driver(pd: &Arc<MockPdClient>, runtime: &Arc<tokio::runtime::Runtime>) -> TikvTxn<MockPdClient> {
     txn_on(pd, runtime, begin(pd, runtime))
 }
 
@@ -91,12 +88,18 @@ fn txn_on(
             tikv_client::Config::default(),
         ))
         .expect("a store over the mock PD");
-    TikvTxn::new_tikv_txn(&tidb_kv::driver::tikv_store::TikvStore::new(runtime.clone(), store), transaction)
+    TikvTxn::new_tikv_txn(
+        &tidb_kv::driver::tikv_store::TikvStore::new(runtime.clone(), store),
+        transaction,
+    )
 }
 
-
 fn call() -> tidb_gocontext::Context {
-    tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), std::time::Duration::from_secs(5)).0
+    tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        std::time::Duration::from_secs(5),
+    )
+    .0
 }
 
 fn k(value: &str) -> Key {
@@ -263,9 +266,14 @@ fn pessimistic_locks_are_acquired_at_statement_time() {
 
     // Statement-time lock acquisition, then a write under that lock.
     txn.lock_keys(
-        &mut tikv_client::kv::LockContext::new(txn.start_ts(), i64::MAX, std::time::SystemTime::now()),
+        &mut tikv_client::kv::LockContext::new(
+            txn.start_ts(),
+            i64::MAX,
+            std::time::SystemTime::now(),
+        ),
         &[k("row")].map(|key| key.as_bytes().to_vec()),
-    ).unwrap();
+    )
+    .unwrap();
     txn.set(k("row"), b"v2".to_vec()).unwrap();
     txn.kv_commit().expect("pessimistic commit succeeds");
 
@@ -429,7 +437,8 @@ fn strict_assertion_failures_survive_the_native_commit_boundary() {
         ("missing", AssertionOp::AssertExist, Assertion::Exist),
     ] {
         let mut txn = driver(&pd, &runtime);
-        txn.kv_txn.inner_mut()
+        txn.kv_txn
+            .inner_mut()
             .set_assertion_level(AssertionLevel::Strict);
         let start_ts = txn.start_ts();
         txn.set(k(key), b"new".to_vec()).unwrap();
@@ -443,7 +452,8 @@ fn strict_assertion_failures_survive_the_native_commit_boundary() {
             .unwrap_or_else(|| panic!("assertion identity lost: {error}"))
             .assertion_failed
             .clone();
-        let (existing_start_ts, existing_commit_ts) = (failed.existing_start_ts, failed.existing_commit_ts);
+        let (existing_start_ts, existing_commit_ts) =
+            (failed.existing_start_ts, failed.existing_commit_ts);
         assert_eq!(failed.key, key.as_bytes());
         assert_eq!(failed.assertion, assertion as i32);
         assert_eq!(failed.start_ts, start_ts);
@@ -468,12 +478,16 @@ fn test_named_keyspace_duplicate_key() {
     let pd = mock_store();
     let begin_named = || {
         let timestamp = runtime.block_on(pd.clone().get_timestamp()).unwrap();
-        txn_on(&pd, &runtime, Transaction::new(
+        txn_on(
+            &pd,
+            &runtime,
+            Transaction::new(
                 timestamp,
                 pd.clone(),
                 TransactionOptions::new_optimistic(),
                 Keyspace::try_enable(7).unwrap(),
-            ))
+            ),
+        )
     };
     let mut seed = begin_named();
     seed.set(k("occupied"), b"existing".to_vec()).unwrap();
@@ -489,7 +503,10 @@ fn test_named_keyspace_duplicate_key() {
     // `genKeyExistsError` of a key outside the table space.
     let error = txn.commit(&call()).unwrap_err();
     assert!(tidb_kv::ERR_KEY_EXISTS.equal(Some(&*error)), "{error}");
-    assert_eq!(error.to_string(), "[kv:1062]Duplicate entry '6f63637570696564' for key 'UNKNOWN'");
+    assert_eq!(
+        error.to_string(),
+        "[kv:1062]Duplicate entry '6f63637570696564' for key 'UNKNOWN'"
+    );
 }
 
 /// Go `zzprobe/o15_named_txn.TestNamedKeyspaceCommitTSExpired`: a decoded

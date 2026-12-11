@@ -18,15 +18,15 @@
 //! extension trait over [`CompilerSession`], the session primitives the
 //! compiler reads.
 
-use crate::{SessionExtendedInfoSchema, DriverError};
+use crate::{DriverError, SessionExtendedInfoSchema};
 use tidb_ast::Stmt;
 
 // modules
 pub mod count_stmt_node;
 pub mod explain;
+pub mod non_prepared_plan_cache;
 pub mod prepared;
 pub mod prepared_ast;
-pub mod non_prepared_plan_cache;
 
 // traits
 pub use explain::ExplainCompile;
@@ -36,7 +36,9 @@ pub mod plan_cacheable_checker;
 pub use plan_cacheable_checker::PlanCacheableChecker;
 
 /// The session primitives Go's compiler reads through `sctx`.
-pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::PlanCacheContext {
+pub trait CompilerSession:
+    crate::admin::AdminExec + tidb_planner::optimize::PlanCacheContext
+{
     /// Go `Preprocess(..., InPrepare)`'s stale read processor: the
     /// `PreprocessorReturn.SnapshotTSEvaluator` each EXECUTE of the statement
     /// being PREPAREd reads at, and the `InfoSchema` the PREPARE plans
@@ -57,18 +59,12 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
         DriverError,
     >;
 
-
     /// Holds an autocommit `EXPLAIN ANALYZE` write's rendering until the
     /// statement committed (Go `runStmt`'s `IsExplainAnalyzeDML` commit
     /// before the `ExplainExec` record set renders).
     fn defer_explain_analyze_render(&mut self, write: crate::AnalyzedWrite);
 
-
-
-
-
-
-/// Whether the statement reads a pinned snapshot (`tidb_snapshot`).
+    /// Whether the statement reads a pinned snapshot (`tidb_snapshot`).
 
     /// The tables the open transaction has staged writes to.
     fn staged_dirty_table_ids(&self) -> Vec<i64>;
@@ -82,7 +78,7 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
     fn historical_read_ts(&self) -> Option<u64>;
     /// Session primitive.
     fn external_timestamp_read_enabled(&self) -> bool;
-/// Go `SessionVars.PreparedStmts` / `PreparedStmtNameToID`.
+    /// Go `SessionVars.PreparedStmts` / `PreparedStmtNameToID`.
     fn prepared_statements_mut(&mut self) -> &mut crate::compiler::prepared::PreparedStore;
 
     /// Go `StmtCtx`'s pending plan-cache refusal, reported at EXECUTE.
@@ -90,16 +86,24 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
 
     /// [`Self::with_catalog_retrieving`] over any way of running the
     /// statement, such as a staged catalog for a write.
-    fn retrieving_memory_tables<T>(&mut self, ctx: &crate::StmtContext, run: impl FnMut(&mut Self) -> Result<T, DriverError>, ) -> Result<T, DriverError>;
+    fn retrieving_memory_tables<T>(
+        &mut self,
+        ctx: &crate::StmtContext,
+        run: impl FnMut(&mut Self) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError>;
     /// Session primitive.
-    fn release_prepared_plans(&self, select: Option<&crate::PlanCacheStmt>, dml: Option<&crate::PlanCacheStmt>);
+    fn release_prepared_plans(
+        &self,
+        select: Option<&crate::PlanCacheStmt>,
+        dml: Option<&crate::PlanCacheStmt>,
+    );
     /// Resolves system-variable scope and visibility before shared planning.
     /// User-variable AST nodes remain intact so the rewriter can observe inline
     /// assignments' declared types in source order.
     fn bind_variables(&mut self, stmt: &mut tidb_ast::Stmt) -> Result<(), DriverError>;
     /// Allocates in the namespace shared by SQL PREPARE and COM_STMT_PREPARE.
     fn allocate_prepared_statement_id(&mut self) -> u32;
-/// Go `SessionVars.PreparedStmts`, read.
+    /// Go `SessionVars.PreparedStmts`, read.
     fn prepared_statements_ref(&self) -> &crate::compiler::prepared::PreparedStore;
 
     /// Session primitive.
@@ -160,12 +164,18 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
     /// path as an `Err`. An `inspect_err` restore is skipped entirely when
     /// `body` unwinds, so a caught panic would leave a HALF-APPLIED statement
     /// in the in-process rows.
-    fn with_staged_catalog<T>(&mut self, body: impl FnOnce(&mut SessionExtendedInfoSchema) -> Result<T, DriverError>, ) -> Result<T, DriverError>;
+    fn with_staged_catalog<T>(
+        &mut self,
+        body: impl FnOnce(&mut SessionExtendedInfoSchema) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError>;
     /// [`Self::require_statement_table_privileges`] for the statement inside
     /// an EXPLAIN, which Go plans under `StmtCtx.InExplainStmt`: every view
     /// `BuildDataSourceFromView` expands then needs SHOW VIEW, and a view
     /// expanded after the first SELECT, both refused with `ErrViewNoExplain`.
-    fn require_explain_statement_privileges(&self, stmt: &tidb_ast::Stmt) -> Result<(), DriverError>;
+    fn require_explain_statement_privileges(
+        &self,
+        stmt: &tidb_ast::Stmt,
+    ) -> Result<(), DriverError>;
     /// `ctx` carrying the session's plan privilege check
     /// ([`crate::table_privilege::check_plan_privilege`]), for a statement
     /// whose plan the executor builds.
@@ -201,7 +211,6 @@ pub trait CompilerSession: crate::admin::AdminExec + tidb_planner::optimize::Pla
     /// it as the process list's `RESOURCE_GROUP` (Go `SetProcessInfo` reads
     /// the statement's group, hint included).
     fn activate_statement_resource_group(&mut self, stmt: &Stmt);
-/// Go `StmtCtx`'s message and affected rows for the OK packet.
+    /// Go `StmtCtx`'s message and affected rows for the OK packet.
     fn set_statement_result(&mut self, message: String, affected_rows: u64);
-
 }

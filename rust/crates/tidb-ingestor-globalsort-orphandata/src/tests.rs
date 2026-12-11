@@ -55,12 +55,20 @@ struct CleanerStorage {
 
 impl CleanerStorage {
     fn with_entries(entries: Vec<WalkEntry>) -> Self {
-        Self { entries: Some(entries), ..Self::default() }
+        Self {
+            entries: Some(entries),
+            ..Self::default()
+        }
     }
 }
 
 impl Storage for CleanerStorage {
-    fn write_file(&self, ctx: &Context, name: &str, data: &[u8]) -> tidb_objstore::error::Result<()> {
+    fn write_file(
+        &self,
+        ctx: &Context,
+        name: &str,
+        data: &[u8],
+    ) -> tidb_objstore::error::Result<()> {
         self.inner.write_file(ctx, name, data)
     }
     fn read_file(&self, ctx: &Context, name: &str) -> tidb_objstore::error::Result<Vec<u8>> {
@@ -72,7 +80,12 @@ impl Storage for CleanerStorage {
     fn delete_file(&self, ctx: &Context, name: &str) -> tidb_objstore::error::Result<()> {
         self.inner.delete_file(ctx, name)
     }
-    fn open(&self, ctx: &Context, path: &str, option: Option<&ReaderOption>) -> tidb_objstore::error::Result<Box<dyn Reader>> {
+    fn open(
+        &self,
+        ctx: &Context,
+        path: &str,
+        option: Option<&ReaderOption>,
+    ) -> tidb_objstore::error::Result<Box<dyn Reader>> {
         self.inner.open(ctx, path, option)
     }
     fn delete_files(&self, ctx: &Context, names: &[String]) -> tidb_objstore::error::Result<()> {
@@ -112,13 +125,23 @@ impl Storage for CleanerStorage {
     fn uri(&self) -> String {
         self.inner.uri()
     }
-    fn create(&self, ctx: &Context, path: &str, option: Option<&WriterOption>) -> tidb_objstore::error::Result<Box<dyn Writer>> {
+    fn create(
+        &self,
+        ctx: &Context,
+        path: &str,
+        option: Option<&WriterOption>,
+    ) -> tidb_objstore::error::Result<Box<dyn Writer>> {
         self.inner.create(ctx, path, option)
     }
     fn rename(&self, ctx: &Context, old: &str, new: &str) -> tidb_objstore::error::Result<()> {
         self.inner.rename(ctx, old, new)
     }
-    fn presign_file(&self, ctx: &Context, file_name: &str, expire: Duration) -> tidb_objstore::error::Result<String> {
+    fn presign_file(
+        &self,
+        ctx: &Context,
+        file_name: &str,
+        expire: Duration,
+    ) -> tidb_objstore::error::Result<String> {
         self.inner.presign_file(ctx, file_name, expire)
     }
     fn close(&self) {
@@ -142,12 +165,19 @@ impl Core for ObserverCore {
     fn with(&self, fields: &[Field]) -> Arc<dyn Core> {
         let mut context = self.context.clone();
         context.extend_from_slice(fields);
-        Arc::new(ObserverCore { logs: self.logs.clone(), context })
+        Arc::new(ObserverCore {
+            logs: self.logs.clone(),
+            context,
+        })
     }
     fn write(&self, entry: &Entry, fields: &[Field]) -> Result<(), String> {
         let mut all = self.context.clone();
         all.extend_from_slice(fields);
-        self.logs.0.lock().unwrap().push((entry.level, entry.message.clone(), all));
+        self.logs
+            .0
+            .lock()
+            .unwrap()
+            .push((entry.level, entry.message.clone(), all));
         Ok(())
     }
     fn level(&self) -> AtomicLevel {
@@ -160,15 +190,26 @@ impl ObservedLogs {
         self.0.lock().unwrap().clone()
     }
     fn with_message(&self, message: &str) -> Vec<Vec<Field>> {
-        self.all().into_iter().filter(|(_, m, _)| m == message).map(|(_, _, fields)| fields).collect()
+        self.all()
+            .into_iter()
+            .filter(|(_, m, _)| m == message)
+            .map(|(_, _, fields)| fields)
+            .collect()
     }
     fn at_level(&self, level: Level) -> Vec<Vec<Field>> {
-        self.all().into_iter().filter(|(l, _, _)| *l == level).map(|(_, _, fields)| fields).collect()
+        self.all()
+            .into_iter()
+            .filter(|(l, _, _)| *l == level)
+            .map(|(_, _, fields)| fields)
+            .collect()
     }
 }
 
 fn field<'a>(fields: &'a [Field], key: &str) -> Option<&'a Value> {
-    fields.iter().find(|field| field.key == key).map(|field| &field.value)
+    fields
+        .iter()
+        .find(|field| field.key == key)
+        .map(|field| &field.value)
 }
 
 /// `Value` has no `PartialEq`: fields compare by their debug form.
@@ -187,7 +228,9 @@ impl<F: Fn(&Context) -> Result<bool, String> + Send + Sync> ActiveProducerChecke
     }
 }
 
-fn checker(f: impl Fn(&Context) -> Result<bool, String> + Send + Sync + 'static) -> Option<Arc<dyn ActiveProducerChecker>> {
+fn checker(
+    f: impl Fn(&Context) -> Result<bool, String> + Send + Sync + 'static,
+) -> Option<Arc<dyn ActiveProducerChecker>> {
     Some(Arc::new(CheckerFn(f)))
 }
 
@@ -204,7 +247,10 @@ fn static_uri(uri: &str) -> Option<Box<dyn Fn() -> String + Send + Sync>> {
 /// Go `newTestCleaner`: a cleaner whose logs are observed.
 fn new_test_cleaner(mut cfg: Config) -> (Cleaner, ObservedLogs) {
     let logs = ObservedLogs::default();
-    cfg.logger = Some(Logger::new(Arc::new(ObserverCore { logs: logs.clone(), context: Vec::new() })));
+    cfg.logger = Some(Logger::new(Arc::new(ObserverCore {
+        logs: logs.clone(),
+        context: Vec::new(),
+    })));
     (Cleaner::new(cfg), logs)
 }
 
@@ -216,11 +262,18 @@ fn factory_of(store: &Arc<CleanerStorage>) -> StoreFactory {
 /// Go `requireGauge`.
 #[track_caller]
 fn require_gauge(expected: f64) {
-    assert_eq!(tidb_metrics::globalsort::GLOBAL_SORT_ORPHAN_DATA_SIZE.with_label_values::<&str>(&[]).get(), expected);
+    assert_eq!(
+        tidb_metrics::globalsort::GLOBAL_SORT_ORPHAN_DATA_SIZE
+            .with_label_values::<&str>(&[])
+            .get(),
+        expected
+    );
 }
 
 fn set_gauge(value: f64) {
-    tidb_metrics::globalsort::GLOBAL_SORT_ORPHAN_DATA_SIZE.with_label_values::<&str>(&[]).set(value);
+    tidb_metrics::globalsort::GLOBAL_SORT_ORPHAN_DATA_SIZE
+        .with_label_values::<&str>(&[])
+        .set(value);
 }
 
 /// Go `requireGaugeAbsent`: the series was reset rather than set.
@@ -258,16 +311,31 @@ fn test_scan() {
     let ctx = bg();
     let store = MemStorage::new();
     store.write_file(&ctx, "123/meta.json", b"123").unwrap();
-    store.write_file(&ctx, "p00000001/456/data", b"45678").unwrap();
+    store
+        .write_file(&ctx, "p00000001/456/data", b"45678")
+        .unwrap();
     store.write_file(&ctx, "unknown/file", b"").unwrap();
-    let objects = vec!["123/meta.json".to_owned(), "p00000001/456/data".to_owned(), "unknown/file".to_owned()];
+    let objects = vec![
+        "123/meta.json".to_owned(),
+        "p00000001/456/data".to_owned(),
+        "unknown/file".to_owned(),
+    ];
     assert_eq!(
         scan_orphan_data(&ctx, &store, &[]).unwrap(),
-        ScanStats { size_bytes: 8, object_count: 3, sample_objects: objects.clone(), truncated: false, deletion_candidates: objects }
+        ScanStats {
+            size_bytes: 8,
+            object_count: 3,
+            sample_objects: objects.clone(),
+            truncated: false,
+            deletion_candidates: objects
+        }
     );
 
     // ignore negative object size
-    let store = CleanerStorage::with_entries(vec![WalkEntry { path: "unknown/file".to_owned(), size: -1 }]);
+    let store = CleanerStorage::with_entries(vec![WalkEntry {
+        path: "unknown/file".to_owned(),
+        size: -1,
+    }]);
     assert_eq!(
         scan_orphan_data(&ctx, &store, &[]).unwrap(),
         ScanStats {
@@ -282,7 +350,9 @@ fn test_scan() {
     // skip retained conflict-row namespace
     let store = MemStorage::new();
     store.write_file(&ctx, "123/meta.json", b"123").unwrap();
-    store.write_file(&ctx, "conflicted-rows/9/3-uuid/0_1", b"conflict").unwrap();
+    store
+        .write_file(&ctx, "conflicted-rows/9/3-uuid/0_1", b"conflict")
+        .unwrap();
     assert_eq!(
         scan_orphan_data(&ctx, &store, &[CONFLICT_PREFIX.to_owned()]).unwrap(),
         ScanStats {
@@ -295,15 +365,22 @@ fn test_scan() {
     );
 
     // sampling and cleanup candidates are independently bounded
-    let entries: Vec<WalkEntry> =
-        (0..=CLEANUP_OBJECT_LIMIT).map(|i| WalkEntry { path: format!("object-{i:02}/file"), size: 1 }).collect();
+    let entries: Vec<WalkEntry> = (0..=CLEANUP_OBJECT_LIMIT)
+        .map(|i| WalkEntry {
+            path: format!("object-{i:02}/file"),
+            size: 1,
+        })
+        .collect();
     let store = CleanerStorage::with_entries(entries.clone());
     let stats = scan_orphan_data(&ctx, &store, &[]).unwrap();
     assert_eq!(stats.object_count, entries.len() as i64);
     assert_eq!(stats.sample_objects.len(), SAMPLE_OBJECT_LIMIT);
     assert_eq!(stats.deletion_candidates.len(), CLEANUP_OBJECT_LIMIT);
     assert_eq!(stats.deletion_candidates[0], entries[0].path);
-    assert_eq!(stats.deletion_candidates[CLEANUP_OBJECT_LIMIT - 1], entries[CLEANUP_OBJECT_LIMIT - 1].path);
+    assert_eq!(
+        stats.deletion_candidates[CLEANUP_OBJECT_LIMIT - 1],
+        entries[CLEANUP_OBJECT_LIMIT - 1].path
+    );
     assert!(stats.truncated);
     assert_eq!(stats.sample_objects[0], entries[0].path);
 }
@@ -323,7 +400,9 @@ fn test_cleaner_deletes_only_scanned_keys() {
     let (cleaner, _) = new_test_cleaner(Config {
         active_producer_checker: checker(move |_| {
             if counted.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
-                writer.write_file(&Context::background(), new_key, b"new").unwrap();
+                writer
+                    .write_file(&Context::background(), new_key, b"new")
+                    .unwrap();
             }
             Ok(false)
         }),
@@ -355,7 +434,10 @@ fn test_cleaner_fails_closed_without_checker() {
     set_gauge(37.0);
     let factory_calls = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&factory_calls);
-    let (cleaner, _) = new_test_cleaner(Config { get_storage_uri: static_uri("memstore:///orphandata"), ..Config::default() });
+    let (cleaner, _) = new_test_cleaner(Config {
+        get_storage_uri: static_uri("memstore:///orphandata"),
+        ..Config::default()
+    });
     let cleaner = cleaner.with_store_factory(Box::new(move |_, _| {
         counted.fetch_add(1, Ordering::SeqCst);
         Ok(mem_store() as Arc<dyn Storage>)
@@ -371,7 +453,9 @@ fn test_cleaner_bounds_each_sweep() {
     let ctx = bg();
     let store = mem_store();
     for i in 0..1001 {
-        store.write_file(&ctx, &format!("123/file-{i:04}"), b"x").unwrap();
+        store
+            .write_file(&ctx, &format!("123/file-{i:04}"), b"x")
+            .unwrap();
     }
     let (cleaner, logs) = new_test_cleaner(Config {
         active_producer_checker: no_producers(),
@@ -383,14 +467,26 @@ fn test_cleaner_bounds_each_sweep() {
     cleaner.trigger(&ctx);
 
     let mut remaining = 0;
-    store.inner.walk_dir(&ctx, None, &mut |_, _| { remaining += 1; Ok(()) }).unwrap();
+    store
+        .inner
+        .walk_dir(&ctx, None, &mut |_, _| {
+            remaining += 1;
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(remaining, 1);
     assert_eq!(store.delete_calls.load(Ordering::SeqCst), 1);
     require_gauge(1001.0);
     let summary = logs.with_message(FINISHED);
     assert_eq!(summary.len(), 1);
-    assert_eq!(field_debug(&summary[0], "object-count"), format!("{:?}", Some(&Value::I64(1001))));
-    assert_eq!(field_debug(&summary[0], "deletion-candidate-count"), format!("{:?}", Some(&Value::I64(1000))));
+    assert_eq!(
+        field_debug(&summary[0], "object-count"),
+        format!("{:?}", Some(&Value::I64(1001)))
+    );
+    assert_eq!(
+        field_debug(&summary[0], "deletion-candidate-count"),
+        format!("{:?}", Some(&Value::I64(1000)))
+    );
     cleaner.trigger(&ctx);
     require_gauge(1.0);
     assert_eq!(store.delete_calls.load(Ordering::SeqCst), 2);
@@ -427,11 +523,20 @@ fn test_cleaner_retries_after_partial_deletion_failure() {
     require_gauge(8.0);
     let warnings = logs.at_level(Level::Warn);
     assert_eq!(warnings.len(), 1);
-    assert_eq!(field_debug(&warnings[0], "deletion-candidate-count"), format!("{:?}", Some(&Value::I64(2))));
+    assert_eq!(
+        field_debug(&warnings[0], "deletion-candidate-count"),
+        format!("{:?}", Some(&Value::I64(2)))
+    );
     let summary = logs.with_message(FINISHED);
     assert_eq!(summary.len(), 1);
-    assert_eq!(field_debug(&summary[0], "size-bytes"), format!("{:?}", Some(&Value::I64(8))));
-    assert_eq!(field_debug(&summary[0], "object-count"), format!("{:?}", Some(&Value::I64(2))));
+    assert_eq!(
+        field_debug(&summary[0], "size-bytes"),
+        format!("{:?}", Some(&Value::I64(8)))
+    );
+    assert_eq!(
+        field_debug(&summary[0], "object-count"),
+        format!("{:?}", Some(&Value::I64(2)))
+    );
     let all = logs.all();
     assert_eq!((all[0].0, all[1].0), (Level::Warn, Level::Info));
     require_not_logged(&logs, &[&uri, SECRET]);
@@ -447,7 +552,15 @@ fn test_cleaner_retries_after_partial_deletion_failure() {
 /// Go "cleanup preserves objects when a gate or scan fails".
 #[test]
 fn test_cleaner_preserves_objects_when_a_gate_or_scan_fails() {
-    for scenario in ["first active", "first error", "second active", "second error", "walk error", "walk canceled", "first canceled without error"] {
+    for scenario in [
+        "first active",
+        "first error",
+        "second active",
+        "second error",
+        "walk error",
+        "walk canceled",
+        "first canceled without error",
+    ] {
         set_gauge(37.0);
         let (ctx, cancel) = Context::with_cancel(&bg());
         let cancel = Arc::new(cancel);
@@ -470,10 +583,14 @@ fn test_cleaner_preserves_objects_when_a_gate_or_scan_fails() {
         let (cleaner, _) = new_test_cleaner(Config {
             active_producer_checker: checker(move |_| {
                 let checks = counted.fetch_add(1, Ordering::SeqCst) + 1;
-                if (checks == 1 && scenario == "first active") || (checks == 2 && scenario == "second active") {
+                if (checks == 1 && scenario == "first active")
+                    || (checks == 2 && scenario == "second active")
+                {
                     return Ok(true);
                 }
-                if (checks == 1 && scenario == "first error") || (checks == 2 && scenario == "second error") {
+                if (checks == 1 && scenario == "first error")
+                    || (checks == 2 && scenario == "second error")
+                {
                     return Err("query failed".to_owned());
                 }
                 if checks == 1 && scenario == "first canceled without error" {
@@ -527,7 +644,9 @@ fn test_cleaner_config_dependencies() {
     let reader = Arc::clone(&index);
     let (cleaner, _) = new_test_cleaner(Config {
         active_producer_checker: no_producers(),
-        get_storage_uri: Some(Box::new(move || uris[reader.load(Ordering::SeqCst)].to_owned())),
+        get_storage_uri: Some(Box::new(move || {
+            uris[reader.load(Ordering::SeqCst)].to_owned()
+        })),
         ..Config::default()
     });
     let scanned = Arc::new(Mutex::new(Vec::new()));
@@ -539,7 +658,10 @@ fn test_cleaner_config_dependencies() {
     }));
     cleaner.trigger(&bg());
     cleaner.trigger(&bg());
-    assert_eq!(*scanned.lock().unwrap(), ["memstore:///first", "memstore:///second"]);
+    assert_eq!(
+        *scanned.lock().unwrap(),
+        ["memstore:///first", "memstore:///second"]
+    );
 }
 
 fn failing_factory(calls: &Arc<AtomicUsize>, message: String) -> StoreFactory {
@@ -562,7 +684,10 @@ fn test_cleaner_first_gate() {
         get_storage_uri: static_uri("s3://bucket/prefix"),
         ..Config::default()
     });
-    let cleaner = cleaner.with_store_factory(failing_factory(&factory_calls, "unexpected factory call".to_owned()));
+    let cleaner = cleaner.with_store_factory(failing_factory(
+        &factory_calls,
+        "unexpected factory call".to_owned(),
+    ));
     cleaner.trigger(&bg());
     assert_eq!(factory_calls.load(Ordering::SeqCst), 0);
     // the previous value is kept while producers are active.
@@ -575,12 +700,17 @@ fn test_cleaner_first_gate() {
         get_storage_uri: static_uri("s3://bucket/prefix"),
         ..Config::default()
     });
-    let cleaner = cleaner.with_store_factory(failing_factory(&factory_calls, "unexpected factory call".to_owned()));
+    let cleaner = cleaner.with_store_factory(failing_factory(
+        &factory_calls,
+        "unexpected factory call".to_owned(),
+    ));
     cleaner.trigger(&bg());
     assert_eq!(factory_calls.load(Ordering::SeqCst), 0);
     require_gauge(37.0);
     assert_eq!(logs.at_level(Level::Warn).len(), 1);
-    assert!(matches!(field(&logs.all()[0].2, "error"), Some(Value::Str(error)) if error.contains("first gate failed")));
+    assert!(
+        matches!(field(&logs.all()[0].2, "error"), Some(Value::Str(error)) if error.contains("first gate failed"))
+    );
 
     // empty URI does nothing
     let calls = Arc::new(AtomicUsize::new(0));
@@ -593,7 +723,10 @@ fn test_cleaner_first_gate() {
         get_storage_uri: static_uri(""),
         ..Config::default()
     });
-    let cleaner = cleaner.with_store_factory(failing_factory(&factory_calls, "unexpected factory call".to_owned()));
+    let cleaner = cleaner.with_store_factory(failing_factory(
+        &factory_calls,
+        "unexpected factory call".to_owned(),
+    ));
     cleaner.trigger(&bg());
     assert_eq!(factory_calls.load(Ordering::SeqCst), 0);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -654,38 +787,72 @@ fn test_cleaner_configured_stores() {
         get_storage_uri: static_uri("memstore:///orphandata"),
         ..Config::default()
     });
-    cleaner.with_store_factory(factory_of(&store)).trigger(&bg());
+    cleaner
+        .with_store_factory(factory_of(&store))
+        .trigger(&bg());
     assert_eq!(store.close_count.load(Ordering::SeqCst), 1);
     require_gauge(0.0);
     assert_eq!(logs.with_message(FINISHED).len(), 1);
 
     // configured nonempty store
     let uri = "s3://bucket/prefix?AcCeSs_KeY=success-ak&SeCrEt_AcCeSs_KeY=success%2Bsk&SeSsIoN_ToKeN=success-token";
-    let entries = (0..=10).rev().map(|i| WalkEntry { path: format!("prefix-{i:02}/file"), size: i + 1 }).collect();
+    let entries = (0..=10)
+        .rev()
+        .map(|i| WalkEntry {
+            path: format!("prefix-{i:02}/file"),
+            size: i + 1,
+        })
+        .collect();
     let store = Arc::new(CleanerStorage::with_entries(entries));
     let (cleaner, logs) = new_test_cleaner(Config {
         active_producer_checker: no_producers(),
         get_storage_uri: static_uri(uri),
         ..Config::default()
     });
-    cleaner.with_store_factory(factory_of(&store)).trigger(&bg());
+    cleaner
+        .with_store_factory(factory_of(&store))
+        .trigger(&bg());
     assert_eq!(store.close_count.load(Ordering::SeqCst), 1);
     require_gauge(66.0);
     let summary = logs.with_message(FINISHED);
     assert_eq!(summary.len(), 1);
     assert!(field(&summary[0], "storage-uri").is_none());
-    assert_eq!(field_debug(&summary[0], "size-bytes"), format!("{:?}", Some(&Value::I64(66))));
-    assert_eq!(field_debug(&summary[0], "object-count"), format!("{:?}", Some(&Value::I64(11))));
-    let samples: Vec<Value> = (1..=10).rev().map(|i| Value::Str(format!("prefix-{i:02}/file"))).collect();
-    assert_eq!(field_debug(&summary[0], "sample-objects"), format!("{:?}", Some(&Value::Array(samples))));
-    assert_eq!(field_debug(&summary[0], "sample-truncated"), format!("{:?}", Some(&Value::Bool(true))));
-    require_not_logged(&logs, &["success-ak", "success+sk", "success-token", "success%2Bsk"]);
+    assert_eq!(
+        field_debug(&summary[0], "size-bytes"),
+        format!("{:?}", Some(&Value::I64(66)))
+    );
+    assert_eq!(
+        field_debug(&summary[0], "object-count"),
+        format!("{:?}", Some(&Value::I64(11)))
+    );
+    let samples: Vec<Value> = (1..=10)
+        .rev()
+        .map(|i| Value::Str(format!("prefix-{i:02}/file")))
+        .collect();
+    assert_eq!(
+        field_debug(&summary[0], "sample-objects"),
+        format!("{:?}", Some(&Value::Array(samples)))
+    );
+    assert_eq!(
+        field_debug(&summary[0], "sample-truncated"),
+        format!("{:?}", Some(&Value::Bool(true)))
+    );
+    require_not_logged(
+        &logs,
+        &["success-ak", "success+sk", "success-token", "success%2Bsk"],
+    );
 
     // retained prefixes are not orphan data
     set_gauge(37.0);
     let store = Arc::new(CleanerStorage::with_entries(vec![
-        WalkEntry { path: "123/meta.json".to_owned(), size: 5 },
-        WalkEntry { path: format!("{CONFLICT_PREFIX}9/3-uuid/0_1"), size: 41 },
+        WalkEntry {
+            path: "123/meta.json".to_owned(),
+            size: 5,
+        },
+        WalkEntry {
+            path: format!("{CONFLICT_PREFIX}9/3-uuid/0_1"),
+            size: 41,
+        },
     ]));
     let (cleaner, logs) = new_test_cleaner(Config {
         active_producer_checker: no_producers(),
@@ -693,11 +860,16 @@ fn test_cleaner_configured_stores() {
         retained_prefixes: vec![CONFLICT_PREFIX.to_owned()],
         ..Config::default()
     });
-    cleaner.with_store_factory(factory_of(&store)).trigger(&bg());
+    cleaner
+        .with_store_factory(factory_of(&store))
+        .trigger(&bg());
     require_gauge(5.0);
     let summary = logs.with_message(FINISHED);
     assert_eq!(summary.len(), 1);
-    assert_eq!(field_debug(&summary[0], "object-count"), format!("{:?}", Some(&Value::I64(1))));
+    assert_eq!(
+        field_debug(&summary[0], "object-count"),
+        format!("{:?}", Some(&Value::I64(1)))
+    );
 
     // configured Azure URI is omitted
     let uri = "azure://container/prefix?AcCoUnT_KeY=azure-account&SaS-ToKeN=azure%2Bsas&EnCrYpTiOn-KeY=azure-encryption";
@@ -707,13 +879,23 @@ fn test_cleaner_configured_stores() {
         get_storage_uri: static_uri(uri),
         ..Config::default()
     });
-    cleaner.with_store_factory(factory_of(&store)).trigger(&bg());
+    cleaner
+        .with_store_factory(factory_of(&store))
+        .trigger(&bg());
     assert_eq!(store.close_count.load(Ordering::SeqCst), 1);
     require_gauge(0.0);
     let summary = logs.with_message(FINISHED);
     assert_eq!(summary.len(), 1);
     assert!(field(&summary[0], "storage-uri").is_none());
-    require_not_logged(&logs, &["azure-account", "azure+sas", "azure-encryption", "azure%2Bsas"]);
+    require_not_logged(
+        &logs,
+        &[
+            "azure-account",
+            "azure+sas",
+            "azure-encryption",
+            "azure%2Bsas",
+        ],
+    );
 }
 
 /// Go "task appears at the second gate", "second gate query error" and
@@ -723,7 +905,10 @@ fn test_cleaner_second_gate_and_walk_error() {
     // task appears at the second gate
     set_gauge(37.0);
     let candidate = "candidate-prefix/";
-    let store = Arc::new(CleanerStorage::with_entries(vec![WalkEntry { path: format!("{candidate}file"), size: 41 }]));
+    let store = Arc::new(CleanerStorage::with_entries(vec![WalkEntry {
+        path: format!("{candidate}file"),
+        size: 41,
+    }]));
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
     let (cleaner, logs) = new_test_cleaner(Config {
@@ -731,22 +916,35 @@ fn test_cleaner_second_gate_and_walk_error() {
         get_storage_uri: static_uri("memstore:///orphandata"),
         ..Config::default()
     });
-    cleaner.with_store_factory(factory_of(&store)).trigger(&bg());
+    cleaner
+        .with_store_factory(factory_of(&store))
+        .trigger(&bg());
     assert_eq!(store.close_count.load(Ordering::SeqCst), 1);
     // the previous value is kept while producers are active.
     require_gauge(37.0);
     assert!(logs.with_message(FINISHED).is_empty());
-    let discarded = logs.with_message("global sort orphan data cleaner discarded scan because tasks appeared");
+    let discarded =
+        logs.with_message("global sort orphan data cleaner discarded scan because tasks appeared");
     assert_eq!(discarded.len(), 1);
     assert_eq!(logs.at_level(Level::Info).len(), 1);
-    for key in ["storage-uri", "task-count", "size-bytes", "object-count", "sample-objects", "sample-truncated"] {
+    for key in [
+        "storage-uri",
+        "task-count",
+        "size-bytes",
+        "object-count",
+        "sample-objects",
+        "sample-truncated",
+    ] {
         assert!(field(&discarded[0], key).is_none(), "{key}");
     }
     require_not_logged(&logs, &[candidate]);
 
     // second gate query error
     set_gauge(37.0);
-    let store = Arc::new(CleanerStorage::with_entries(vec![WalkEntry { path: "candidate-prefix/file".to_owned(), size: 41 }]));
+    let store = Arc::new(CleanerStorage::with_entries(vec![WalkEntry {
+        path: "candidate-prefix/file".to_owned(),
+        size: 41,
+    }]));
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&calls);
     let (cleaner, logs) = new_test_cleaner(Config {
@@ -760,7 +958,9 @@ fn test_cleaner_second_gate_and_walk_error() {
         get_storage_uri: static_uri("memstore:///orphandata"),
         ..Config::default()
     });
-    cleaner.with_store_factory(factory_of(&store)).trigger(&bg());
+    cleaner
+        .with_store_factory(factory_of(&store))
+        .trigger(&bg());
     assert_eq!(store.close_count.load(Ordering::SeqCst), 1);
     require_gauge(37.0);
     assert_eq!(logs.at_level(Level::Warn).len(), 1);
@@ -779,7 +979,9 @@ fn test_cleaner_second_gate_and_walk_error() {
         ),
         ..Config::default()
     });
-    cleaner.with_store_factory(factory_of(&store)).trigger(&bg());
+    cleaner
+        .with_store_factory(factory_of(&store))
+        .trigger(&bg());
     assert_eq!(store.close_count.load(Ordering::SeqCst), 1);
     require_gauge(37.0);
     let warnings = logs.at_level(Level::Warn);
@@ -841,7 +1043,10 @@ fn test_cleaner_cancellation() {
     set_gauge(37.0);
     let (ctx, cancel) = Context::with_cancel(&bg());
     let cancel = Arc::new(cancel);
-    let store = Arc::new(CleanerStorage::with_entries(vec![WalkEntry { path: "candidate-prefix/file".to_owned(), size: 41 }]));
+    let store = Arc::new(CleanerStorage::with_entries(vec![WalkEntry {
+        path: "candidate-prefix/file".to_owned(),
+        size: 41,
+    }]));
     let calls = Arc::new(AtomicUsize::new(0));
     let (counted, canceller) = (Arc::clone(&calls), Arc::clone(&cancel));
     let (cleaner, logs) = new_test_cleaner(Config {
@@ -866,7 +1071,9 @@ fn test_cleaner_cancellation() {
     let (ctx, cancel) = Context::with_cancel(&bg());
     let cancel = Arc::new(cancel);
     let store = mem_store();
-    store.write_file(&ctx, "candidate-prefix/file", b"data").unwrap();
+    store
+        .write_file(&ctx, "candidate-prefix/file", b"data")
+        .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let (counted, canceller) = (Arc::clone(&calls), Arc::clone(&cancel));
     let (cleaner, logs) = new_test_cleaner(Config {

@@ -21,10 +21,15 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use parquet::basic::{ConvertedType, LogicalType as PqLogicalType, TimeUnit as PqTimeUnit, Type as PhysicalType};
-use parquet::column::reader::{get_column_reader, get_typed_column_reader, ColumnReader, ColumnReaderImpl};
+use parquet::basic::{
+    ConvertedType, LogicalType as PqLogicalType, TimeUnit as PqTimeUnit, Type as PhysicalType,
+};
+use parquet::column::reader::{
+    get_column_reader, get_typed_column_reader, ColumnReader, ColumnReaderImpl,
+};
 use parquet::data_type::{
-    BoolType, ByteArrayType, DataType, DoubleType, FixedLenByteArrayType, FloatType, Int32Type, Int64Type, Int96Type,
+    BoolType, ByteArrayType, DataType, DoubleType, FixedLenByteArrayType, FloatType, Int32Type,
+    Int64Type, Int96Type,
 };
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
 use parquet::file::properties::ReaderProperties;
@@ -51,7 +56,8 @@ const ROW_GROUP_BUFFER_LIMIT: u64 = 128 * 1024 * 1024;
 /// Go `wholeFileInMemoryThreshold` (ab79433f43c): whole-file preloading's
 /// cap, which keeps the per-parser memory bounded while a small file is read
 /// in one request. A test lowers it.
-static WHOLE_FILE_IN_MEMORY_THRESHOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(32 * 1024 * 1024);
+static WHOLE_FILE_IN_MEMORY_THRESHOLD: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(32 * 1024 * 1024);
 const PAGE_HEADER_READ_BUFFER: u64 = 8 * 1024;
 /// Go limits concurrent column reader construction in `buildRowGroupParser`.
 const COLUMN_OPEN_LIMIT: usize = 8;
@@ -65,7 +71,8 @@ pub struct FileMeta {
 }
 
 /// Go `parsedef.ErrRowTooLarge`'s text.
-pub const ERR_ROW_TOO_LARGE: &str = "size of row cannot exceed the max value of txn-entry-size-limit";
+pub const ERR_ROW_TOO_LARGE: &str =
+    "size of row cannot exceed the max value of txn-entry-size-limit";
 
 /// A storage file read by range (Go `readerWrapper`).
 #[derive(Clone)]
@@ -82,9 +89,12 @@ impl StorageFile {
         let mut start = self.size;
         let mut end = 0;
         for col in group.columns() {
-            let offset = col.dictionary_page_offset().unwrap_or_else(|| col.data_page_offset());
+            let offset = col
+                .dictionary_page_offset()
+                .unwrap_or_else(|| col.data_page_offset());
             let offset = u64::try_from(offset).map_err(|_| "negative Parquet column offset")?;
-            let length = u64::try_from(col.compressed_size()).map_err(|_| "negative Parquet column length")?;
+            let length = u64::try_from(col.compressed_size())
+                .map_err(|_| "negative Parquet column length")?;
             let col_end = offset
                 .checked_add(length)
                 .filter(|&col_end| col_end <= self.size)
@@ -93,8 +103,14 @@ impl StorageFile {
             end = end.max(col_end);
         }
         let mut file = self.clone();
-        if let Some(length) = end.checked_sub(start).filter(|&length| length > 0 && length <= ROW_GROUP_BUFFER_LIMIT) {
-            file.buffered = Some((start, self.get_bytes(start, length as usize).map_err(pq_err)?));
+        if let Some(length) = end
+            .checked_sub(start)
+            .filter(|&length| length > 0 && length <= ROW_GROUP_BUFFER_LIMIT)
+        {
+            file.buffered = Some((
+                start,
+                self.get_bytes(start, length as usize).map_err(pq_err)?,
+            ));
         }
         Ok(file)
     }
@@ -121,7 +137,10 @@ impl Read for StorageRead {
         }
         if self.buffer.position() >= self.buffer.get_ref().len() as u64 {
             let length = (self.file.size - self.position).min(PAGE_HEADER_READ_BUFFER) as usize;
-            let bytes = self.file.get_bytes(self.position, length).map_err(io::Error::other)?;
+            let bytes = self
+                .file
+                .get_bytes(self.position, length)
+                .map_err(io::Error::other)?;
             self.buffer = Cursor::new(bytes);
         }
         let n = self.buffer.read(out)?;
@@ -148,16 +167,30 @@ impl ChunkReader for StorageFile {
     }
 
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
-        if start.checked_add(length as u64).is_none_or(|end| end > self.size) {
-            return Err(parquet::errors::ParquetError::EOF("Parquet range exceeds file size".to_owned()));
+        if start
+            .checked_add(length as u64)
+            .is_none_or(|end| end > self.size)
+        {
+            return Err(parquet::errors::ParquetError::EOF(
+                "Parquet range exceeds file size".to_owned(),
+            ));
         }
-        if let Some(buffer) = self.buffered_from(start).filter(|buffer| length <= buffer.len()) {
+        if let Some(buffer) = self
+            .buffered_from(start)
+            .filter(|buffer| length <= buffer.len())
+        {
             return Ok(buffer.slice(..length));
         }
         let mut buf = vec![0; length];
         if length > 0 {
-            tidb_objstore::read_data_in_range(&self.ctx, self.store.as_ref(), &self.path, start as i64, &mut buf)
-                .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))?;
+            tidb_objstore::read_data_in_range(
+                &self.ctx,
+                self.store.as_ref(),
+                &self.path,
+                start as i64,
+                &mut buf,
+            )
+            .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))?;
         }
         Ok(Bytes::from(buf))
     }
@@ -215,7 +248,9 @@ struct RangeRead {
 
 impl Read for RangeRead {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let length = out.len().min(self.file.range.end.saturating_sub(self.position) as usize);
+        let length = out
+            .len()
+            .min(self.file.range.end.saturating_sub(self.position) as usize);
         if length == 0 {
             return Ok(0);
         }
@@ -250,11 +285,17 @@ impl ChunkReader for StorageRange {
                 "Parquet read starts outside storage range".to_owned(),
             ));
         }
-        Ok(RangeRead { file: self.clone(), position: start })
+        Ok(RangeRead {
+            file: self.clone(),
+            position: start,
+        })
     }
 
     fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
-        if start.checked_add(length as u64).is_none_or(|end| end > self.range.end) {
+        if start
+            .checked_add(length as u64)
+            .is_none_or(|end| end > self.range.end)
+        {
             return Err(parquet::errors::ParquetError::EOF(
                 "Parquet read exceeds storage range".to_owned(),
             ));
@@ -266,7 +307,10 @@ impl ChunkReader for StorageRange {
     }
 }
 
-fn open_columns(file: &StorageFile, metadata: &RowGroupMetaData) -> Result<Vec<StorageRange>, String> {
+fn open_columns(
+    file: &StorageFile,
+    metadata: &RowGroupMetaData,
+) -> Result<Vec<StorageRange>, String> {
     let mut columns = Vec::with_capacity(metadata.num_columns());
     for batch in metadata.columns().chunks(COLUMN_OPEN_LIMIT) {
         let opened = std::thread::scope(|scope| {
@@ -294,8 +338,15 @@ fn open_columns(file: &StorageFile, metadata: &RowGroupMetaData) -> Result<Vec<S
     Ok(columns)
 }
 
-fn read_metadata(ctx: &Context, store: &dyn Storage, path: &str, file_size: i64) -> Result<(u64, ParquetMetaData), String> {
-    let mut reader = store.open(ctx, path, None).map_err(|error| error.to_string())?;
+fn read_metadata(
+    ctx: &Context,
+    store: &dyn Storage,
+    path: &str,
+    file_size: i64,
+) -> Result<(u64, ParquetMetaData), String> {
+    let mut reader = store
+        .open(ctx, path, None)
+        .map_err(|error| error.to_string())?;
     let size = if file_size > 0 {
         file_size as u64
     } else {
@@ -312,7 +363,9 @@ fn read_metadata(ctx: &Context, store: &dyn Storage, path: &str, file_size: i64)
         }
     };
     let file = StorageRange::new(0..size, reader);
-    let metadata = ParquetMetaDataReader::new().parse_and_finish(&file).map_err(pq_err)?;
+    let metadata = ParquetMetaDataReader::new()
+        .parse_and_finish(&file)
+        .map_err(pq_err)?;
     Ok((size, metadata))
 }
 
@@ -337,15 +390,31 @@ fn logical_type_of(desc: &parquet::schema::types::ColumnDescriptor) -> LogicalTy
             PqLogicalType::Map => LogicalType::Map,
             PqLogicalType::List => LogicalType::List,
             PqLogicalType::Enum => LogicalType::Enum,
-            PqLogicalType::Decimal { scale, precision } => LogicalType::Decimal { precision, scale },
+            PqLogicalType::Decimal { scale, precision } => {
+                LogicalType::Decimal { precision, scale }
+            }
             PqLogicalType::Date => LogicalType::Date,
-            PqLogicalType::Time { is_adjusted_to_u_t_c, unit } => {
-                LogicalType::Time { adjusted_to_utc: is_adjusted_to_u_t_c, unit: time_unit(&unit) }
-            }
-            PqLogicalType::Timestamp { is_adjusted_to_u_t_c, unit } => {
-                LogicalType::Timestamp { adjusted_to_utc: is_adjusted_to_u_t_c, unit: time_unit(&unit) }
-            }
-            PqLogicalType::Integer { bit_width, is_signed } => LogicalType::Int { bit_width, signed: is_signed },
+            PqLogicalType::Time {
+                is_adjusted_to_u_t_c,
+                unit,
+            } => LogicalType::Time {
+                adjusted_to_utc: is_adjusted_to_u_t_c,
+                unit: time_unit(&unit),
+            },
+            PqLogicalType::Timestamp {
+                is_adjusted_to_u_t_c,
+                unit,
+            } => LogicalType::Timestamp {
+                adjusted_to_utc: is_adjusted_to_u_t_c,
+                unit: time_unit(&unit),
+            },
+            PqLogicalType::Integer {
+                bit_width,
+                is_signed,
+            } => LogicalType::Int {
+                bit_width,
+                signed: is_signed,
+            },
             PqLogicalType::Unknown => LogicalType::Null,
             PqLogicalType::Json => LogicalType::Json,
             PqLogicalType::Bson => LogicalType::Bson,
@@ -361,12 +430,27 @@ fn logical_type_of(desc: &parquet::schema::types::ColumnDescriptor) -> LogicalTy
         ConvertedType::MAP | ConvertedType::MAP_KEY_VALUE => LogicalType::Map,
         ConvertedType::LIST => LogicalType::List,
         ConvertedType::ENUM => LogicalType::Enum,
-        ConvertedType::DECIMAL => LogicalType::Decimal { precision: desc.type_precision(), scale: desc.type_scale() },
+        ConvertedType::DECIMAL => LogicalType::Decimal {
+            precision: desc.type_precision(),
+            scale: desc.type_scale(),
+        },
         ConvertedType::DATE => LogicalType::Date,
-        ConvertedType::TIME_MILLIS => LogicalType::Time { adjusted_to_utc: true, unit: TimeUnit::Millis },
-        ConvertedType::TIME_MICROS => LogicalType::Time { adjusted_to_utc: true, unit: TimeUnit::Micros },
-        ConvertedType::TIMESTAMP_MILLIS => LogicalType::Timestamp { adjusted_to_utc: true, unit: TimeUnit::Millis },
-        ConvertedType::TIMESTAMP_MICROS => LogicalType::Timestamp { adjusted_to_utc: true, unit: TimeUnit::Micros },
+        ConvertedType::TIME_MILLIS => LogicalType::Time {
+            adjusted_to_utc: true,
+            unit: TimeUnit::Millis,
+        },
+        ConvertedType::TIME_MICROS => LogicalType::Time {
+            adjusted_to_utc: true,
+            unit: TimeUnit::Micros,
+        },
+        ConvertedType::TIMESTAMP_MILLIS => LogicalType::Timestamp {
+            adjusted_to_utc: true,
+            unit: TimeUnit::Millis,
+        },
+        ConvertedType::TIMESTAMP_MICROS => LogicalType::Timestamp {
+            adjusted_to_utc: true,
+            unit: TimeUnit::Micros,
+        },
         ConvertedType::UINT_8 => int(8, false),
         ConvertedType::UINT_16 => int(16, false),
         ConvertedType::UINT_32 => int(32, false),
@@ -382,24 +466,38 @@ fn logical_type_of(desc: &parquet::schema::types::ColumnDescriptor) -> LogicalTy
 }
 
 /// Go `validateParquetLogicalType`.
-fn validate_logical_type(lt: &LogicalType, physical: PhysicalType, type_length: i32) -> Result<(), String> {
+fn validate_logical_type(
+    lt: &LogicalType,
+    physical: PhysicalType,
+    type_length: i32,
+) -> Result<(), String> {
     match lt {
         LogicalType::List
         | LogicalType::Map
         | LogicalType::Interval
         | LogicalType::Unknown(_)
         | LogicalType::Float16
-        | LogicalType::Variant => return Err(format!("unsupported parquet logical type {}", lt.go_string())),
+        | LogicalType::Variant => {
+            return Err(format!(
+                "unsupported parquet logical type {}",
+                lt.go_string()
+            ))
+        }
         _ => {}
     }
     let applicable = match lt {
         LogicalType::None | LogicalType::Null => true,
-        LogicalType::String | LogicalType::Enum | LogicalType::Json | LogicalType::Bson => physical == PhysicalType::BYTE_ARRAY,
+        LogicalType::String | LogicalType::Enum | LogicalType::Json | LogicalType::Bson => {
+            physical == PhysicalType::BYTE_ARRAY
+        }
         LogicalType::Decimal { precision, .. } => match physical {
             PhysicalType::INT32 => (1..=9).contains(precision),
             PhysicalType::INT64 => (1..=18).contains(precision),
             PhysicalType::FIXED_LEN_BYTE_ARRAY => {
-                f64::from(*precision) <= (2f64.powf(8.0 * f64::from(type_length) - 1.0)).log10().floor()
+                f64::from(*precision)
+                    <= (2f64.powf(8.0 * f64::from(type_length) - 1.0))
+                        .log10()
+                        .floor()
             }
             PhysicalType::BYTE_ARRAY => true,
             _ => false,
@@ -407,17 +505,22 @@ fn validate_logical_type(lt: &LogicalType, physical: PhysicalType, type_length: 
         LogicalType::Date => physical == PhysicalType::INT32,
         LogicalType::Time { unit, .. } => {
             (physical == PhysicalType::INT32 && *unit == TimeUnit::Millis)
-                || (physical == PhysicalType::INT64 && matches!(unit, TimeUnit::Micros | TimeUnit::Nanos))
+                || (physical == PhysicalType::INT64
+                    && matches!(unit, TimeUnit::Micros | TimeUnit::Nanos))
         }
         LogicalType::Timestamp { .. } => physical == PhysicalType::INT64,
         LogicalType::Int { bit_width, .. } => {
-            (physical == PhysicalType::INT32 && *bit_width <= 32) || (physical == PhysicalType::INT64 && *bit_width == 64)
+            (physical == PhysicalType::INT32 && *bit_width <= 32)
+                || (physical == PhysicalType::INT64 && *bit_width == 64)
         }
         LogicalType::Uuid => physical == PhysicalType::FIXED_LEN_BYTE_ARRAY && type_length == 16,
         _ => false,
     };
     if !applicable {
-        return Err(format!("logical type {} is not applicable to physical type {physical}", lt.go_string()));
+        return Err(format!(
+            "logical type {} is not applicable to physical type {physical}",
+            lt.go_string()
+        ));
     }
     Ok(())
 }
@@ -434,7 +537,14 @@ struct ColumnIter<T: DataType> {
 
 impl<T: DataType> ColumnIter<T> {
     fn new(reader: ColumnReaderImpl<T>, max_def_level: i16) -> Self {
-        Self { reader, max_def_level, values: Vec::new(), defs: Vec::new(), level_pos: 0, value_pos: 0 }
+        Self {
+            reader,
+            max_def_level,
+            values: Vec::new(),
+            defs: Vec::new(),
+            level_pos: 0,
+            value_pos: 0,
+        }
     }
 
     /// The next value, `None` for NULL.
@@ -446,7 +556,12 @@ impl<T: DataType> ColumnIter<T> {
             self.value_pos = 0;
             let (records, _, _) = self
                 .reader
-                .read_records(READ_BATCH_SIZE, Some(&mut self.defs), None, &mut self.values)
+                .read_records(
+                    READ_BATCH_SIZE,
+                    Some(&mut self.defs),
+                    None,
+                    &mut self.values,
+                )
                 .map_err(pq_err)?;
             if records == 0 {
                 return Err("parquet column has fewer values than rows".to_owned());
@@ -481,12 +596,24 @@ enum AnyIter {
 impl AnyIter {
     fn new(reader: ColumnReader, max_def_level: i16) -> Self {
         match reader {
-            r @ ColumnReader::BoolColumnReader(_) => Self::Bool(ColumnIter::new(get_typed_column_reader(r), max_def_level)),
-            r @ ColumnReader::Int32ColumnReader(_) => Self::Int32(ColumnIter::new(get_typed_column_reader(r), max_def_level)),
-            r @ ColumnReader::Int64ColumnReader(_) => Self::Int64(ColumnIter::new(get_typed_column_reader(r), max_def_level)),
-            r @ ColumnReader::Int96ColumnReader(_) => Self::Int96(ColumnIter::new(get_typed_column_reader(r), max_def_level)),
-            r @ ColumnReader::FloatColumnReader(_) => Self::Float(ColumnIter::new(get_typed_column_reader(r), max_def_level)),
-            r @ ColumnReader::DoubleColumnReader(_) => Self::Double(ColumnIter::new(get_typed_column_reader(r), max_def_level)),
+            r @ ColumnReader::BoolColumnReader(_) => {
+                Self::Bool(ColumnIter::new(get_typed_column_reader(r), max_def_level))
+            }
+            r @ ColumnReader::Int32ColumnReader(_) => {
+                Self::Int32(ColumnIter::new(get_typed_column_reader(r), max_def_level))
+            }
+            r @ ColumnReader::Int64ColumnReader(_) => {
+                Self::Int64(ColumnIter::new(get_typed_column_reader(r), max_def_level))
+            }
+            r @ ColumnReader::Int96ColumnReader(_) => {
+                Self::Int96(ColumnIter::new(get_typed_column_reader(r), max_def_level))
+            }
+            r @ ColumnReader::FloatColumnReader(_) => {
+                Self::Float(ColumnIter::new(get_typed_column_reader(r), max_def_level))
+            }
+            r @ ColumnReader::DoubleColumnReader(_) => {
+                Self::Double(ColumnIter::new(get_typed_column_reader(r), max_def_level))
+            }
             r @ ColumnReader::ByteArrayColumnReader(_) => {
                 Self::ByteArray(ColumnIter::new(get_typed_column_reader(r), max_def_level))
             }
@@ -572,13 +699,21 @@ pub fn session_zone(zone: tidb_timeutil::TimeZone) -> SessionTimeZone {
     match zone {
         tidb_timeutil::TimeZone::Local => SessionTimeZone::Local,
         tidb_timeutil::TimeZone::Named(zone) => SessionTimeZone::Named(zone),
-        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => SessionTimeZone::Fixed { name, offset_secs },
+        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
+            SessionTimeZone::Fixed { name, offset_secs }
+        }
     }
 }
 
 impl Parser {
     /// Go `NewParser`: opens the file's footer and the first row group.
-    pub fn new(ctx: &Context, store: Arc<dyn Storage>, path: &str, file_size: i64, meta: FileMeta) -> Result<Self, String> {
+    pub fn new(
+        ctx: &Context,
+        store: Arc<dyn Storage>,
+        path: &str,
+        file_size: i64,
+        meta: FileMeta,
+    ) -> Result<Self, String> {
         // Go `prepareReader`: a positive, exact file size within
         // `wholeFileInMemoryThreshold` is read in one request, and its footer
         // and row groups come from that buffer.
@@ -586,14 +721,28 @@ impl Parser {
         let preload = u64::try_from(file_size).is_ok_and(|size| size > 0 && size <= threshold);
         let (size, metadata, file) = if preload {
             let size = file_size as u64;
-            let mut file = StorageFile { ctx: ctx.clone(), store, path: Arc::from(path), size, buffered: None };
+            let mut file = StorageFile {
+                ctx: ctx.clone(),
+                store,
+                path: Arc::from(path),
+                size,
+                buffered: None,
+            };
             let bytes = file.get_bytes(0, size as usize).map_err(pq_err)?;
-            let metadata = ParquetMetaDataReader::new().parse_and_finish(&bytes).map_err(pq_err)?;
+            let metadata = ParquetMetaDataReader::new()
+                .parse_and_finish(&bytes)
+                .map_err(pq_err)?;
             file.buffered = Some((0, bytes));
             (size, metadata, file)
         } else {
             let (size, metadata) = read_metadata(ctx, store.as_ref(), path, file_size)?;
-            let file = StorageFile { ctx: ctx.clone(), store, path: Arc::from(path), size, buffered: None };
+            let file = StorageFile {
+                ctx: ctx.clone(),
+                store,
+                path: Arc::from(path),
+                size,
+                buffered: None,
+            };
             (size, metadata, file)
         };
         let file_meta = metadata.file_metadata();
@@ -601,7 +750,9 @@ impl Parser {
         if schema.columns().iter().any(|c| c.max_rep_level() > 0) {
             return Err("nested or repeated Parquet fields are unsupported".to_owned());
         }
-        let loc = meta.loc.unwrap_or_else(|| session_zone(tidb_timeutil::system_location()));
+        let loc = meta
+            .loc
+            .unwrap_or_else(|| session_zone(tidb_timeutil::system_location()));
         // Go `fallback.String()`: the location's name.
         let fallback = match &loc {
             SessionTimeZone::Named(tz) => tz.name().to_owned(),
@@ -610,9 +761,16 @@ impl Parser {
         };
         let kv: Vec<(&str, Option<&str>)> = file_meta
             .key_value_metadata()
-            .map(|kv| kv.iter().map(|e| (e.key.as_str(), e.value.as_deref())).collect())
+            .map(|kv| {
+                kv.iter()
+                    .map(|e| (e.key.as_str(), e.value.as_deref()))
+                    .collect()
+            })
             .unwrap_or_default();
-        let info = FileInfo { kv, created_by: file_meta.created_by() };
+        let info = FileInfo {
+            kv,
+            created_by: file_meta.created_by(),
+        };
         let mut col_types = Vec::with_capacity(schema.num_columns());
         let mut col_names = Vec::with_capacity(schema.num_columns());
         let mut max_def_levels = Vec::with_capacity(schema.num_columns());
@@ -623,15 +781,15 @@ impl Parser {
             validate_logical_type(&logical_type, desc.physical_type(), desc.type_length())
                 .map_err(|e| format!("column {:?}: {e}", desc.name()))?;
             let spark_rebase_micros = match desc.physical_type() {
-                PhysicalType::INT32 if logical_type == LogicalType::Date => SparkRebaseMicrosLookup::from_metadata(
-                    &info,
-                    SPARK_DATETIME_REBASE_CUTOFF,
-                    SPARK_LEGACY_DATE_TIME_METADATA_KEY,
-                    &fallback,
-                )?,
-                PhysicalType::INT64
-                    if matches!(logical_type, LogicalType::Timestamp { unit, .. } if unit != TimeUnit::Nanos) =>
-                {
+                PhysicalType::INT32 if logical_type == LogicalType::Date => {
+                    SparkRebaseMicrosLookup::from_metadata(
+                        &info,
+                        SPARK_DATETIME_REBASE_CUTOFF,
+                        SPARK_LEGACY_DATE_TIME_METADATA_KEY,
+                        &fallback,
+                    )?
+                }
+                PhysicalType::INT64 if matches!(logical_type, LogicalType::Timestamp { unit, .. } if unit != TimeUnit::Nanos) => {
                     SparkRebaseMicrosLookup::from_metadata(
                         &info,
                         SPARK_DATETIME_REBASE_CUTOFF,
@@ -647,7 +805,10 @@ impl Parser {
                 )?,
                 _ => SparkRebaseMicrosLookup::default(),
             };
-            col_types.push(ParquetColumnType { logical_type, spark_rebase_micros });
+            col_types.push(ParquetColumnType {
+                logical_type,
+                spark_rebase_micros,
+            });
         }
         let total_row_group = metadata.num_row_groups();
         let total_rows = file_meta.num_rows();
@@ -679,27 +840,50 @@ impl Parser {
         let metadata = self.metadata.row_group(self.cur_row_group);
         // Go `getBuilder`: the whole-file preload, else the row group's
         // preload when it fits, else per-column streaming.
-        let file = if self.preloaded { self.file.clone() } else { self.file.with_row_group(metadata)? };
+        let file = if self.preloaded {
+            self.file.clone()
+        } else {
+            self.file.with_row_group(metadata)?
+        };
         let props = Arc::new(ReaderProperties::builder().build());
         let total_rows = metadata.num_rows();
         let mut iterators = Vec::with_capacity(self.col_types.len());
         if file.buffered.is_some() || total_rows == 0 {
-            let rg = SerializedRowGroupReader::new(Arc::new(file), metadata, None, props).map_err(pq_err)?;
+            let rg = SerializedRowGroupReader::new(Arc::new(file), metadata, None, props)
+                .map_err(pq_err)?;
             for (i, max_def) in self.max_def_levels.iter().enumerate() {
-                iterators.push(AnyIter::new(rg.get_column_reader(i).map_err(pq_err)?, *max_def));
+                iterators.push(AnyIter::new(
+                    rg.get_column_reader(i).map_err(pq_err)?,
+                    *max_def,
+                ));
             }
         } else {
-            let rows = usize::try_from(total_rows).map_err(|_| "invalid Parquet row-group row count")?;
+            let rows =
+                usize::try_from(total_rows).map_err(|_| "invalid Parquet row-group row count")?;
             let streams = open_columns(&file, metadata)?;
-            for ((column, max_def), stream) in metadata.columns().iter().zip(&self.max_def_levels).zip(streams) {
+            for ((column, max_def), stream) in metadata
+                .columns()
+                .iter()
+                .zip(&self.max_def_levels)
+                .zip(streams)
+            {
                 let page_reader = SerializedPageReader::new_with_properties(
-                    Arc::new(stream), column, rows, None, Arc::clone(&props),
-                ).map_err(pq_err)?;
+                    Arc::new(stream),
+                    column,
+                    rows,
+                    None,
+                    Arc::clone(&props),
+                )
+                .map_err(pq_err)?;
                 let reader = get_column_reader(column.column_descr_ptr(), Box::new(page_reader));
                 iterators.push(AnyIter::new(reader, *max_def));
             }
         }
-        self.row_group = Some(RowGroupParser { read_rows: 0, total_rows, iterators });
+        self.row_group = Some(RowGroupParser {
+            read_rows: 0,
+            total_rows,
+            iterators,
+        });
         Ok(())
     }
 
@@ -820,7 +1004,11 @@ pub fn read_row_count(ctx: &Context, store: Arc<dyn Storage>, path: &str) -> Res
 
 /// Go `SampleStatisticsFromParquet`: the file's row count and the average
 /// size of its first (at most 1024) rows.
-pub fn sample_statistics_from_parquet(ctx: &Context, path: &str, store: Arc<dyn Storage>) -> Result<(i64, f64), String> {
+pub fn sample_statistics_from_parquet(
+    ctx: &Context,
+    path: &str,
+    store: Arc<dyn Storage>,
+) -> Result<(i64, f64), String> {
     let mut parser = Parser::new(ctx, store, path, 0, FileMeta::default())?;
     if parser.total_row_group == 0 || parser.metadata.row_group(0).num_rows() == 0 {
         return Ok((0, 0.0));

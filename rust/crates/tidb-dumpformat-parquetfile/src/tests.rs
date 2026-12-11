@@ -27,7 +27,9 @@ use super::*;
 fn streaming_page_reader_does_not_load_the_file_suffix() {
     let ctx = Context::background();
     let store = Arc::new(tidb_objstore::MemStorage::new());
-    let data: Vec<u8> = (0..PAGE_HEADER_READ_BUFFER * 3).map(|i| (i % 251) as u8).collect();
+    let data: Vec<u8> = (0..PAGE_HEADER_READ_BUFFER * 3)
+        .map(|i| (i % 251) as u8)
+        .collect();
     store.write_file(&ctx, "page", &data).unwrap();
     let file = StorageFile {
         ctx,
@@ -110,15 +112,28 @@ fn parquet_matches_go_capture() {
         let rec: Value = serde_json::from_str(line).unwrap();
         let case = format!("{} ({})", rec["case"], rec["loc"]);
         use base64::Engine as _;
-        let data = base64::engine::general_purpose::STANDARD.decode(rec["file"].as_str().unwrap()).unwrap();
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(rec["file"].as_str().unwrap())
+            .unwrap();
         let ctx = Context::background();
         let store = Arc::new(tidb_objstore::MemStorage::new());
         store.write_file(&ctx, "f.parquet", &data).unwrap();
         let store: Arc<dyn Storage> = store;
-        assert_eq!(read_row_count(&ctx, store.clone(), "f.parquet").unwrap(), rec["row_count"].as_i64().unwrap(), "{case}");
-        let loc = session_zone(tidb_timeutil::parse_time_zone(rec["loc"].as_str().unwrap()).unwrap());
+        assert_eq!(
+            read_row_count(&ctx, store.clone(), "f.parquet").unwrap(),
+            rec["row_count"].as_i64().unwrap(),
+            "{case}"
+        );
+        let loc =
+            session_zone(tidb_timeutil::parse_time_zone(rec["loc"].as_str().unwrap()).unwrap());
         let meta = FileMeta { loc: Some(loc) };
-        let parser = Parser::new(&ctx, store.clone(), "f.parquet", data.len() as i64, meta.clone());
+        let parser = Parser::new(
+            &ctx,
+            store.clone(),
+            "f.parquet",
+            data.len() as i64,
+            meta.clone(),
+        );
         let mut parser = match parser {
             Ok(p) => p,
             Err(e) => {
@@ -129,7 +144,8 @@ fn parquet_matches_go_capture() {
         };
         let cols: Vec<String> = serde_json::from_value(rec["cols"].clone()).unwrap();
         assert_eq!(parser.columns(), cols, "{case}");
-        let want: Vec<Vec<String>> = serde_json::from_value(rec["rows"].clone()).unwrap_or_default();
+        let want: Vec<Vec<String>> =
+            serde_json::from_value(rec["rows"].clone()).unwrap_or_default();
         let mut got = Vec::new();
         loop {
             match parser.read_row() {
@@ -145,7 +161,8 @@ fn parquet_matches_go_capture() {
         assert_eq!(parser.pos().0, want.len() as i64, "{case}");
         assert_eq!(parser.scanned_pos(), data.len() as i64, "{case}");
         if rec["case"] == "row_groups" {
-            let mut parser = Parser::new(&ctx, store, "f.parquet", data.len() as i64, meta).unwrap();
+            let mut parser =
+                Parser::new(&ctx, store, "f.parquet", data.len() as i64, meta).unwrap();
             assert!(parser.read_row().unwrap());
             let first = parser.last_row().clone();
             let next = want.len() - 1;
@@ -155,7 +172,10 @@ fn parquet_matches_go_capture() {
             assert_eq!(parser.last_row().length, first.length);
             assert!(parser.read_row().unwrap());
             assert_eq!(parser.last_row().row_id, 43);
-            assert_eq!(parser.last_row().row.iter().map(datum).collect::<Vec<_>>(), want[next]);
+            assert_eq!(
+                parser.last_row().row.iter().map(datum).collect::<Vec<_>>(),
+                want[next]
+            );
         }
         checked += 1;
     }
@@ -199,32 +219,54 @@ fn dictionary_encoded_decimal() {
         let mut writer = SerializedFileWriter::new(&mut data, schema, props).unwrap();
         let mut group = writer.next_row_group().unwrap();
         let levels = vec![1i16; ROWS];
-        for (index, value) in byte_arrays.iter().chain(std::iter::once(&oversized)).enumerate() {
+        for (index, value) in byte_arrays
+            .iter()
+            .chain(std::iter::once(&oversized))
+            .enumerate()
+        {
             if index == 2 {
                 let mut column = group.next_column().unwrap().unwrap();
                 let values = vec![FixedLenByteArray::from(vec![0x00, 0x00, 0x30, 0x39]); ROWS];
-                column.typed::<FixedLenByteArrayType>().write_batch(&values, Some(&levels), None).unwrap();
+                column
+                    .typed::<FixedLenByteArrayType>()
+                    .write_batch(&values, Some(&levels), None)
+                    .unwrap();
                 column.close().unwrap();
             }
             let mut column = group.next_column().unwrap().unwrap();
             let values = vec![ByteArray::from(value.clone()); ROWS];
-            column.typed::<ByteArrayType>().write_batch(&values, Some(&levels), None).unwrap();
+            column
+                .typed::<ByteArrayType>()
+                .write_batch(&values, Some(&levels), None)
+                .unwrap();
             column.close().unwrap();
         }
         group.close().unwrap();
         writer.close().unwrap();
     }
-    let reader = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(data.clone())).unwrap();
+    let reader =
+        parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(data.clone())).unwrap();
     use parquet::file::reader::FileReader as _;
     for column in reader.metadata().row_group(0).columns() {
-        assert!(column.dictionary_page_offset().is_some(), "{} is not dictionary encoded", column.column_path());
+        assert!(
+            column.dictionary_page_offset().is_some(),
+            "{} is not dictionary encoded",
+            column.column_path()
+        );
     }
 
     let ctx = Context::background();
     let store = Arc::new(tidb_objstore::MemStorage::new());
     store.write_file(&ctx, "f.parquet", &data).unwrap();
     let store: Arc<dyn Storage> = store;
-    let mut parser = Parser::new(&ctx, store, "f.parquet", data.len() as i64, FileMeta::default()).unwrap();
+    let mut parser = Parser::new(
+        &ctx,
+        store,
+        "f.parquet",
+        data.len() as i64,
+        FileMeta::default(),
+    )
+    .unwrap();
     let expected = [
         "123.45",
         "-123.45",
@@ -297,7 +339,12 @@ impl Storage for CountingStore {
     fn rename(&self, ctx: &Context, old: &str, new: &str) -> ObjResult<()> {
         self.inner.rename(ctx, old, new)
     }
-    fn presign_file(&self, ctx: &Context, file_name: &str, expire: std::time::Duration) -> ObjResult<String> {
+    fn presign_file(
+        &self,
+        ctx: &Context,
+        file_name: &str,
+        expire: std::time::Duration,
+    ) -> ObjResult<String> {
         self.inner.presign_file(ctx, file_name, expire)
     }
 }
@@ -307,7 +354,10 @@ impl Storage for CountingStore {
 /// come from that buffer; a larger one, or an unknown size, streams.
 #[test]
 fn parquet_parser_whole_file_in_memory() {
-    assert_eq!(WHOLE_FILE_IN_MEMORY_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed), 32 << 20);
+    assert_eq!(
+        WHOLE_FILE_IN_MEMORY_THRESHOLD.load(std::sync::atomic::Ordering::Relaxed),
+        32 << 20
+    );
     assert_eq!(ROW_GROUP_BUFFER_LIMIT, 128 << 20);
     let rec = include_str!("../testdata/parquet_go.jsonl")
         .lines()
@@ -315,13 +365,25 @@ fn parquet_parser_whole_file_in_memory() {
         .find(|rec| rec["case"] == "row_groups")
         .unwrap();
     use base64::Engine as _;
-    let data = base64::engine::general_purpose::STANDARD.decode(rec["file"].as_str().unwrap()).unwrap();
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(rec["file"].as_str().unwrap())
+        .unwrap();
     let want: Vec<Vec<String>> = serde_json::from_value(rec["rows"].clone()).unwrap();
     let ctx = Context::background();
     let read_all = |file_size: i64| {
-        let store = Arc::new(CountingStore { inner: tidb_objstore::MemStorage::new(), opens: Default::default() });
+        let store = Arc::new(CountingStore {
+            inner: tidb_objstore::MemStorage::new(),
+            opens: Default::default(),
+        });
         store.inner.write_file(&ctx, "f.parquet", &data).unwrap();
-        let mut parser = Parser::new(&ctx, store.clone(), "f.parquet", file_size, FileMeta::default()).unwrap();
+        let mut parser = Parser::new(
+            &ctx,
+            store.clone(),
+            "f.parquet",
+            file_size,
+            FileMeta::default(),
+        )
+        .unwrap();
         assert!(parser.metadata.num_row_groups() > 1);
         let preloaded = parser.preloaded;
         let mut got = Vec::new();
@@ -329,14 +391,18 @@ fn parquet_parser_whole_file_in_memory() {
             got.push(parser.last_row().row.iter().map(datum).collect::<Vec<_>>());
         }
         assert_eq!(got, want);
-        (preloaded, store.opens.load(std::sync::atomic::Ordering::SeqCst))
+        (
+            preloaded,
+            store.opens.load(std::sync::atomic::Ordering::SeqCst),
+        )
     };
     let size = data.len() as i64;
     assert_eq!(read_all(size), (true, 1));
     let (preloaded, streamed) = read_all(0);
     assert!(!preloaded && streamed > 1, "{streamed}");
     // At the threshold the file is still preloaded; one byte under, not.
-    let previous = WHOLE_FILE_IN_MEMORY_THRESHOLD.swap(size as u64, std::sync::atomic::Ordering::Relaxed);
+    let previous =
+        WHOLE_FILE_IN_MEMORY_THRESHOLD.swap(size as u64, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(read_all(size), (true, 1));
     WHOLE_FILE_IN_MEMORY_THRESHOLD.store(size as u64 - 1, std::sync::atomic::Ordering::Relaxed);
     let (preloaded, opens) = read_all(size);

@@ -9,7 +9,9 @@ use crate::support::debug_rows as rows;
 #[test]
 fn values_function_reads_the_new_row() {
     let mut session = Session::new();
-    session.run("create table t (id int primary key, v int)").unwrap();
+    session
+        .run("create table t (id int primary key, v int)")
+        .unwrap();
     session.run("insert into t values (1, 10)").unwrap();
 
     session

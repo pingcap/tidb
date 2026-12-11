@@ -71,7 +71,11 @@ fn parallel_apply_only_recurses_into_the_outer_apply_child() {
 fn parallel_apply_keeps_the_order_its_outer_child_requires() {
     for ordered in [false, true] {
         let ctx = tidb_sessionctx::StmtContext::default();
-        let mut plan = apply(PhysicalPlan::TableDual(Default::default()), cloneable(), ordered);
+        let mut plan = apply(
+            PhysicalPlan::TableDual(Default::default()),
+            cloneable(),
+            ordered,
+        );
         enable_parallel_apply(&ctx, &mut plan);
         let PhysicalPlan::Apply(plan) = plan else {
             panic!("Apply");
@@ -86,7 +90,10 @@ fn parallel_apply_warns_with_the_first_operator_that_does_not_clone() {
     // `%T` formats a nil interface.
     for (inner, type_name) in [
         (PhysicalPlan::CTETable(Default::default()), "<nil>"),
-        (PhysicalPlan::TableDual(Default::default()), "*physicalop.PhysicalTableDual"),
+        (
+            PhysicalPlan::TableDual(Default::default()),
+            "*physicalop.PhysicalTableDual",
+        ),
     ] {
         let ctx = tidb_sessionctx::StmtContext::default();
         let mut plan = apply(cloneable(), inner, false);

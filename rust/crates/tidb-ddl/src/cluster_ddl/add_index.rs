@@ -195,7 +195,10 @@ pub enum ReorgResult {
     Progress(i64),
     /// Go `executeDistTask`: DXF paused for storage disk full; persist the
     /// system pause before the owning multi-schema job promotes its proxy.
-    AutoPaused { task_id:i64, error:Option<std::sync::Arc<dyn std::error::Error+Send+Sync>> },
+    AutoPaused {
+        task_id: i64,
+        error: Option<std::sync::Arc<dyn std::error::Error + Send + Sync>>,
+    },
     /// It failed with this error, having counted this many rows.
     Failed {
         /// The error code.
@@ -229,10 +232,7 @@ pub enum ReorgResult {
 pub enum AddIndexSubmission {
     /// The job to queue, and the warnings Go's executor appended to the
     /// statement before submitting it.
-    Job(
-        Box<tidb_ddl_jobsubmit::JobSpec>,
-        Vec<tidb_context::SqlWarn>,
-    ),
+    Job(Box<tidb_ddl_jobsubmit::JobSpec>, Vec<tidb_context::SqlWarn>),
     /// `IF NOT EXISTS` over an existing index: a Note, no job.
     AlreadySatisfied {
         /// What was already true.
@@ -304,7 +304,11 @@ fn columnar_job_parts(parts: &[tidb_ast::IndexPart]) -> Vec<tidb_ast::IndexPartS
     parts
         .iter()
         .map(|part| match part {
-            tidb_ast::IndexPart::Column { name, prefix_len, desc } => tidb_ast::IndexPartSpecification {
+            tidb_ast::IndexPart::Column {
+                name,
+                prefix_len,
+                desc,
+            } => tidb_ast::IndexPartSpecification {
                 column: Some(Box::new(tidb_ast::ColumnName {
                     name: CiString::new(name.clone()),
                     ..tidb_ast::ColumnName::default()
@@ -325,7 +329,9 @@ fn columnar_job_parts(parts: &[tidb_ast::IndexPart]) -> Vec<tidb_ast::IndexPartS
 
 /// The key parts `BuildIndexInfo` reads back from a columnar index job: a
 /// vector index's part is `FuncExpr` parsed again (Go `onCreateColumnarIndex`).
-fn columnar_parts_of_job(arg: &tidb_model::IndexArg) -> Result<Vec<tidb_ast::IndexPart>, DdlPlanError> {
+fn columnar_parts_of_job(
+    arg: &tidb_model::IndexArg,
+) -> Result<Vec<tidb_ast::IndexPart>, DdlPlanError> {
     arg.index_part_specifications
         .iter_deref()
         .map(|part| {
@@ -454,35 +460,52 @@ fn build_index_presplit_opt(
     opt: Option<&tidb_ast::IndexPreSplitRegions>,
 ) -> Result<Option<tidb_model::IndexArgSplitOpt>, DdlPlanError> {
     let restore = |exprs: &[tidb_ast::Expr]| -> Vec<String> {
-        exprs.iter().map(|expr| expr.restore_with_flags(tidb_parser_format::RestoreFlags::DEFAULT)).collect()
+        exprs
+            .iter()
+            .map(|expr| expr.restore_with_flags(tidb_parser_format::RestoreFlags::DEFAULT))
+            .collect()
     };
     // Go `ast.SplitOption`: `PRE_SPLIT_REGIONS = n` is `{Num: n}`.
     let (lower, upper, num, value_lists) = match opt {
         None => return Ok(None),
-        Some(tidb_ast::IndexPreSplitRegions::Count(num)) => (Vec::new(), Vec::new(), *num, Vec::new()),
-        Some(tidb_ast::IndexPreSplitRegions::Boundaries(tidb_ast::SplitOption::By(lists))) => {
-            (Vec::new(), Vec::new(), 0, lists.iter().map(|list| restore(list)).collect::<Vec<_>>())
+        Some(tidb_ast::IndexPreSplitRegions::Count(num)) => {
+            (Vec::new(), Vec::new(), *num, Vec::new())
         }
-        Some(tidb_ast::IndexPreSplitRegions::Boundaries(tidb_ast::SplitOption::Between { lower, upper, regions })) => {
-            (restore(lower), restore(upper), *regions, Vec::new())
-        }
+        Some(tidb_ast::IndexPreSplitRegions::Boundaries(tidb_ast::SplitOption::By(lists))) => (
+            Vec::new(),
+            Vec::new(),
+            0,
+            lists.iter().map(|list| restore(list)).collect::<Vec<_>>(),
+        ),
+        Some(tidb_ast::IndexPreSplitRegions::Boundaries(tidb_ast::SplitOption::Between {
+            lower,
+            upper,
+            regions,
+        })) => (restore(lower), restore(upper), *regions, Vec::new()),
     };
     if !value_lists.is_empty() {
         return Ok(Some(tidb_model::IndexArgSplitOpt {
             num,
-            value_lists: value_lists.into_iter().map(Into::into).collect::<Vec<_>>().into(),
+            value_lists: value_lists
+                .into_iter()
+                .map(Into::into)
+                .collect::<Vec<_>>()
+                .into(),
             ..tidb_model::IndexArgSplitOpt::default()
         }));
     }
-    let max_split_region_num = tidb_config::config_tree::config::get_global_config().split_region_max_num as i64;
+    let max_split_region_num =
+        tidb_config::config_tree::config::get_global_config().split_region_max_num as i64;
     if num > max_split_region_num {
-        return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(format!(
-            "Split index region num exceeded the limit {max_split_region_num}"
-        ))));
+        return Err(DdlPlanError::from_mysql_error(
+            tidb_terror::MysqlError::unknown(format!(
+                "Split index region num exceeded the limit {max_split_region_num}"
+            )),
+        ));
     } else if num < 1 {
-        return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
-            "Split index region num should be greater than 0",
-        )));
+        return Err(DdlPlanError::from_mysql_error(
+            tidb_terror::MysqlError::unknown("Split index region num should be greater than 0"),
+        ));
     }
     Ok(Some(tidb_model::IndexArgSplitOpt {
         lower: lower.into(),
@@ -528,8 +551,10 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
     } else {
         ("CREATE INDEX", false)
     };
-    super::materialized_view::check_index_operation_materialized_view_constraints(&stored, op, unique)
-        .map_err(DdlPlanError::from_mysql_error)?;
+    super::materialized_view::check_index_operation_materialized_view_constraints(
+        &stored, op, unique,
+    )
+    .map_err(DdlPlanError::from_mysql_error)?;
     if let Some(spec) = columnar {
         return create_columnar_index(schema_id, schema, &stored, spec, *if_not_exists, context)
             .map(Some);
@@ -591,7 +616,8 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
     .map_err(DdlPlanError::Admission)?;
     // Go `checkMaterializedViewIndexWritableColumnConstraints`: an index that
     // adds hidden (expression) columns to a materialized view table.
-    if !hypo && stored.materialized_view.is_some() && candidate.columns.len() > stored.columns.len() {
+    if !hypo && stored.materialized_view.is_some() && candidate.columns.len() > stored.columns.len()
+    {
         return Err(DdlPlanError::from(
             tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
                 "ADD INDEX on materialized view table that changes writable columns".into(),
@@ -609,7 +635,12 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
             .map(|column| column.read().clone_like_go())
             .collect();
         job_context
-            .add_hypo_index(&schema.go_to_lower(), stored.name.lowercase(), added, hidden_columns)
+            .add_hypo_index(
+                &schema.go_to_lower(),
+                stored.name.lowercase(),
+                added,
+                hidden_columns,
+            )
             .map_err(DdlPlanError::from_mysql_error)?;
         return Ok(Some(AddIndexSubmission::AlreadySatisfied {
             detail: format!("hypothetical index `{name}` added to the session"),
@@ -755,14 +786,21 @@ fn check_partial_index_on_txn_merge(
                 .columns
                 .iter_deref()
                 .nth(usize::try_from(offset).unwrap_or(usize::MAX))
-                .is_some_and(|column| column.read().field_type.code() == tidb_datatype::FieldTypeCode::Timestamp);
+                .is_some_and(|column| {
+                    column.read().field_type.code() == tidb_datatype::FieldTypeCode::Timestamp
+                });
             if !is_timestamp {
                 continue;
             }
-            let condition = index.condition_expr().map_err(|error| DdlPlanError::Encode(error.message))?;
+            let condition = index
+                .condition_expr()
+                .map_err(|error| DdlPlanError::Encode(error.message))?;
             if !matches!(
                 condition,
-                tidb_ast::Expr::Is { target: tidb_ast::IsTarget::Null | tidb_ast::IsTarget::Unknown, .. }
+                tidb_ast::Expr::Is {
+                    target: tidb_ast::IsTarget::Null | tidb_ast::IsTarget::Unknown,
+                    ..
+                }
             ) {
                 return Err(coded_refusal(
                     &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX,
@@ -793,7 +831,8 @@ pub(super) fn new_ddl_reorg_meta(
 
 /// Go `LastReorgMetaFastReorgDisabled`: whether a job on a system DB had
 /// fast reorg disabled (`reorgMetaRecordFastReorgDisabled`), for tests.
-pub static LAST_REORG_META_FAST_REORG_DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static LAST_REORG_META_FAST_REORG_DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Go `initJobReorgMetaFromVariables`: the session's reorganization
 /// settings when the job may reorganize (`setReorgParam`), and its
@@ -832,13 +871,18 @@ pub(super) fn init_job_reorg_meta_from_variables(
         };
         if tidb_metadef::is_system_related_db(&schema.go_to_lower()) {
             if meta.is_dist_reorg {
-                tidb_ddl_logutil::ddl_logger().info("cannot use distributed task execution on system DB", &[]);
+                tidb_ddl_logutil::ddl_logger()
+                    .info("cannot use distributed task execution on system DB", &[]);
             }
             meta.is_dist_reorg = false;
             meta.is_fast_reorg = false;
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/reorgMetaRecordFastReorgDisabled", |_| {
-                LAST_REORG_META_FAST_REORG_DISABLED.store(true, std::sync::atomic::Ordering::SeqCst);
-            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/ddl/reorgMetaRecordFastReorgDisabled",
+                |_| {
+                    LAST_REORG_META_FAST_REORG_DISABLED
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                },
+            );
         }
         // MODIFY/CHANGE COLUMN reserves NeedReorg=true before execution
         // classifies the conversion; defer its dist-reorg check until index
@@ -851,7 +895,10 @@ pub(super) fn init_job_reorg_meta_from_variables(
             ));
         }
     }
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeInitReorgMeta", &mut meta);
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/ddl/beforeInitReorgMeta",
+        &mut meta,
+    );
     Ok(meta)
 }
 
@@ -862,7 +909,6 @@ pub(super) fn reorg_sub_job(job: &Job) -> Option<i32> {
 }
 
 use tidb_ddl_build::session_pool::ReorgSessionVars;
-
 
 pub(crate) fn job_batch_size(job: &Job) -> usize {
     let defaults = crate::index::reorg_defaults();
@@ -936,12 +982,17 @@ pub(super) fn load_cloud_storage_uri(job: &Job) {
         return;
     };
     let cloud_storage_uri = tidb_dxf_handle::get_cloud_storage_uri(tidb_dxf_handle::cluster_id());
-    crate::job_ctx::with_job_ctx(job.id, |jc| jc.cloud_storage_uri = cloud_storage_uri.clone());
+    crate::job_ctx::with_job_ctx(job.id, |jc| {
+        jc.cloud_storage_uri = cloud_storage_uri.clone()
+    });
     let mut meta = meta.write();
     meta.use_cloud_storage = !cloud_storage_uri.is_empty() && meta.is_dist_reorg;
     drop(meta);
     let mut job = job.clone();
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterLoadCloudStorageURI", &mut job);
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/ddl/afterLoadCloudStorageURI",
+        &mut job,
+    );
 }
 
 /// Go `initForReorgIndexes`' first check: a distributed reorg needs fast
@@ -1009,7 +1060,10 @@ pub(super) fn pick_backfill_type(job: &Job) -> Result<tidb_model::ReorgType, Ddl
             if let Err(error) = checked {
                 tidb_ddl_logutil::ddl_ingest_logger().info(
                     "ingest backfill is not available",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                    &[tidb_log::Field::new(
+                        "error",
+                        tidb_log::Value::Str(error.to_string()),
+                    )],
                 );
                 return Err(ingest_error(error));
             }
@@ -1020,7 +1074,10 @@ pub(super) fn pick_backfill_type(job: &Job) -> Result<tidb_model::ReorgType, Ddl
     // The lightning environment is unavailable, but we can still use the txn-merge backfill.
     tidb_ddl_logutil::ddl_logger().info(
         "fallback to txn-merge backfill process",
-        &[tidb_log::Field::new("lightning env initialized", tidb_log::Value::Bool(false))],
+        &[tidb_log::Field::new(
+            "lightning env initialized",
+            tidb_log::Value::Bool(false),
+        )],
     );
     meta.reorg_type = tidb_model::ReorgType::TXN_MERGE;
     Ok(meta.reorg_type)
@@ -1032,13 +1089,17 @@ fn ingest_error(error: tidb_ddl_ingest::Error) -> DdlPlanError {
         tidb_ddl_ingest::Error::Database(error) => {
             DdlPlanError::from_mysql_error(tidb_terror::MysqlError::from_terror(&error))
         }
-        error => DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error.to_string())),
+        error => {
+            DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error.to_string()))
+        }
     }
 }
 
 /// Go `job.ReorgMeta.ReorgTp`, as the backfill picked it.
 pub(super) fn job_reorg_type(job: &Job) -> tidb_model::ReorgType {
-    job.reorg_meta.as_ref().map_or(tidb_model::ReorgType::NONE, |meta| meta.read().reorg_type)
+    job.reorg_meta
+        .as_ref()
+        .map_or(tidb_model::ReorgType::NONE, |meta| meta.read().reorg_type)
 }
 
 /// Go `updateVersionAndTableInfo`: when the state moved, the version bump
@@ -1075,21 +1136,25 @@ pub(super) fn table_step_with_diff(
     start_ts: u64,
     fill: impl FnOnce(&mut SchemaDiff),
 ) -> Result<DdlWrite, DdlPlanError> {
-    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr") {
+    if let Some(value) =
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr")
+    {
         match value.int() {
             1 => {
-                return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
-                    "mock update version and tableInfo error",
-                )))
+                return Err(DdlPlanError::from_mysql_error(
+                    tidb_terror::MysqlError::unknown("mock update version and tableInfo error"),
+                ))
             }
             2 => {
                 // "We change it cancelled directly here, because we want to
                 // get the original error with the job id appended."
                 active.job.state = JobState::CANCELLED;
-                return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(format!(
-                    "mock update version and tableInfo error, jobID={}",
-                    active.job.id
-                ))));
+                return Err(DdlPlanError::from_mysql_error(
+                    tidb_terror::MysqlError::unknown(format!(
+                        "mock update version and tableInfo error, jobID={}",
+                        active.job.id
+                    )),
+                ));
             }
             _ => {}
         }
@@ -1283,13 +1348,18 @@ fn check_and_build_index_info(
                     .map_err(|error| DdlPlanError::Encode(error.message))?,
             )
         };
-        build_index_info(info, &template, condition.as_ref(), arg.index_name.original())?
+        build_index_info(
+            info,
+            &template,
+            condition.as_ref(),
+            arg.index_name.original(),
+        )?
     };
     // Go `checkTooManyIndexes(tblInfo.Indices)` once the new index is
     // appended, counted before the table is touched.
-    tidb_ddl_build::table_info_build::check_too_many_indexes(info.indices.len() + 1).map_err(|error| {
-        DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error.into()))
-    })?;
+    tidb_ddl_build::table_info_build::check_too_many_indexes(info.indices.len() + 1).map_err(
+        |error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error.into())),
+    )?;
     added.state = SchemaState::NONE;
     allocate_added_index(info, &mut added);
     let added = GoShared::new(added);
@@ -1447,7 +1517,8 @@ pub(super) fn plan_persisted_add_index_job_step(
                 index.state = SchemaState::DELETE_ONLY;
             }
             active.job.schema_state = SchemaState::DELETE_ONLY;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::DELETE_ONLY | SchemaState::WRITE_ONLY => {
@@ -1460,7 +1531,9 @@ pub(super) fn plan_persisted_add_index_job_step(
                 index.write().state = next;
             }
             if is_pk {
-                if let Some(rollback) = check_primary_key_not_null(txn, active, sessions, &mut info, &indexes, start_ts)? {
+                if let Some(rollback) = check_primary_key_not_null(
+                    txn, active, sessions, &mut info, &indexes, start_ts,
+                )? {
                     return Ok(rollback);
                 }
             }
@@ -1468,18 +1541,13 @@ pub(super) fn plan_persisted_add_index_job_step(
                 active.job.snapshot_version = 0;
             }
             active.job.schema_state = next;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             Ok(action_step(write))
         }
-        SchemaState::WRITE_REORGANIZATION => plan_write_reorganization(
-            txn,
-            active,
-            info,
-            indexes,
-            outcome,
-            start_ts,
-            is_pk,
-        ),
+        SchemaState::WRITE_REORGANIZATION => {
+            plan_write_reorganization(txn, active, info, indexes, outcome, start_ts, is_pk)
+        }
         state => Err(DdlPlanError::from(
             tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
                 FormatArg::from("index"),
@@ -1515,7 +1583,9 @@ pub(super) fn on_create_columnar_index(
         .iter_deref()
         .next()
         .map(|arg| arg.read().clone())
-        .ok_or_else(|| DdlPlanError::Encode("ADD COLUMNAR INDEX job has no index argument".to_owned()))?;
+        .ok_or_else(|| {
+            DdlPlanError::Encode("ADD COLUMNAR INDEX job has no index argument".to_owned())
+        })?;
     let mut info = stored.clone_like_go();
     let index = match check_and_build_index_info(&mut info, &arg, false) {
         Ok(index) => index,
@@ -1536,7 +1606,8 @@ pub(super) fn on_create_columnar_index(
                 active.job.snapshot_version = 0;
             }
             active.job.schema_state = next;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::WRITE_REORGANIZATION => {
@@ -1547,7 +1618,9 @@ pub(super) fn on_create_columnar_index(
                     tidb_dbterror::ERR_CANCELLED_DDL_JOB
                         .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
                 );
-                return columnar_index_rollback_step(txn, active, &mut info, &indexes, error, start_ts);
+                return columnar_index_rollback_step(
+                    txn, active, &mut info, &indexes, error, start_ts,
+                );
             }
             // Send sync schema notification to TiFlash.
             if active.job.snapshot_version == 0 {
@@ -1556,27 +1629,38 @@ pub(super) fn on_create_columnar_index(
                 // Go `getValidCurrentVersion`; the step's start timestamp
                 // is a version the store has reached.
                 active.job.snapshot_version = start_ts;
-                return Ok(action_step(super::job_only_write(active.job.id, Vec::new())));
+                return Ok(action_step(super::job_only_write(
+                    active.job.id,
+                    Vec::new(),
+                )));
             }
             // Check the progress of the TiFlash backfill index.
             let index_id = indexes[0].read().id;
             match check_columnar_index_process(txn, &mut active.job, &info, index_id) {
                 Ok(true) => {}
                 // Go `ErrWaitReorgTimeout`: the job runs this state again.
-                Ok(false) => return Ok(action_step(super::job_only_write(active.job.id, Vec::new()))),
+                Ok(false) => {
+                    return Ok(action_step(super::job_only_write(
+                        active.job.id,
+                        Vec::new(),
+                    )))
+                }
                 Err(error) => {
                     if !crate::real_tikv_ddl::is_retryable_job_error(
                         &error,
                         active.job.error_count,
                         tidb_vardef::ddl_error_count_limit(),
                     ) {
-                        return columnar_index_rollback_step(txn, active, &mut info, &indexes, error, start_ts);
+                        return columnar_index_rollback_step(
+                            txn, active, &mut info, &indexes, error, start_ts,
+                        );
                     }
                     return Err(error);
                 }
             }
             indexes[0].write().state = SchemaState::PUBLIC;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             let finished_args = GoShared::new(tidb_model::ModifyIndexArgs {
                 index_args: vec![tidb_model::IndexArg {
                     index_id,
@@ -1619,7 +1703,8 @@ fn columnar_index_rollback_step(
     error: DdlPlanError,
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let (write, error) = convert_add_index_to_rollback(txn, active, info, indexes, error, start_ts)?;
+    let (write, error) =
+        convert_add_index_to_rollback(txn, active, info, indexes, error, start_ts)?;
     Ok(PersistedDdlActionStep {
         write,
         update_raw_args: true,
@@ -1640,7 +1725,8 @@ fn check_columnar_index_process(
     let wait_timeout = std::time::Duration::from_millis(500);
     let started = std::time::Instant::now();
     while started.elapsed() < wait_timeout {
-        let (is_done, _, added_index_cnt) = check_columnar_index_process_once(txn, table, index_id)?;
+        let (is_done, _, added_index_cnt) =
+            check_columnar_index_process_once(txn, table, index_id)?;
         job.row_count = added_index_cnt;
         if is_done {
             return Ok(true);
@@ -1651,10 +1737,15 @@ fn check_columnar_index_process(
 
 /// Go `checkColumnarIndexProcessFromTiKV` checks the backfill process of a
 /// columnar index from TiKV.
-pub(crate) fn check_columnar_index_process_from_tikv(table: &TableInfo, index_id: i64) -> Result<bool, DdlPlanError> {
+pub(crate) fn check_columnar_index_process_from_tikv(
+    table: &TableInfo,
+    index_id: i64,
+) -> Result<bool, DdlPlanError> {
     use tidb_domain_infosync::tiflash_manager;
     let Some(index) = table.find_index_by_id(index_id) else {
-        return Err(DdlPlanError::Encode(format!("could not find indexInfo by {index_id}")));
+        return Err(DdlPlanError::Encode(format!(
+            "could not find indexInfo by {index_id}"
+        )));
     };
     let columnar_index_type = index.read().get_columnar_index_type();
     if columnar_index_type == tidb_model::ColumnarIndexType::NA {
@@ -1669,9 +1760,13 @@ pub(crate) fn check_columnar_index_process_from_tikv(table: &TableInfo, index_id
         .into_iter()
         .filter(|store| !tiflash_manager::is_tiflash_http_resp(&store.store))
         .collect();
-    let progress =
-        tiflash_manager::calculate_columnar_index_progress(table.id, index_id, columnar_index_type, &tikv_stores)
-            .map_err(DdlPlanError::Encode)?;
+    let progress = tiflash_manager::calculate_columnar_index_progress(
+        table.id,
+        index_id,
+        columnar_index_type,
+        &tikv_stores,
+    )
+    .map_err(DdlPlanError::Encode)?;
     Ok(progress >= 1.0)
 }
 
@@ -1684,10 +1779,14 @@ fn check_columnar_index_process_once(
 ) -> Result<(bool, i64, i64), DdlPlanError> {
     let table_id = table.id;
     #[cfg(feature = "failpoints")]
-    if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess").map(|val| val.int()) {
+    if let Some(val) =
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess")
+            .map(|val| val.int())
+    {
         return match val {
             val if val < 0 => Err(DdlPlanError::from(
-                tidb_dbterror::ERR_TI_FLASH_BACKFILL_INDEX.fast_gen_by_args(&["mock a check error".into()]),
+                tidb_dbterror::ERR_TI_FLASH_BACKFILL_INDEX
+                    .fast_gen_by_args(&["mock a check error".into()]),
             )),
             0 => Ok((false, 0, 0)),
             val => Ok((true, 0, val)),
@@ -1697,7 +1796,8 @@ fn check_columnar_index_process_once(
     let cse = &tidb_config::config_tree::config::get_global_config().cse;
     // If columnar store is enabled, Go checks the columnar index process
     // from TiKV (`CalculateColumnarIndexProgress`).
-    let done = !cse.is_columnar_store_enabled() || check_columnar_index_process_from_tikv(table, index_id)?;
+    let done = !cse.is_columnar_store_enabled()
+        || check_columnar_index_process_from_tikv(table, index_id)?;
     // If TiFlash is not enabled, we return the result directly.
     if !cse.is_tiflash_enabled() {
         return Ok((done, 0, 0));
@@ -1754,18 +1854,28 @@ pub(crate) fn stuck_until_sig_file(val: &tidb_failpoint::Value) -> Result<(), Dd
 
 /// Go `getNullColInfos`: the key columns without NOT NULL, or still
 /// carrying `PreventNullInsertFlag`.
-pub(super) fn get_null_col_infos(info: &TableInfo, index: &IndexInfo) -> Vec<GoShared<tidb_model::ColumnInfo>> {
+pub(super) fn get_null_col_infos(
+    info: &TableInfo,
+    index: &IndexInfo,
+) -> Vec<GoShared<tidb_model::ColumnInfo>> {
     index
         .columns
         .iter_deref()
         .filter_map(|part| {
             let name = part.read().name.lowercase().to_owned();
-            info.columns.iter_handles().flatten().find(|column| column.read().name.lowercase() == name)
+            info.columns
+                .iter_handles()
+                .flatten()
+                .find(|column| column.read().name.lowercase() == name)
         })
         .filter(|column| {
             let column = column.read();
-            !column.field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
-                || column.field_type.has_flag(tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT)
+            !column
+                .field_type
+                .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
+                || column
+                    .field_type
+                    .has_flag(tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT)
         })
         .collect()
 }
@@ -1793,7 +1903,10 @@ fn check_primary_key_not_null(
             DdlPlanError::from(
                 tidb_dbterror::CLASS_SCHEMA
                     .new_std(tidb_errno::errcode::ErrBadDB)
-                    .generate(format!("Unknown database '(Schema ID {})'", active.job.schema_id)),
+                    .generate(format!(
+                        "Unknown database '(Schema ID {})'",
+                        active.job.schema_id
+                    )),
             ),
         ));
     };
@@ -1804,7 +1917,10 @@ fn check_primary_key_not_null(
     }
     // Go `modifyColsFromNull2NotNull`'s `checkForNullValue`: if there is a
     // null value inserted, it cannot be modified and needs to be rollback.
-    let names: Vec<String> = null_cols.iter().map(|column| column.read().name.lowercase().to_owned()).collect();
+    let names: Vec<String> = null_cols
+        .iter()
+        .map(|column| column.read().name.lowercase().to_owned())
+        .collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let has_null = super::modify_column::has_null_value(
         sessions.sess_pool.as_ref(),
@@ -1816,13 +1932,25 @@ fn check_primary_key_not_null(
     if !has_null {
         // Prevent this field from inserting null values.
         for column in &null_cols {
-            column.write().field_type.add_flags(tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT);
+            column
+                .write()
+                .field_type
+                .add_flags(tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT);
         }
         return Ok(None);
     }
-    let error = coded_refusal(&tidb_dbterror::ERR_INVALID_USE_OF_NULL, "Invalid use of NULL value");
-    let (write, error) = convert_add_index_to_rollback(txn, active, info, &indexes[..1], error, start_ts)?;
-    Ok(Some(PersistedDdlActionStep { write, update_raw_args: true, run_error: Some(error), reorg: None }))
+    let error = coded_refusal(
+        &tidb_dbterror::ERR_INVALID_USE_OF_NULL,
+        "Invalid use of NULL value",
+    );
+    let (write, error) =
+        convert_add_index_to_rollback(txn, active, info, &indexes[..1], error, start_ts)?;
+    Ok(Some(PersistedDdlActionStep {
+        write,
+        update_raw_args: true,
+        run_error: Some(error),
+        reorg: None,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1844,20 +1972,14 @@ fn plan_write_reorganization(
             meta.read().analyze_state
         });
     if analyze_state == tidb_model::reorg::analyze_state::NONE {
-        match do_reorg_work_for_create_index(
-            txn,
-            active,
-            &info,
-            &indexes,
-            outcome,
-            start_ts,
-        )? {
+        match do_reorg_work_for_create_index(txn, active, &info, &indexes, outcome, start_ts)? {
             CreateIndexReorg::Step(step) => return Ok(step),
             CreateIndexReorg::Failed(error) => {
                 // Go `runReorgJobAndHandleErr` turns a non-retryable failure
                 // into a rollback.
-                let (write, error) =
-                    convert_add_index_to_rollback(txn, active, &mut info, &indexes, error, start_ts)?;
+                let (write, error) = convert_add_index_to_rollback(
+                    txn, active, &mut info, &indexes, error, start_ts,
+                )?;
                 return Ok(PersistedDdlActionStep {
                     write,
                     update_raw_args: true,
@@ -1868,7 +1990,9 @@ fn plan_write_reorganization(
             CreateIndexReorg::Done => {}
         }
         // For multi-schema change, analyze is done by parent job.
-        if active.job.multi_schema_info.is_none() && super::analyze::check_need_analyze(&active.job, &info) {
+        if active.job.multi_schema_info.is_none()
+            && super::analyze::check_need_analyze(&active.job, &info)
+        {
             if let Some(meta) = &active.job.reorg_meta {
                 meta.write().analyze_state = tidb_model::reorg::analyze_state::RUNNING;
             }
@@ -1883,7 +2007,10 @@ fn plan_write_reorganization(
     }
     if analyze_state == tidb_model::reorg::analyze_state::RUNNING {
         super::analyze::start_analyze_and_wait(txn, &active.job, &info);
-        return Ok(action_step(super::job_only_write(active.job.id, Vec::new())));
+        return Ok(action_step(super::job_only_write(
+            active.job.id,
+            Vec::new(),
+        )));
     }
     // Analyze done or skipped: public.
     // Set column index flag.
@@ -1897,9 +2024,12 @@ fn plan_write_reorganization(
     }
     // Inject the failpoint to prevent the progress of index creation.
     let mut stuck = Ok(());
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/create-index-stuck-before-public", |val| {
-        stuck = stuck_until_sig_file(&val);
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/ddl/create-index-stuck-before-public",
+        |val| {
+            stuck = stuck_until_sig_file(&val);
+        },
+    );
     stuck?;
     let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
     // Go `asyncNotifyEvent(NewAddIndexEvent(...))`, skipped for the memory
@@ -1912,10 +2042,14 @@ fn plan_write_reorganization(
             .iter()
             .map(|index| index.read().clone_like_go())
             .collect();
-        append_schema_change_mutations(txn, active.job.id, &[(
+        append_schema_change_mutations(
+            txn,
+            active.job.id,
+            &[(
                 notifier_sub_job_id(&active.job),
                 SchemaChangeEvent::add_indexes(info.clone_like_go(), added, analyzed),
-            )])?;
+            )],
+        )?;
     }
     let finished_args = GoShared::new(tidb_model::ModifyIndexArgs {
         partition_ids: partition_ids(&info).into(),
@@ -1990,7 +2124,10 @@ pub(super) fn do_reorg_work_for_create_index(
     if reorg_type.need_merge_process()
         && backfill_state == tidb_model::BackfillState::READY_TO_MERGE
     {
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeBackfillMerge", &mut ());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/beforeBackfillMerge",
+            &mut (),
+        );
         // Go: ReadyToMerge -> Merging, with a fresh txn for the merge.
         for index in indexes {
             index.write().backfill_state = tidb_model::BackfillState::MERGING;
@@ -1999,28 +2136,36 @@ pub(super) fn do_reorg_work_for_create_index(
         let write = update_version_and_table_info(txn, active, database_id, info, true, start_ts)?;
         return Ok(CreateIndexReorg::Step(action_step(write)));
     }
-    let request =
-        |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob, stage: ReorgStageRequest| AddIndexReorg {
-            job_id: active.job.id,
-            query: active.job.query.clone(),
-            stage,
-            table: Box::new(info.clone_like_go()),
-            index_ids: indexes.iter().map(|index| index.read().id).collect(),
-            merging,
-            physical_ids: if merging { merge_physical_ids(info, indexes) } else { physical_ids(info) },
-            batch_size: job_batch_size(&active.job),
-            concurrency: job_concurrency(&active.job),
-            session_vars: ReorgSessionVars::of_job(&active.job),
-            row_count: active.job.row_count,
-            column: None,
-            sub_job: reorg_sub_job(&active.job),
-            clean_up_global_index: false,
-            partition_phase: None,
-            schema_id: active.job.schema_id,
-        };
+    let request = |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+                   stage: ReorgStageRequest| AddIndexReorg {
+        job_id: active.job.id,
+        query: active.job.query.clone(),
+        stage,
+        table: Box::new(info.clone_like_go()),
+        index_ids: indexes.iter().map(|index| index.read().id).collect(),
+        merging,
+        physical_ids: if merging {
+            merge_physical_ids(info, indexes)
+        } else {
+            physical_ids(info)
+        },
+        batch_size: job_batch_size(&active.job),
+        concurrency: job_concurrency(&active.job),
+        session_vars: ReorgSessionVars::of_job(&active.job),
+        row_count: active.job.row_count,
+        column: None,
+        sub_job: reorg_sub_job(&active.job),
+        clean_up_global_index: false,
+        partition_phase: None,
+        schema_id: active.job.schema_id,
+    };
     // Go `runReorgJobAndHandleErr`'s entry, with the job's index infos.
-    let mut all_index_infos: Vec<IndexInfo> = indexes.iter().map(|index| index.read().clone()).collect();
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeRunReorgJobAndHandleErr", &mut all_index_infos);
+    let mut all_index_infos: Vec<IndexInfo> =
+        indexes.iter().map(|index| index.read().clone()).collect();
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunReorgJobAndHandleErr",
+        &mut all_index_infos,
+    );
     let finished = match outcome.map(|outcome| &outcome.result) {
         // Go `getReorgInfo`: the first visit persists the txn.
         None if active.job.snapshot_version == 0 => {
@@ -2049,9 +2194,18 @@ pub(super) fn do_reorg_work_for_create_index(
                 Vec::new(),
             ))));
         }
-        Some(ReorgResult::AutoPaused{task_id,error}) => {
-            crate::index::auto_pause_add_index_job_on_kv_disk_full(&mut active.job,*task_id,error.as_ref().map(|e|e.as_ref() as &(dyn std::error::Error+'static)));
-            return Ok(CreateIndexReorg::Step(action_step(job_only_write(active.job.id,Vec::new()))));
+        Some(ReorgResult::AutoPaused { task_id, error }) => {
+            crate::index::auto_pause_add_index_job_on_kv_disk_full(
+                &mut active.job,
+                *task_id,
+                error
+                    .as_ref()
+                    .map(|e| e.as_ref() as &(dyn std::error::Error + 'static)),
+            );
+            return Ok(CreateIndexReorg::Step(action_step(job_only_write(
+                active.job.id,
+                Vec::new(),
+            ))));
         }
         Some(ReorgResult::Checked(_) | ReorgResult::Built(_)) => {
             return Err(DdlPlanError::Encode(
@@ -2063,15 +2217,24 @@ pub(super) fn do_reorg_work_for_create_index(
             // empty temporary index, the running state an empty table; the
             // txn backfill's skip has no failpoint.
             if merging {
-                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterCheckTempIndexReorgCanSkip", &mut ());
+                tidb_failpoint::inject_call(
+                    "github.com/pingcap/tidb/pkg/ddl/afterCheckTempIndexReorgCanSkip",
+                    &mut (),
+                );
             } else if reorg_type.need_merge_process() {
-                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterCheckTableReorgCanSkip", &mut ());
+                tidb_failpoint::inject_call(
+                    "github.com/pingcap/tidb/pkg/ddl/afterCheckTableReorgCanSkip",
+                    &mut (),
+                );
             }
             active.job.row_count
         }
         Some(ReorgResult::Done(rows)) => {
             // Go `runReorgJobAndHandleErr`, done.
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterRunReorgJobAndHandleErr", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/afterRunReorgJobAndHandleErr",
+                &mut (),
+            );
             *rows
         }
         Some(ReorgResult::Failed {
@@ -2082,21 +2245,35 @@ pub(super) fn do_reorg_work_for_create_index(
         }) => {
             // Go `runReorgJob` records the count first.
             active.job.row_count = *rows;
-            return run_reorg_job_error(active, crate::cluster_ddl::reorg_failure(*code, message, *identity));
+            return run_reorg_job_error(
+                active,
+                crate::cluster_ddl::reorg_failure(*code, message, *identity),
+            );
         }
         Some(ReorgResult::Error(error)) => return run_reorg_job_error(active, error.clone()),
         Some(ReorgResult::StepError(error)) => return Err(error.clone()),
     };
     active.job.row_count = finished;
-    if active.job.reorg_meta.as_ref().is_some_and(|m|m.read().is_dist_reorg) { active.job.clear_resume_reason(); }
+    if active
+        .job
+        .reorg_meta
+        .as_ref()
+        .is_some_and(|m| m.read().is_dist_reorg)
+    {
+        active.job.clear_resume_reason();
+    }
     if reorg_type.need_merge_process() {
         if backfill_state == tidb_model::BackfillState::RUNNING {
             after_run_ingest_reorg_job(&active.job, reorg_type, true);
             for index in indexes {
                 index.write().backfill_state = tidb_model::BackfillState::READY_TO_MERGE;
             }
-            let write = update_version_and_table_info(txn, active, database_id, info, true, start_ts);
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterBackfillStateRunningDone", &mut active.job);
+            let write =
+                update_version_and_table_info(txn, active, database_id, info, true, start_ts);
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/afterBackfillStateRunningDone",
+                &mut active.job,
+            );
             return Ok(CreateIndexReorg::Step(action_step(write?)));
         }
         // The merge finished: no more double writes.
@@ -2114,7 +2291,11 @@ fn run_reorg_job_error(
     active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     error: DdlPlanError,
 ) -> Result<CreateIndexReorg, DdlPlanError> {
-    if !crate::real_tikv_ddl::is_retryable_job_error(&error, active.job.error_count, tidb_vardef::ddl_error_count_limit()) {
+    if !crate::real_tikv_ddl::is_retryable_job_error(
+        &error,
+        active.job.error_count,
+        tidb_vardef::ddl_error_count_limit(),
+    ) {
         tidb_ddl_logutil::ddl_logger().warn(
             "run add index job failed, convert job to rollback",
             &[
@@ -2131,7 +2312,10 @@ fn run_reorg_job_error(
 /// error with `InjectCall("afterRunIngestReorgJob", job, done)`.
 fn after_run_ingest_reorg_job(job: &Job, reorg_type: tidb_model::ReorgType, done: bool) {
     if reorg_type == tidb_model::ReorgType::INGEST
-        && !job.reorg_meta.as_ref().is_some_and(|m| m.read().is_dist_reorg)
+        && !job
+            .reorg_meta
+            .as_ref()
+            .is_some_and(|m| m.read().is_dist_reorg)
     {
         tidb_failpoint::inject_call(
             "github.com/pingcap/tidb/pkg/ddl/afterRunIngestReorgJob",
@@ -2150,8 +2334,12 @@ fn convert_add_index_to_rollback(
     error: DdlPlanError,
     start_ts: u64,
 ) -> Result<(DdlWrite, DdlPlanError), DdlPlanError> {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockConvertAddIdxJob2RollbackJobError").is_some_and(|val| val.bool()) {
-        return Err(DdlPlanError::plain_refusal("mock convert add index job to rollback job error"));
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockConvertAddIdxJob2RollbackJobError")
+        .is_some_and(|val| val.bool())
+    {
+        return Err(DdlPlanError::plain_refusal(
+            "mock convert add index job to rollback job error",
+        ));
     }
     let original_state = indexes[0].read().state;
     let mut drop_args = tidb_model::ModifyIndexArgs {
@@ -2258,7 +2446,8 @@ fn plan_rollback_add_index(
                 index.write().state = next;
             }
             active.job.schema_state = next;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::DELETE_REORGANIZATION => {
@@ -2268,7 +2457,8 @@ fn plan_rollback_add_index(
                 index_ids.push(removed.id);
                 remove_index_and_hidden_columns(&mut info, &removed);
             }
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             let finished = GoShared::new(tidb_model::ModifyIndexArgs {
                 partition_ids: args.read().partition_ids.clone(),
                 op_type: tidb_model::IndexOp::ADD_INDEX,
@@ -2366,7 +2556,11 @@ pub(super) fn remove_index_and_hidden_columns(info: &mut TableInfo, index: &Inde
 fn is_column_used_by_other_index(info: &TableInfo, index_id: i64, offset: i64) -> bool {
     info.indices.iter_deref().any(|other| {
         let other = other.read();
-        other.id != index_id && other.columns.iter_deref().any(|part| part.read().offset == offset)
+        other.id != index_id
+            && other
+                .columns
+                .iter_deref()
+                .any(|part| part.read().offset == offset)
     })
 }
 
@@ -2450,10 +2644,10 @@ pub(super) fn rollingback_add_index(
         return Err(cancelled_ddl_job(active));
     }
     let error = DdlPlanError::from(
-        tidb_dbterror::ERR_CANCELLED_DDL_JOB
-            .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+        tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
     );
-    let (write, error) = convert_add_index_to_rollback(txn, active, &mut info, &indexes, error, start_ts)?;
+    let (write, error) =
+        convert_add_index_to_rollback(txn, active, &mut info, &indexes, error, start_ts)?;
     Ok(PersistedDdlActionStep {
         write,
         update_raw_args: true,
@@ -2530,8 +2724,16 @@ mod next_gen_local_sort_tests {
         // Local sort is refused when the ingest environment is available.
         lit.store(true, Ordering::Release);
         let error = check_next_gen_local_sort(&new_job(true, false)).unwrap_err();
-        assert!(error.equal(&tidb_dbterror::ERR_NOT_SUPPORTED_YET), "{error}");
-        assert!(error.to_string().contains("add index or modify column with local sort"), "{error}");
+        assert!(
+            error.equal(&tidb_dbterror::ERR_NOT_SUPPORTED_YET),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("add index or modify column with local sort"),
+            "{error}"
+        );
         // Jobs without fast reorg don't sort locally.
         assert!(check_next_gen_local_sort(&new_job(false, false)).is_ok());
         // Global sort is allowed.
@@ -2547,14 +2749,21 @@ mod rollingback_tests {
     struct EmptySnapshot;
 
     impl tidb_infoschema::cluster_catalog::MetaSnapshot for EmptySnapshot {
-        fn get(&mut self, _: &[u8]) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+        fn get(
+            &mut self,
+            _: &[u8],
+        ) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError>
+        {
             Ok(None)
         }
 
         fn scan_prefix(
             &mut self,
             _: &[u8],
-        ) -> Result<tidb_infoschema::cluster_catalog::MetaPairs, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+        ) -> Result<
+            tidb_infoschema::cluster_catalog::MetaPairs,
+            tidb_infoschema::cluster_catalog::ClusterCatalogError,
+        > {
             Ok(Vec::new())
         }
     }
@@ -2567,7 +2776,11 @@ mod rollingback_tests {
     fn test_cancel_queued_add_index_keeps_existing_index() {
         for version in [tidb_model::JobVersion::V1, tidb_model::JobVersion::V2] {
             let mut store = EmptySnapshot;
-            let mut txn = JobTxn::new(&mut store, 1, crate::job_txn::unused_step_session(crate::StartMode::Normal));
+            let mut txn = JobTxn::new(
+                &mut store,
+                1,
+                crate::job_txn::unused_step_session(crate::StartMode::Normal),
+            );
             let mut job = Job::default();
             job.id = 10;
             job.version = version;
@@ -2590,7 +2803,11 @@ mod rollingback_tests {
                 ..tidb_model::ModifyIndexArgs::default()
             })));
             job.encode(true).unwrap();
-            let db = tidb_model::db::DBInfo { id: 1, name: tidb_ast::CiString::new("test"), ..Default::default() };
+            let db = tidb_model::db::DBInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("test"),
+                ..Default::default()
+            };
             txn.meta().create_database(&db).unwrap();
             let table = TableInfo {
                 id: 2,
@@ -2611,15 +2828,26 @@ mod rollingback_tests {
             let Err(error) = rollingback_add_index(&mut txn, &mut active, 1) else {
                 panic!("{version:?}: the queued job was rolled back instead of cancelled");
             };
-            assert!(error.to_string().contains("Cancelled DDL job"), "{version:?}: {error}");
+            assert!(
+                error.to_string().contains("Cancelled DDL job"),
+                "{version:?}: {error}"
+            );
             let updated = txn.meta().table(1, 2).unwrap().unwrap();
             assert_eq!(updated.indices.len(), 1);
             let updated_index = updated.indices.iter_deref().next().unwrap();
             assert_eq!(updated_index.read().id, 3);
             // A queued job has not created an index. The public index belongs
             // to an earlier job and must not become a rollback target.
-            assert_eq!(updated_index.read().state, SchemaState::PUBLIC, "{version:?}");
-            assert_eq!(active.job.state, tidb_model::JobState::CANCELLED, "{version:?}");
+            assert_eq!(
+                updated_index.read().state,
+                SchemaState::PUBLIC,
+                "{version:?}"
+            );
+            assert_eq!(
+                active.job.state,
+                tidb_model::JobState::CANCELLED,
+                "{version:?}"
+            );
             assert_eq!(active.job.schema_state, SchemaState::NONE, "{version:?}");
         }
     }

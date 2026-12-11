@@ -42,7 +42,13 @@ pub fn count_stmt_node(
     resource_group: &str,
     table_exists: &dyn Fn(&str, &str) -> bool,
 ) {
-    if let Some(count) = stmt_node_count(stmt, current_db, in_restricted_sql, resource_group, table_exists) {
+    if let Some(count) = stmt_node_count(
+        stmt,
+        current_db,
+        in_restricted_sql,
+        resource_group,
+        table_exists,
+    ) {
         count.record();
     }
 }
@@ -81,7 +87,9 @@ pub fn stmt_node_count(
 impl StmtNodeCount {
     /// Charges Go `CountStmtNode`'s counters.
     pub fn record(self) {
-        let record_qps_by_db = tidb_config::config_tree::config::get_global_config().status.record_qps_by_db;
+        let record_qps_by_db = tidb_config::config_tree::config::get_global_config()
+            .status
+            .record_qps_by_db;
         match &self.db_labels {
             Some(db_labels) if record_qps_by_db => {
                 for db_label in db_labels {
@@ -93,7 +101,11 @@ impl StmtNodeCount {
             Some(db_labels) => {
                 for db_label in db_labels {
                     tidb_metrics::executor::STATEMENT_TOTAL
-                        .with_label_values(&[db_label.as_str(), &self.resource_group, self.type_label])
+                        .with_label_values(&[
+                            db_label.as_str(),
+                            &self.resource_group,
+                            self.type_label,
+                        ])
                         .inc();
                 }
             }
@@ -368,8 +380,13 @@ fn show_db_labels(x: &ShowStmt, current_db: &str) -> Vec<String> {
 }
 
 fn cte_names(with: Option<&tidb_ast::WithClause>) -> BTreeSet<String> {
-    with.map(|with| with.ctes.iter().map(|cte| cte.name.to_lowercase()).collect())
-        .unwrap_or_default()
+    with.map(|with| {
+        with.ctes
+            .iter()
+            .map(|cte| cte.name.to_lowercase())
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// Go `getStmtDbLabel`'s binding cases: the origin statement's table
@@ -390,22 +407,34 @@ fn get_db_from_binding_stmt(stmt: &Stmt, resolver: &Resolver<'_>) -> Vec<String>
         Stmt::Query(query) => get_db_from_query(query, resolver, &ctes),
         Stmt::Dml(dml) => match &**dml {
             DmlStmt::Insert(x) => resolver.table(&x.table, &ctes),
-            DmlStmt::Update(x) => get_db_from_update(&x.kind, resolver, &cte_names(x.with.as_ref())),
-            DmlStmt::Delete(x) => get_db_from_delete(&x.kind, resolver, &cte_names(x.with.as_ref())),
+            DmlStmt::Update(x) => {
+                get_db_from_update(&x.kind, resolver, &cte_names(x.with.as_ref()))
+            }
+            DmlStmt::Delete(x) => {
+                get_db_from_delete(&x.kind, resolver, &cte_names(x.with.as_ref()))
+            }
             _ => Vec::new(),
         },
         _ => Vec::new(),
     }
 }
 
-fn get_db_from_update(kind: &UpdateKind, resolver: &Resolver<'_>, ctes: &BTreeSet<String>) -> Vec<String> {
+fn get_db_from_update(
+    kind: &UpdateKind,
+    resolver: &Resolver<'_>,
+    ctes: &BTreeSet<String>,
+) -> Vec<String> {
     match kind {
         UpdateKind::Single(table) => get_db_from_table(table, resolver, ctes),
         UpdateKind::Multi { from, .. } => get_db_from_join(from, resolver, ctes),
     }
 }
 
-fn get_db_from_delete(kind: &DeleteKind, resolver: &Resolver<'_>, ctes: &BTreeSet<String>) -> Vec<String> {
+fn get_db_from_delete(
+    kind: &DeleteKind,
+    resolver: &Resolver<'_>,
+    ctes: &BTreeSet<String>,
+) -> Vec<String> {
     match kind {
         DeleteKind::Single(table) => get_db_from_table(table, resolver, ctes),
         DeleteKind::Multi { from, .. } => get_db_from_join(from, resolver, ctes),
@@ -414,7 +443,11 @@ fn get_db_from_delete(kind: &DeleteKind, resolver: &Resolver<'_>, ctes: &BTreeSe
 
 /// Go `getDbFromResultNode` of a `SelectStmt`: its `FROM`. A set operation
 /// reaches no case and labels nothing.
-fn get_db_from_query(query: &QueryStmt, resolver: &Resolver<'_>, outer_ctes: &BTreeSet<String>) -> Vec<String> {
+fn get_db_from_query(
+    query: &QueryStmt,
+    resolver: &Resolver<'_>,
+    outer_ctes: &BTreeSet<String>,
+) -> Vec<String> {
     let QueryStmt::Select(select) = query else {
         return Vec::new();
     };
@@ -428,7 +461,11 @@ fn get_db_from_query(query: &QueryStmt, resolver: &Resolver<'_>, outer_ctes: &BT
 }
 
 /// Go `getDbFromResultNode` of a `TableName`.
-fn get_db_from_table(table: &TableRef, resolver: &Resolver<'_>, ctes: &BTreeSet<String>) -> Vec<String> {
+fn get_db_from_table(
+    table: &TableRef,
+    resolver: &Resolver<'_>,
+    ctes: &BTreeSet<String>,
+) -> Vec<String> {
     resolver.table(&table.name, ctes)
 }
 
@@ -442,7 +479,11 @@ fn get_db_from_join(join: &Join, resolver: &Resolver<'_>, ctes: &BTreeSet<String
 }
 
 /// Go `getDbFromResultNode` of a `TableSource`'s source.
-fn get_db_from_node(node: &JoinNode, resolver: &Resolver<'_>, ctes: &BTreeSet<String>) -> Vec<String> {
+fn get_db_from_node(
+    node: &JoinNode,
+    resolver: &Resolver<'_>,
+    ctes: &BTreeSet<String>,
+) -> Vec<String> {
     match node {
         JoinNode::Table(table) => get_db_from_table(table, resolver, ctes),
         JoinNode::Derived { subquery, .. } => get_db_from_query(subquery, resolver, ctes),
@@ -488,7 +529,10 @@ mod tests {
         assert_eq!(labels("show tables"), ["test"]);
         assert_eq!(labels("show tables from DB6"), ["DB6"]);
         assert_eq!(labels("show create table db7.t"), ["db7"]);
-        assert_eq!(labels("set binding disabled for select * from db8.t"), ["db8"]);
+        assert_eq!(
+            labels("set binding disabled for select * from db8.t"),
+            ["db8"]
+        );
     }
 
     /// Go `checkBindGrammar` resolves only the tables that exist, and DROP
@@ -499,6 +543,9 @@ mod tests {
         assert_eq!(labels(create), ["test"]);
         assert_eq!(labels_with(create, &|_, _| false), [""]);
         assert_eq!(labels("drop binding for select * from t"), [""]);
-        assert_eq!(labels("drop binding for select * from t using select * from t"), ["test"]);
+        assert_eq!(
+            labels("drop binding for select * from t using select * from t"),
+            ["test"]
+        );
     }
 }

@@ -30,49 +30,51 @@ use std::sync::RwLock;
 
 use tidb_ast::CiString;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-use tidb_expression_aggregation::{BaseFuncDesc, ByItems, WindowFuncDesc};
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
+use tidb_expression_aggregation::{BaseFuncDesc, ByItems, WindowFuncDesc};
 
 use tidb_planner_core_base::PlanIdAllocator;
 
 use tidb_planner_core_base::LogicalJoinType;
 
-use tidb_planner_core_operator_logicalop::aggregation::{LogicalAggregation, AGG_FUNC_MAX};
-use tidb_planner_core_operator_logicalop::cte::{CteClass, LogicalCTE};
-use tidb_planner_core_operator_logicalop::data_source::DataSource;
-use tidb_planner_core_operator_logicalop::expand::LogicalExpand;
-use tidb_expr::grouping_sets::{GroupingExprs, GroupingSet, GroupingSets};
-use tidb_planner_core_operator_logicalop::join::LogicalJoin;
-use tidb_planner_core_operator_logicalop::limit::LogicalLimit;
-use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
-use tidb_planner_core_operator_logicalop::rewrite::prune_columns;
-use crate::rule::rule_tests::push_down_topn;
-use tidb_planner_core_operator_logicalop::plan_context::LogicalOptRule;
-use tidb_planner_core_operator_logicalop::plan_context::RuleContext;
 use super::rule_aggregation_elimination::AggregationEliminator;
 use super::rule_derive_topn_from_window::derive_top_n;
 use super::rule_eliminate_empty_selection::eliminate_empty_selection;
 use super::rule_eliminate_unionall_dual_item::union_all_eliminate_dual_item;
 use super::rule_join_elimination::OuterJoinEliminator;
-use tidb_planner_core_rule::rule_max_min_elimination::MaxMinEliminator;
-use tidb_planner_core_rule::rule_outer_join_to_semi_join::OuterJoinToSemiJoin;
 use super::rule_push_down_sequence::push_down_sequence;
 use super::rule_resolve_expand::gen_expand;
 use super::rule_result_reorder::result_reorder;
 use super::rule_semi_join_rewrite::SemiJoinRewriter;
 use super::rule_tests::test_context;
+use crate::rule::rule_tests::push_down_topn;
+use tidb_expr::grouping_sets::{GroupingExprs, GroupingSet, GroupingSets};
+use tidb_planner_core_operator_logicalop::aggregation::{LogicalAggregation, AGG_FUNC_MAX};
+use tidb_planner_core_operator_logicalop::cte::{CteClass, LogicalCTE};
+use tidb_planner_core_operator_logicalop::data_source::DataSource;
+use tidb_planner_core_operator_logicalop::expand::LogicalExpand;
+use tidb_planner_core_operator_logicalop::join::LogicalJoin;
+use tidb_planner_core_operator_logicalop::limit::LogicalLimit;
+use tidb_planner_core_operator_logicalop::plan_context::LogicalOptRule;
+use tidb_planner_core_operator_logicalop::plan_context::RuleContext;
+use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
+use tidb_planner_core_operator_logicalop::rewrite::prune_columns;
 use tidb_planner_core_operator_logicalop::selection::LogicalSelection;
 use tidb_planner_core_operator_logicalop::sequence::LogicalSequence;
 use tidb_planner_core_operator_logicalop::sort::LogicalSort;
 use tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual;
 use tidb_planner_core_operator_logicalop::topn::LogicalTopN;
 use tidb_planner_core_operator_logicalop::union_all::LogicalUnionAll;
-use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameType, LogicalWindow, WindowFrame};
+use tidb_planner_core_operator_logicalop::window::{
+    BoundType, FrameBound, FrameType, LogicalWindow, WindowFrame,
+};
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
+use tidb_planner_core_rule::rule_max_min_elimination::MaxMinEliminator;
+use tidb_planner_core_rule::rule_outer_join_to_semi_join::OuterJoinToSemiJoin;
 
 /// A tree this deep would abort a recursive walk; see [`tidb_planner_core_operator_logicalop::fold`].
 const DEEP: usize = 20_000;
@@ -172,7 +174,8 @@ fn le_const(id: i64, value: i64) -> Expression {
             Expression::Column(column(id)),
             Expression::Constant(Constant::new(Datum::Int(value), int_type())),
         ],
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 /// A unary chain of `depth` projections above `leaf`, built ITERATIVELY.
@@ -542,10 +545,7 @@ fn expand_with_two_sets(allocator: &PlanIdAllocator, schema: Schema) -> LogicalP
     let mut expand = LogicalExpand::new(base(allocator, LogicalExpand::TYPE, Some(schema)));
     expand.distinct_group_by_col = vec![column(1)];
     expand.distinct_size = 2;
-    expand.rollup_grouping_sets = GroupingSets(vec![
-        grouping_set(&[1]),
-        grouping_set(&[]),
-    ]);
+    expand.rollup_grouping_sets = GroupingSets(vec![grouping_set(&[1]), grouping_set(&[])]);
     with_children(
         LogicalPlan::Expand(expand),
         vec![data_source(allocator, &[1])],
@@ -825,7 +825,11 @@ fn only_an_enumerated_tiflash_path_refuses_the_derivation() {
             row_number_window(&allocator, "row_number", source),
         )
     };
-    let table = tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None);
+    let table = tidb_planner_util::path::AccessPath::table_path(
+        tidb_kv::store_type::StoreType::TiKv,
+        false,
+        None,
+    );
 
     let replica_only = derive_top_n(&ctx, plan(vec![table.clone()]));
     assert_eq!(kind(&replica_only.children()[0].children()[0]), "TopN");
@@ -833,9 +837,19 @@ fn only_an_enumerated_tiflash_path_refuses_the_derivation() {
 
     let tiflash_path = derive_top_n(
         &ctx,
-        plan(vec![table, tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None)]),
+        plan(vec![
+            table,
+            tidb_planner_util::path::AccessPath::table_path(
+                tidb_kv::store_type::StoreType::TiFlash,
+                false,
+                None,
+            ),
+        ]),
     );
-    assert_eq!(kind(&tiflash_path.children()[0].children()[0]), "DataSource");
+    assert_eq!(
+        kind(&tiflash_path.children()[0].children()[0]),
+        "DataSource"
+    );
     tiflash_path.dismantle();
 }
 
@@ -956,10 +970,10 @@ fn a_childless_selection_panics_when_derive_topn_probes_it_like_go() {
     ));
 
     // Go `windowIsTopN` reads `p.Children()[0]` unconditionally.
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { derive_top_n(&ctx, plan) }))
-            .is_err()
-    );
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        derive_top_n(&ctx, plan)
+    }))
+    .is_err());
 }
 
 #[test]
@@ -971,10 +985,10 @@ fn a_window_without_children_panics_at_the_grandchild_probe_like_go() {
     let plan = selection(&allocator, vec![le_const(2, 5)], window);
 
     // Go: `grandChild := child.Children()[0]` before the type assertion.
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { derive_top_n(&ctx, plan) }))
-            .is_err()
-    );
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        derive_top_n(&ctx, plan)
+    }))
+    .is_err());
 }
 
 #[test]
@@ -1016,7 +1030,8 @@ fn is_null_const(id: i64) -> Expression {
         "isnull",
         int_type(),
         vec![Expression::Column(column(id))],
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 fn bare_dual(allocator: &PlanIdAllocator, row_count: usize) -> LogicalPlan {
@@ -1074,7 +1089,10 @@ fn a_selection_over_a_childless_outer_join_panics_when_converting_like_go() {
         "eq",
         int_type(),
         vec![Expression::Column(column(1)), Expression::Column(column(2))],
-    ).unwrap().into_scalar_function().unwrap()];
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap()];
     let plan = selection(&allocator, vec![is_null_const(1)], LogicalPlan::Join(join));
 
     // Go `canConvertAntiJoin` indexes `p.Children()[outerChildIdx]`.
@@ -1253,5 +1271,9 @@ fn a_childless_sequence_panics_when_collapsing_like_go() {
 }
 
 fn grouping_set(ids: &[i64]) -> GroupingSet {
-    GroupingSet(vec![GroupingExprs(ids.iter().map(|id| Expression::Column(column(*id))).collect())])
+    GroupingSet(vec![GroupingExprs(
+        ids.iter()
+            .map(|id| Expression::Column(column(*id)))
+            .collect(),
+    )])
 }

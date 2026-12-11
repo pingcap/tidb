@@ -34,19 +34,27 @@ impl tidb_executor::plan_replayer::PlanReplayerLoadSession for ClusterServerSess
     }
 
     fn append_load_warning(&mut self, message: String) {
-        self.session.append_warning(WarningLevel::Warning, ER_UNKNOWN_ERROR, message);
+        self.session
+            .append_warning(WarningLevel::Warning, ER_UNKNOWN_ERROR, message);
     }
 
     fn set_load_global_sys_var(&mut self, name: &str, value: String) -> Result<(), SqlQueryError> {
-        self.session.set_global_sys_var(name, value).map_err(map_error)
+        self.session
+            .set_global_sys_var(name, value)
+            .map_err(map_error)
     }
 
     fn execute_nested(&mut self, sql: &str) -> Result<(), SqlQueryError> {
-        let stmt = self.session.parse_at_statement_boundary(sql).map_err(map_error)?;
+        let stmt = self
+            .session
+            .parse_at_statement_boundary(sql)
+            .map_err(map_error)?;
         self.reborrow().execute_stmt(sql, &stmt).map(drop)
     }
 
     fn load_stats_json(&mut self, json: &tidb_stats_util::JsonTable) -> Result<(), SqlQueryError> {
-        self.stats_statement_service().load_stats(json).map_err(map_error)
+        self.stats_statement_service()
+            .load_stats(json)
+            .map_err(map_error)
     }
 }

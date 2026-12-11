@@ -15,7 +15,10 @@
 //! Source-shaped tests for the dependency-closed part of
 //! `pkg/util/rowcodec/decoder.go`.
 
-use tidb_rowcodec::{decode_raw_int, decode_raw_uint, encode_raw_int, encode_raw_row, encode_raw_uint, RawRowValue, RowDecodeError, RowDecoder, RowLayout, ROW_CODEC_VERSION};
+use tidb_rowcodec::{
+    decode_raw_int, decode_raw_uint, encode_raw_int, encode_raw_row, encode_raw_uint, RawRowValue,
+    RowDecodeError, RowDecoder, RowLayout, ROW_CODEC_VERSION,
+};
 
 #[test]
 fn raw_decoder_looks_up_sorted_partitions_without_typed_schema_state() {
@@ -113,7 +116,6 @@ fn raw_decoder_keeps_row_layout_boundary_errors_typed() {
             }
         ))
     );
-
 }
 
 #[test]

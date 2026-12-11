@@ -15,8 +15,8 @@
 //! The checks of the statements that move or remove a whole table, Go
 //! `pkg/ddl/executor.go`'s `dropTableObject` and `renameTable` admission.
 
-use tidb_terror::MysqlError;
 use tidb_hack::GoToLower;
+use tidb_terror::MysqlError;
 
 /// The object kind relevant to Go's DROP TABLE / DROP VIEW admission.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,8 +67,7 @@ pub fn check_drop_object(
         }
         DropObjectKind::Table if actual != DropObjectKind::Table => Ok(false),
         DropObjectKind::Table if cached => Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_OPT_ON_CACHE_TABLE
-                .gen_with_stack_by_args(&["Drop Table".into()]),
+            &tidb_dbterror::ERR_OPT_ON_CACHE_TABLE.gen_with_stack_by_args(&["Drop Table".into()]),
         )),
         _ => Ok(true),
     }

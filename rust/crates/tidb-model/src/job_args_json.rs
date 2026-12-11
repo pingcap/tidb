@@ -14,7 +14,6 @@
 
 //! Ordered `encoding/json` receiver codecs for native `JobArgs` values.
 
-use tidb_goruntime::go_runtime::GoSliceElementLayout;
 use crate::serde_helpers::{
     go_json_field_matches, ignore_unknown, impl_go_json_deserialize, impl_go_json_merge_object,
     NullNoopSeed, OptionSharedAtomicReplaceSeed, OptionSharedMergeSeed, SharedPointerSliceSeed,
@@ -26,9 +25,9 @@ use crate::{
     DropForeignKeyArgs, DropSchemaArgs, EmptyArgs, ExchangeTablePartitionArgs, ModifySchemaArgs,
     ModifyTableAutoIDCacheArgs, ModifyTableCharsetAndCollateArgs, ModifyTableCommentArgs,
     ModifyTableEngineAttributeArgs, RebaseAutoIDArgs, RefreshMetaArgs, RepairTableArgs,
-    SetDefaultValueArgs,
-    ShardRowIDArgs, TableIDIndexID, TablePartitionArgs, TruncateTableArgs,
+    SetDefaultValueArgs, ShardRowIDArgs, TableIDIndexID, TablePartitionArgs, TruncateTableArgs,
 };
+use tidb_goruntime::go_runtime::GoSliceElementLayout;
 
 impl_go_json_merge_object!(EmptyArgs, _destination, map, _key, {
     ignore_unknown(&mut map)?;
@@ -151,7 +150,9 @@ impl_go_json_merge_object!(TruncateTableArgs, destination, map, key, {
             GoSliceElementLayout::NoPointers,
         ))?;
     } else if go_json_field_matches(&key, "affinity_groups_prepared") {
-        map.next_value_seed(NullNoopSeed(&mut *destination.affinity_groups_prepared.write()))?;
+        map.next_value_seed(NullNoopSeed(
+            &mut *destination.affinity_groups_prepared.write(),
+        ))?;
     } else {
         ignore_unknown(&mut map)?;
     }

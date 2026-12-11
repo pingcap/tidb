@@ -38,18 +38,18 @@ use tidb_datatype::{EvalType, FieldType, FieldTypeCode, SessionTimeZone, UNSPECI
 use tidb_expr::column::Column;
 use tidb_exprctx::ZonedNoColumns;
 
-use tidb_infoschema::table_source::TableSource;
-use tidb_infoschema::table_source::SourceTable;
-use tidb_infoschema::table_source::SourceColumn;
 use super::window::{
     all_by_items, bound_type_of, cmp_func_token, cmp_type_for_same_field_type, compare_items,
-    un_bounded, merge_window_spec, spec_equal, window_name, NamedWindowSpec,
+    merge_window_spec, spec_equal, un_bounded, window_name, NamedWindowSpec,
 };
 use super::PlanBuilder;
+use tidb_infoschema::table_source::SourceColumn;
+use tidb_infoschema::table_source::SourceTable;
+use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::ColumnIdAllocator;
+use tidb_planner_core_base::{PlanError, PlanIdAllocator};
 use tidb_planner_core_operator_logicalop::window::{BoundType, FrameType, LogicalWindow};
 use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_core_base::{PlanError, PlanIdAllocator};
 
 // ***** the harness *****
 
@@ -123,17 +123,22 @@ fn datetime() -> FieldType {
 fn catalog() -> TestCatalog {
     TestCatalog {
         current_database: "test".to_owned(),
-        tables: vec![{ let mut fixture = SourceTable {
-            db_name: "test".to_owned(),
-            physical_table_id: 100,
-            columns: std::sync::Arc::new(vec![
-                column(0, "a", bigint()),
-                column(1, "b", bigint()),
-                column(2, "v", varchar(10)),
-                column(3, "d", datetime()),
-            ]),
-            ..SourceTable::default()
-        }; fixture.set_table_id(100); fixture.set_table_name("t".to_owned()); fixture }],
+        tables: vec![{
+            let mut fixture = SourceTable {
+                db_name: "test".to_owned(),
+                physical_table_id: 100,
+                columns: std::sync::Arc::new(vec![
+                    column(0, "a", bigint()),
+                    column(1, "b", bigint()),
+                    column(2, "v", varchar(10)),
+                    column(3, "d", datetime()),
+                ]),
+                ..SourceTable::default()
+            };
+            fixture.set_table_id(100);
+            fixture.set_table_name("t".to_owned());
+            fixture
+        }],
     }
 }
 
@@ -215,7 +220,9 @@ fn collect_windows<'a>(plan: &'a LogicalPlan, out: &mut Vec<&'a LogicalWindow>) 
 }
 
 /// Every `LogicalProjection` in the plan, root first.
-fn projections(plan: &LogicalPlan) -> Vec<&tidb_planner_core_operator_logicalop::projection::LogicalProjection> {
+fn projections(
+    plan: &LogicalPlan,
+) -> Vec<&tidb_planner_core_operator_logicalop::projection::LogicalProjection> {
     let mut found = Vec::new();
     collect_projections(plan, &mut found);
     found
@@ -748,7 +755,10 @@ fn test_a_non_constant_range_bound_names_its_blocking_symbol() {
         // answers 3590 (Go master probe).
         "SELECT SUM(a) OVER (ORDER BY d RANGE BETWEEN INTERVAL a DAY PRECEDING AND CURRENT ROW) FROM t",
     );
-    assert_eq!(message, "Window '<unnamed window>' has a non-constant frame bound.");
+    assert_eq!(
+        message,
+        "Window '<unnamed window>' has a non-constant frame bound."
+    );
 }
 
 #[test]

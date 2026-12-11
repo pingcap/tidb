@@ -32,59 +32,61 @@ pub(super) fn supported(function: &ScalarFunction) -> bool {
     matches!(
         function.pb_builtin.kernel,
         super::Kernel::DateArithmetic { .. }
-    ) || parts::supported(function.pb_code()) || matches!(
-        function.pb_code(),
-        FromUnixTime1Arg
-            | FromUnixTime2Arg
-            | WeekDay
-            | TimeFormat
-            | UtcTimeWithArg
-            | UtcTimeWithoutArg
-            | UnixTimestampCurrent
-            | YearWeekWithoutMode
-            | YearWeekWithMode
-            | PeriodDiff
-            | PeriodAdd
-            | NowWithArg
-            | NowWithoutArg
-            | GetFormat
-            | StrToDateDate
-            | StrToDateDatetime
-            | StrToDateDuration
-            | FromDays
-            | WeekWithMode
-            | WeekWithoutMode
-            | MakeDate
-            | WeekOfYear
-            | UtcTimestampWithArg
-            | UtcTimestampWithoutArg
-            | UtcDate
-            | UnixTimestampDec
-            | UnixTimestampInt
-            | TimestampAdd
-            | DateFormatSig
-            | SecToTime
-            | DateDiff
-            | CurrentDate
-            | MakeTime
-            | TimestampDiff
-            | CurrentTime0Arg
-            | CurrentTime1Arg
-            | Time
-            | SysDateWithFsp
-            | SysDateWithoutFsp
-            | ConvertTz
-            | Timestamp1Arg
-            | Timestamp2Args
-            | DurationDurationTimeDiff
-            | DurationStringTimeDiff
-            | StringDurationTimeDiff
-            | StringStringTimeDiff
-            | StringTimeTimeDiff
-            | TimeStringTimeDiff
-            | TimeTimeTimeDiff
-            | NullTimeDiff
-    ) || crate::time_fn::add_sub::kinds_of_signature(function.pb_code()).is_some()
+    ) || parts::supported(function.pb_code())
+        || matches!(
+            function.pb_code(),
+            FromUnixTime1Arg
+                | FromUnixTime2Arg
+                | WeekDay
+                | TimeFormat
+                | UtcTimeWithArg
+                | UtcTimeWithoutArg
+                | UnixTimestampCurrent
+                | YearWeekWithoutMode
+                | YearWeekWithMode
+                | PeriodDiff
+                | PeriodAdd
+                | NowWithArg
+                | NowWithoutArg
+                | GetFormat
+                | StrToDateDate
+                | StrToDateDatetime
+                | StrToDateDuration
+                | FromDays
+                | WeekWithMode
+                | WeekWithoutMode
+                | MakeDate
+                | WeekOfYear
+                | UtcTimestampWithArg
+                | UtcTimestampWithoutArg
+                | UtcDate
+                | UnixTimestampDec
+                | UnixTimestampInt
+                | TimestampAdd
+                | DateFormatSig
+                | SecToTime
+                | DateDiff
+                | CurrentDate
+                | MakeTime
+                | TimestampDiff
+                | CurrentTime0Arg
+                | CurrentTime1Arg
+                | Time
+                | SysDateWithFsp
+                | SysDateWithoutFsp
+                | ConvertTz
+                | Timestamp1Arg
+                | Timestamp2Args
+                | DurationDurationTimeDiff
+                | DurationStringTimeDiff
+                | StringDurationTimeDiff
+                | StringStringTimeDiff
+                | StringTimeTimeDiff
+                | TimeStringTimeDiff
+                | TimeTimeTimeDiff
+                | NullTimeDiff
+        )
+        || crate::time_fn::add_sub::kinds_of_signature(function.pb_code()).is_some()
         || matches!(
             function.func_name.lowercase(),
             "tidb_bounded_staleness"
@@ -117,16 +119,23 @@ pub(super) fn eval(
     }
     match sig {
         ConvertTz => return zones::convert_tz(function, ctx, input, result),
-        FromUnixTime1Arg | FromUnixTime2Arg => return zones::from_unixtime(function, ctx, input, result),
-        AddDurationAndDuration | SubDurationAndDuration | DurationDurationTimeDiff
-        | AddDatetimeAndDuration | SubDatetimeAndDuration | TimeTimeTimeDiff => {
+        FromUnixTime1Arg | FromUnixTime2Arg => {
+            return zones::from_unixtime(function, ctx, input, result)
+        }
+        AddDurationAndDuration
+        | SubDurationAndDuration
+        | DurationDurationTimeDiff
+        | AddDatetimeAndDuration
+        | SubDatetimeAndDuration
+        | TimeTimeTimeDiff => {
             return arithmetic::eval(function, ctx, input, result);
         }
         DateDiff | TimestampDiff => return projections::difference(function, ctx, input, result),
         DateFormatSig => return projections::format(function, ctx, input, result),
         TimeFormat => return projections::time_format(function, ctx, input, result),
         Time => return text::time(function, ctx, input, result),
-        AddDatetimeAndString | SubDatetimeAndString | AddDurationAndString | SubDurationAndString => {
+        AddDatetimeAndString | SubDatetimeAndString | AddDurationAndString
+        | SubDurationAndString => {
             return text::arithmetic(function, ctx, input, result);
         }
         AddStringAndDuration | SubStringAndDuration | AddStringAndString | SubStringAndString => {
@@ -135,12 +144,17 @@ pub(super) fn eval(
         AddDateAndDuration | SubDateAndDuration | AddDateAndString | SubDateAndString => {
             return date_time::arithmetic(function, ctx, input, result);
         }
-        Timestamp1Arg | Timestamp2Args => return date_time::timestamp(function, ctx, input, result),
+        Timestamp1Arg | Timestamp2Args => {
+            return date_time::timestamp(function, ctx, input, result)
+        }
         StrToDateDate | StrToDateDatetime | StrToDateDuration => {
             return str_to_date::eval(function, ctx, input, result);
         }
-        StringStringTimeDiff | DurationStringTimeDiff | StringDurationTimeDiff
-        | StringTimeTimeDiff | TimeStringTimeDiff => {
+        StringStringTimeDiff
+        | DurationStringTimeDiff
+        | StringDurationTimeDiff
+        | StringTimeTimeDiff
+        | TimeStringTimeDiff => {
             return text::difference(function, ctx, input, result);
         }
         FromDays => return constructors::from_days(function, ctx, input, result),

@@ -28,8 +28,8 @@ use super::limiter::{
 use super::model::{
     add, get_ru_value_from_consumption, get_sql_process_cpu_time, new_kv_calculator,
     new_sql_calculator, paging_read_estimate, reported_request_consumption,
-    reported_response_consumption, sub, update_delta_consumption, KVCalculator,
-    RequestInfo, ResourceCalculator, ResponseInfo,
+    reported_response_consumption, sub, update_delta_consumption, KVCalculator, RequestInfo,
+    ResourceCalculator, ResponseInfo,
 };
 use crate::async_util::Cancellation;
 use crate::pd::errs;
@@ -775,8 +775,7 @@ impl GroupCostController {
         for calc in &self.calculators {
             calc.before_kv_request(&mut delta, info);
         }
-        let reported_delta =
-            reported_request_consumption(&self.calculators, info, &delta);
+        let reported_delta = reported_request_consumption(&self.calculators, info, &delta);
         let (bytes_for_est, ok) = paging_read_estimate(info);
         if ok {
             self.metrics.observe_paging_request(bytes_for_est);
@@ -911,8 +910,7 @@ impl GroupCostController {
         for calc in &self.calculators {
             calc.after_kv_request(&mut delta, req, resp);
         }
-        let reported_delta =
-            reported_response_consumption(&self.calculators, req, &delta);
+        let reported_delta = reported_response_consumption(&self.calculators, req, &delta);
         // `count` is the full per-request consumption (before + after).
         let mut count = delta.clone();
         for calc in &self.calculators {

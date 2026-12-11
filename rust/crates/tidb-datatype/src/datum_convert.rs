@@ -25,10 +25,10 @@ use crate::encoding_base::TransformResult;
 use crate::EncodingResult;
 
 pub(crate) mod diagnostics;
-use tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE;
 use crate::types_errors::{ERR_DATA_TOO_LONG, ERR_OVERFLOW, ERR_TRUNCATED};
 pub use diagnostics::DatumConversion;
 use diagnostics::Diagnostics;
+use tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE;
 
 use crate::{
     convert_decimal_to_uint, convert_float_to_int, convert_float_to_uint, convert_int_to_int,
@@ -2766,7 +2766,10 @@ mod tests {
                 Datum::new_string_datum("[1, 2, 3]"),
                 BinaryJSON::parse("[1, 2, 3]").unwrap(),
             ),
-            (Datum::new_string_datum("{}"), BinaryJSON::parse("{}").unwrap()),
+            (
+                Datum::new_string_datum("{}"),
+                BinaryJSON::parse("{}").unwrap(),
+            ),
             (Datum::new_time(timestamp), BinaryJSON::from_time(timestamp)),
             (
                 Datum::new_string_datum(r#"{"a": "9223372036854775809"}"#),

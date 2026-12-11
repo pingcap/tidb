@@ -20,9 +20,9 @@
 //! the backend: each statement goes through the connection's COM_QUERY path
 //! and its rows are read back from the server's own result-set packets.
 
-use tidb_session::domain::cluster_session_node::DomainSessions as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use tidb_session::domain::cluster_session_node::DomainSessions as _;
 
 use difftest_result_tests::mysql_tester::{
     recording_server_time_zone, topic_database, MYSQL_TESTER_CONNECTION_SETUP,
@@ -32,12 +32,10 @@ use difftest_result_tests::replay::{
     run_topic, run_topics_in_parallel, ReplayBackend, ReplaySession,
 };
 use tidb_driver_error::DriverError;
-use tidb_terror::MysqlError;
 use tidb_executor::StmtOutput;
+use tidb_terror::MysqlError;
 
-use crate::domain_test_support::{
-    scramble, session_context_with_identity, ABC_HASH, SALT,
-};
+use crate::domain_test_support::{scramble, session_context_with_identity, ABC_HASH, SALT};
 use tidb_session::domain::configured_user_store::ConfiguredUserStore;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
@@ -685,7 +683,10 @@ fn integration_corpus_matches_recordings() {
     let topics: Vec<&str> = difftest_result_tests::enrolled_topics::TOPICS
         .iter()
         .copied()
-        .filter(|topic| only.as_deref().is_none_or(|only| only.split(',').any(|name| name.trim() == *topic)))
+        .filter(|topic| {
+            only.as_deref()
+                .is_none_or(|only| only.split(',').any(|name| name.trim() == *topic))
+        })
         .collect();
     let subset = only.is_some();
     let topics = topics.as_slice();
@@ -720,7 +721,10 @@ fn integration_corpus_matches_recordings() {
         eprintln!(
             "replay wall time {:.1?}, summed topic time {:.1?}\nslowest topics:",
             started.elapsed(),
-            by_topic.iter().map(|(elapsed, _)| *elapsed).sum::<std::time::Duration>(),
+            by_topic
+                .iter()
+                .map(|(elapsed, _)| *elapsed)
+                .sum::<std::time::Duration>(),
         );
         for (elapsed, topic) in by_topic.iter().take(15) {
             eprintln!("  {elapsed:>9.2?} {topic}");
@@ -791,7 +795,9 @@ fn integration_corpus_matches_recordings() {
             .any(|entry| stale_recording_matches(headline, entry))
     };
     let is_timing_dependent = |headline: &String| {
-        TIMING_DEPENDENT_RECORDINGS.iter().any(|line| headline.ends_with(line))
+        TIMING_DEPENDENT_RECORDINGS
+            .iter()
+            .any(|line| headline.ends_with(line))
     };
     let real: Vec<&String> = divergences
         .iter()
@@ -799,7 +805,11 @@ fn integration_corpus_matches_recordings() {
         .collect();
     let still_stale = STALE_RECORDINGS
         .iter()
-        .filter(|entry| divergences.iter().any(|headline| stale_recording_matches(headline, entry)))
+        .filter(|entry| {
+            divergences
+                .iter()
+                .any(|headline| stale_recording_matches(headline, entry))
+        })
         .count();
     eprintln!(
         "integration corpus: {} topics, {} divergences ({} stale recordings), {} refused",
@@ -811,7 +821,10 @@ fn integration_corpus_matches_recordings() {
     // One verdict line a reader can grep for, whatever else the run printed.
     eprintln!(
         "REPLAY-VERDICT {} real_divergences={} stale_no_longer_diverging={} refused={}",
-        if real.is_empty() && (subset || still_stale == STALE_RECORDINGS.len()) && refused.is_empty() {
+        if real.is_empty()
+            && (subset || still_stale == STALE_RECORDINGS.len())
+            && refused.is_empty()
+        {
             "PASS"
         } else {
             "FAIL"
@@ -823,11 +836,18 @@ fn integration_corpus_matches_recordings() {
     // The refusals print before the divergence assertion fires, so one run
     // reports both lists.
     if !refused.is_empty() && !real.is_empty() {
-        eprintln!("{} statements TiDB answered were refused:\n  {}", refused.len(), refused.join("\n  "));
+        eprintln!(
+            "{} statements TiDB answered were refused:\n  {}",
+            refused.len(),
+            refused.join("\n  ")
+        );
     }
     if !real.is_empty() {
         for (topic, body) in &diffs {
-            if real.iter().any(|headline| headline.starts_with(&format!("--- [{topic}]"))) {
+            if real
+                .iter()
+                .any(|headline| headline.starts_with(&format!("--- [{topic}]")))
+            {
                 eprintln!("divergences of {topic}:\n{body}");
             }
         }
@@ -836,7 +856,10 @@ fn integration_corpus_matches_recordings() {
         real.is_empty(),
         "{} statements diverge from TiDB's recording:\n  {}",
         real.len(),
-        real.iter().map(|headline| headline.as_str()).collect::<Vec<_>>().join("\n  ")
+        real.iter()
+            .map(|headline| headline.as_str())
+            .collect::<Vec<_>>()
+            .join("\n  ")
     );
     if !subset {
         assert_eq!(

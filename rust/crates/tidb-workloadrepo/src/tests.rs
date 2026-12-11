@@ -596,7 +596,9 @@ fn test_admin_workload_repo() {
     // by snap_id` has a row -- the row `takeSnapshot` itself inserts. The
     // snapshot goroutine's END_TIME update would also need its watch, which
     // it registers asynchronously once the tables exist.
-    eventually(Duration::from_secs(1), || pool.database.lock().unwrap().max_snap_id >= 1);
+    eventually(Duration::from_secs(1), || {
+        pool.database.lock().unwrap().max_snap_id >= 1
+    });
     worker.stop();
     assert_eq!(
         worker.take_snapshot().unwrap_err(),
@@ -953,7 +955,10 @@ fn build_create_query_comment(comment: &str) -> String {
 #[test]
 fn fast_runaway_gc_fails_the_interval_changes() {
     let worker = Worker::new(None, None, None, "msg");
-    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/workloadrepo/FastRunawayGC", "return");
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/util/workloadrepo/FastRunawayGC",
+        "return",
+    );
     assert_eq!(
         worker.change_sampling_interval("1").unwrap_err(),
         "Variable 'tidb_workload_repository_active_sampling_interval' can't be set to the value of '1'"

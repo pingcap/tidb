@@ -2,7 +2,7 @@
 
 //! Go `baseDateArithmetical.vecGetInterval*` / `vecGetDate*` and ADD/SUB kernels.
 
-use super::{ScalarFunction, vec_eval};
+use super::{vec_eval, ScalarFunction};
 use crate::{Columns, EvalError};
 use std::fmt::Write;
 use tidb_chunk::{chunk::Chunk, column::Column, row::Row};
@@ -16,9 +16,8 @@ pub(super) fn eval(
     input: &Chunk,
     result: &mut Column,
 ) -> Result<(), EvalError> {
-    let unit = {
-        super::super::eval_numeric_row(&function.args[2], ctx, Row::empty(), EvalType::String)?
-    };
+    let unit =
+        { super::super::eval_numeric_row(&function.args[2], ctx, Row::empty(), EvalType::String)? };
     let target = function
         .get_static_type()
         .expect("date arithmetic type")

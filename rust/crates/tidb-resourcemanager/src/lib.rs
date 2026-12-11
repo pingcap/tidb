@@ -22,7 +22,6 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};

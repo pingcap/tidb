@@ -115,7 +115,8 @@ impl Inner {
                 return;
             }
             state.err = Some((reason, cause.clone()));
-            self.canceled.store(true, std::sync::atomic::Ordering::Release);
+            self.canceled
+                .store(true, std::sync::atomic::Ordering::Release);
             if let Some(done) = &mut state.done {
                 done.tx.take();
             }
@@ -148,7 +149,9 @@ impl Inner {
                     }
                     cur = node.parent.as_deref();
                 }
-                target.unwrap_or(self).cancel(CtxError::DeadlineExceeded, None);
+                target
+                    .unwrap_or(self)
+                    .cancel(CtxError::DeadlineExceeded, None);
             }
         }
     }
@@ -227,7 +230,10 @@ pub struct Context {
 
 impl std::fmt::Debug for Context {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("Context").field("err", &self.err()).finish()
+        formatter
+            .debug_struct("Context")
+            .field("err", &self.err())
+            .finish()
     }
 }
 
@@ -239,7 +245,10 @@ pub struct DoneFuture {
 impl std::future::Future for DoneFuture {
     type Output = ();
 
-    fn poll(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
         let Some(inner) = &self.inner else {
             return std::task::Poll::Pending;
         };
@@ -333,7 +342,10 @@ impl Context {
 
     /// Go `context.WithValue(parent, key, val)`, keyed by the key type `K`:
     /// the parent's cancellation, with `val` answering `Value(K)`.
-    pub fn with_value<K: 'static, V: std::any::Any + Send + Sync>(parent: &Context, value: V) -> Self {
+    pub fn with_value<K: 'static, V: std::any::Any + Send + Sync>(
+        parent: &Context,
+        value: V,
+    ) -> Self {
         Self {
             inner: parent.inner.clone(),
             values: Some(Arc::new(ValueNode {
@@ -381,9 +393,15 @@ impl Context {
         while let Some(inner) = scope.as_ref().filter(|inner| inner.deadline.is_some()) {
             scope = inner.parent.clone();
         }
-        let parent = Self { inner: scope, values: None };
+        let parent = Self {
+            inner: scope,
+            values: None,
+        };
         let (ctx, _inner) = Self::child(&parent, None);
-        Self { inner: ctx.inner, values: self.values.clone() }
+        Self {
+            inner: ctx.inner,
+            values: self.values.clone(),
+        }
     }
 
     /// Go `context.WithDeadline(parent, deadline)`.
@@ -416,7 +434,9 @@ impl Context {
     /// Go `<-ctx.Done()` in async code: resolves once the context ends;
     /// `Background()`'s never does.
     pub fn done_async(&self) -> DoneFuture {
-        DoneFuture { inner: self.inner.clone() }
+        DoneFuture {
+            inner: self.inner.clone(),
+        }
     }
 
     /// Lock-free check whether this context has already been canceled
@@ -531,7 +551,8 @@ mod tests {
         cancel.cancel();
         waiter.join().unwrap();
 
-        let (ctx, _cancel) = Context::with_timeout(&Context::background(), Duration::from_millis(20));
+        let (ctx, _cancel) =
+            Context::with_timeout(&Context::background(), Duration::from_millis(20));
         block_on(ctx.done_async());
         assert_eq!(ctx.err(), Some(CtxError::DeadlineExceeded));
     }
@@ -575,7 +596,8 @@ mod tests {
 
     #[test]
     fn timeout_ends_with_deadline_exceeded() {
-        let (ctx, _cancel) = Context::with_timeout(&Context::background(), Duration::from_millis(20));
+        let (ctx, _cancel) =
+            Context::with_timeout(&Context::background(), Duration::from_millis(20));
         assert!(ctx.sleep(Duration::from_secs(5)));
         assert_eq!(ctx.err(), Some(CtxError::DeadlineExceeded));
 
@@ -674,7 +696,12 @@ mod tests {
         let parent_cause: Cause = Arc::new(Named("parentCause"));
         let child_cause: Cause = Arc::new(Named("childCause"));
         let canceled = || -> Option<Cause> { Some(Arc::new(CtxError::Canceled)) };
-        let cases: Vec<(&str, Box<dyn Fn() -> Context>, Option<CtxError>, Option<Cause>)> = vec![
+        let cases: Vec<(
+            &str,
+            Box<dyn Fn() -> Context>,
+            Option<CtxError>,
+            Option<Cause>,
+        )> = vec![
             ("Background", Box::new(Context::background), None, None),
             (
                 "WithCancel",
@@ -712,9 +739,11 @@ mod tests {
             (
                 "WithCancelCause: parent cause before child",
                 Box::new({
-                    let (parent_cause, child_cause) = (Arc::clone(&parent_cause), Arc::clone(&child_cause));
+                    let (parent_cause, child_cause) =
+                        (Arc::clone(&parent_cause), Arc::clone(&child_cause));
                     move || {
-                        let (ctx, cancel_parent) = Context::with_cancel_cause(&Context::background());
+                        let (ctx, cancel_parent) =
+                            Context::with_cancel_cause(&Context::background());
                         let (ctx, cancel_child) = Context::with_cancel_cause(&ctx);
                         cancel_parent.cancel(Some(Arc::clone(&parent_cause)));
                         cancel_child.cancel(Some(Arc::clone(&child_cause)));
@@ -727,9 +756,11 @@ mod tests {
             (
                 "WithCancelCause: parent cause after child",
                 Box::new({
-                    let (parent_cause, child_cause) = (Arc::clone(&parent_cause), Arc::clone(&child_cause));
+                    let (parent_cause, child_cause) =
+                        (Arc::clone(&parent_cause), Arc::clone(&child_cause));
                     move || {
-                        let (ctx, cancel_parent) = Context::with_cancel_cause(&Context::background());
+                        let (ctx, cancel_parent) =
+                            Context::with_cancel_cause(&Context::background());
                         let (ctx, cancel_child) = Context::with_cancel_cause(&ctx);
                         cancel_child.cancel(Some(Arc::clone(&child_cause)));
                         cancel_parent.cancel(Some(Arc::clone(&parent_cause)));
@@ -744,7 +775,8 @@ mod tests {
                 Box::new({
                     let parent_cause = Arc::clone(&parent_cause);
                     move || {
-                        let (ctx, cancel_parent) = Context::with_cancel_cause(&Context::background());
+                        let (ctx, cancel_parent) =
+                            Context::with_cancel_cause(&Context::background());
                         let (ctx, cancel_child) = Context::with_cancel(&ctx);
                         cancel_parent.cancel(Some(Arc::clone(&parent_cause)));
                         cancel_child.cancel();
@@ -759,7 +791,8 @@ mod tests {
                 Box::new({
                     let parent_cause = Arc::clone(&parent_cause);
                     move || {
-                        let (ctx, cancel_parent) = Context::with_cancel_cause(&Context::background());
+                        let (ctx, cancel_parent) =
+                            Context::with_cancel_cause(&Context::background());
                         let (ctx, cancel_child) = Context::with_cancel(&ctx);
                         cancel_child.cancel();
                         cancel_parent.cancel(Some(Arc::clone(&parent_cause)));
@@ -802,7 +835,8 @@ mod tests {
             (
                 "WithTimeout",
                 Box::new(|| {
-                    let (ctx, cancel) = Context::with_timeout(&Context::background(), Duration::ZERO);
+                    let (ctx, cancel) =
+                        Context::with_timeout(&Context::background(), Duration::ZERO);
                     cancel.cancel();
                     ctx
                 }),
@@ -823,7 +857,10 @@ mod tests {
         // Go compares the causes by identity; the reasons are values here.
         let same = |got: &Option<Cause>, want: &Option<Cause>| match (got, want) {
             (None, None) => true,
-            (Some(got), Some(want)) => match (got.downcast_ref::<CtxError>(), want.downcast_ref::<CtxError>()) {
+            (Some(got), Some(want)) => match (
+                got.downcast_ref::<CtxError>(),
+                want.downcast_ref::<CtxError>(),
+            ) {
                 (Some(got), Some(want)) => got == want,
                 (None, None) => Arc::ptr_eq(got, want),
                 _ => false,
@@ -833,7 +870,11 @@ mod tests {
         for (name, ctx, err, cause) in cases {
             let ctx = ctx();
             assert_eq!(ctx.err(), err, "{name}");
-            assert!(same(&ctx.cause(), &cause), "{name}: Cause(ctx) = {:?}", ctx.cause().map(|cause| cause.to_string()));
+            assert!(
+                same(&ctx.cause(), &cause),
+                "{name}: Cause(ctx) = {:?}",
+                ctx.cause().map(|cause| cause.to_string())
+            );
         }
     }
 }

@@ -21,20 +21,17 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+pub mod cloud_storage;
 pub mod connection_info;
 pub mod domain_slots;
 mod error;
-pub mod cloud_storage;
-pub mod mem_quota;
-pub mod wire_status;
-pub mod savepoints;
-pub mod user_vars;
-pub mod hypo_index;
-pub mod mview_execution;
-pub mod variable_errors;
 pub mod hint_updatable_vars;
+pub mod hypo_index;
+pub mod mem_quota;
+pub mod mview_execution;
 pub mod phase_durations;
 pub mod relevant_opt;
+pub mod savepoints;
 pub mod session_vars;
 pub mod set_hooks;
 pub mod slow_log;
@@ -43,9 +40,12 @@ pub mod statusvar;
 pub mod sysvar;
 pub mod table_delta;
 pub mod temporary_table_data;
-pub mod varsutil;
+pub mod user_vars;
+pub mod variable_errors;
 pub mod vars;
 mod vars_typed;
+pub mod varsutil;
+pub mod wire_status;
 
 pub use error::VarError;
 pub use global_accessor::{GlobalVarAccessor, MockGlobalAccessor};

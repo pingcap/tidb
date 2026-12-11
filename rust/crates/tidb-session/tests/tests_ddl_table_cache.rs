@@ -78,7 +78,9 @@ fn alter_table_cache_pins_enable_disable_and_the_refusals_around_them() {
 
     // A LOCAL temporary table refuses `ALTER TABLE ... CACHE` with
     // ErrUnsupportedDDLOperation (8200).
-    tk.must_exec("create temporary table t (id int primary key auto_increment, u int unique, v int)");
+    tk.must_exec(
+        "create temporary table t (id int primary key auto_increment, u int unique, v int)",
+    );
     tk.must_get_err_code("alter table t cache", 8200);
     tk.must_exec("drop table if exists t");
 

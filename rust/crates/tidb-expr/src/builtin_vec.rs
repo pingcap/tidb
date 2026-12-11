@@ -4,9 +4,7 @@
 use tidb_datatype::EvalType;
 use tidb_proto::tipb::ScalarFuncSig;
 
-use crate::builtin::{
-    new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass,
-};
+use crate::builtin::{new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass};
 use crate::builtin_miscellaneous::function_class;
 use crate::expression::Expression;
 use crate::EvalError;

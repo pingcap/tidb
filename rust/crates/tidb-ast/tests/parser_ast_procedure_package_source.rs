@@ -15,11 +15,11 @@
 //! Behavioral tests retained from the Go source inventory.
 
 use tidb_ast::{
-    AdminStmt, BinaryOp, ColumnType, ColumnTypeArg, CreateProcedureStmt, Expr,
-    NodeBox, ProcedureDeclaration, ProcedureHandlerAction, ProcedureHandlerCondition,
-    ProcedureParameter, ProcedureParameterMode, ProcedureStatement, ProcedureWhen,
-    QueryStmt, SelectField, SelectStatementKind, SelectStmt, SessionStmt, SetStmt, Stmt,
-    VariableAssignment, Visitable, Visitor,
+    AdminStmt, BinaryOp, ColumnType, ColumnTypeArg, CreateProcedureStmt, Expr, NodeBox,
+    ProcedureDeclaration, ProcedureHandlerAction, ProcedureHandlerCondition, ProcedureParameter,
+    ProcedureParameterMode, ProcedureStatement, ProcedureWhen, QueryStmt, SelectField,
+    SelectStatementKind, SelectStmt, SessionStmt, SetStmt, Stmt, VariableAssignment, Visitable,
+    Visitor,
 };
 
 fn column(path: &[&str]) -> Expr {
@@ -53,9 +53,9 @@ fn ty(name: &str, width: &str) -> ColumnType {
 fn select_expr(expr: Expr) -> ProcedureStatement {
     let mut select = empty_select();
     select.fields.push(SelectField::Expr { expr, alias: None });
-    ProcedureStatement::Sql(Box::new(Stmt::Query(NodeBox::new(
-        QueryStmt::Select(Box::new(select)),
-    ))))
+    ProcedureStatement::Sql(Box::new(Stmt::Query(NodeBox::new(QueryStmt::Select(
+        Box::new(select),
+    )))))
 }
 
 fn select_star_from(table: &[&str]) -> ProcedureStatement {
@@ -79,9 +79,9 @@ fn select_star_from(table: &[&str]) -> ProcedureStatement {
         natural: false,
         explicit_parens: false,
     });
-    ProcedureStatement::Sql(Box::new(Stmt::Query(NodeBox::new(
-        QueryStmt::Select(Box::new(select)),
-    ))))
+    ProcedureStatement::Sql(Box::new(Stmt::Query(NodeBox::new(QueryStmt::Select(
+        Box::new(select),
+    )))))
 }
 
 fn empty_select() -> SelectStmt {
@@ -118,7 +118,11 @@ fn empty_select() -> SelectStmt {
 }
 
 fn parameter(mode: ProcedureParameterMode, name: &str, ty: ColumnType) -> ProcedureParameter {
-    ProcedureParameter { mode, name: name.to_string(), ty }
+    ProcedureParameter {
+        mode,
+        name: name.to_string(),
+        ty,
+    }
 }
 
 /// Wraps a CREATE PROCEDURE into a restorable root.
@@ -275,15 +279,12 @@ fn procedure_restore() {
         ty: ty("VARCHAR", "100"),
         default: Some(Box::new(func_from_unixtime())),
     };
-    let from_unixtime_body = |statements: Vec<ProcedureStatement>| {
-        ProcedureStatement::Block {
-            declarations: vec![declared_s()],
-            statements,
-        }
+    let from_unixtime_body = |statements: Vec<ProcedureStatement>| ProcedureStatement::Block {
+        declarations: vec![declared_s()],
+        statements,
     };
 
-    let simple_select_two =
-        || select_expr(int("2"));
+    let simple_select_two = || select_expr(int("2"));
 
     let cases: [(Stmt, &str); 19] = [
         // Parameters + declare + four statements.
@@ -672,11 +673,7 @@ fn labeled_while_block() -> ProcedureStatement {
             ProcedureDeclaration::Handler {
                 action: ProcedureHandlerAction::Continue,
                 conditions: vec![ProcedureHandlerCondition::SqlState("ssss".to_string())],
-                body: Box::new(while_loop(binary(
-                    BinaryOp::Lt,
-                    column(&["id"]),
-                    int("10"),
-                ))),
+                body: Box::new(while_loop(binary(BinaryOp::Lt, column(&["id"]), int("10")))),
             },
         ],
         statements: Vec::new(),
@@ -691,7 +688,10 @@ fn simple_case(
         value: func_now(),
         when: when
             .into_iter()
-            .map(|(expression, statements)| ProcedureWhen { expression, statements })
+            .map(|(expression, statements)| ProcedureWhen {
+                expression,
+                statements,
+            })
             .collect(),
         else_statements,
     }
@@ -704,7 +704,10 @@ fn searched_case(
     ProcedureStatement::SearchedCase {
         when: when
             .into_iter()
-            .map(|(expression, statements)| ProcedureWhen { expression, statements })
+            .map(|(expression, statements)| ProcedureWhen {
+                expression,
+                statements,
+            })
             .collect(),
         else_statements,
     }

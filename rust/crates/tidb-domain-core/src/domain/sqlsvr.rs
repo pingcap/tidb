@@ -43,24 +43,35 @@ impl Server<dyn SessionContext> for DomainSqlServer {
         target_ks: &str,
         holder_id: &str,
     ) -> Result<Arc<dyn KsRuntimeHandle<dyn SessionContext>>, String> {
-        self.0.acquire_ks_runtime(target_ks,holder_id)
+        self.0.acquire_ks_runtime(target_ks, holder_id)
     }
 }
 
 impl Runtime<dyn SessionContext> for DomainSqlServer {
-    fn store(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {self.0.transactions.kv_storage()}
+    fn store(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {
+        self.0.transactions.kv_storage()
+    }
     /// Go `Domain.AlterTableMode`: its ordinary DDL executor and pooled session.
-    fn alter_table_mode(&self,_ctx:&tidb_gocontext::Context,target:&tidb_model::AlterTableModeTarget)->Result<(),String> {
-        let pool=self.0.advanced_sys_session_pool();
-        let session=pool.get().map_err(|error|error.to_string())?;
-        let result=session.with_session_context(|context| -> tidb_syssession::Result<()> {
-            let vars=context.ddl_statement_context().map_err(tidb_syssession::SysSessionError::new)?;
+    fn alter_table_mode(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        target: &tidb_model::AlterTableModeTarget,
+    ) -> Result<(), String> {
+        let pool = self.0.advanced_sys_session_pool();
+        let session = pool.get().map_err(|error| error.to_string())?;
+        let result = session.with_session_context(|context| -> tidb_syssession::Result<()> {
+            let vars = context
+                .ddl_statement_context()
+                .map_err(tidb_syssession::SysSessionError::new)?;
             // Go `Domain.AlterTableMode` calls `executor.AlterTableMode`.
-            self.0.ddl.alter_table_mode(target.target_mode,target.schema_id,target.table_id,&vars)
-                .map(|_|()).map_err(|error|tidb_syssession::SysSessionError::new(error.message))
+            self.0
+                .ddl
+                .alter_table_mode(target.target_mode, target.schema_id, target.table_id, &vars)
+                .map(|_| ())
+                .map_err(|error| tidb_syssession::SysSessionError::new(error.message))
         });
         pool.put(&session);
-        result.map_err(|error|error.to_string())
+        result.map_err(|error| error.to_string())
     }
 
     /// Go `Store().GetKeyspace()`: the immutable identity of the opened store.

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/dxf/framework/metering`: what each task reads from and writes to
 //! object storage and the cluster (`recorder.go`, `data.go`).
 //!
@@ -25,7 +24,10 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 pub mod metering;
-pub use metering::{Meter, MeteringData, MeteringWriter, register_recorder, unregister_recorder, write_meter_data, set_metering};
+pub use metering::{
+    register_recorder, set_metering, unregister_recorder, write_meter_data, Meter, MeteringData,
+    MeteringWriter,
+};
 
 use std::collections::BTreeMap;
 
@@ -93,12 +95,38 @@ impl Data {
         let mut item = get_base_meter_item(self.task_id, &self.keyspace, &self.task_type);
         let (current, previous) = (&self.values, &other.values);
         for (field, diff) in [
-            (GET_REQUESTS_FIELD, current.get_requests.wrapping_sub(previous.get_requests)),
-            (PUT_REQUESTS_FIELD, current.put_requests.wrapping_sub(previous.put_requests)),
-            (OBJ_STORE_READ_BYTES_FIELD, current.obj_store_read_bytes.wrapping_sub(previous.obj_store_read_bytes)),
-            (OBJ_STORE_WRITE_BYTES_FIELD, current.obj_store_write_bytes.wrapping_sub(previous.obj_store_write_bytes)),
-            (CLUSTER_READ_BYTES_FIELD, current.cluster_read_bytes.wrapping_sub(previous.cluster_read_bytes)),
-            (CLUSTER_WRITE_BYTES_FIELD, current.cluster_write_bytes.wrapping_sub(previous.cluster_write_bytes)),
+            (
+                GET_REQUESTS_FIELD,
+                current.get_requests.wrapping_sub(previous.get_requests),
+            ),
+            (
+                PUT_REQUESTS_FIELD,
+                current.put_requests.wrapping_sub(previous.put_requests),
+            ),
+            (
+                OBJ_STORE_READ_BYTES_FIELD,
+                current
+                    .obj_store_read_bytes
+                    .wrapping_sub(previous.obj_store_read_bytes),
+            ),
+            (
+                OBJ_STORE_WRITE_BYTES_FIELD,
+                current
+                    .obj_store_write_bytes
+                    .wrapping_sub(previous.obj_store_write_bytes),
+            ),
+            (
+                CLUSTER_READ_BYTES_FIELD,
+                current
+                    .cluster_read_bytes
+                    .wrapping_sub(previous.cluster_read_bytes),
+            ),
+            (
+                CLUSTER_WRITE_BYTES_FIELD,
+                current
+                    .cluster_write_bytes
+                    .wrapping_sub(previous.cluster_write_bytes),
+            ),
         ] {
             if diff > 0 {
                 item.insert(field.to_owned(), diff.into());
@@ -158,17 +186,22 @@ impl Recorder {
 
     /// Go `IncClusterReadBytes`.
     pub fn inc_cluster_read_bytes(&self, n: u64) {
-        self.cluster_traffic.read.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+        self.cluster_traffic
+            .read
+            .fetch_add(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Go `IncClusterWriteBytes`.
     pub fn inc_cluster_write_bytes(&self, n: u64) {
-        self.cluster_traffic.write.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+        self.cluster_traffic
+            .write
+            .fetch_add(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Go `currData`.
     fn curr_data(&self) -> Data {
-        let load = |value: &std::sync::atomic::AtomicU64| value.load(std::sync::atomic::Ordering::SeqCst);
+        let load =
+            |value: &std::sync::atomic::AtomicU64| value.load(std::sync::atomic::Ordering::SeqCst);
         Data {
             task_id: self.task_id,
             keyspace: self.keyspace.clone(),
@@ -190,7 +223,11 @@ mod tests {
     use super::*;
 
     fn data(task_id: i64, values: DataValues) -> Data {
-        Data { task_id, values, ..Data::default() }
+        Data {
+            task_id,
+            values,
+            ..Data::default()
+        }
     }
 
     /// Go `TestDataEquals`.
@@ -214,8 +251,14 @@ mod tests {
             ((data(1, v(put, 1)), data(1, v(put, 2))), false),
             ((data(1, v(read, 1)), data(1, v(read, 2))), false),
             ((data(1, v(write, 1)), data(1, v(write, 2))), false),
-            ((data(1, v(cluster_read, 1)), data(1, v(cluster_read, 2))), false),
-            ((data(1, v(cluster_write, 1)), data(1, v(cluster_write, 2))), false),
+            (
+                (data(1, v(cluster_read, 1)), data(1, v(cluster_read, 2))),
+                false,
+            ),
+            (
+                (data(1, v(cluster_write, 1)), data(1, v(cluster_write, 2))),
+                false,
+            ),
             // we only compare the data fields, not taskID
             ((data(1, v(get, 1)), data(2, v(get, 1))), true),
         ];
@@ -300,8 +343,14 @@ mod tests {
             task_type: "tt".to_owned(),
             ..Recorder::default()
         };
-        r.obj_store_access.requests.get.fetch_add(100, std::sync::atomic::Ordering::SeqCst);
-        r.obj_store_access.requests.put.fetch_add(200, std::sync::atomic::Ordering::SeqCst);
+        r.obj_store_access
+            .requests
+            .get
+            .fetch_add(100, std::sync::atomic::Ordering::SeqCst);
+        r.obj_store_access
+            .requests
+            .put
+            .fetch_add(200, std::sync::atomic::Ordering::SeqCst);
         r.obj_store_access.rec_read(11);
         r.obj_store_access.rec_write(22);
         r.inc_cluster_read_bytes(300);

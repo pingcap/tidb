@@ -28,20 +28,18 @@ use tidb_jemalloc as _;
 mod binary_json;
 mod binary_json_ops;
 mod binary_literal;
-pub mod types_errors;
-pub mod collate_errors;
-pub mod current_time;
 pub mod char_length;
+pub mod collate_errors;
 mod collation;
-pub mod sort_key_pattern;
 mod compare;
 pub mod conversion_context;
-pub mod datum_text;
 mod convert;
 mod core_time;
+pub mod current_time;
 mod datum;
 mod datum_convert;
 mod datum_eval;
+pub mod datum_text;
 mod decimal;
 mod duration;
 mod enum_set;
@@ -50,6 +48,8 @@ mod explain_format;
 mod field_name;
 mod field_type;
 mod fsp;
+pub mod sort_key_pattern;
+pub mod types_errors;
 use tidb_goruntime::go_strconv;
 mod json_path;
 pub mod json_scanner;
@@ -87,40 +87,42 @@ mod overflow_tests;
 mod type_name_tests;
 
 pub use binary_json::{
-    compare_binary_json, decode_escaped_unicode, json_marshal_string_bytes_to, json_marshal_string_to,
-    quote_json_string, unquote_json_string, unquote_json_string_bytes_to, unquote_string,
-    BinaryJSON, BinaryJSONError,
-    BinaryJSONValue, CheckedJSONKeys, EncodedJSONLayout, JSONKeyArray, Opaque, ValidatedBinaryJSONRef,
-    JSON_LITERAL_FALSE, JSON_LITERAL_NULL, JSON_LITERAL_TRUE, JSON_TYPE_CODE_ARRAY,
-    JSON_TYPE_CODE_DATE, JSON_TYPE_CODE_DATETIME, JSON_TYPE_CODE_DURATION, JSON_TYPE_CODE_FLOAT64,
-    JSON_TYPE_CODE_INT64, JSON_TYPE_CODE_LITERAL, JSON_TYPE_CODE_OBJECT, JSON_TYPE_CODE_OPAQUE,
-    JSON_TYPE_CODE_STRING, JSON_TYPE_CODE_TIMESTAMP, JSON_TYPE_CODE_UINT64,
+    compare_binary_json, decode_escaped_unicode, json_marshal_string_bytes_to,
+    json_marshal_string_to, quote_json_string, unquote_json_string, unquote_json_string_bytes_to,
+    unquote_string, BinaryJSON, BinaryJSONError, BinaryJSONValue, CheckedJSONKeys,
+    EncodedJSONLayout, JSONKeyArray, Opaque, ValidatedBinaryJSONRef, JSON_LITERAL_FALSE,
+    JSON_LITERAL_NULL, JSON_LITERAL_TRUE, JSON_TYPE_CODE_ARRAY, JSON_TYPE_CODE_DATE,
+    JSON_TYPE_CODE_DATETIME, JSON_TYPE_CODE_DURATION, JSON_TYPE_CODE_FLOAT64, JSON_TYPE_CODE_INT64,
+    JSON_TYPE_CODE_LITERAL, JSON_TYPE_CODE_OBJECT, JSON_TYPE_CODE_OPAQUE, JSON_TYPE_CODE_STRING,
+    JSON_TYPE_CODE_TIMESTAMP, JSON_TYPE_CODE_UINT64,
 };
 pub use binary_json_ops::{
     contains_binary_json, like_matches, merge_binary_json, merge_patch_binary_json,
-    overlaps_binary_json, peek_binary_json_len, EncodedJSONSelection, JSONModifyType, JSONSearchMode,
+    overlaps_binary_json, peek_binary_json_len, EncodedJSONSelection, JSONModifyType,
+    JSONSearchMode,
 };
 pub use binary_literal::{
     parse_bit_str, parse_hex_str, BinaryLiteral, BinaryLiteralIntOutcome, BinaryLiteralParseError,
     BinaryLiteralWidth, BitLiteral, HexLiteral, InvalidBinaryLiteralWidth,
 };
+pub(crate) use tidb_charset::TransformOp;
 pub(crate) use tidb_charset::{charset, encoding_base};
 pub(crate) use tidb_charset::{Charset, CharsetError, Collation, CollationInfo};
-pub(crate) use tidb_charset::TransformOp;
 
-pub(crate) use tidb_charset::{find_encoding, find_encoding_take_utf8_as_noop, Encoding, EncodingResult, EncodingType};
+pub(crate) use tidb_charset::{
+    find_encoding, find_encoding_take_utf8_as_noop, Encoding, EncodingResult, EncodingType,
+};
 
 pub use char_length::{produce_char_value, DataTooLongError};
 pub use collation::{
-    CollationCollator,
     binary_collation_name, binary_collator, collation_id_to_name, collation_name_to_id,
     collation_to_proto, compatible_collate, get_binary_collator, get_binary_collator_slice,
     get_collator, get_collator_by_id, get_collator_with_mode, get_supported_collation_by_name,
     is_bin_collation, is_ci_collation, is_default_collation_for_utf8mb4, is_pad_space_collation,
     new_collation_enabled, proto_to_collation, restore_collation_id_if_needed,
     rewrite_new_collation_id_if_needed, set_new_collation_enabled_for_test,
-    substitute_missing_collation_to_default, supported_collations, CollationError, Collator,
-    WildcardPattern, DEFAULT_LEN,
+    substitute_missing_collation_to_default, supported_collations, CollationCollator,
+    CollationError, Collator, WildcardPattern, DEFAULT_LEN,
 };
 pub use compare::{compare_int, vec_compare_ii, vec_compare_iu, vec_compare_ui, vec_compare_uu};
 pub use conversion_context::{
@@ -133,8 +135,8 @@ pub use convert::{
     convert_uint_to_int, convert_uint_to_uint, float_string_to_integer_string, float_warning_input,
     integer_signed_lower_bound, integer_signed_upper_bound, integer_unsigned_upper_bound,
     json_to_decimal, json_to_float, json_to_int, json_to_int64, number_to_duration,
-    parse_duration_in_context, parse_duration_with_flags, round_integer_string, scalar_to_string, str_to_datetime,
-    str_to_duration, str_to_float, str_to_int, str_to_uint, valid_float_prefix,
+    parse_duration_in_context, parse_duration_with_flags, round_integer_string, scalar_to_string,
+    str_to_datetime, str_to_duration, str_to_float, str_to_int, str_to_uint, valid_float_prefix,
     valid_integer_prefix, warning_subject_byte_cap, Converted, DurationOrTime, NumericPrefix,
     ScalarConversionError, ScalarConversionEvent, ScalarStringValue,
 };
@@ -143,16 +145,16 @@ pub use core_time::{
     CoreTime, DateAddError, TimeConversionError, TimeDifference, TimestampInterval, Weekday,
 };
 pub use datum::{
-    clone_row, datums_contain_null, datums_to_bytes, datums_to_string, datums_to_str_no_err,
-    datums_to_str_no_err_smart, estimated_mem_usage, is_printable, sort_datums,
+    clone_row, datums_contain_null, datums_to_bytes, datums_to_str_no_err,
+    datums_to_str_no_err_smart, datums_to_string, estimated_mem_usage, is_printable, sort_datums,
     unwrap_from_single_quotes, unwrap_from_single_quotes_ref, wrap_in_single_quotes, Datum,
     DatumKind, DatumStringError, DatumValueError, StringDatum, EMPTY_DATUM_SIZE,
 };
 pub use datum_convert::{
     change_reverse_result_by_upper_lower_bound, get_max_value, get_min_value,
     produce_dec_with_specified_tp, produce_float_with_specified_tp,
-    produce_float_with_type_in_context, produce_string_with_type,
-    produce_str_with_specified_tp, DatumConversion, RoundingType,
+    produce_float_with_type_in_context, produce_str_with_specified_tp, produce_string_with_type,
+    DatumConversion, RoundingType,
 };
 pub use datum_eval::{compute_plus, DatumArithmeticError};
 pub use decimal::{
@@ -160,22 +162,17 @@ pub use decimal::{
     DecimalIntegerWarning, DecimalParseError,
 };
 pub use duration::{
-    can_fallback_to_datetime, can_fallback_to_date_time, parse_duration,
-    parse_mysql_duration, round_duration_fsp, truncate_overflow_mysql_time,
-    DurationDateTimeFallbackKind, DurationOverflow, DurationParseError, DurationParseEvent,
-    DurationRangeResult, DurationRoundError, DurationValueError, MySqlDuration, ParsedDuration,
-    RoundedDuration, MAX_TIME_NANOS, MIN_TIME_NANOS, TIME_MAX_HOUR, TIME_MAX_MINUTE,
-    TIME_MAX_SECOND,
+    can_fallback_to_date_time, can_fallback_to_datetime, parse_duration, parse_mysql_duration,
+    round_duration_fsp, truncate_overflow_mysql_time, DurationDateTimeFallbackKind,
+    DurationOverflow, DurationParseError, DurationParseEvent, DurationRangeResult,
+    DurationRoundError, DurationValueError, MySqlDuration, ParsedDuration, RoundedDuration,
+    MAX_TIME_NANOS, MIN_TIME_NANOS, TIME_MAX_HOUR, TIME_MAX_MINUTE, TIME_MAX_SECOND,
 };
 pub use enum_set::{
     parse_enum, parse_enum_name, parse_enum_value, parse_set, parse_set_name, parse_set_value,
     EnumParseError, MysqlEnum, MysqlSet, SetParseError,
 };
 pub use etc::eof_as_nil;
-pub use tidb_parser_types::{
-    EvalType, InvalidEvalType, ET_DATETIME, ET_DECIMAL, ET_DURATION, ET_INT, ET_JSON, ET_REAL,
-    ET_STRING, ET_TIMESTAMP, ET_VECTOR_FLOAT32,
-};
 pub use explain_format::{
     EXPLAIN_FORMATS, EXPLAIN_FORMAT_BINARY, EXPLAIN_FORMAT_BRIEF, EXPLAIN_FORMAT_COST_TRACE,
     EXPLAIN_FORMAT_DOT, EXPLAIN_FORMAT_HINT, EXPLAIN_FORMAT_JSON, EXPLAIN_FORMAT_PLAN_CACHE,
@@ -190,15 +187,18 @@ pub use field_type::{
     agg_field_type, aggregate_eval_type, default_field_type_for_value, enum_set_display_length,
     enum_set_display_length_from_lengths, field_type_has_charset, infer_param_type_from_datum,
     merge_field_type, parser_default_field_type_for_value, set_type_flag, str_to_type, type_str,
-    type_to_str, RuntimeCollator, FieldType, FieldTypeBuilder, FieldTypeCode, FieldTypeFlags, FieldTypeValue,
-    MAX_DECIMAL_SCALE, MAX_DECIMAL_WIDTH, STRICT_INTEGER_DISPLAY_WIDTH, UNSPECIFIED_LENGTH,
-    VAR_STORAGE_LEN,
+    type_to_str, FieldType, FieldTypeBuilder, FieldTypeCode, FieldTypeFlags, FieldTypeValue,
+    RuntimeCollator, MAX_DECIMAL_SCALE, MAX_DECIMAL_WIDTH, STRICT_INTEGER_DISPLAY_WIDTH,
+    UNSPECIFIED_LENGTH, VAR_STORAGE_LEN,
+};
+pub use tidb_parser_types::{
+    EvalType, InvalidEvalType, ET_DATETIME, ET_DECIMAL, ET_DURATION, ET_INT, ET_JSON, ET_REAL,
+    ET_STRING, ET_TIMESTAMP, ET_VECTOR_FLOAT32,
 };
 
 pub use fsp::{
     align_frac, check_fsp, parse_frac, FspError, DEFAULT_FSP, MAX_FSP, MIN_FSP, UNSPECIFIED_FSP,
 };
-pub(crate) use tidb_goruntime::{GoString, GoStringSource};
 pub use json_path::{
     parse_json_path_expr, JSONPathArraySelection, JSONPathError, JSONPathExpression, JSONPathLeg,
 };
@@ -223,16 +223,16 @@ pub use packed_time::{PackedTime, PackedTimeError, PackedTimeParts};
 pub use session_time_zone::{SessionTimeZone, SessionTimeZoneOffset};
 pub use source_string::{HackedStr, PlainStr, SourceString};
 pub use str_to_date::{get_format_type, get_format_type_bytes, is_go_punctuation};
+pub(crate) use tidb_goruntime::{GoString, GoStringSource};
 pub use time_parse::{
     adjust_year, extract_datetime_num, extract_duration_num, extract_duration_value, is_clock_unit,
     is_date_format, is_date_unit, is_microsecond_unit, parse_date_format, parse_datetime,
     parse_duration_value, parse_time, parse_time_from_decimal, parse_time_from_float64,
     parse_time_from_int64, parse_time_from_num, parse_time_from_year, parse_time_with_flags,
-    parse_year, time_from_days,
-    timestamp_diff, ParsedInterval, ParsedTime,
+    parse_year, time_from_days, timestamp_diff, ParsedInterval, ParsedTime,
 };
 pub use truncate::{is_truncation_error_code, TruncationPolicy};
 pub use vector::{
-    check_vector_dim_valid, deserialize_vector_float32, peek_vector_float32, VectorError,
-    SharedVectorBytes, VectorFloat32, VectorFloat32Ref, MAX_VECTOR_DIMENSION,
+    check_vector_dim_valid, deserialize_vector_float32, peek_vector_float32, SharedVectorBytes,
+    VectorError, VectorFloat32, VectorFloat32Ref, MAX_VECTOR_DIMENSION,
 };

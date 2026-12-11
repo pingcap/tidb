@@ -106,18 +106,17 @@ use std::collections::BTreeMap;
 
 use tidb_ast::{CiString, Expr, SelectField, Stmt};
 use tidb_datatype::{
-    FieldName, FieldNameMetadata, FieldType, FieldTypeCode, IdentifierMetadata,
-    QualifiedColumnName,
+    FieldName, FieldNameMetadata, FieldType, FieldTypeCode, IdentifierMetadata, QualifiedColumnName,
 };
 
 use crate::column::{Column, CorrelatedColumn};
+use crate::column_resolver::{rewrite_expr_resolved, ColumnResolver};
 use crate::constant_fold::ConstantFoldMode;
-use tidb_exprctx::PlanColumnIdAllocator;
 use crate::expression::Expression;
 use crate::field_name::{find_field_name, NonUniqueFieldName};
-use crate::column_resolver::{rewrite_expr_resolved, ColumnResolver};
 use crate::schema::Schema;
 use crate::EvalError;
+use tidb_exprctx::PlanColumnIdAllocator;
 
 /// Why a simple-expression build failed.
 ///
@@ -817,13 +816,13 @@ pub fn column_infos_2_columns_and_names_with_collate<C: ColumnInfoSource>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_exprctx::context::NoColumns;
-    use tidb_exprctx::SimplePlanColumnIdAllocator;
-    use crate::expression::Constant;
     use crate::column_resolver::NoResolver;
+    use crate::expression::Constant;
     use crate::scalar_function::ScalarFunction;
     use tidb_chunk::chunk::Chunk;
     use tidb_datatype::{Datum, FieldTypeFlags};
+    use tidb_exprctx::context::NoColumns;
+    use tidb_exprctx::SimplePlanColumnIdAllocator;
 
     /// The `model.ColumnInfo` slice shape the Go tests build inline.
     struct TestColumnInfo {
@@ -1312,8 +1311,7 @@ mod tests {
 
             // The chunk row carries the enum cell: the built column node
             // reads it from the row by offset.
-            let mut chunk =
-                tidb_chunk::chunk::Chunk::new(std::slice::from_ref(&enum_field), 1, 1);
+            let mut chunk = tidb_chunk::chunk::Chunk::new(std::slice::from_ref(&enum_field), 1, 1);
             chunk.append_datum(
                 0,
                 &crate::Datum::Enum(
@@ -1337,8 +1335,8 @@ mod tests {
     /// integer through `SessionVars.SetLastInsertID` and returns it.
     #[test]
     fn info_functions_read_and_record_session_counts() {
-        use tidb_exprctx::context::Columns;
         use crate::expression::Constant;
+        use tidb_exprctx::context::Columns;
 
         struct CountingContext(crate::test_identity::TestSession);
         impl Columns for CountingContext {
@@ -1371,9 +1369,16 @@ mod tests {
             "row_count",
             row_count_type.clone(),
             empty_args.clone(),
-        ).unwrap();
-        assert_eq!(node.eval(&session(7, 0), row).unwrap(), crate::Datum::Int(7));
-        assert_eq!(node.eval(&session(0, 0), row).unwrap(), crate::Datum::Int(0));
+        )
+        .unwrap();
+        assert_eq!(
+            node.eval(&session(7, 0), row).unwrap(),
+            crate::Datum::Int(7)
+        );
+        assert_eq!(
+            node.eval(&session(0, 0), row).unwrap(),
+            crate::Datum::Int(0)
+        );
 
         // LAST_INSERT_ID().
         let last_insert_id_type = FieldType::new(FieldTypeCode::LongLong);
@@ -1382,9 +1387,16 @@ mod tests {
             "last_insert_id",
             last_insert_id_type.clone(),
             empty_args,
-        ).unwrap();
-        assert_eq!(node.eval(&session(0, 5), row).unwrap(), crate::Datum::UInt(5));
-        assert_eq!(node.eval(&session(0, 0), row).unwrap(), crate::Datum::UInt(0));
+        )
+        .unwrap();
+        assert_eq!(
+            node.eval(&session(0, 5), row).unwrap(),
+            crate::Datum::UInt(5)
+        );
+        assert_eq!(
+            node.eval(&session(0, 0), row).unwrap(),
+            crate::Datum::UInt(0)
+        );
 
         // LAST_INSERT_ID(expr): records the integer for the next statement
         // boundary and returns it.
@@ -1397,11 +1409,15 @@ mod tests {
             "last_insert_id",
             last_insert_id_type,
             vec![argument],
-        ).unwrap();
+        )
+        .unwrap();
         let context = session(0, 0);
         let value = node.eval(&context, row).unwrap();
         assert_eq!(value, crate::Datum::UInt(42));
-        assert_eq!(context.0.last_insert_id_calls.lock().unwrap().as_slice(), &[42]);
+        assert_eq!(
+            context.0.last_insert_id_calls.lock().unwrap().as_slice(),
+            &[42]
+        );
     }
 
     /// Go `builtinFormatBytesSig`/`builtinFormatNanoTimeSig`
@@ -1486,7 +1502,8 @@ mod tests {
                         _ => FieldTypeCode::LongLong,
                     }),
                 ))],
-            ).unwrap();
+            )
+            .unwrap();
             let chunk = tidb_chunk::chunk::Chunk::new(&[], 1, 1);
             let row = chunk.get_row(0);
             let value = node
@@ -1505,7 +1522,8 @@ mod tests {
                 crate::Datum::Null,
                 FieldType::new(FieldTypeCode::LongLong),
             ))],
-        ).unwrap();
+        )
+        .unwrap();
         let chunk = tidb_chunk::chunk::Chunk::new(&[], 1, 1);
         let row = chunk.get_row(0);
         assert!(node
@@ -1573,7 +1591,8 @@ mod tests {
             "eq",
             FieldType::new(FieldTypeCode::LongLong),
             vec![left, right],
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     /// Source: `pkg/expression/util_test.go::BenchmarkExtractColumns`'s
@@ -1594,7 +1613,8 @@ mod tests {
                 "or",
                 long_long(),
                 vec![one, int_column(0)],
-            ).unwrap(),
+            )
+            .unwrap(),
         ];
         let expr = compose_cnf_condition(conditions).expect("five conditions compose");
 

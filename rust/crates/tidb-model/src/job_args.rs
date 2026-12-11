@@ -529,7 +529,9 @@ impl JobArgsValue {
             Self::CreateMaterializedView(value) => job.fill_args(value.clone()),
             Self::AlterMaterializedViewRefresh(value) => job.fill_args(value.clone()),
             Self::AlterMaterializedViewAttributes(value) => job.fill_args(value.clone()),
-            Self::RefreshMaterializedViewCompleteOutOfPlaceCutover(value) => job.fill_args(value.clone()),
+            Self::RefreshMaterializedViewCompleteOutOfPlaceCutover(value) => {
+                job.fill_args(value.clone())
+            }
             Self::AlterMaterializedViewLogPurge(value) => job.fill_args(value.clone()),
             Self::FlashbackCluster(value) => job.fill_args(value.clone()),
             Self::Recover(value) => job.fill_args(value.clone()),
@@ -644,14 +646,22 @@ impl JobArgsValue {
             Self::AlterTtlInfo(value) => value.as_ref().map(GoShared::identity_address),
             Self::PlacementPolicy(value) => value.as_ref().map(GoShared::identity_address),
             Self::MaskingPolicy(value) => value.as_ref().map(GoShared::identity_address),
-            Self::CreateMaterializedViewLog(value) => value.as_ref().map(GoShared::identity_address),
+            Self::CreateMaterializedViewLog(value) => {
+                value.as_ref().map(GoShared::identity_address)
+            }
             Self::CreateMaterializedView(value) => value.as_ref().map(GoShared::identity_address),
-            Self::AlterMaterializedViewRefresh(value) => value.as_ref().map(GoShared::identity_address),
-            Self::AlterMaterializedViewAttributes(value) => value.as_ref().map(GoShared::identity_address),
+            Self::AlterMaterializedViewRefresh(value) => {
+                value.as_ref().map(GoShared::identity_address)
+            }
+            Self::AlterMaterializedViewAttributes(value) => {
+                value.as_ref().map(GoShared::identity_address)
+            }
             Self::RefreshMaterializedViewCompleteOutOfPlaceCutover(value) => {
                 value.as_ref().map(GoShared::identity_address)
             }
-            Self::AlterMaterializedViewLogPurge(value) => value.as_ref().map(GoShared::identity_address),
+            Self::AlterMaterializedViewLogPurge(value) => {
+                value.as_ref().map(GoShared::identity_address)
+            }
             Self::FlashbackCluster(value) => value.as_ref().map(GoShared::identity_address),
             Self::Recover(value) => value.as_ref().map(GoShared::identity_address),
             Self::LockTables(value) => value.as_ref().map(GoShared::identity_address),
@@ -829,7 +839,10 @@ impl JobArgsValue {
             )
             .go_json_projection(),
             Self::RefreshMaterializedViewCompleteOutOfPlaceCutover(value) => GoTypedPointer::new(
-                model_type("RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs", GoTypeKind::Struct),
+                model_type(
+                    "RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs",
+                    GoTypeKind::Struct,
+                ),
                 value.clone(),
             )
             .go_json_projection(),
@@ -843,11 +856,10 @@ impl JobArgsValue {
                 value.clone(),
             )
             .go_json_projection(),
-            Self::Recover(value) => GoTypedPointer::new(
-                model_type("RecoverArgs", GoTypeKind::Struct),
-                value.clone(),
-            )
-            .go_json_projection(),
+            Self::Recover(value) => {
+                GoTypedPointer::new(model_type("RecoverArgs", GoTypeKind::Struct), value.clone())
+                    .go_json_projection()
+            }
             Self::LockTables(value) => GoTypedPointer::new(
                 model_type("LockTablesArgs", GoTypeKind::Struct),
                 value.clone(),
@@ -1104,7 +1116,7 @@ pub use mview::*;
 #[path = "job_args_compat.rs"]
 mod compat;
 pub use compat::{
-    index_arg_columnar_index_type, get_rename_tables_args_from_v_1, IndexOp, RenameTableArgs,
+    get_rename_tables_args_from_v_1, index_arg_columnar_index_type, IndexOp, RenameTableArgs,
 };
 
 #[cfg(test)]

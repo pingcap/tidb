@@ -17,8 +17,8 @@
 //! `pkg/parser/parser_helpers.go`.
 
 use tidb_ast::{
-    AlterUserDualPassword, AlterUserResourceKind, AlterUserResourceOption, AlterUserStmt,
-    AlterUserTlsOption, CreateUserAuth, CreateUserCredential, CreateUserSpec, AdminStmt,
+    AdminStmt, AlterUserDualPassword, AlterUserResourceKind, AlterUserResourceOption,
+    AlterUserStmt, AlterUserTlsOption, CreateUserAuth, CreateUserCredential, CreateUserSpec,
     RenameUserPair, RoleIdentity, UserSpec,
 };
 use tidb_lexer::{is_reserved, TokenKind};

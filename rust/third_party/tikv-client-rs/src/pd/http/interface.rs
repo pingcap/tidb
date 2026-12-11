@@ -1227,8 +1227,14 @@ impl Client {
         keyspace_gc_management_type: &KeyspaceGCManagementTypeConfig,
     ) -> Result<()> {
         // PD client b76d9768bf02: an empty mode is rejected before sending.
-        if keyspace_gc_management_type.config.gc_management_type.is_empty() {
-            return Err(Error::StringError("gc_management_type must not be empty".to_owned()));
+        if keyspace_gc_management_type
+            .config
+            .gc_management_type
+            .is_empty()
+        {
+            return Err(Error::StringError(
+                "gc_management_type must not be empty".to_owned(),
+            ));
         }
         self.patch_keyspace_config(
             UPDATE_KEYSPACE_GC_MANAGEMENT_TYPE_NAME,

@@ -31,8 +31,14 @@ fn self_referencing_fk_enforced() {
 
     // Deleting the referenced root refuses too.
     let error = try_sql(&mut session, "delete from emp where id = 1");
-    assert!(error.contains("Cannot delete or update a parent row"), "{error}");
+    assert!(
+        error.contains("Cannot delete or update a parent row"),
+        "{error}"
+    );
 
     // Both rows survive.
-    assert_eq!(rows(&mut session, "select id, mgr from emp order by id"), "i:1|Null;i:2|i:1");
+    assert_eq!(
+        rows(&mut session, "select id, mgr from emp order by id"),
+        "i:1|Null;i:2|i:1"
+    );
 }

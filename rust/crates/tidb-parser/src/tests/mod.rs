@@ -106,7 +106,6 @@ fn assert_full_visitor_traversal_statement(statement: &mut Stmt, sql: &str) {
 }
 
 mod admin;
-mod performance_regressions;
 mod admin_alter_ddl_jobs_source;
 mod admin_cleanup_table_lock_source;
 mod admin_ddl_job_control_source;
@@ -191,9 +190,9 @@ mod label;
 mod lateral_recursive_cte_source;
 mod load_data;
 mod masking;
-mod mview;
 mod misc;
 mod multi_statement_source;
+mod mview;
 mod named_table_constraints;
 mod parenthesized_setopr_source;
 mod partition_alter_add_empty_source;
@@ -208,6 +207,7 @@ mod partition_check_import_source;
 mod partition_create_source;
 mod partition_interval_source;
 mod partition_key_algorithm_source;
+mod performance_regressions;
 mod placement;
 mod privilege;
 mod procedure;

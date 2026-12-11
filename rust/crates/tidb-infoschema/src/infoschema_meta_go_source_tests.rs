@@ -279,7 +279,10 @@ fn served_information_schema_columns_are_go_tables_go() {
     for (constant, name) in [
         ("TableTiDBMViews", "TIDB_MVIEWS"),
         ("TableTiDBMLogs", "TIDB_MLOGS"),
-        ("TableTiDBTableMViewDependencies", "TIDB_TABLE_MVIEW_DEPENDENCIES"),
+        (
+            "TableTiDBTableMViewDependencies",
+            "TIDB_TABLE_MVIEW_DEPENDENCIES",
+        ),
         ("TableSchemataExtensions", "SCHEMATA_EXTENSIONS"),
     ] {
         constants.insert(constant.to_owned(), name.to_owned());
@@ -292,10 +295,17 @@ fn served_information_schema_columns_are_go_tables_go() {
         "In_memory_original_query".to_owned(),
     );
     // Go master 05b396fb663's `Read_pool_task_details` slow-query column.
-    constants.insert("ReadPoolTaskDetailsStr".to_owned(), "Read_pool_task_details".to_owned());
-    vars.extend(go_column_vars(include_str!("../testdata/go_master_slow_query_cols.go.txt")));
+    constants.insert(
+        "ReadPoolTaskDetailsStr".to_owned(),
+        "Read_pool_task_details".to_owned(),
+    );
+    vars.extend(go_column_vars(include_str!(
+        "../testdata/go_master_slow_query_cols.go.txt"
+    )));
     // Go master's statement RU v3 drops the summary's RU v2 columns.
-    vars.extend(go_column_vars(include_str!("../testdata/go_master_statements_summary_cols.go.txt")));
+    vars.extend(go_column_vars(include_str!(
+        "../testdata/go_master_statements_summary_cols.go.txt"
+    )));
     let mut mismatches = Vec::new();
     for (table, columns) in SERVED_TABLES {
         let var = tables

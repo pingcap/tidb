@@ -158,16 +158,30 @@ impl TableRegionSampler {
     /// record of each range in the read snapshot, scanned forward whatever
     /// the sample's order, decoded with generated columns recomputed, its
     /// schema columns appended in the ranges' order.
-    fn write_chunk_from_ranges(&mut self, ranges: &[SampleRange], req: &mut Chunk) -> Result<(), ExecError> {
+    fn write_chunk_from_ranges(
+        &mut self,
+        ranges: &[SampleRange],
+        req: &mut Chunk,
+    ) -> Result<(), ExecError> {
         for range in ranges {
-            let (Some(table), Some(store)) =
-                (self.tables.get_mut(range.table), self.stores.get_mut(range.table))
-            else {
-                return Err(ExecError::internal("a sampled range names no physical table"));
+            let (Some(table), Some(store)) = (
+                self.tables.get_mut(range.table),
+                self.stores.get_mut(range.table),
+            ) else {
+                return Err(ExecError::internal(
+                    "a sampled range names no physical table",
+                ));
             };
             let sampled = table
-                .first_snapshot_row_in_range(&mut **store, &range.start, &range.end, &self.decode_context)
-                .map_err(|error| ExecError::internal(format!("table bytes failed to decode: {error:?}")))?;
+                .first_snapshot_row_in_range(
+                    &mut **store,
+                    &range.start,
+                    &range.end,
+                    &self.decode_context,
+                )
+                .map_err(|error| {
+                    ExecError::internal(format!("table bytes failed to decode: {error:?}"))
+                })?;
             let Some((handle, row)) = sampled else {
                 continue;
             };
@@ -203,7 +217,12 @@ impl RowSampler for TableRegionSampler {
     fn write_chunk(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         self.init_ranges()?;
         let mut expected_row_count = req.required_rows();
-        while expected_row_count > 0 && self.rest_kv_ranges.as_ref().is_some_and(|rest| !rest.is_empty()) {
+        while expected_row_count > 0
+            && self
+                .rest_kv_ranges
+                .as_ref()
+                .is_some_and(|rest| !rest.is_empty())
+        {
             let ranges = self.pick_ranges(expected_row_count);
             self.write_chunk_from_ranges(&ranges, req)?;
             expected_row_count = req.required_rows().saturating_sub(req.num_rows());
@@ -231,7 +250,9 @@ fn split_into_multi_ranges(
         .map_err(|error| ExecError::Mysql(crate::MysqlError::unknown(error)))?;
     let ranges = tidb_kv::region_map::clip_regions(&regions, start_key, end_key);
     if ranges.is_empty() {
-        return Err(ExecError::Mysql(crate::MysqlError::unknown("no regions found")));
+        return Err(ExecError::Mysql(crate::MysqlError::unknown(
+            "no regions found",
+        )));
     }
     Ok(ranges)
 }
@@ -240,7 +261,11 @@ fn split_into_multi_ranges(
 fn sort_ranges(ranges: &mut [SampleRange], is_desc: bool) {
     ranges.sort_by(|i, j| {
         let order = i.start.cmp(&j.start);
-        if is_desc { order.reverse() } else { order }
+        if is_desc {
+            order.reverse()
+        } else {
+            order
+        }
     });
 }
 

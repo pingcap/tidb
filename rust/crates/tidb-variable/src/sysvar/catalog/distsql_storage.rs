@@ -512,7 +512,9 @@ pub(super) static ENTRIES: [SysVarDef; 51] = [
         possible_values: &[],
         auto_convert_negative_bool: false,
         validation: None,
-        set_session: Some(crate::vars::SessionVars::set_session_tidb_max_bytes_before_tiflash_external_group_by),
+        set_session: Some(
+            crate::vars::SessionVars::set_session_tidb_max_bytes_before_tiflash_external_group_by,
+        ),
         set_global: None,
         get_session: None,
         get_global: None,
@@ -531,7 +533,9 @@ pub(super) static ENTRIES: [SysVarDef; 51] = [
         possible_values: &[],
         auto_convert_negative_bool: false,
         validation: None,
-        set_session: Some(crate::vars::SessionVars::set_session_tidb_max_bytes_before_tiflash_external_join),
+        set_session: Some(
+            crate::vars::SessionVars::set_session_tidb_max_bytes_before_tiflash_external_join,
+        ),
         set_global: None,
         get_session: None,
         get_global: None,
@@ -550,7 +554,9 @@ pub(super) static ENTRIES: [SysVarDef; 51] = [
         possible_values: &[],
         auto_convert_negative_bool: false,
         validation: None,
-        set_session: Some(crate::vars::SessionVars::set_session_tidb_max_bytes_before_tiflash_external_sort),
+        set_session: Some(
+            crate::vars::SessionVars::set_session_tidb_max_bytes_before_tiflash_external_sort,
+        ),
         set_global: None,
         get_session: None,
         get_global: None,

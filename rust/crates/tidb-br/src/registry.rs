@@ -284,7 +284,10 @@ fn unmarshal_route_strings(encoded: &str) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     serde_json::from_str(encoded).map_err(|e| {
-        errors::annotate(errors::errorf(e.to_string()), "failed to decode restore routes")
+        errors::annotate(
+            errors::errorf(e.to_string()),
+            "failed to decode restore routes",
+        )
     })
 }
 
@@ -621,7 +624,7 @@ impl Registry {
                 )
             };
             se.exec_restricted_sql(ctx, insert_sql, &insert_args)
-            .map_err(|e| errors::annotate(e, "failed to create new registration"))?;
+                .map_err(|e| errors::annotate(e, "failed to create new registration"))?;
             let last = se
                 .exec_restricted_sql(ctx, "SELECT LAST_INSERT_ID()", &[])
                 .map_err(|e| errors::annotate(e, "failed to get ID of newly created task"))?;
@@ -956,11 +959,9 @@ impl Registry {
                 ],
             )
         };
-        let rows = self
-            .rows(ctx, check_sql, &check_args)
-            .map_err(|e| {
-                errors::annotate(e, "failed to check for existing tasks with same parameters")
-            })?;
+        let rows = self.rows(ctx, check_sql, &check_args).map_err(|e| {
+            errors::annotate(e, "failed to check for existing tasks with same parameters")
+        })?;
         let Some(row) = rows.first() else {
             tidb_log::info(
                 "no existing tasks found with same parameters",
@@ -1269,7 +1270,12 @@ fn registration_claims_target(
             continue;
         }
         if target_matches(&rule.source.schema, &target_table_name)
-            && match_table(f, rule.source.schema.original(), target_table, with_sys_table)
+            && match_table(
+                f,
+                rule.source.schema.original(),
+                target_table,
+                with_sys_table,
+            )
         {
             return true;
         }

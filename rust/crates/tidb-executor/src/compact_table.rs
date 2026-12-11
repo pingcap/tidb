@@ -17,7 +17,7 @@
 use tidb_ast::{CompactReplicaKind, CompactTableStmt};
 use tidb_hack::GoCaseCompare;
 
-use crate::{SessionExtendedInfoSchema, DriverError, StmtContext, TableEntry};
+use crate::{DriverError, SessionExtendedInfoSchema, StmtContext, TableEntry};
 
 /// Go `executorBuilder.buildCompactTable` and `CompactTableTiFlashExec.Next`
 /// over the `CompactTable` plan: the replica kind and the partition list are
@@ -43,7 +43,9 @@ pub fn build_compact_table(
         ));
     };
     if compact.replica_kind == CompactReplicaKind::TiKv {
-        return Err(DriverError::unsupported("compact tikv replica is not supported".to_owned()));
+        return Err(DriverError::unsupported(
+            "compact tikv replica is not supported".to_owned(),
+        ));
     }
     let table = match entry {
         TableEntry::Kv(table) => Some(table),
@@ -72,7 +74,9 @@ pub fn build_compact_table(
             ));
         }
         // Go `buildCompactTable`'s partition telemetry.
-        ctx.telemetry_info().partition_telemetry().use_compact_table_partition = true;
+        ctx.telemetry_info()
+            .partition_telemetry()
+            .use_compact_table_partition = true;
     }
     if table
         .and_then(|table| table.tiflash_replica())

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Prepared statement parameters reach every scope -- projection, filter,
 //! ORDER BY, aggregate output and HAVING, join conditions, derived tables --
 //! and the result metadata follows the parameter's type as Go's does, over
@@ -23,7 +22,13 @@ use super::*;
 use tidb_datatype::FieldTypeCode as C;
 
 fn prepared_table(tk: &mut Session) {
-    exec_all(tk, &["CREATE TABLE p (id BIGINT PRIMARY KEY, v BIGINT)", "INSERT INTO p VALUES (1,10),(2,20),(3,30)"]);
+    exec_all(
+        tk,
+        &[
+            "CREATE TABLE p (id BIGINT PRIMARY KEY, v BIGINT)",
+            "INSERT INTO p VALUES (1,10),(2,20),(3,30)",
+        ],
+    );
 }
 
 /// Prepares `sql` and executes it with integer parameters.
@@ -43,8 +48,14 @@ fn prepared_typed_markers_reach_projection_filter_and_order() {
     let mut tk = session(&stack, 810);
     prepared_table(&mut tk);
     let sql = "SELECT IF(?, v + ?, v - ?) FROM p WHERE id BETWEEN ? AND ? ORDER BY id DESC LIMIT 2";
-    assert_eq!(run_prepared(&mut tk, sql, &["1", "3", "4", "1", "3"]), [["33"], ["23"]]);
-    assert_eq!(run_prepared(&mut tk, sql, &["0", "3", "4", "1", "2"]), [["16"], ["6"]]);
+    assert_eq!(
+        run_prepared(&mut tk, sql, &["1", "3", "4", "1", "3"]),
+        [["33"], ["23"]]
+    );
+    assert_eq!(
+        run_prepared(&mut tk, sql, &["0", "3", "4", "1", "2"]),
+        [["16"], ["6"]]
+    );
 }
 
 #[test]
@@ -73,7 +84,14 @@ fn prepared_typed_markers_reach_derived_scopes() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 813);
     prepared_table(&mut tk);
-    assert_eq!(run_prepared(&mut tk, "SELECT v + ? FROM (SELECT id, v + ? AS v FROM p WHERE id >= ?) d ORDER BY id", &["3", "4", "2"]), [["27"], ["37"]]);
+    assert_eq!(
+        run_prepared(
+            &mut tk,
+            "SELECT v + ? FROM (SELECT id, v + ? AS v FROM p WHERE id >= ?) d ORDER BY id",
+            &["3", "4", "2"]
+        ),
+        [["27"], ["37"]]
+    );
 }
 
 /// Go infers each marker's result type from the bound value: an integer
@@ -120,12 +138,24 @@ fn prepared_typed_markers_match_go_result_metadata_on_type_changes() {
     ] {
         rows(&mut tk, "SET @a = 2, @b = 3");
         rows(&mut tk, &format!("SET @x = {param}"));
-        let got = fields(&mut tk, "EXECUTE st USING @a, @b, @x, @x, @x, @x, @x, @x, @x, @x");
+        let got = fields(
+            &mut tk,
+            "EXECUTE st USING @a, @b, @x, @x, @x, @x, @x, @x, @x, @x",
+        );
         assert_eq!(got.len(), expected.len());
         for (field, (code, flen, decimal, flags)) in got.iter().zip(expected) {
             let ft = &field.field_type;
-            assert_eq!((ft.code, ft.flen, ft.decimal, ft.flags), (code, width(flen), scale(decimal), flags), "{}, parameter {param}", field.name);
-            let collation = if code == C::Null { tidb_charset::Collation::Utf8Mb4Bin } else { tidb_charset::Collation::Binary };
+            assert_eq!(
+                (ft.code, ft.flen, ft.decimal, ft.flags),
+                (code, width(flen), scale(decimal), flags),
+                "{}, parameter {param}",
+                field.name
+            );
+            let collation = if code == C::Null {
+                tidb_charset::Collation::Utf8Mb4Bin
+            } else {
+                tidb_charset::Collation::Binary
+            };
             assert_eq!(ft.collation, collation, "{}, parameter {param}", field.name);
         }
     }
@@ -138,8 +168,14 @@ fn prepared_typed_markers_match_go_result_metadata_on_type_changes() {
 #[test]
 fn test_plan_cache_with_unrelated_schema_change() {
     let (stack, _users) = cop_backed_stack();
-    let mut tk = stack.factory.open_session(session_context(150)).expect("session opens");
-    let mut ddl = stack.factory.open_session(session_context(151)).expect("session opens");
+    let mut tk = stack
+        .factory
+        .open_session(session_context(150))
+        .expect("session opens");
+    let mut ddl = stack
+        .factory
+        .open_session(session_context(151))
+        .expect("session opens");
     for sql in [
         "use test",
         "create table t (a int, b int)",
@@ -153,7 +189,10 @@ fn test_plan_cache_with_unrelated_schema_change() {
     rows(&mut ddl, "use test");
     let execute = |tk: &mut Session, from_cache: &str| {
         assert_eq!(displayed(rows(tk, "execute stmt using @a")), [["1", "10"]]);
-        assert_eq!(displayed(rows(tk, "select @@last_plan_from_cache")), [[from_cache]]);
+        assert_eq!(
+            displayed(rows(tk, "select @@last_plan_from_cache")),
+            [[from_cache]]
+        );
     };
     execute(&mut tk, "0");
     execute(&mut tk, "1");

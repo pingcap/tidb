@@ -36,7 +36,9 @@ fn new_table(partition_cnt: usize) -> MiniTableInfoForSchemaEvent {
 }
 
 fn size_of(partition_cnt: usize) -> usize {
-    tidb_model::serde_helpers::to_go_json(&new_table(partition_cnt)).unwrap().len()
+    tidb_model::serde_helpers::to_go_json(&new_table(partition_cnt))
+        .unwrap()
+        .len()
 }
 
 fn batch_sizes(max_tables: usize, max_size: usize, partition_counts: &[usize]) -> Vec<usize> {
@@ -56,7 +58,10 @@ fn batch_sizes(max_tables: usize, max_size: usize, partition_counts: &[usize]) -
 fn test_drop_schema_event_batch_end() {
     assert!(batch_sizes(100, 1000, &[]).is_empty());
     // Only the number of tables limits the batches of small tables.
-    assert_eq!(batch_sizes(3, 100 * size_of(0), &[0, 0, 0, 0, 0, 0, 0]), [3, 3, 1]);
+    assert_eq!(
+        batch_sizes(3, 100 * size_of(0), &[0, 0, 0, 0, 0, 0, 0]),
+        [3, 3, 1]
+    );
     // The partitions add to the size of a table.
     let max_size = size_of(4) + size_of(5);
     assert_eq!(batch_sizes(100, max_size, &[4, 5, 9, 3, 5]), [2, 1, 2]);
@@ -113,16 +118,26 @@ fn test_drop_schema_event_size() {
         let mut batches = Vec::new();
         let mut start = 0;
         while start < tables.len() {
-            let end =
-                drop_schema_event_batch_end(&tables, start, TABLES_PER_EVENT, MAX_DROP_SCHEMA_EVENT_SIZE)
-                    .unwrap();
+            let end = drop_schema_event_batch_end(
+                &tables,
+                start,
+                TABLES_PER_EVENT,
+                MAX_DROP_SCHEMA_EVENT_SIZE,
+            )
+            .unwrap();
             assert!(end > start);
             if end - start > 1 {
-                let data = serde_json::to_vec(&SchemaChangeEvent::drop_schema(&db_info, &tables[start..end]))
-                    .unwrap();
+                let data = serde_json::to_vec(&SchemaChangeEvent::drop_schema(
+                    &db_info,
+                    &tables[start..end],
+                ))
+                .unwrap();
                 // The event has a little more than the tables, like the schema
                 // name.
-                assert!(data.len() < MAX_DROP_SCHEMA_EVENT_SIZE + 4096, "char {ch:?}");
+                assert!(
+                    data.len() < MAX_DROP_SCHEMA_EVENT_SIZE + 4096,
+                    "char {ch:?}"
+                );
             }
             batches.push(end - start);
             start = end;
@@ -133,6 +148,7 @@ fn test_drop_schema_event_size() {
         assert!(batches.len() < tables.len(), "char {ch:?}");
     }
     assert!(
-        u64::try_from(MAX_DROP_SCHEMA_EVENT_SIZE).unwrap() < tidb_kv::DEFAULT_TXN_ENTRY_SIZE_LIMIT / 2
+        u64::try_from(MAX_DROP_SCHEMA_EVENT_SIZE).unwrap()
+            < tidb_kv::DEFAULT_TXN_ENTRY_SIZE_LIMIT / 2
     );
 }

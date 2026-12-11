@@ -28,18 +28,18 @@
 //! * `ReplaceExprColumns` needs `ruleutil.ResolveExprAndReplace`, which is not
 //!   transcreated.
 
-use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::expression::CorrelatedColumn;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::extract_cor_columns;
+use tidb_expression_aggregation::ByItems;
 
 use crate::limit::LogicalLimit;
 use crate::sort::{get_possible_property_from_by_items, prune_by_items};
 use crate::{schema_producer, BaseLogicalPlan, LogicalPlan};
-use tidb_planner_property::SortItem;
 use tidb_planner_core_base::PossiblePropertiesInfo;
 use tidb_planner_property::stats_info::StatsInfo;
+use tidb_planner_property::SortItem;
 
 /// Go `logicalop.LogicalTopN` (`logical_top_n.go:30`).
 #[derive(Clone, Debug, Default)]

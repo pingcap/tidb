@@ -191,8 +191,8 @@ impl<T> Queue<T> {
 mod tests {
     use super::{Elements, Queue};
     use std::sync::{
-        Arc,
         atomic::{AtomicUsize, Ordering},
+        Arc,
     };
 
     struct DropProbe(Arc<AtomicUsize>);

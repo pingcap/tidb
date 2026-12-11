@@ -20,12 +20,12 @@
 //! client -- never fails in-tree. This module builds the same stack `--store unistore`
 //! boots and pins those plans.
 
-use tidb_stats_handle::catalog_statistics::CatalogStatistics;
 use crate::domain::cluster_session_node::DomainSessions as _;
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
+use tidb_stats_handle::catalog_statistics::CatalogStatistics;
 
 use tidb_datatype::{Datum, MySqlDuration};
 use tidb_ddl_notifier::{
@@ -35,11 +35,13 @@ use tidb_ddl_notifier::{
 use tidb_goruntime::go_runtime::GoSharedSlice;
 use tidb_model::partition::{PartitionDefinition, PartitionInfo};
 
-use tidb_domain_core::domain::ddl_notifier::{ClusterNotifierSessionPool, ClusterNotifierTableStore};
 use super::super::{ClusterPriorityQueueSource, Domain, Session};
 use super::node_fixture::{rows, session_context, ABC_HASH};
 use crate::domain::configured_user_store::ConfiguredUserStore;
 use crate::domain::unistore_node::{unistore_cluster_session_stack, UnistoreClusterStack};
+use tidb_domain_core::domain::ddl_notifier::{
+    ClusterNotifierSessionPool, ClusterNotifierTableStore,
+};
 
 mod admin_alter_ddl_job;
 mod affinity_tests;
@@ -99,21 +101,21 @@ mod prepared_params;
 mod primary_keys;
 mod repair_table;
 mod schema_read_only;
-mod storage_class_interval;
-mod ttl_scan_planner_contracts;
 mod select_clauses;
 mod select_into;
 mod session_schema_changes;
 mod set_operations;
 mod sql_kit;
+mod starter_bootstrap_file;
 mod statistics_tests;
+mod storage_class_interval;
 mod subqueries;
 mod table_mode;
 mod table_round_trip;
 mod table_tables;
 mod tiflash_partition;
 mod transaction_tests;
-mod starter_bootstrap_file;
+mod ttl_scan_planner_contracts;
 mod upgrade;
 
 /// Go `rowcodec.RemoveKeyspacePrefix`: the native RPC hook observes physical keys.
@@ -124,7 +126,10 @@ fn logical_rpc_key(key: &[u8]) -> &[u8] {
 /// Go `testkit.NewTestKit(t, store)` on the cop-backed stack.
 pub(super) fn testkit(stack: &UnistoreClusterStack, connection_id: u64) -> crate::testkit::TestKit {
     crate::testkit::TestKit::from_session(
-        stack.factory.open_session(session_context(connection_id)).expect("session opens"),
+        stack
+            .factory
+            .open_session(session_context(connection_id))
+            .expect("session opens"),
     )
 }
 
@@ -238,7 +243,10 @@ fn a_ddl_step_announces_its_version_to_the_reload_loop() {
     rows(&mut session, "create table test.announce_t (a int)");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while stack._reloader.stats().nudged == before {
-        assert!(std::time::Instant::now() < deadline, "no schema version was announced to the reload loop");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no schema version was announced to the reload loop"
+        );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
@@ -686,7 +694,11 @@ fn rc_read_check_ts_reads_at_the_latest_timestamp_and_conflicts_on_newer_data() 
             .node_conn()
             .control_transaction("BEGIN PESSIMISTIC")
             .expect("begin");
-        assert_eq!(displayed(rows(&mut reader, read)), vec![vec!["10"]], "{read}");
+        assert_eq!(
+            displayed(rows(&mut reader, read)),
+            vec![vec!["10"]],
+            "{read}"
+        );
         writer
             .node_conn()
             .execute_write("UPDATE test.rcts SET v = v + 1 WHERE id = 1")
@@ -695,15 +707,16 @@ fn rc_read_check_ts_reads_at_the_latest_timestamp_and_conflicts_on_newer_data() 
         // a client: Go's `writeChunks` reports it retryable there.
         let error = {
             let mut result = reader.node_conn().execute(read).expect("the read opens");
-            crate::domain::resultset_source::ResultSetSource::next_batch(
-                result.source(),
-                8,
-            )
-            .expect_err("the newer row conflicts with the latest timestamp")
+            crate::domain::resultset_source::ResultSetSource::next_batch(result.source(), 8)
+                .expect_err("the newer row conflicts with the latest timestamp")
         };
         assert_eq!(error.code, 9007, "{read}");
         let error = tidb_store_driver_error::sql_query_error::SqlQueryError::from(error);
-        assert_eq!(reader.retry_after_query_error(&error), Ok(true), "{read}: StmtActionRetryReady");
+        assert_eq!(
+            reader.retry_after_query_error(&error),
+            Ok(true),
+            "{read}: StmtActionRetryReady"
+        );
         reader.set_retrying(true);
         let now = displayed(rows(&mut reader, read));
         reader.set_retrying(false);
@@ -902,8 +915,10 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for ObservedSystemAnaly
         killer: &tidb_sqlkiller::SqlKiller,
         jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_store_driver_error::sql_query_error::SqlQueryError>
-    {
+    ) -> Result<
+        tidb_executor::real_tikv_analyze::AnalyzeExecReport,
+        tidb_store_driver_error::sql_query_error::SqlQueryError,
+    > {
         let process = self
             .processes
             .snapshot()
@@ -942,7 +957,8 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for ObservedSystemAnaly
         local_temporary_tables: &[tidb_model::GoShared<tidb_model::TableInfo>],
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
     ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
-        self.inner.update_stats_cache(physical_ids, local_temporary_tables, stats_pool)
+        self.inner
+            .update_stats_cache(physical_ids, local_temporary_tables, stats_pool)
     }
 }
 
@@ -965,8 +981,10 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for KillingSystemAnalyz
         killer: &tidb_sqlkiller::SqlKiller,
         jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_store_driver_error::sql_query_error::SqlQueryError>
-    {
+    ) -> Result<
+        tidb_executor::real_tikv_analyze::AnalyzeExecReport,
+        tidb_store_driver_error::sql_query_error::SqlQueryError,
+    > {
         let process_id = self
             .processes
             .snapshot()
@@ -999,7 +1017,8 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for KillingSystemAnalyz
         local_temporary_tables: &[tidb_model::GoShared<tidb_model::TableInfo>],
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
     ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
-        self.inner.update_stats_cache(physical_ids, local_temporary_tables, stats_pool)
+        self.inner
+            .update_stats_cache(physical_ids, local_temporary_tables, stats_pool)
     }
 }
 
@@ -1021,7 +1040,8 @@ fn run_tracked_auto_analyze(kill: Option<bool>) {
         .table_info_by_name("test", "auto_exec_live")
         .expect("auto-analyze table is published")
         .1
-        .read().id;
+        .read()
+        .id;
     rows(
         &mut client,
         "INSERT INTO auto_exec_live VALUES (1,1),(2,2),(3,3)",
@@ -1049,7 +1069,10 @@ fn run_tracked_auto_analyze(kill: Option<bool>) {
             super::super::cluster_stats_session(context)
                 .with_session(|session| {
                     let analyze = Arc::new(ObservedSystemAnalyze {
-                        inner: crate::domain::cluster_session_node::node_services(session.node.domain()).analyze(),
+                        inner: crate::domain::cluster_session_node::node_services(
+                            session.node.domain(),
+                        )
+                        .analyze(),
                         processes: factory.processes(),
                         kill,
                         process_id,
@@ -1061,7 +1084,8 @@ fn run_tracked_auto_analyze(kill: Option<bool>) {
                     Ok(())
                 })
                 .unwrap();
-            let (register, unregister) = tidb_domain_core::sys_session::system_process_trackers(factory.processes());
+            let (register, unregister) =
+                tidb_domain_core::sys_session::system_process_trackers(factory.processes());
             let released_by_generator = Arc::clone(&released);
             let generator = tidb_stats_handle_util::Generator::new(
                 move || process_id,
@@ -1083,16 +1107,17 @@ fn run_tracked_auto_analyze(kill: Option<bool>) {
                 untracked_by_callback.store(true, Ordering::SeqCst);
                 unregister(id);
             });
-            analyzed = tidb_stats_handle_autoanalyze_exec::new_runner(&generator, track, untrack).auto_analyze(
-                context,
-                2,
-                false,
-                "analyze table %n.%n",
-                &[
-                    tidb_sqlescape::SqlArg::from("test"),
-                    tidb_sqlescape::SqlArg::from("auto_exec_live"),
-                ],
-            );
+            analyzed = tidb_stats_handle_autoanalyze_exec::new_runner(&generator, track, untrack)
+                .auto_analyze(
+                    context,
+                    2,
+                    false,
+                    "analyze table %n.%n",
+                    &[
+                        tidb_sqlescape::SqlArg::from("test"),
+                        tidb_sqlescape::SqlArg::from("auto_exec_live"),
+                    ],
+                );
             Ok(())
         },
         &[],
@@ -1288,7 +1313,10 @@ fn statement_summary_records_the_memory_arbitration_wait() {
         }
     }
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(82)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(82))
+        .expect("session opens");
     rows(&mut session, "USE test");
     rows(&mut session, "CREATE TABLE arb (id BIGINT PRIMARY KEY)");
     let arbitrator = tidb_memory::MemArbitrator::new(1 << 30, 4, 3, 0, Box::new(Recorder));
@@ -1300,7 +1328,10 @@ fn statement_summary_records_the_memory_arbitration_wait() {
     ));
     arbitrator.set_work_mode(tidb_memory::ArbitratorWorkMode::Standard);
     session.set_mem_arbitrator(arbitrator.clone());
-    rows(&mut session, "SET tidb_mem_arbitrator_query_reserved = 4096");
+    rows(
+        &mut session,
+        "SET tidb_mem_arbitrator_query_reserved = 4096",
+    );
     rows(&mut session, "SELECT id FROM arb WHERE id > 7");
     rows(&mut session, "SET tidb_mem_arbitrator_query_reserved = 0");
     let waited = displayed(rows(
@@ -1321,9 +1352,21 @@ fn statement_summary_records_the_memory_arbitration_wait() {
 fn query_watch_adds_lists_and_removes_gos_watches() {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut session = stack.factory.open_session(session_context(79)).expect("session opens");
-    rows(&mut session, "CREATE RESOURCE GROUP rg1 RU_PER_SEC=1000 QUERY_LIMIT=(EXEC_ELAPSED='50ms' ACTION=KILL)");
-    assert_eq!(displayed(rows(&mut session, "QUERY WATCH ADD RESOURCE GROUP rg1 SQL TEXT EXACT TO 'select 1'")), [["1"]]);
+    let mut session = stack
+        .factory
+        .open_session(session_context(79))
+        .expect("session opens");
+    rows(
+        &mut session,
+        "CREATE RESOURCE GROUP rg1 RU_PER_SEC=1000 QUERY_LIMIT=(EXEC_ELAPSED='50ms' ACTION=KILL)",
+    );
+    assert_eq!(
+        displayed(rows(
+            &mut session,
+            "QUERY WATCH ADD RESOURCE GROUP rg1 SQL TEXT EXACT TO 'select 1'"
+        )),
+        [["1"]]
+    );
     assert_eq!(
         displayed(rows(
             &mut session,
@@ -1331,11 +1374,25 @@ fn query_watch_adds_lists_and_removes_gos_watches() {
         )),
         [["2"]]
     );
-    let refused = |session: &mut crate::Session, sql: &str| session.run(sql).unwrap_err().to_mysql_error().message;
-    assert_eq!(refused(&mut session, "QUERY WATCH ADD RESOURCE GROUP rg1 SQL DIGEST 'xyz'"), "digest format error");
-    rows(&mut session, "CREATE RESOURCE GROUP rg_plain RU_PER_SEC=100");
+    let refused = |session: &mut crate::Session, sql: &str| {
+        session.run(sql).unwrap_err().to_mysql_error().message
+    };
     assert_eq!(
-        refused(&mut session, "QUERY WATCH ADD RESOURCE GROUP rg_plain SQL TEXT EXACT TO 'select 2'"),
+        refused(
+            &mut session,
+            "QUERY WATCH ADD RESOURCE GROUP rg1 SQL DIGEST 'xyz'"
+        ),
+        "digest format error"
+    );
+    rows(
+        &mut session,
+        "CREATE RESOURCE GROUP rg_plain RU_PER_SEC=100",
+    );
+    assert_eq!(
+        refused(
+            &mut session,
+            "QUERY WATCH ADD RESOURCE GROUP rg_plain SQL TEXT EXACT TO 'select 2'"
+        ),
         "must set runaway config for resource group `rg_plain`"
     );
     // No group is the default group.
@@ -1343,16 +1400,32 @@ fn query_watch_adds_lists_and_removes_gos_watches() {
         refused(&mut session, "QUERY WATCH ADD SQL TEXT EXACT TO 'select 2'"),
         "must set runaway config for resource group `default`"
     );
-    assert!(refused(&mut session, "QUERY WATCH ADD RESOURCE GROUP rgx SQL TEXT EXACT TO 'select 2'").contains("rgx"));
+    assert!(refused(
+        &mut session,
+        "QUERY WATCH ADD RESOURCE GROUP rgx SQL TEXT EXACT TO 'select 2'"
+    )
+    .contains("rgx"));
     assert_eq!(
-        refused(&mut session, "QUERY WATCH ADD RESOURCE GROUP rg1 SQL TEXT EXACT TO 'select 1; select 2'"),
+        refused(
+            &mut session,
+            "QUERY WATCH ADD RESOURCE GROUP rg1 SQL TEXT EXACT TO 'select 1; select 2'"
+        ),
         "only support one SQL"
     );
     let watches = "SELECT id, resource_group_name, end_time, watch, watch_text, source, action, rule FROM information_schema.runaway_watches ORDER BY id";
     assert_eq!(
         displayed(rows(&mut session, watches)),
         [
-            ["1", "rg1", "UNLIMITED", "Exact", "select 1", "manual", "Kill", "None"],
+            [
+                "1",
+                "rg1",
+                "UNLIMITED",
+                "Exact",
+                "select 1",
+                "manual",
+                "Kill",
+                "None"
+            ],
             [
                 "2",
                 "rg1",
@@ -1366,22 +1439,50 @@ fn query_watch_adds_lists_and_removes_gos_watches() {
         ]
     );
     rows(&mut session, "QUERY WATCH REMOVE 1");
-    assert_eq!(displayed(rows(&mut session, "SELECT id FROM information_schema.runaway_watches")), [["2"]]);
-    // Go `handleRunawayWatchDone` moves the row out of the watch table.
-    assert_eq!(displayed(rows(&mut session, "SELECT id FROM mysql.tidb_runaway_watch")), [["2"]]);
     assert_eq!(
-        displayed(rows(&mut session, "SELECT record_id, watch_text FROM mysql.tidb_runaway_watch_done")),
+        displayed(rows(
+            &mut session,
+            "SELECT id FROM information_schema.runaway_watches"
+        )),
+        [["2"]]
+    );
+    // Go `handleRunawayWatchDone` moves the row out of the watch table.
+    assert_eq!(
+        displayed(rows(
+            &mut session,
+            "SELECT id FROM mysql.tidb_runaway_watch"
+        )),
+        [["2"]]
+    );
+    assert_eq!(
+        displayed(rows(
+            &mut session,
+            "SELECT record_id, watch_text FROM mysql.tidb_runaway_watch_done"
+        )),
         [["1", "select 1"]]
     );
-    assert_eq!(refused(&mut session, "QUERY WATCH REMOVE 99"), "no runaway watch with the specific ID");
-    // Go explains the statement on a session of its own for its plan digest.
-    rows(&mut session, "QUERY WATCH ADD RESOURCE GROUP rg1 SQL TEXT PLAN TO 'select 1'");
     assert_eq!(
-        displayed(rows(&mut session, "SELECT watch_text FROM information_schema.runaway_watches WHERE watch = 'Plan'")),
+        refused(&mut session, "QUERY WATCH REMOVE 99"),
+        "no runaway watch with the specific ID"
+    );
+    // Go explains the statement on a session of its own for its plan digest.
+    rows(
+        &mut session,
+        "QUERY WATCH ADD RESOURCE GROUP rg1 SQL TEXT PLAN TO 'select 1'",
+    );
+    assert_eq!(
+        displayed(rows(
+            &mut session,
+            "SELECT watch_text FROM information_schema.runaway_watches WHERE watch = 'Plan'"
+        )),
         [["4df89435536060a4528770d1c135410a71890415043b7cd580da88c2e5ebcfbf"]]
     );
     rows(&mut session, "QUERY WATCH REMOVE RESOURCE GROUP rg1");
-    assert!(rows(&mut session, "SELECT id FROM information_schema.runaway_watches").is_empty());
+    assert!(rows(
+        &mut session,
+        "SELECT id FROM information_schema.runaway_watches"
+    )
+    .is_empty());
 }
 
 /// Go `getSessionFactoryInternal` marks a pooled internal session's globals
@@ -1397,8 +1498,13 @@ fn domain_pool_sessions_keep_gos_zero_sql_mode() {
     let rows = pool
         .with_session(|session| {
             session.with_session_context(|context| {
-                tidb_domain_core::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_OTHERS, "select @@sql_mode, cast('0000-00-00' as datetime) is null", &[])
-                    .map_err(tidb_syssession::SysSessionError::new)
+                tidb_domain_core::sys_session::exec_sql(
+                    context,
+                    tidb_kv::INTERNAL_TXN_OTHERS,
+                    "select @@sql_mode, cast('0000-00-00' as datetime) is null",
+                    &[],
+                )
+                .map_err(tidb_syssession::SysSessionError::new)
             })
         })
         .unwrap();
@@ -1418,21 +1524,39 @@ fn domain_pool_sessions_keep_gos_zero_sql_mode() {
 fn runaway_processed_keys_rule_kills_then_quarantines() {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut session = stack.factory.open_session(session_context(80)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(80))
+        .expect("session opens");
     rows(&mut session, "USE test");
     rows(&mut session, "CREATE TABLE runaway_t1 (a INT, b INT)");
-    rows(&mut session, "INSERT INTO runaway_t1 VALUES (1,1),(2,2),(3,3)");
+    rows(
+        &mut session,
+        "INSERT INTO runaway_t1 VALUES (1,1),(2,2),(3,3)",
+    );
     rows(
         &mut session,
         "CREATE RESOURCE GROUP rg2 RU_PER_SEC=1000 QUERY_LIMIT=(PROCESSED_KEYS=2 ACTION=KILL WATCH=EXACT DURATION='10m')",
     );
     rows(&mut session, "SET RESOURCE GROUP rg2");
-    let error = session.run("SELECT * FROM runaway_t1").unwrap_err().to_mysql_error();
+    let error = session
+        .run("SELECT * FROM runaway_t1")
+        .unwrap_err()
+        .to_mysql_error();
     assert_eq!(error.code, 8253, "{}", error.message);
-    assert_eq!(error.message, "Query execution was interrupted, identified as runaway query [ProcessedKeys = 3(2)]");
-    let error = session.run("SELECT * FROM runaway_t1").unwrap_err().to_mysql_error();
+    assert_eq!(
+        error.message,
+        "Query execution was interrupted, identified as runaway query [ProcessedKeys = 3(2)]"
+    );
+    let error = session
+        .run("SELECT * FROM runaway_t1")
+        .unwrap_err()
+        .to_mysql_error();
     assert_eq!(error.code, 8254, "{}", error.message);
-    assert_eq!(error.message, "Quarantined and interrupted because of being in runaway watch list");
+    assert_eq!(
+        error.message,
+        "Quarantined and interrupted because of being in runaway watch list"
+    );
     assert_eq!(
         displayed(rows(
             &mut session,
@@ -1444,14 +1568,27 @@ fn runaway_processed_keys_rule_kills_then_quarantines() {
     assert_eq!(displayed(rows(&mut session, "SELECT 1")), [["1"]]);
     // Go's quarantine flusher writes the watch within its 1s interval.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let flushed = "SELECT resource_group_name, watch, watch_text, action, rule FROM mysql.tidb_runaway_watch";
+    let flushed =
+        "SELECT resource_group_name, watch, watch_text, action, rule FROM mysql.tidb_runaway_watch";
     loop {
         let found = displayed(rows(&mut session, flushed));
         if !found.is_empty() {
-            assert_eq!(found, [["rg2", "1", "SELECT * FROM runaway_t1", "3", "ProcessedKeys = 3(2)"]]);
+            assert_eq!(
+                found,
+                [[
+                    "rg2",
+                    "1",
+                    "SELECT * FROM runaway_t1",
+                    "3",
+                    "ProcessedKeys = 3(2)"
+                ]]
+            );
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "the quarantine record was never flushed");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the quarantine record was never flushed"
+        );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
@@ -1509,17 +1646,27 @@ fn tidb_servers_info_reports_this_node() {
 #[test]
 fn non_serving_tidb_rpc_nodes_are_skipped() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(7304)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(7304))
+        .expect("session opens");
     rows(&mut session, "use test");
     let _br = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
         r#"return(`{"br":{"ddl_id":"br","ip":"","listening_port":4000,"status_port":10080,"version":"8.0.11-TiDB-v8.5.0","disable_rpc":true}}`)"#,
     );
-    let slow = rows(&mut session, "select * from information_schema.cluster_slow_query");
+    let slow = rows(
+        &mut session,
+        "select * from information_schema.cluster_slow_query",
+    );
     assert!(displayed(rows(&mut session, "show warnings")).is_empty());
     assert!(slow.is_empty());
     // cluster_info is the address source for config/log/metrics fanout.
-    assert!(displayed(rows(&mut session, "select instance from information_schema.cluster_info where type = 'tidb'")).is_empty());
+    assert!(displayed(rows(
+        &mut session,
+        "select instance from information_schema.cluster_info where type = 'tidb'"
+    ))
+    .is_empty());
 }
 
 #[test]
@@ -1536,7 +1683,10 @@ fn cluster_info_reports_this_node() {
          FROM information_schema.cluster_info",
     ));
     assert_eq!(
-        reported.iter().map(|row| row[0].as_str()).collect::<Vec<_>>(),
+        reported
+            .iter()
+            .map(|row| row[0].as_str())
+            .collect::<Vec<_>>(),
         ["tidb", "tikv"],
         "this node, then the embedded store"
     );
@@ -1764,9 +1914,45 @@ fn assert_global_topn_merge_matches_issue_24349(connection_id: u64) {
             // eca4674a6f6): b=2 is the global TopN; [1,1] holds p2's two
             // b=1 rows, [1,3] p1's interior b=1 row plus every b=3 row
             // (Repeat 4), [4,4] the b=4 row.
-            ["test", "global_topn_merge", "global", "b", "0", "0", "2", "2", "1", "1", "0"],
-            ["test", "global_topn_merge", "global", "b", "0", "1", "7", "4", "1", "3", "0"],
-            ["test", "global_topn_merge", "global", "b", "0", "2", "8", "1", "4", "4", "0"],
+            [
+                "test",
+                "global_topn_merge",
+                "global",
+                "b",
+                "0",
+                "0",
+                "2",
+                "2",
+                "1",
+                "1",
+                "0"
+            ],
+            [
+                "test",
+                "global_topn_merge",
+                "global",
+                "b",
+                "0",
+                "1",
+                "7",
+                "4",
+                "1",
+                "3",
+                "0"
+            ],
+            [
+                "test",
+                "global_topn_merge",
+                "global",
+                "b",
+                "0",
+                "2",
+                "8",
+                "1",
+                "4",
+                "4",
+                "0"
+            ],
             [
                 "test",
                 "global_topn_merge",
@@ -2283,14 +2469,16 @@ fn locking_range_reselects_with_protocol(
             return rows(session, &query);
         }
         let statement = session
-            .node_conn().prepare_general(&query.replace("w=1 AND d=1", "w=? AND d=?"))
+            .node_conn()
+            .prepare_general(&query.replace("w=1 AND d=1", "w=? AND d=?"))
             .expect("prepare locking range");
         let mut selected = Vec::new();
         // Execute the same prepared handle twice, covering retained-plan
         // reconstruction as well as fresh physical executor construction.
         for _ in 0..2 {
             let crate::domain::session_api::GeneralExecuteOutcome::Rows(mut result) = session
-                .node_conn().execute_general(
+                .node_conn()
+                .execute_general(
                     &statement,
                     &[1, 1].map(tidb_param::PreparedValue::SignedLongLong),
                 )
@@ -2802,11 +2990,7 @@ fn snapshot_provider_batch_real_storage_switches_without_exposing_buffered_write
             .is_err());
         assert!(session.in_transaction());
         assert_eq!(session.current_tso().value(), ordinary_ts);
-        assert!(
-            !tidb_kv::ACTIVE_START_TS
-                .snapshot()
-                .contains(&historical_ts)
-        );
+        assert!(!tidb_kv::ACTIVE_START_TS.snapshot().contains(&historical_ts));
         rows(&mut session, "SET tidb_snapshot=''");
         assert_eq!(
             displayed(rows(&mut session, "SELECT * FROM t ORDER BY id")),
@@ -2830,19 +3014,34 @@ fn lazy_uniqueness_duplicate_found_by_a_later_lock_is_named_and_aborts() {
     let mut session = stack.factory.open_session(session_context(943)).unwrap();
     rows(&mut session, "CREATE DATABASE lazy_lock");
     rows(&mut session, "USE lazy_lock");
-    rows(&mut session, "CREATE TABLE t4 (id INT PRIMARY KEY, v INT, KEY i1(v))");
+    rows(
+        &mut session,
+        "CREATE TABLE t4 (id INT PRIMARY KEY, v INT, KEY i1(v))",
+    );
     rows(&mut session, "INSERT INTO t4 VALUES (1, 1)");
-    rows(&mut session, "SET tidb_constraint_check_in_place_pessimistic=OFF");
-    session.node_conn().control_transaction("BEGIN PESSIMISTIC").unwrap();
+    rows(
+        &mut session,
+        "SET tidb_constraint_check_in_place_pessimistic=OFF",
+    );
+    session
+        .node_conn()
+        .control_transaction("BEGIN PESSIMISTIC")
+        .unwrap();
     rows(&mut session, "INSERT INTO t4 VALUES (1, 2), (2, 2)");
-    let error = session.node_conn().execute_write("DELETE FROM t4 WHERE id = 1").unwrap_err();
+    let error = session
+        .node_conn()
+        .execute_write("DELETE FROM t4 WHERE id = 1")
+        .unwrap_err();
     assert_eq!(
         error.message,
         "transaction aborted because lazy uniqueness check is enabled and an error occurred: \
          [kv:1062]Duplicate entry '1' for key 't4.PRIMARY'",
         "{error:?}"
     );
-    assert_eq!(displayed(rows(&mut session, "SELECT * FROM t4 ORDER BY id")), vec![vec!["1", "1"]]);
+    assert_eq!(
+        displayed(rows(&mut session, "SELECT * FROM t4 ORDER BY id")),
+        vec![vec!["1", "1"]]
+    );
 }
 
 #[test]
@@ -3651,8 +3850,10 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for FailingStatsCacheUp
         killer: &tidb_sqlkiller::SqlKiller,
         jobs: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
         stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_store_driver_error::sql_query_error::SqlQueryError>
-    {
+    ) -> Result<
+        tidb_executor::real_tikv_analyze::AnalyzeExecReport,
+        tidb_store_driver_error::sql_query_error::SqlQueryError,
+    > {
         self.inner.execute(
             plan,
             vars,
@@ -3671,9 +3872,11 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for FailingStatsCacheUp
         _stats_pool: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
     ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
         self.updated.lock().unwrap().extend(physical_ids);
-        Err(tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(
-            "statistics cache update failed",
-        ))
+        Err(
+            tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(
+                "statistics cache update failed",
+            ),
+        )
     }
 }
 
@@ -3921,12 +4124,20 @@ fn rowid_range_estimates_use_the_default_selectivity_like_go() {
     let counts = |session: &mut Session, sql: &str| -> Vec<(String, String)> {
         displayed(rows(session, &format!("EXPLAIN FORMAT = 'brief' {sql}")))
             .into_iter()
-            .map(|row| (row[0].trim_start_matches([' ', '└', '─']).to_string(), row[1].clone()))
+            .map(|row| {
+                (
+                    row[0].trim_start_matches([' ', '└', '─']).to_string(),
+                    row[1].clone(),
+                )
+            })
             .collect()
     };
     let pair = |id: &str, rows: &str| (id.to_string(), rows.to_string());
     assert_eq!(
-        counts(&mut session, "SELECT a FROM rowid_range WHERE _tidb_rowid BETWEEN 1 AND 100"),
+        counts(
+            &mut session,
+            "SELECT a FROM rowid_range WHERE _tidb_rowid BETWEEN 1 AND 100"
+        ),
         [
             pair("TableReader", "8000.00"),
             pair("Projection", "8000.00"),
@@ -3934,7 +4145,10 @@ fn rowid_range_estimates_use_the_default_selectivity_like_go() {
         ]
     );
     assert_eq!(
-        counts(&mut session, "DELETE FROM rowid_range WHERE _tidb_rowid BETWEEN 1 AND 100"),
+        counts(
+            &mut session,
+            "DELETE FROM rowid_range WHERE _tidb_rowid BETWEEN 1 AND 100"
+        ),
         [
             pair("Delete", "N/A"),
             pair("TableReader", "10000.00"),
@@ -4146,9 +4360,18 @@ fn range_pruning_and_handle_ordering_follow_go() {
     for (sql, partitions) in [
         ("select * from pr where a != 5", "partition:all"),
         ("select * from pr where a not in (1,2,3)", "partition:all"),
-        ("select * from pr where a in (1, 15, null)", "partition:p0,p1"),
-        ("select * from pr where a < 5 or a > 25", "partition:p0,p2,p3"),
-        ("select * from pr where a between 5 and 15", "partition:p0,p1"),
+        (
+            "select * from pr where a in (1, 15, null)",
+            "partition:p0,p1",
+        ),
+        (
+            "select * from pr where a < 5 or a > 25",
+            "partition:p0,p2,p3",
+        ),
+        (
+            "select * from pr where a between 5 and 15",
+            "partition:p0,p1",
+        ),
         ("select * from pr where a > 9 and a <= 10", "partition:p1"),
     ] {
         let text = plan(&mut session, sql);
@@ -4193,10 +4416,7 @@ fn builtin_arguments_carry_go_signature_casts() {
         ),
         ("nullif(i, 1)", "if(eq(test.sa.i, 1), <nil>, test.sa.i)"),
         ("trim(i)", "trim(cast(test.sa.i, var_string(20)))"),
-        (
-            "trim(leading 'x' from s)",
-            "trim(test.sa.s, x, 2)",
-        ),
+        ("trim(leading 'x' from s)", "trim(test.sa.s, x, 2)"),
         (
             "if(s, 1, 2)",
             "if(istrue_with_null(cast(test.sa.s, double BINARY)), 1, 2)",
@@ -4241,7 +4461,9 @@ fn grouped_range_reads_merge_sort_instead_of_sorting() {
         .unwrap();
     for table in ["gc", "gi"] {
         let values = (1..=3)
-            .flat_map(|b| (1..=4).map(move |c| format!("(1, {b}, {}, {})", 10 - c * b, b * 100 + c)))
+            .flat_map(|b| {
+                (1..=4).map(move |c| format!("(1, {b}, {}, {})", 10 - c * b, b * 100 + c))
+            })
             .collect::<Vec<_>>()
             .join(", ");
         session
@@ -4333,8 +4555,14 @@ fn grouped_range_reads_merge_sort_instead_of_sorting() {
         "{hinted}"
     );
     // More than 2048 groups keep the Sort.
-    let many_a = (1..=50).map(|v| v.to_string()).collect::<Vec<_>>().join(", ");
-    let many_b = (1..=50).map(|v| (v * 2).to_string()).collect::<Vec<_>>().join(", ");
+    let many_a = (1..=50)
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let many_b = (1..=50)
+        .map(|v| (v * 2).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     let capped = plan(
         &mut session,
         &format!("select c from gi where a in ({many_a}) and b in ({many_b}) order by c"),
@@ -4397,8 +4625,14 @@ fn decorrelated_defaults_dual_limits_and_frames_follow_go() {
          from dd1 order by c1",
     );
     assert_eq!(answer, "1 2\n2 NULL\n3 3\n4 NULL", "{answer}");
-    let dual = text(&mut session, "explain format='brief' select 1 as a from dual order by a limit 1");
-    assert!(!dual.contains("Limit") && dual.contains("TableDual"), "{dual}");
+    let dual = text(
+        &mut session,
+        "explain format='brief' select 1 as a from dual order by a limit 1",
+    );
+    assert!(
+        !dual.contains("Limit") && dual.contains("TableDual"),
+        "{dual}"
+    );
     session
         .node_conn()
         .execute_write("CREATE TABLE ff (a INT, b INT)")
@@ -4408,7 +4642,10 @@ fn decorrelated_defaults_dual_limits_and_frames_follow_go() {
         "explain format='brief' select sum(a) over (partition by a order by b range between \
          1 preceding and 1 following) from ff",
     );
-    assert!(frame.contains("range between 1 preceding and 1 following"), "{frame}");
+    assert!(
+        frame.contains("range between 1 preceding and 1 following"),
+        "{frame}"
+    );
 }
 
 /// Account statements follow Go's stored rows, captured from the oracle:
@@ -4643,13 +4880,25 @@ fn test_load_data_local_pessimistic_retry_desync() {
     let sql = "LOAD DATA LOCAL INFILE '/tmp/pessimistic_retry_desync.csv' REPLACE INTO TABLE t_pessimistic_retry FIELDS TERMINATED BY ','";
     let stmt = session.parse_at_statement_boundary(sql).unwrap();
     let outcome = (|| {
-        assert!(session.node_conn().execute_stmt(sql, &stmt)?.is_none(), "{sql} answers no rows");
-        assert!(session.local_infile_request().is_some(), "the load asks for the client's file");
+        assert!(
+            session.node_conn().execute_stmt(sql, &stmt)?.is_none(),
+            "{sql} answers no rows"
+        );
+        assert!(
+            session.local_infile_request().is_some(),
+            "the load asks for the client's file"
+        );
         session.node_conn().finish_local_infile(b"1,one\n")
     })();
     let error = outcome.expect_err("the deadlock stands");
     assert_eq!(error.code, 1213, "{}", error.message);
-    assert_eq!(displayed(rows(&mut session, "SELECT COUNT(*) FROM t_pessimistic_retry")), [["0"]]);
+    assert_eq!(
+        displayed(rows(
+            &mut session,
+            "SELECT COUNT(*) FROM t_pessimistic_retry"
+        )),
+        [["0"]]
+    );
 }
 
 /// Go `TestIssue62673`: a LOAD DATA LOCAL whose commit work fails
@@ -4659,25 +4908,47 @@ fn test_load_data_local_pessimistic_retry_desync() {
 fn test_issue62673() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1936)).unwrap();
-    for sql in ["CREATE DATABASE IF NOT EXISTS test", "USE test", "CREATE TABLE t (a INT)"] {
+    for sql in [
+        "CREATE DATABASE IF NOT EXISTS test",
+        "USE test",
+        "CREATE TABLE t (a INT)",
+    ] {
         rows(&mut session, sql);
     }
-    let data: Vec<u8> = (0..1000).flat_map(|i| format!("{i}\n").into_bytes()).collect();
+    let data: Vec<u8> = (0..1000)
+        .flat_map(|i| format!("{i}\n").into_bytes())
+        .collect();
     for (failpoint, message) in [
-        ("github.com/pingcap/tidb/pkg/executor/CommitWorkError", "mock commit work error"),
-        ("github.com/pingcap/tidb/pkg/executor/commitOneTaskErr", "mock commit one task error"),
+        (
+            "github.com/pingcap/tidb/pkg/executor/CommitWorkError",
+            "mock commit work error",
+        ),
+        (
+            "github.com/pingcap/tidb/pkg/executor/commitOneTaskErr",
+            "mock commit one task error",
+        ),
     ] {
         let _fp = tidb_failpoint::enable_for_test(failpoint, "return(1)");
         let sql = "LOAD DATA LOCAL INFILE '/tmp/big_file.txt' INTO TABLE t";
         let stmt = session.parse_at_statement_boundary(sql).unwrap();
         let outcome = (|| {
-            assert!(session.node_conn().execute_stmt(sql, &stmt)?.is_none(), "{sql} answers no rows");
-            assert!(session.local_infile_request().is_some(), "the load asks for the client's file");
+            assert!(
+                session.node_conn().execute_stmt(sql, &stmt)?.is_none(),
+                "{sql} answers no rows"
+            );
+            assert!(
+                session.local_infile_request().is_some(),
+                "the load asks for the client's file"
+            );
             session.node_conn().finish_local_infile(&data)
         })();
         let error = outcome.expect_err("the commit work fails");
         assert_eq!((error.code, error.message.as_str()), (1105, message));
-        assert_eq!(displayed(rows(&mut session, "SELECT COUNT(*) FROM t")), [["0"]], "{failpoint}");
+        assert_eq!(
+            displayed(rows(&mut session, "SELECT COUNT(*) FROM t")),
+            [["0"]],
+            "{failpoint}"
+        );
     }
 }
 
@@ -4714,8 +4985,9 @@ fn run_load_data_cases(cases: &[(&str, &str, &[u8], &str, &str)], connection_id:
             format!("[[{}]]", rows.join("] ["))
         }
     };
-    let error_text =
-        |error: tidb_store_driver_error::sql_query_error::SqlQueryError| format!("ERR [{}]{}", error.code, error.message);
+    let error_text = |error: tidb_store_driver_error::sql_query_error::SqlQueryError| {
+        format!("ERR [{}]{}", error.code, error.message)
+    };
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
     rows(&mut session, "USE test");
     let mut failures = Vec::new();
@@ -4737,7 +5009,10 @@ fn run_load_data_cases(cases: &[(&str, &str, &[u8], &str, &str)], connection_id:
                 // file for a statement that parked a request for it.
                 let stmt = session.parse_at_statement_boundary(sql).unwrap();
                 let outcome = (|| {
-                    assert!(session.node_conn().execute_stmt(sql, &stmt)?.is_none(), "{sql} answers no rows");
+                    assert!(
+                        session.node_conn().execute_stmt(sql, &stmt)?.is_none(),
+                        "{sql} answers no rows"
+                    );
                     if session.local_infile_request().is_some() {
                         session.node_conn().finish_local_infile(data)?;
                     }
@@ -5112,7 +5387,8 @@ fn delete_ranges_are_recorded_and_worked_off_like_go() {
         key
     }
     let table = |id: i64| tidb_tablecodec::table_key::encode_table_prefix(id);
-    let index = |id: i64, index: i64| tidb_tablecodec::table_key::encode_table_index_prefix(id, index);
+    let index =
+        |id: i64, index: i64| tidb_tablecodec::table_key::encode_table_index_prefix(id, index);
     const TEMP: i64 = 0x7fff_0000_0000_0000;
 
     let (stack, _users) = cop_backed_stack();
@@ -5730,7 +6006,11 @@ fn without_conditional_spans(lines: Vec<String>) -> Vec<String> {
 
 #[test]
 fn a_conditional_span_leaves_the_trace_tree_as_drawn_without_it() {
-    let lines = |tree: &[&str]| tree.iter().map(|line| (*line).to_owned()).collect::<Vec<_>>();
+    let lines = |tree: &[&str]| {
+        tree.iter()
+            .map(|line| (*line).to_owned())
+            .collect::<Vec<_>>()
+    };
     let without = lines(&[
         "trace",
         "  └─session.ExecuteStmt",
@@ -6048,7 +6328,10 @@ fn gc_variables_live_in_mysql_tidb_as_go() {
             "select variable_name, variable_value from mysql.tidb where variable_name in \
              ('tikv_gc_auto_concurrency', 'tikv_gc_concurrency') order by variable_name"
         ),
-        [["tikv_gc_auto_concurrency", "false"], ["tikv_gc_concurrency", "5"]]
+        [
+            ["tikv_gc_auto_concurrency", "false"],
+            ["tikv_gc_concurrency", "5"]
+        ]
     );
     assert_eq!(query("select @@global.tidb_gc_concurrency"), [["5"]]);
     query("set global tidb_gc_concurrency = -1");
@@ -6092,10 +6375,15 @@ fn set_global_replaces_the_variables_row_as_go() {
     let row = |session: &mut Session, name: &str| {
         displayed(rows(
             session,
-            &format!("SELECT variable_value FROM mysql.global_variables WHERE variable_name = '{name}'"),
+            &format!(
+                "SELECT variable_value FROM mysql.global_variables WHERE variable_name = '{name}'"
+            ),
         ))
     };
-    assert_eq!(row(&mut session, "tidb_general_log"), Vec::<Vec<String>>::new());
+    assert_eq!(
+        row(&mut session, "tidb_general_log"),
+        Vec::<Vec<String>>::new()
+    );
     rows(&mut session, "SET GLOBAL tidb_general_log = 1");
     assert_eq!(row(&mut session, "tidb_general_log"), [["ON"]]);
     rows(&mut session, "SET GLOBAL tidb_general_log = 0");
@@ -6111,10 +6399,19 @@ fn set_global_replaces_the_variables_row_as_go() {
     );
 
     // An alias's hook stores its row too (Go `SetGlobalSysVarOnly`).
-    rows(&mut session, "SET GLOBAL transaction_isolation = 'READ-COMMITTED'");
-    assert_eq!(row(&mut session, "transaction_isolation"), [["READ-COMMITTED"]]);
+    rows(
+        &mut session,
+        "SET GLOBAL transaction_isolation = 'READ-COMMITTED'",
+    );
+    assert_eq!(
+        row(&mut session, "transaction_isolation"),
+        [["READ-COMMITTED"]]
+    );
     assert_eq!(row(&mut session, "tx_isolation"), [["READ-COMMITTED"]]);
-    rows(&mut session, "SET GLOBAL transaction_isolation = 'REPEATABLE-READ'");
+    rows(
+        &mut session,
+        "SET GLOBAL transaction_isolation = 'REPEATABLE-READ'",
+    );
 }
 
 fn table_id_of(session: &mut Session, table: &str) -> i64 {
@@ -6148,7 +6445,9 @@ fn init_stats_on(
                 .schema_table_infos(database.read().name.original())
                 .unwrap()
         })
-        .flat_map(|table| tidb_stats_handle_syncload::real_tikv_stats::StatsTarget::for_table(&table.read()))
+        .flat_map(|table| {
+            tidb_stats_handle_syncload::real_tikv_stats::StatsTarget::for_table(&table.read())
+        })
         .collect();
     tidb_stats_handle::bootstrap::init_stats(
         Arc::new(tidb_domain_core::sys_session::OwnedStatsPool(
@@ -6183,7 +6482,9 @@ fn builtin_in_estimate_survives_statistics_initialization_as_go() {
     let id = table_id_of(&mut session, "t");
     for mode in [InitialStatsLoad::Lite, InitialStatsLoad::IndexFull] {
         let snapshot = init_stats_on(&stack, &[], mode);
-        let table = snapshot[&id].loaded().expect("stats_meta makes the table non-pseudo");
+        let table = snapshot[&id]
+            .loaded()
+            .expect("stats_meta makes the table non-pseudo");
         assert_eq!(table.hist_coll.realtime_count, 10, "{mode:?}");
         let existence = table.existence_map.as_ref().unwrap().read().unwrap();
         assert!(!existence.is_empty(), "{mode:?}");
@@ -6223,8 +6524,14 @@ fn builtin_in_estimate_survives_statistics_initialization_as_go() {
 fn the_async_load_drains_the_demand_on_the_domains_sessions_as_go() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(311)).unwrap();
-    rows(&mut session, "CREATE TABLE test.drained (id INT PRIMARY KEY, v INT)");
-    rows(&mut session, "INSERT INTO test.drained VALUES (1, 1), (2, 2), (3, 3)");
+    rows(
+        &mut session,
+        "CREATE TABLE test.drained (id INT PRIMARY KEY, v INT)",
+    );
+    rows(
+        &mut session,
+        "INSERT INTO test.drained VALUES (1, 1), (2, 2), (3, 3)",
+    );
     rows(&mut session, "ANALYZE TABLE test.drained");
     let table_id = match rows(
         &mut session,
@@ -6258,7 +6565,8 @@ fn the_async_load_drains_the_demand_on_the_domains_sessions_as_go() {
     let table = catalog
         .table_info_by_id(table_id)
         .expect("the table is in the catalog");
-    let targets = tidb_stats_handle_syncload::real_tikv_stats::StatsTarget::for_table(&table.read());
+    let targets =
+        tidb_stats_handle_syncload::real_tikv_stats::StatsTarget::for_table(&table.read());
     let pool = stack.factory.advanced_sys_session_pool();
     tidb_stats_handle_syncload::real_tikv_stats::load_needed_histograms(
         &tidb_domain_core::sys_session::StatsPool {
@@ -6268,7 +6576,10 @@ fn the_async_load_drains_the_demand_on_the_domains_sessions_as_go() {
         stats,
     )
     .expect("the demand drains on the domain's sessions");
-    assert!(needed.all_items().iter().all(|requested| requested.table_item_id != item));
+    assert!(needed
+        .all_items()
+        .iter()
+        .all(|requested| requested.table_item_id != item));
     let table = stats.get(table_id).unwrap();
     let column = table.hist_coll.get_column(v_column).unwrap();
     let column = column.read().unwrap();
@@ -6276,13 +6587,21 @@ fn the_async_load_drains_the_demand_on_the_domains_sessions_as_go() {
     assert_eq!(column.top_n.as_ref().map(|top_n| top_n.num()), Some(3));
 }
 
-fn workload_learning_pool(stack: &UnistoreClusterStack) -> Arc<dyn tidb_workloadlearning::SessionPool> {
+fn workload_learning_pool(
+    stack: &UnistoreClusterStack,
+) -> Arc<dyn tidb_workloadlearning::SessionPool> {
     Arc::new(tidb_domain_core::domain::workload_learning::SysSessionPool(
         stack.factory.advanced_sys_session_pool(),
     ))
 }
 
-fn workload_metric(table: &str, scan_time: i64, mem_usage: i64, read_frequency: i64, read_cost: f64) -> tidb_workloadlearning::TableReadCostMetrics {
+fn workload_metric(
+    table: &str,
+    scan_time: i64,
+    mem_usage: i64,
+    read_frequency: i64,
+    read_cost: f64,
+) -> tidb_workloadlearning::TableReadCostMetrics {
     tidb_workloadlearning::TableReadCostMetrics {
         db_name: tidb_ast::CiString::new("test"),
         table_name: tidb_ast::CiString::new(table),
@@ -6307,15 +6626,37 @@ fn workload_learning_cache_loads_the_latest_version() {
     let empty = tidb_workloadlearning::WlCacheWorker::new(Arc::clone(&pool));
     assert!(empty.get_table_read_cost_metrics(1).is_none());
 
-    rows(&mut session, "CREATE TABLE test.test (a int, b int, index idx(a))");
-    let table_id = stack.factory.catalog.get_latest().table_info_by_name("test", "test").unwrap().1.read().id;
+    rows(
+        &mut session,
+        "CREATE TABLE test.test (a int, b int, index idx(a))",
+    );
+    let table_id = stack
+        .factory
+        .catalog
+        .get_latest()
+        .table_info_by_name("test", "test")
+        .unwrap()
+        .1
+        .read()
+        .id;
     let handle = tidb_workloadlearning::Handle::new(Arc::clone(&pool));
-    let metrics = std::collections::HashMap::from([(table_id, workload_metric("test", 10, 10, 10, 10.0))]);
+    let metrics =
+        std::collections::HashMap::from([(table_id, workload_metric("test", 10, 10, 10, 10.0))]);
     handle.save_table_read_cost_metrics(&metrics, now_naive(), now_naive());
     let worker = tidb_workloadlearning::WlCacheWorker::new(pool);
     worker.update_table_read_cost_cache();
-    let cached = worker.get_table_read_cost_metrics(table_id).expect("the saved metrics are cached");
-    assert_eq!((cached.table_scan_time, cached.table_mem_usage, cached.read_frequency, cached.table_read_cost), (10, 10, 10, 10.0));
+    let cached = worker
+        .get_table_read_cost_metrics(table_id)
+        .expect("the saved metrics are cached");
+    assert_eq!(
+        (
+            cached.table_scan_time,
+            cached.table_mem_usage,
+            cached.read_frequency,
+            cached.table_read_cost
+        ),
+        (10, 10, 10, 10.0)
+    );
 }
 
 /// Go `TestSQLVariableAccelerateUserCreationUpdate`: with
@@ -6336,14 +6677,29 @@ fn accelerate_user_creation_update_loads_users_as_they_log_in_like_go() {
         )
     };
     // 1. check the default variable value
-    assert_eq!(displayed(rows(&mut tk, "select @@global.tidb_accelerate_user_creation_update")), [["0"]]);
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "select @@global.tidb_accelerate_user_creation_update"
+        )),
+        [["0"]]
+    );
     rows(&mut tk, "create user aaa");
     assert!(users.accounts().full_data());
     assert!(!select("bbb"));
 
     // 2. change the variable and check
-    rows(&mut tk, "set @@global.tidb_accelerate_user_creation_update = on");
-    assert_eq!(displayed(rows(&mut tk, "select @@global.tidb_accelerate_user_creation_update")), [["1"]]);
+    rows(
+        &mut tk,
+        "set @@global.tidb_accelerate_user_creation_update = on",
+    );
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "select @@global.tidb_accelerate_user_creation_update"
+        )),
+        [["1"]]
+    );
     assert!(tidb_vardef::ACCELERATE_USER_CREATION_UPDATE.load(std::sync::atomic::Ordering::SeqCst));
     rows(&mut tk, "create user bbb");
     assert!(!users.accounts().full_data());
@@ -6356,8 +6712,17 @@ fn accelerate_user_creation_update_loads_users_as_they_log_in_like_go() {
     assert!(select("bbb"));
 
     // 3. change the variable and check again
-    rows(&mut tk, "set @@global.tidb_accelerate_user_creation_update = off");
-    assert_eq!(displayed(rows(&mut tk, "select @@global.tidb_accelerate_user_creation_update")), [["0"]]);
+    rows(
+        &mut tk,
+        "set @@global.tidb_accelerate_user_creation_update = off",
+    );
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "select @@global.tidb_accelerate_user_creation_update"
+        )),
+        [["0"]]
+    );
     rows(&mut tk, "drop user aaa");
     assert!(users.accounts().full_data());
     assert!(select("bbb"));
@@ -6397,7 +6762,9 @@ fn the_privilege_load_reads_a_peers_rows_through_the_domains_sessions_as_go() {
         .expect("the peer's row loads");
     assert_eq!(peer.privileges, ["SELECT"]);
     assert_eq!(
-        peer.password_last_changed.map(|time| time.to_string()).as_deref(),
+        peer.password_last_changed
+            .map(|time| time.to_string())
+            .as_deref(),
         Some("2026-01-02 03:04:05")
     );
     assert_eq!(
@@ -6512,7 +6879,10 @@ fn the_sysvar_reload_reads_a_peers_row_through_the_domains_sessions_as_go() {
     stack._sysvar_reloader.waker().nudge();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while stack._sysvar_reloader.stats().reloads == reloads {
-        assert!(std::time::Instant::now() < deadline, "the sysvar reload did not run");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sysvar reload did not run"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(
@@ -6539,7 +6909,10 @@ fn boost_ttl_job_schedule_for_test() -> Vec<tidb_failpoint::Guard> {
     .map(|name| {
         tidb_failpoint::enable_for_test(
             &format!("github.com/pingcap/tidb/pkg/ttl/ttlworker/{name}"),
-            &format!("return({})", std::time::Duration::from_millis(100).as_nanos()),
+            &format!(
+                "return({})",
+                std::time::Duration::from_millis(100).as_nanos()
+            ),
         )
     })
     .collect()
@@ -6571,7 +6944,10 @@ fn wait_ttl_job_finished(session: &mut Session, table_id: i64) {
                 row[2]
             ),
         ));
-        if event_status.first().is_some_and(|status| status[0] == "TRIGGER") {
+        if event_status
+            .first()
+            .is_some_and(|status| status[0] == "TRIGGER")
+        {
             continue;
         }
         return;
@@ -6600,39 +6976,93 @@ fn a_statements_requests_carry_its_label_as_their_source() {
         .open_session(session_context(79))
         .expect("session opens");
     rows(&mut session, "USE test");
-    rows(&mut session, "CREATE TABLE request_source (a INT PRIMARY KEY, b INT)");
+    rows(
+        &mut session,
+        "CREATE TABLE request_source (a INT PRIMARY KEY, b INT)",
+    );
     let sent: Arc<std::sync::Mutex<Vec<(&'static str, String)>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
         let source = if let Some(request) = any.downcast_ref::<coprocessor::Request>() {
-            ("cop", request.context.as_ref().map(|context| context.request_source.clone()))
+            (
+                "cop",
+                request
+                    .context
+                    .as_ref()
+                    .map(|context| context.request_source.clone()),
+            )
         } else if let Some(request) = any.downcast_ref::<kvrpcpb::PrewriteRequest>() {
-            ("prewrite", request.context.as_ref().map(|context| context.request_source.clone()))
+            (
+                "prewrite",
+                request
+                    .context
+                    .as_ref()
+                    .map(|context| context.request_source.clone()),
+            )
         } else if let Some(request) = any.downcast_ref::<kvrpcpb::GetRequest>() {
-            ("get", request.context.as_ref().map(|context| context.request_source.clone()))
+            (
+                "get",
+                request
+                    .context
+                    .as_ref()
+                    .map(|context| context.request_source.clone()),
+            )
         } else if let Some(request) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
-            ("get", request.context.as_ref().map(|context| context.request_source.clone()))
+            (
+                "get",
+                request
+                    .context
+                    .as_ref()
+                    .map(|context| context.request_source.clone()),
+            )
         } else {
             return;
         };
-        recorded.lock().unwrap().push((source.0, source.1.unwrap_or_default()));
+        recorded
+            .lock()
+            .unwrap()
+            .push((source.0, source.1.unwrap_or_default()));
     })));
-    rows(&mut session, "INSERT INTO request_source VALUES (1, 1), (2, 2)");
+    rows(
+        &mut session,
+        "INSERT INTO request_source VALUES (1, 1), (2, 2)",
+    );
     rows(&mut session, "SELECT b FROM request_source WHERE b > 0");
     rows(&mut session, "SELECT b FROM request_source WHERE a = 1");
     // Go labels an EXECUTE with its prepared statement (`resolvePreparedStmt`).
-    rows(&mut session, "PREPARE request_source_update FROM 'UPDATE request_source SET b = b + 1 WHERE b > ?'");
+    rows(
+        &mut session,
+        "PREPARE request_source_update FROM 'UPDATE request_source SET b = b + 1 WHERE b > ?'",
+    );
     rows(&mut session, "SET @request_source_bound = 0");
-    rows(&mut session, "EXECUTE request_source_update USING @request_source_bound");
+    rows(
+        &mut session,
+        "EXECUTE request_source_update USING @request_source_bound",
+    );
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
-    assert!(sent.contains(&("prewrite", "external_Insert".to_owned())), "{sent:?}");
-    assert!(sent.contains(&("prewrite", "external_Update".to_owned())), "{sent:?}");
-    assert!(!sent.iter().any(|(_, source)| source == "external_Execute"), "{sent:?}");
-    assert!(sent.contains(&("cop", "external_Select".to_owned())), "{sent:?}");
+    assert!(
+        sent.contains(&("prewrite", "external_Insert".to_owned())),
+        "{sent:?}"
+    );
+    assert!(
+        sent.contains(&("prewrite", "external_Update".to_owned())),
+        "{sent:?}"
+    );
+    assert!(
+        !sent.iter().any(|(_, source)| source == "external_Execute"),
+        "{sent:?}"
+    );
+    assert!(
+        sent.contains(&("cop", "external_Select".to_owned())),
+        "{sent:?}"
+    );
     // Go `GetSnapshotWithTS`: the point read's snapshot carries it as well.
-    assert!(sent.contains(&("get", "external_Select".to_owned())), "{sent:?}");
+    assert!(
+        sent.contains(&("get", "external_Select".to_owned())),
+        "{sent:?}"
+    );
 
     // Go's DDL worker: an ADD INDEX job's steps commit as `ddl_add_index`
     // (`prepareTxn`'s `setDDLSourceForDiagnosis`), and its backfill writes
@@ -6640,28 +7070,55 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let submitted: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let reorg_meta: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-    let (recorded, recorded_submission, recorded_reorg) =
-        (Arc::clone(&sent), Arc::clone(&submitted), Arc::clone(&reorg_meta));
+    let (recorded, recorded_submission, recorded_reorg) = (
+        Arc::clone(&sent),
+        Arc::clone(&submitted),
+        Arc::clone(&reorg_meta),
+    );
     let reorg_table =
         tidb_tablecodec::table_key::gen_table_prefix(tidb_metadef::system::TI_DBDDLREORG_TABLE_ID);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
-        if let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::kvrpcpb::PrewriteRequest>() {
-            let source = request.context.as_ref().map(|context| context.request_source.clone()).unwrap_or_default();
+        if let Some(request) = request
+            .as_any()
+            .downcast_ref::<tikv_client::proto::kvrpcpb::PrewriteRequest>()
+        {
+            let source = request
+                .context
+                .as_ref()
+                .map(|context| context.request_source.clone())
+                .unwrap_or_default();
             // Go's `NextGlobalID` meta key, memcomparable-encoded.
-            if request.mutations.iter().any(|mutation| logical_rpc_key(&mutation.key).starts_with(b"mNextGlob")) {
+            if request
+                .mutations
+                .iter()
+                .any(|mutation| logical_rpc_key(&mutation.key).starts_with(b"mNextGlob"))
+            {
                 recorded_submission.lock().unwrap().push(source.clone());
             }
-            if request.mutations.iter().any(|mutation| logical_rpc_key(&mutation.key).starts_with(&reorg_table)) {
+            if request
+                .mutations
+                .iter()
+                .any(|mutation| logical_rpc_key(&mutation.key).starts_with(&reorg_table))
+            {
                 recorded_reorg.lock().unwrap().push(source.clone());
             }
             recorded.lock().unwrap().push(source);
         }
     })));
-    rows(&mut session, "ALTER TABLE request_source ADD INDEX request_source_b (b)");
+    rows(
+        &mut session,
+        "ALTER TABLE request_source ADD INDEX request_source_b (b)",
+    );
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
-    assert!(sent.contains(&"internal_ddl_add_index".to_owned()), "{sent:?}");
-    assert!(sent.contains(&"internal_ddl_add_index_ddl".to_owned()), "{sent:?}");
+    assert!(
+        sent.contains(&"internal_ddl_add_index".to_owned()),
+        "{sent:?}"
+    );
+    assert!(
+        sent.contains(&"internal_ddl_add_index_ddl".to_owned()),
+        "{sent:?}"
+    );
     assert!(!sent.iter().any(|source| source == "unknown"), "{sent:?}");
     // The worker's pooled sessions write the job's rows as `ddl`, and the
     // submitter allocates the job's id as `ddl` (Go `ddl.Start`'s context).
@@ -6674,7 +7131,10 @@ fn a_statements_requests_carry_its_label_as_their_source() {
         "{reorg_meta:?}"
     );
     let submitted = submitted.lock().unwrap().clone();
-    assert!(!submitted.is_empty() && submitted.iter().all(|source| source == "internal_ddl"), "{submitted:?}");
+    assert!(
+        !submitted.is_empty() && submitted.iter().all(|source| source == "internal_ddl"),
+        "{submitted:?}"
+    );
 
     // Go `advisoryLock`: GET_LOCK's own session runs under
     // `kv.InternalTxnOthers`.
@@ -6689,10 +7149,11 @@ fn a_statements_requests_carry_its_label_as_their_source() {
         } else {
             return;
         };
-        recorded
-            .lock()
-            .unwrap()
-            .push(context.map(|context| context.request_source.clone()).unwrap_or_default());
+        recorded.lock().unwrap().push(
+            context
+                .map(|context| context.request_source.clone())
+                .unwrap_or_default(),
+        );
     })));
     rows(&mut session, "SELECT GET_LOCK('request_source_lock', 1)");
     rows(&mut session, "SELECT RELEASE_LOCK('request_source_lock')");
@@ -6706,61 +7167,113 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     // snapshot carries no source) may send `unknown` ones meanwhile.
     let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
-    let blacklist_table = tidb_tablecodec::table_key::gen_table_prefix(system_table_id(&mut session, "expr_pushdown_blacklist"));
+    let blacklist_table = tidb_tablecodec::table_key::gen_table_prefix(system_table_id(
+        &mut session,
+        "expr_pushdown_blacklist",
+    ));
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
         let (key, context) = if let Some(request) = any.downcast_ref::<coprocessor::Request>() {
-            (request.ranges.first().map(|r| r.start.to_vec()).unwrap_or_default(), request.context.as_ref())
+            (
+                request
+                    .ranges
+                    .first()
+                    .map(|r| r.start.to_vec())
+                    .unwrap_or_default(),
+                request.context.as_ref(),
+            )
         } else if let Some(request) = any.downcast_ref::<kvrpcpb::GetRequest>() {
             (request.key.clone(), request.context.as_ref())
         } else if let Some(request) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
-            (request.keys.first().cloned().unwrap_or_default(), request.context.as_ref())
+            (
+                request.keys.first().cloned().unwrap_or_default(),
+                request.context.as_ref(),
+            )
         } else {
             return;
         };
         if logical_rpc_key(&key).starts_with(&blacklist_table) {
-            recorded
-                .lock()
-                .unwrap()
-                .push(context.map(|context| context.request_source.clone()).unwrap_or_default());
+            recorded.lock().unwrap().push(
+                context
+                    .map(|context| context.request_source.clone())
+                    .unwrap_or_default(),
+            );
         }
     })));
     rows(&mut session, "ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST");
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
-    assert!(!sent.is_empty() && sent.iter().all(|source| source == "internal_others"), "{sent:?}");
+    assert!(
+        !sent.is_empty() && sent.iter().all(|source| source == "internal_others"),
+        "{sent:?}"
+    );
     let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
-        let (kind, key, context): (&str, Vec<u8>, _) = if let Some(request) = any.downcast_ref::<kvrpcpb::PrewriteRequest>() {
-            ("prewrite", request.mutations.first().map(|m| m.key.clone()).unwrap_or_default(), request.context.as_ref())
-        } else if let Some(request) = any.downcast_ref::<coprocessor::Request>() {
-            ("cop", request.ranges.first().map(|r| r.start.to_vec()).unwrap_or_default(), request.context.as_ref())
-        } else {
-            return;
-        };
-        let source = context.map(|context| context.request_source.clone()).unwrap_or_default();
-        recorded.lock().unwrap().push(format!("{kind} {} {source}", String::from_utf8_lossy(&key[..key.len().min(12)])));
+        let (kind, key, context): (&str, Vec<u8>, _) =
+            if let Some(request) = any.downcast_ref::<kvrpcpb::PrewriteRequest>() {
+                (
+                    "prewrite",
+                    request
+                        .mutations
+                        .first()
+                        .map(|m| m.key.clone())
+                        .unwrap_or_default(),
+                    request.context.as_ref(),
+                )
+            } else if let Some(request) = any.downcast_ref::<coprocessor::Request>() {
+                (
+                    "cop",
+                    request
+                        .ranges
+                        .first()
+                        .map(|r| r.start.to_vec())
+                        .unwrap_or_default(),
+                    request.context.as_ref(),
+                )
+            } else {
+                return;
+            };
+        let source = context
+            .map(|context| context.request_source.clone())
+            .unwrap_or_default();
+        recorded.lock().unwrap().push(format!(
+            "{kind} {} {source}",
+            String::from_utf8_lossy(&key[..key.len().min(12)])
+        ));
     })));
     rows(&mut session, "ANALYZE TABLE request_source");
     stack.rpc.set_send_hook(None);
     // Go's analyze: the stats writes under `StatsCtx`, the scans under
     // `kv.InternalTxnStats`, and the auto IDs under `kv.InternalTxnMeta`.
     let sent = sent.lock().unwrap().clone();
-    assert!(sent.iter().any(|request| request.ends_with(" internal_StatsForegroundPriority")), "{sent:?}");
-    assert!(!sent.iter().any(|request| request.ends_with(" unknown")), "{sent:?}");
+    assert!(
+        sent.iter()
+            .any(|request| request.ends_with(" internal_StatsForegroundPriority")),
+        "{sent:?}"
+    );
+    assert!(
+        !sent.iter().any(|request| request.ends_with(" unknown")),
+        "{sent:?}"
+    );
 
     // Go bindinfo: the binding's rows are written under
     // `kv.InternalTxnBindInfo`.
     let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
-        if let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::kvrpcpb::PrewriteRequest>() {
-            recorded
-                .lock()
-                .unwrap()
-                .push(request.context.as_ref().map(|context| context.request_source.clone()).unwrap_or_default());
+        if let Some(request) = request
+            .as_any()
+            .downcast_ref::<tikv_client::proto::kvrpcpb::PrewriteRequest>()
+        {
+            recorded.lock().unwrap().push(
+                request
+                    .context
+                    .as_ref()
+                    .map(|context| context.request_source.clone())
+                    .unwrap_or_default(),
+            );
         }
     })));
     rows(
@@ -6785,10 +7298,11 @@ fn a_statements_requests_carry_its_label_as_their_source() {
         } else {
             return;
         };
-        recorded
-            .lock()
-            .unwrap()
-            .push(context.map(|context| context.request_source.clone()).unwrap_or_default());
+        recorded.lock().unwrap().push(
+            context
+                .map(|context| context.request_source.clone())
+                .unwrap_or_default(),
+        );
     })));
     rows(&mut session, "ADMIN RELOAD BINDINGS");
     stack.rpc.set_send_hook(None);
@@ -6815,7 +7329,10 @@ fn resource_control_prices_requests_after_an_early_sysvar_load_like_go() {
     ] {
         session.node_conn().execute_write(sql).unwrap();
     }
-    let plan = displayed(rows(&mut session, "explain analyze select * from t where id=1"));
+    let plan = displayed(rows(
+        &mut session,
+        "explain analyze select * from t where id=1",
+    ));
     assert!(plan[0][5].contains(", RU:0.47, Get:{"), "{}", plan[0][5]);
 }
 
@@ -6841,7 +7358,8 @@ fn the_stack_arms_the_set_global_hooks_like_gos_domain() {
             .expect("configured user store")
             .with_global_vars(globals),
     );
-    let stack = unistore_cluster_session_stack(&config, &users, None, None).expect("unistore stack");
+    let stack =
+        unistore_cluster_session_stack(&config, &users, None, None).expect("unistore stack");
     let mut session = stack.factory.open_session(session_context(1154)).unwrap();
     for sql in [
         "USE test",
@@ -6850,11 +7368,20 @@ fn the_stack_arms_the_set_global_hooks_like_gos_domain() {
     ] {
         session.node_conn().execute_write(sql).unwrap();
     }
-    let plan = displayed(rows(&mut session, "explain analyze select * from t where id=1"));
+    let plan = displayed(rows(
+        &mut session,
+        "explain analyze select * from t where id=1",
+    ));
     assert!(plan[0][5].contains(", RU:0.47, Get:{"), "{}", plan[0][5]);
     // A later `SET GLOBAL` reaches its hook through the same registry.
     rows(&mut session, "set global tidb_enable_foreign_key = OFF");
-    assert_eq!(displayed(rows(&mut session, "select @@global.tidb_enable_foreign_key")), [["0"]]);
+    assert_eq!(
+        displayed(rows(
+            &mut session,
+            "select @@global.tidb_enable_foreign_key"
+        )),
+        [["0"]]
+    );
     rows(&mut session, "set global tidb_enable_foreign_key = ON");
 }
 
@@ -6866,7 +7393,10 @@ fn mask_durations(text: &str) -> String {
         let number = rest[start..]
             .find(|c: char| !(c.is_ascii_digit() || c == '.'))
             .map_or(rest.len(), |end| start + end);
-        match ["ns", "µs", "ms", "s"].into_iter().find(|unit| rest[number..].starts_with(unit)) {
+        match ["ns", "µs", "ms", "s"]
+            .into_iter()
+            .find(|unit| rest[number..].starts_with(unit))
+        {
             Some(unit) => {
                 out.push('D');
                 rest = &rest[number + unit.len()..];
@@ -6906,7 +7436,10 @@ fn server_status_in_trans_follows_gos_activation() {
     };
     let own_state = "SELECT STATE FROM information_schema.PROCESSLIST WHERE ID = CONNECTION_ID()";
     assert_eq!(displayed(rows(&mut session, own_state)), [[""]]);
-    rows(&mut session, "SELECT COUNT(*) FROM information_schema.ENGINES");
+    rows(
+        &mut session,
+        "SELECT COUNT(*) FROM information_schema.ENGINES",
+    );
     assert!(!in_trans(&session));
     assert_eq!(displayed(rows(&mut session, own_state)), [[""]]);
     session.node_conn().execute_write("ROLLBACK").unwrap();
@@ -6935,7 +7468,10 @@ fn a_writes_read_takes_the_distsql_scan_concurrency_like_go() {
     let mut session = stack.factory.open_session(session_context(163)).unwrap();
     rows(&mut session, "USE test");
     rows(&mut session, "CREATE TABLE t (a INT PRIMARY KEY, b INT)");
-    let values = (1..=100).map(|x| format!("({x}, {x})")).collect::<Vec<_>>().join(", ");
+    let values = (1..=100)
+        .map(|x| format!("({x}, {x})"))
+        .collect::<Vec<_>>()
+        .join(", ");
     rows(&mut session, &format!("INSERT INTO t VALUES {values}"));
     rows(&mut session, "SPLIT TABLE t BY (25), (50), (75)");
     session.commit_wait_group().wait();
@@ -6957,9 +7493,21 @@ fn a_writes_read_takes_the_distsql_scan_concurrency_like_go() {
     };
     let read = "SELECT * FROM t WHERE b > 0";
     let write = "UPDATE t SET b = b WHERE b > 0";
-    assert_eq!((concurrency(&mut session, read), concurrency(&mut session, write)), ("4".to_owned(), "4".to_owned()));
+    assert_eq!(
+        (
+            concurrency(&mut session, read),
+            concurrency(&mut session, write)
+        ),
+        ("4".to_owned(), "4".to_owned())
+    );
     rows(&mut session, "SET tidb_distsql_scan_concurrency = 2");
-    assert_eq!((concurrency(&mut session, read), concurrency(&mut session, write)), ("2".to_owned(), "2".to_owned()));
+    assert_eq!(
+        (
+            concurrency(&mut session, read),
+            concurrency(&mut session, write)
+        ),
+        ("2".to_owned(), "2".to_owned())
+    );
 }
 
 /// Go `TestUpgradeSysvars`' direct table write followed by cache rebuild,
@@ -7047,7 +7595,10 @@ fn test_maintenance_mode() {
         tk.must_exec("drop table maintenance_classic");
         return;
     }
-    let mut internal = stack.factory.open_system_session().expect("system session opens");
+    let mut internal = stack
+        .factory
+        .open_system_session()
+        .expect("system session opens");
     for sql in [
         "create table test.starter_target (a int)",
         "create table test.starter_source (a int)",
@@ -7071,13 +7622,15 @@ fn test_maintenance_mode() {
         tk.must_contain_err_msg(sql, DDL_UNAVAILABLE);
         tk.must_get_err_code(sql, 8277);
     }
-    tk.must_query("show tables like 'starter_rejected'").check_empty();
+    tk.must_query("show tables like 'starter_rejected'")
+        .check_empty();
     tk.must_query("select count(*) from information_schema.columns where table_schema = 'test' and table_name = 'starter_target'")
         .check(["1"]);
     tk.must_exec("prepare starter_ddl from 'create table starter_prepared (a int)'");
     tk.must_contain_err_msg("execute starter_ddl", DDL_UNAVAILABLE);
     tk.must_exec("deallocate prepare starter_ddl");
-    tk.must_query("show tables like 'starter_prepared'").check_empty();
+    tk.must_query("show tables like 'starter_prepared'")
+        .check_empty();
 
     // local temporary DDL and DML
     tk.must_exec("create temporary table starter_temp (a int)");
@@ -7096,16 +7649,26 @@ fn test_maintenance_mode() {
     });
     for close_session in [false, true] {
         set_maintenance(false);
-        let mut lock_tk = stack.factory.open_session(session_context(87)).expect("session opens");
+        let mut lock_tk = stack
+            .factory
+            .open_session(session_context(87))
+            .expect("session opens");
         rows(&mut lock_tk, "use test");
         rows(&mut lock_tk, "lock tables starter_target write");
         assert_eq!(lock_tk.get_all_table_locks().len(), 1);
-        tk.must_contain_err_msg("insert into starter_target values (1)", "Table 'starter_target' was locked");
+        tk.must_contain_err_msg(
+            "insert into starter_target values (1)",
+            "Table 'starter_target' was locked",
+        );
         set_maintenance(true);
-        assert!(DDL_UNAVAILABLE.ends_with(&query_error(&mut lock_tk, "lock tables starter_source write").1));
+        assert!(DDL_UNAVAILABLE
+            .ends_with(&query_error(&mut lock_tk, "lock tables starter_source write").1));
         // The held lock survives the refused LOCK TABLES.
         assert_eq!(lock_tk.get_all_table_locks().len(), 1);
-        tk.must_contain_err_msg("insert into starter_target values (1)", "Table 'starter_target' was locked");
+        tk.must_contain_err_msg(
+            "insert into starter_target values (1)",
+            "Table 'starter_target' was locked",
+        );
         if close_session {
             drop(lock_tk);
         } else {
@@ -7117,15 +7680,26 @@ fn test_maintenance_mode() {
     }
 
     // rejected table lock preserves session state
-    let mut lock_tk = stack.factory.open_session(session_context(88)).expect("session opens");
+    let mut lock_tk = stack
+        .factory
+        .open_session(session_context(88))
+        .expect("session opens");
     rows(&mut lock_tk, "use test");
-    assert!(DDL_UNAVAILABLE.ends_with(&query_error(&mut lock_tk, "lock tables starter_target write").1));
+    assert!(
+        DDL_UNAVAILABLE.ends_with(&query_error(&mut lock_tk, "lock tables starter_target write").1)
+    );
     assert!(lock_tk.get_all_table_locks().is_empty());
     tk.must_exec("insert into starter_target values (1)");
     tk.must_exec("delete from starter_target");
-    rows(&mut lock_tk, "create temporary table starter_lock_temp (a int)");
+    rows(
+        &mut lock_tk,
+        "create temporary table starter_lock_temp (a int)",
+    );
     rows(&mut lock_tk, "insert into starter_lock_temp values (1)");
-    assert_eq!(displayed(rows(&mut lock_tk, "select * from starter_lock_temp")), [["1"]]);
+    assert_eq!(
+        displayed(rows(&mut lock_tk, "select * from starter_lock_temp")),
+        [["1"]]
+    );
     rows(&mut lock_tk, "drop temporary table starter_lock_temp");
     rows(&mut lock_tk, "unlock tables");
 
@@ -7139,7 +7713,8 @@ fn test_maintenance_mode() {
     }
     // No task was submitted (this stack starts no DXF task manager, which
     // Go's `show import jobs` check reads).
-    tk.must_query("select count(*) from mysql.tidb_global_task").check(["0"]);
+    tk.must_query("select count(*) from mysql.tidb_global_task")
+        .check(["0"]);
 }
 
 /// Go `TestStatementDurationMetrics` (`pkg/server/conn_test.go`), its
@@ -7151,10 +7726,16 @@ fn test_maintenance_mode() {
 #[test]
 fn test_statement_duration_metrics() {
     let (stack, _users) = cop_backed_stack();
-    let mut tk = stack.factory.open_session(session_context(89)).expect("session opens");
+    let mut tk = stack
+        .factory
+        .open_session(session_context(89))
+        .expect("session opens");
     rows(&mut tk, "CREATE DATABASE IF NOT EXISTS test");
     rows(&mut tk, "use test");
-    rows(&mut tk, "create table statement_duration (id int primary key, v int)");
+    rows(
+        &mut tk,
+        "create table statement_duration (id int primary key, v int)",
+    );
     let group = tk.active_resource_group().to_owned();
     let statement = |sql_type: &str| {
         tidb_metrics::server::QUERY_DURATION_HISTOGRAM
@@ -7197,7 +7778,10 @@ fn test_statement_duration_metrics() {
 
     // prepared execute: a sample per execution, none for the prepare.
     let select_before = statement("Select");
-    rows(&mut tk, "prepare duration_stmt from 'select v from statement_duration where id = 1'");
+    rows(
+        &mut tk,
+        "prepare duration_stmt from 'select v from statement_duration where id = 1'",
+    );
     rows(&mut tk, "execute duration_stmt");
     rows(&mut tk, "execute duration_stmt");
     rows(&mut tk, "deallocate prepare duration_stmt");
@@ -7217,8 +7801,13 @@ fn test_statement_duration_metrics() {
     let (internal_statement, internal_command) = (statement("internal"), command("internal"));
     let select_before = statement("Select");
     let cur: tidb_sqlexec::OptionFuncAlias = Arc::new(tidb_sqlexec::exec_option_use_cur_session);
-    tk.execute_restricted_sql(&context, &[cur], "select v from test.statement_duration", &[])
-        .unwrap();
+    tk.execute_restricted_sql(
+        &context,
+        &[cur],
+        "select v from test.statement_duration",
+        &[],
+    )
+    .unwrap();
     assert_eq!(statement("internal"), internal_statement + 1);
     assert_eq!(command("internal"), internal_command + 1);
     assert_eq!(statement("Select"), select_before);
@@ -7231,25 +7820,55 @@ fn test_statement_duration_metrics() {
 fn statement_context_answers_executor_session_vars() {
     use tidb_exprctx::Columns as _;
     let (stack, _users) = cop_backed_stack();
-    let mut tk = stack.factory.open_session(session_context(90)).expect("session opens");
-    let read = |tk: &Session, name: &str| tk.statement_context_of(false, false, true).sysvar(None, name);
-    assert_eq!(read(&tk, "tiflash_fine_grained_shuffle_batch_size"), Some(Datum::UInt(8192)));
-    assert_eq!(read(&tk, "tidb_enable_parallel_hashagg_spill"), Some(Datum::Int(1)));
-    assert_eq!(read(&tk, "tidb_track_aggregate_memory_usage"), Some(Datum::Int(1)));
-    rows(&mut tk, "set tiflash_fine_grained_shuffle_batch_size = 1024");
+    let mut tk = stack
+        .factory
+        .open_session(session_context(90))
+        .expect("session opens");
+    let read = |tk: &Session, name: &str| {
+        tk.statement_context_of(false, false, true)
+            .sysvar(None, name)
+    };
+    assert_eq!(
+        read(&tk, "tiflash_fine_grained_shuffle_batch_size"),
+        Some(Datum::UInt(8192))
+    );
+    assert_eq!(
+        read(&tk, "tidb_enable_parallel_hashagg_spill"),
+        Some(Datum::Int(1))
+    );
+    assert_eq!(
+        read(&tk, "tidb_track_aggregate_memory_usage"),
+        Some(Datum::Int(1))
+    );
+    rows(
+        &mut tk,
+        "set tiflash_fine_grained_shuffle_batch_size = 1024",
+    );
     rows(&mut tk, "set tidb_enable_parallel_hashagg_spill = 0");
     rows(&mut tk, "set tidb_track_aggregate_memory_usage = 0");
     rows(&mut tk, "set tidb_slow_query_file = 'other-slow.log'");
-    assert_eq!(read(&tk, "tiflash_fine_grained_shuffle_batch_size"), Some(Datum::UInt(1024)));
-    assert_eq!(read(&tk, "tidb_enable_parallel_hashagg_spill"), Some(Datum::Int(0)));
-    assert_eq!(read(&tk, "tidb_track_aggregate_memory_usage"), Some(Datum::Int(0)));
-    assert_eq!(read(&tk, "tidb_slow_query_file"), Some(Datum::Bytes(b"other-slow.log".to_vec())));
+    assert_eq!(
+        read(&tk, "tiflash_fine_grained_shuffle_batch_size"),
+        Some(Datum::UInt(1024))
+    );
+    assert_eq!(
+        read(&tk, "tidb_enable_parallel_hashagg_spill"),
+        Some(Datum::Int(0))
+    );
+    assert_eq!(
+        read(&tk, "tidb_track_aggregate_memory_usage"),
+        Some(Datum::Int(0))
+    );
     assert_eq!(
         read(&tk, "tidb_slow_query_file"),
-        tk.statement_context_of(true, false, false).sysvar(None, "tidb_slow_query_file")
+        Some(Datum::Bytes(b"other-slow.log".to_vec()))
+    );
+    assert_eq!(
+        read(&tk, "tidb_slow_query_file"),
+        tk.statement_context_of(true, false, false)
+            .sysvar(None, "tidb_slow_query_file")
     );
 }
-
 
 /// Go `TestLoadDataMissingDefaults` (9919555d3a5): a field missing from a
 /// LOAD DATA row takes its column's default (a constant, an expression
@@ -7263,9 +7882,22 @@ fn test_load_data_missing_defaults() {
     let load = |session: &mut Session, data: &[u8], columns: &str| {
         let sql = format!("load data local infile '/tmp/missing_defaults.csv' into table missing_defaults {columns}");
         let stmt = session.parse_at_statement_boundary(&sql).unwrap();
-        assert!(session.node_conn().execute_stmt(&sql, &stmt).unwrap().is_none(), "{sql}");
-        assert!(session.local_infile_request().is_some(), "{sql} asks for the client's file");
-        session.node_conn().finish_local_infile(data).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        assert!(
+            session
+                .node_conn()
+                .execute_stmt(&sql, &stmt)
+                .unwrap()
+                .is_none(),
+            "{sql}"
+        );
+        assert!(
+            session.local_infile_request().is_some(),
+            "{sql} asks for the client's file"
+        );
+        session
+            .node_conn()
+            .finish_local_infile(data)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     };
     for sql in [
         "CREATE DATABASE IF NOT EXISTS test",
@@ -7287,7 +7919,13 @@ fn test_load_data_missing_defaults() {
             ["2", "100", "fallback", "2000-01-01", "2000-01-01 01:02:03", "NULL", "7", "36", "101"],
         ]
     );
-    assert_eq!(text(&mut session, "select count(distinct expr_default) from missing_defaults"), [["2"]]);
+    assert_eq!(
+        text(
+            &mut session,
+            "select count(distinct expr_default) from missing_defaults"
+        ),
+        [["2"]]
+    );
     assert_eq!(
         text(&mut session, "select count(*) from missing_defaults where current_ts between current_timestamp - interval 1 minute and current_timestamp"),
         [["2"]]
@@ -7295,18 +7933,34 @@ fn test_load_data_missing_defaults() {
     // A mapped missing field gets its own default, independently of
     // physical column order.
     rows(&mut session, "set @missing=123");
-    load(&mut session, b"3\n", "(id,@missing,b,a) set n=ifnull(@missing,9)");
+    load(
+        &mut session,
+        b"3\n",
+        "(id,@missing,b,a) set n=ifnull(@missing,9)",
+    );
     assert_eq!(
-        text(&mut session, "select a,b,n,generated_value from missing_defaults where id=3"),
+        text(
+            &mut session,
+            "select a,b,n,generated_value from missing_defaults where id=3"
+        ),
         [["100", "fallback", "9", "101"]]
     );
     // Explicit NULL and empty input remain different from an absent field.
     load(&mut session, b"4\t\\N\t\n", "(id,nullable_default,b)");
-    assert_eq!(text(&mut session, "select nullable_default,b='' from missing_defaults where id=4"), [["NULL", "1"]]);
+    assert_eq!(
+        text(
+            &mut session,
+            "select nullable_default,b='' from missing_defaults where id=4"
+        ),
+        [["NULL", "1"]]
+    );
     rows(&mut session, "drop table missing_defaults");
     rows(&mut session, "create table missing_defaults (id int primary key, a int not null, b varchar(10) not null, d date not null, seq int auto_increment unique)");
     load(&mut session, b"1\n", "");
-    assert_eq!(text(&mut session, "select id,a,b='',d,seq from missing_defaults"), [["1", "0", "1", "0000-00-00", "1"]]);
+    assert_eq!(
+        text(&mut session, "select id,a,b='',d,seq from missing_defaults"),
+        [["1", "0", "1", "0000-00-00", "1"]]
+    );
 }
 
 /// Go `GetSnapshotWithTS`: an internal session's read at a statement
@@ -7322,10 +7976,18 @@ fn an_internal_statement_timestamp_read_carries_the_sessions_source() {
     let pool = crate::ddl_session_pool::NodeDdlSessionPool::default();
     pool.bind(&stack.factory);
     let sctx = pool.open_sql_session().expect("a DDL session");
-    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
-    let done_table =
-        tidb_tablecodec::table_key::gen_table_prefix(system_table_id(&mut session, "gc_delete_range_done"));
-    rows(&mut session, "INSERT INTO mysql.gc_delete_range VALUES (9001, 1, '745f61', '745f62', 1)");
+    let mut session = stack
+        .factory
+        .open_session(session_context(81))
+        .expect("session opens");
+    let done_table = tidb_tablecodec::table_key::gen_table_prefix(system_table_id(
+        &mut session,
+        "gc_delete_range_done",
+    ));
+    rows(
+        &mut session,
+        "INSERT INTO mysql.gc_delete_range VALUES (9001, 1, '745f61', '745f62', 1)",
+    );
     let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
@@ -7333,12 +7995,17 @@ fn an_internal_statement_timestamp_read_carries_the_sessions_source() {
         let (key, context) = if let Some(request) = any.downcast_ref::<kvrpcpb::GetRequest>() {
             (request.key.clone(), request.context.as_ref())
         } else if let Some(request) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
-            (request.keys.first().cloned().unwrap_or_default(), request.context.as_ref())
+            (
+                request.keys.first().cloned().unwrap_or_default(),
+                request.context.as_ref(),
+            )
         } else {
             return;
         };
         if logical_rpc_key(&key).starts_with(&done_table) {
-            let source = context.map(|context| context.request_source.clone()).unwrap_or_default();
+            let source = context
+                .map(|context| context.request_source.clone())
+                .unwrap_or_default();
             recorded.lock().unwrap().push(source);
         }
     })));
@@ -7348,11 +8015,18 @@ fn an_internal_statement_timestamp_read_carries_the_sessions_source() {
         start_key: b"t_a".to_vec(),
         end_key: b"t_b".to_vec(),
     };
-    tidb_ddl::ddl_delete_range::complete_delete_range(sctx.session().get_sql_executor(), &task, true)
-        .expect("the range completes");
+    tidb_ddl::ddl_delete_range::complete_delete_range(
+        sctx.session().get_sql_executor(),
+        &task,
+        true,
+    )
+    .expect("the range completes");
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
-    assert!(!sent.is_empty() && sent.iter().all(|source| source == "internal_ddl"), "{sent:?}");
+    assert!(
+        !sent.is_empty() && sent.iter().all(|source| source == "internal_ddl"),
+        "{sent:?}"
+    );
 }
 
 /// The id of `mysql.<name>`.
@@ -7393,7 +8067,14 @@ fn a_create_tables_split_policy_splits_by_converted_bounds() {
         .collect();
     // The first region starts wherever earlier tables left it.
     assert_eq!(starts.len(), 4, "{starts:?}");
-    assert_eq!(starts[1..], [format!("t_{id}_r_2500"), format!("t_{id}_r_5000"), format!("t_{id}_r_7500")]);
+    assert_eq!(
+        starts[1..],
+        [
+            format!("t_{id}_r_2500"),
+            format!("t_{id}_r_5000"),
+            format!("t_{id}_r_7500")
+        ]
+    );
     let error = session
         .node_conn()
         .execute_write("CREATE TABLE t_lit_bad (id BIGINT PRIMARY KEY) SPLIT BETWEEN ('abc') AND ('10000') REGIONS 4")

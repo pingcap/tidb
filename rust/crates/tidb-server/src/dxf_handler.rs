@@ -204,7 +204,10 @@ pub(crate) fn serve_with_context(
             // Go `DXFNodesHandler` (e63714fd000).
             "/dxf/nodes" => {
                 let nodes = tidb_dxf_handle::list_managed_nodes(&ctx).map_err(|error| {
-                    tidb_logutil::bg_logger().warn("failed to get DXF nodes", &[tidb_logutil::zap_error(&error)]);
+                    tidb_logutil::bg_logger().warn(
+                        "failed to get DXF nodes",
+                        &[tidb_logutil::zap_error(&error)],
+                    );
                     internal(error)
                 })?;
                 Ok(serde_json::Value::Array(
@@ -271,15 +274,10 @@ pub(crate) fn serve_with_context(
                             )
                         })?;
                         store
-                            .run_in_new_txn(
-                                &ctx,
-                                tidb_kv::INTERNAL_DIST_TASK,
-                                true,
-                                &mut |txn| {
-                                    tidb_meta::transaction::Mutator::new(txn)
-                                        .set_dxf_schedule_tune_factors(keyspace, &factors)
-                                },
-                            )
+                            .run_in_new_txn(&ctx, tidb_kv::INTERNAL_DIST_TASK, true, &mut |txn| {
+                                tidb_meta::transaction::Mutator::new(txn)
+                                    .set_dxf_schedule_tune_factors(keyspace, &factors)
+                            })
                             .map_err(|error| (Code::INTERNAL_SERVER_ERROR, error))?;
                         Ok(serde_json::to_value(factors).unwrap())
                     }

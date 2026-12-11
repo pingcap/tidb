@@ -61,7 +61,12 @@ impl NodeManager {
     /// Go `maintainLiveNodes`: removes the dead nodes from
     /// `dist_framework_meta` (see the task executor's `recoverMetaLoop` for
     /// how a node gets there).
-    pub(crate) fn maintain_live_nodes(&self, ctx: &tidb_gocontext::Context, server_info: &dyn ServerInfoSource, task_mgr: &dyn TaskManager) {
+    pub(crate) fn maintain_live_nodes(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        server_info: &dyn ServerInfoSource,
+        task_mgr: &dyn TaskManager,
+    ) {
         // Safe to discard errors since this function can be called at regular intervals.
         let live_exec_ids = match get_live_exec_ids(server_info) {
             Ok(ids) => ids,
@@ -73,7 +78,10 @@ impl NodeManager {
                 return;
             }
         };
-        let mut prev_live_nodes = self.prev_live_nodes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut prev_live_nodes = self
+            .prev_live_nodes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut node_changed = live_exec_ids.len() != prev_live_nodes.len();
         let mut curr_live_nodes = HashSet::with_capacity(live_exec_ids.len());
         for exec_id in live_exec_ids {
@@ -89,20 +97,29 @@ impl NodeManager {
         let old_nodes = match task_mgr.get_all_nodes(ctx) {
             Ok(nodes) => nodes,
             Err(error) => {
-                self.sample_logger.warn("get all nodes met error", &[Field::new("error", Value::Str(error.to_string()))]);
+                self.sample_logger.warn(
+                    "get all nodes met error",
+                    &[Field::new("error", Value::Str(error.to_string()))],
+                );
                 return;
             }
         };
 
-        let dead_nodes: Vec<String> =
-            old_nodes.into_iter().filter(|node| !curr_live_nodes.contains(&node.id)).map(|node| node.id).collect();
+        let dead_nodes: Vec<String> = old_nodes
+            .into_iter()
+            .filter(|node| !curr_live_nodes.contains(&node.id))
+            .map(|node| node.id)
+            .collect();
         if dead_nodes.is_empty() {
             *prev_live_nodes = curr_live_nodes;
             return;
         }
         self.logger.info(
             "delete dead nodes from dist_framework_meta",
-            &[Field::new("dead-nodes", Value::Str(format!("{dead_nodes:?}")))],
+            &[Field::new(
+                "dead-nodes",
+                Value::Str(format!("{dead_nodes:?}")),
+            )],
         );
         if let Err(error) = task_mgr.delete_dead_nodes(ctx, &dead_nodes) {
             self.logger.warn(
@@ -116,29 +133,50 @@ impl NodeManager {
 
     /// Go `refreshNodes`: the nodes the framework manages, and the slot
     /// capacity from their CPU count.
-    pub(crate) fn refresh_nodes(&self, ctx: &tidb_gocontext::Context, task_mgr: &dyn TaskManager, slot_mgr: &SlotManager) {
+    pub(crate) fn refresh_nodes(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_mgr: &dyn TaskManager,
+        slot_mgr: &SlotManager,
+    ) {
         let new_nodes = match task_mgr.get_all_nodes(ctx) {
             Ok(nodes) => nodes,
             Err(error) => {
-                self.sample_logger.warn("get managed nodes met error", &[Field::new("error", Value::Str(error.to_string()))]);
+                self.sample_logger.warn(
+                    "get managed nodes met error",
+                    &[Field::new("error", Value::Str(error.to_string()))],
+                );
                 return;
             }
         };
 
-        let cpu_count = new_nodes.iter().find(|node| node.cpu_count > 0).map_or(0, |node| node.cpu_count);
+        let cpu_count = new_nodes
+            .iter()
+            .find(|node| node.cpu_count > 0)
+            .map_or(0, |node| node.cpu_count);
         slot_mgr.update_capacity(cpu_count);
         self.store_nodes(new_nodes);
 
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/syncRefresh", &mut ());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/syncRefresh",
+            &mut (),
+        );
     }
 
     pub(crate) fn store_nodes(&self, nodes: Vec<ManagedNode>) {
-        *self.nodes.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(nodes);
+        *self
+            .nodes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(nodes);
     }
 
     /// Go `getNodes`: a copy of the nodes the framework manages.
     pub(crate) fn get_nodes(&self) -> Vec<ManagedNode> {
-        self.nodes.read().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().clone()
+        self.nodes
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .clone()
     }
 
     #[cfg(test)]
@@ -153,9 +191,17 @@ pub(crate) fn filter_by_scope(nodes: &[ManagedNode], target_scope: &str) -> Vec<
     let have_background = nodes.iter().any(|node| node.role == "background");
     // prefer to use "background" node instead of "" node.
     if target_scope.is_empty() && have_background {
-        return nodes.iter().filter(|node| node.role == "background").map(|node| node.id.clone()).collect();
+        return nodes
+            .iter()
+            .filter(|node| node.role == "background")
+            .map(|node| node.id.clone())
+            .collect();
     }
-    nodes.iter().filter(|node| node.role == target_scope).map(|node| node.id.clone()).collect()
+    nodes
+        .iter()
+        .filter(|node| node.role == target_scope)
+        .map(|node| node.id.clone())
+        .collect()
 }
 
 #[cfg(test)]
@@ -170,7 +216,11 @@ mod tests {
     use crate::SlotManager;
 
     fn node(id: &str, cpu_count: isize) -> ManagedNode {
-        ManagedNode { id: id.to_owned(), role: String::new(), cpu_count }
+        ManagedNode {
+            id: id.to_owned(),
+            role: String::new(),
+            cpu_count,
+        }
     }
 
     fn set(ids: &[&str]) -> HashSet<String> {
@@ -185,16 +235,28 @@ mod tests {
 
         let node_mgr = NodeManager::new("");
         mock_task_mgr.expect_get_all_nodes(Err(StorageError::Other("mock error".to_owned())));
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(
+            &tidb_gocontext::Context::background(),
+            &server_info,
+            &mock_task_mgr,
+        );
         assert!(node_mgr.prev_live_nodes().is_empty());
         mock_task_mgr.assert_satisfied();
         // no change
         mock_task_mgr.expect_get_all_nodes(Ok(vec![node(":4000", 0)]));
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(
+            &tidb_gocontext::Context::background(),
+            &server_info,
+            &mock_task_mgr,
+        );
         assert_eq!(node_mgr.prev_live_nodes(), set(&[":4000"]));
         mock_task_mgr.assert_satisfied();
         // run again, return fast
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(
+            &tidb_gocontext::Context::background(),
+            &server_info,
+            &mock_task_mgr,
+        );
         assert_eq!(node_mgr.prev_live_nodes(), set(&[":4000"]));
         mock_task_mgr.assert_satisfied();
 
@@ -202,32 +264,64 @@ mod tests {
         server_info.store(&[":4000", ":4001"]);
 
         // fail on clean
-        mock_task_mgr.expect_get_all_nodes(Ok(vec![node(":4000", 0), node(":4001", 0), node(":4002", 0)]));
+        mock_task_mgr.expect_get_all_nodes(Ok(vec![
+            node(":4000", 0),
+            node(":4001", 0),
+            node(":4002", 0),
+        ]));
         mock_task_mgr.expect_delete_dead_nodes(Err(StorageError::Other("mock error".to_owned())));
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(
+            &tidb_gocontext::Context::background(),
+            &server_info,
+            &mock_task_mgr,
+        );
         assert_eq!(node_mgr.prev_live_nodes(), set(&[":4000"]));
         mock_task_mgr.assert_satisfied();
         // remove 1 node
-        mock_task_mgr.expect_get_all_nodes(Ok(vec![node(":4000", 0), node(":4001", 0), node(":4002", 0)]));
+        mock_task_mgr.expect_get_all_nodes(Ok(vec![
+            node(":4000", 0),
+            node(":4001", 0),
+            node(":4002", 0),
+        ]));
         mock_task_mgr.expect_delete_dead_nodes(Ok(()));
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(
+            &tidb_gocontext::Context::background(),
+            &server_info,
+            &mock_task_mgr,
+        );
         assert_eq!(node_mgr.prev_live_nodes(), set(&[":4000", ":4001"]));
         mock_task_mgr.assert_satisfied();
         // run again, return fast
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(
+            &tidb_gocontext::Context::background(),
+            &server_info,
+            &mock_task_mgr,
+        );
         assert_eq!(node_mgr.prev_live_nodes(), set(&[":4000", ":4001"]));
         mock_task_mgr.assert_satisfied();
 
         // scale in 1 node
         server_info.store(&[":4000"]);
 
-        mock_task_mgr.expect_get_all_nodes(Ok(vec![node(":4000", 0), node(":4001", 0), node(":4002", 0)]));
+        mock_task_mgr.expect_get_all_nodes(Ok(vec![
+            node(":4000", 0),
+            node(":4001", 0),
+            node(":4002", 0),
+        ]));
         mock_task_mgr.expect_delete_dead_nodes(Ok(()));
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(
+            &tidb_gocontext::Context::background(),
+            &server_info,
+            &mock_task_mgr,
+        );
         assert_eq!(node_mgr.prev_live_nodes(), set(&[":4000"]));
         mock_task_mgr.assert_satisfied();
         // run again, return fast
-        node_mgr.maintain_live_nodes(&tidb_gocontext::Context::background(), &server_info, &mock_task_mgr);
+        node_mgr.maintain_live_nodes(
+            &tidb_gocontext::Context::background(),
+            &server_info,
+            &mock_task_mgr,
+        );
         assert_eq!(node_mgr.prev_live_nodes(), set(&[":4000"]));
         mock_task_mgr.assert_satisfied();
     }
@@ -240,18 +334,33 @@ mod tests {
 
         let slot_mgr = SlotManager::new();
         mock_task_mgr.expect_get_all_nodes(Err(StorageError::Other("mock error".to_owned())));
-        node_mgr.refresh_nodes(&tidb_gocontext::Context::background(), &mock_task_mgr, &slot_mgr);
+        node_mgr.refresh_nodes(
+            &tidb_gocontext::Context::background(),
+            &mock_task_mgr,
+            &slot_mgr,
+        );
         assert_eq!(slot_mgr.get_capacity(), tidb_cpu::get_cpu_count() as isize);
         assert!(node_mgr.get_nodes().is_empty());
         mock_task_mgr.assert_satisfied();
 
         mock_task_mgr.expect_get_all_nodes(Ok(vec![node(":4000", 100), node(":4001", 100)]));
-        node_mgr.refresh_nodes(&tidb_gocontext::Context::background(), &mock_task_mgr, &slot_mgr);
-        assert_eq!(node_mgr.get_nodes(), [node(":4000", 100), node(":4001", 100)]);
+        node_mgr.refresh_nodes(
+            &tidb_gocontext::Context::background(),
+            &mock_task_mgr,
+            &slot_mgr,
+        );
+        assert_eq!(
+            node_mgr.get_nodes(),
+            [node(":4000", 100), node(":4001", 100)]
+        );
         assert_eq!(slot_mgr.get_capacity(), 100);
         mock_task_mgr.assert_satisfied();
         mock_task_mgr.expect_get_all_nodes(Ok(Vec::new()));
-        node_mgr.refresh_nodes(&tidb_gocontext::Context::background(), &mock_task_mgr, &slot_mgr);
+        node_mgr.refresh_nodes(
+            &tidb_gocontext::Context::background(),
+            &mock_task_mgr,
+            &slot_mgr,
+        );
         assert!(node_mgr.get_nodes().is_empty());
         assert_eq!(slot_mgr.get_capacity(), 100);
         mock_task_mgr.assert_satisfied();
@@ -259,7 +368,11 @@ mod tests {
 
     /// Go `mockManagedNode`.
     fn mock_managed_node(id: &str, role: &str) -> ManagedNode {
-        ManagedNode { id: id.to_owned(), role: role.to_owned(), cpu_count: 100 }
+        ManagedNode {
+            id: id.to_owned(),
+            role: role.to_owned(),
+            cpu_count: 100,
+        }
     }
 
     /// Go `TestFilterByScope`.
@@ -267,18 +380,46 @@ mod tests {
     fn test_filter_by_scope() {
         let n = mock_managed_node;
         let cases: Vec<(Vec<ManagedNode>, &str, Vec<&str>)> = vec![
-            (vec![n("1", "background"), n("2", "background"), n("3", "")], "", vec!["1", "2"]),
-            (vec![n("1", ""), n("2", ""), n("3", "")], "", vec!["1", "2", "3"]),
-            (vec![n("1", "1"), n("2", ""), n("3", "")], "", vec!["2", "3"]),
+            (
+                vec![n("1", "background"), n("2", "background"), n("3", "")],
+                "",
+                vec!["1", "2"],
+            ),
+            (
+                vec![n("1", ""), n("2", ""), n("3", "")],
+                "",
+                vec!["1", "2", "3"],
+            ),
+            (
+                vec![n("1", "1"), n("2", ""), n("3", "")],
+                "",
+                vec!["2", "3"],
+            ),
             (vec![n("1", "1"), n("2", ""), n("3", "")], "1", vec!["1"]),
             (vec![n("1", "1"), n("2", "2"), n("3", "2")], "1", vec!["1"]),
             (vec![n("1", "1"), n("2", "2"), n("3", "3")], "2", vec!["2"]),
-            (vec![n("1", "1"), n("2", "2"), n("3", "background")], "background", vec!["3"]),
-            (vec![n("1", "1"), n("2", ""), n("3", "background")], "", vec!["3"]),
-            (vec![n("1", ""), n("2", ""), n("3", "")], "background", vec![]),
+            (
+                vec![n("1", "1"), n("2", "2"), n("3", "background")],
+                "background",
+                vec!["3"],
+            ),
+            (
+                vec![n("1", "1"), n("2", ""), n("3", "background")],
+                "",
+                vec!["3"],
+            ),
+            (
+                vec![n("1", ""), n("2", ""), n("3", "")],
+                "background",
+                vec![],
+            ),
         ];
         for (i, (nodes, target_scope, expected_nodes)) in cases.into_iter().enumerate() {
-            assert_eq!(filter_by_scope(&nodes, target_scope), expected_nodes, "case-{i}");
+            assert_eq!(
+                filter_by_scope(&nodes, target_scope),
+                expected_nodes,
+                "case-{i}"
+            );
         }
     }
 }

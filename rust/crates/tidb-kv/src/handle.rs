@@ -20,7 +20,7 @@ use std::borrow::{Borrow, Cow};
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::BuildHasher;
-use tidb_codec::{CodecError, cut_one, decode_one, encode_int};
+use tidb_codec::{cut_one, decode_one, encode_int, CodecError};
 use tidb_datatype::Datum;
 
 /// A complete TiDB row-handle value without open trait objects or layout aliases.
@@ -1144,7 +1144,10 @@ mod tests {
         assert!(partition_common.equal(&common_handle));
         assert!(common_handle.equal(&partition_common));
         assert!(common.equal(&partition_common));
-        assert_eq!(common_handle.compare(&partition_common), Ok(Ordering::Equal));
+        assert_eq!(
+            common_handle.compare(&partition_common),
+            Ok(Ordering::Equal)
+        );
         assert_eq!(
             partition_common.compare(&common_handle),
             Err(HandleCompareError::PartitionMismatch)

@@ -98,9 +98,10 @@ pub fn split_correlated_access_conditions(
                 // fallback can discard this column and the remaining suffix,
                 // so keep their predicates.
                 reserve_suffix = reserve_suffix
-                    || columns[i].ret_type.as_ref().is_some_and(|tp| {
-                        tp.code() == tidb_datatype::FieldTypeCode::Timestamp
-                    });
+                    || columns[i]
+                        .ret_type
+                        .as_ref()
+                        .is_some_and(|tp| tp.code() == tidb_datatype::FieldTypeCode::Timestamp);
                 reserved[j] = reserve_suffix;
                 if lengths[i] == -1 {
                     used[j] = true;

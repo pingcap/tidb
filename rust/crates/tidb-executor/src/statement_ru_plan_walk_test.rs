@@ -19,14 +19,17 @@
 
 use super::*;
 use std::time::Duration;
-use tidb_execdetails::runtime_stats::{HashStateRuntimeStats, JoinedRowsRuntimeStats, WriteRuntimeStats};
+use tidb_execdetails::runtime_stats::{
+    HashStateRuntimeStats, JoinedRowsRuntimeStats, WriteRuntimeStats,
+};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_planner::flat_plan::flatten_physical_plan;
 use tidb_planner_core_operator_physicalop::{
-    BasePhysicalPlan, ColWithCmpFuncManager, IndexJoinCompareOp, PhysicalDmlRoot, PhysicalHashJoin, PhysicalIndexHashJoin,
-    PhysicalIndexJoin, PhysicalLimit, PhysicalLock, PhysicalMemTable, PhysicalMergeJoin, PhysicalProjection,
-    PhysicalSelection, PhysicalSort, PhysicalTableReader, PhysicalTableScan, PhysicalTopN,
+    BasePhysicalPlan, ColWithCmpFuncManager, IndexJoinCompareOp, PhysicalDmlRoot, PhysicalHashJoin,
+    PhysicalIndexHashJoin, PhysicalIndexJoin, PhysicalLimit, PhysicalLock, PhysicalMemTable,
+    PhysicalMergeJoin, PhysicalProjection, PhysicalSelection, PhysicalSort, PhysicalTableReader,
+    PhysicalTableScan, PhysicalTopN,
 };
 
 fn node(id: i32, tp: &str, children: Vec<PhysicalPlan>) -> BasePhysicalPlan {
@@ -36,7 +39,10 @@ fn node(id: i32, tp: &str, children: Vec<PhysicalPlan>) -> BasePhysicalPlan {
 }
 
 fn column() -> Expression {
-    Expression::Column(Column::new(1, tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)))
+    Expression::Column(Column::new(
+        1,
+        tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+    ))
 }
 
 fn eq() -> tidb_expr::expression::ScalarFunction {
@@ -45,7 +51,10 @@ fn eq() -> tidb_expr::expression::ScalarFunction {
         &tidb_exprctx::NoColumns,
         "eq",
         tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Tiny),
-        vec![Expression::Column(Column::new(1, long())), Expression::Column(Column::new(2, long()))],
+        vec![
+            Expression::Column(Column::new(1, long())),
+            Expression::Column(Column::new(2, long())),
+        ],
     )
     .unwrap()
     .into_scalar_function()
@@ -67,10 +76,15 @@ fn reader(reader_id: i32, scan_id: i32) -> PhysicalPlan {
 }
 
 fn record_root_rows(coll: &RuntimeStatsColl, plan_id: i64, rows: i64) {
-    coll.get_basic_runtime_stats(plan_id, true).unwrap().record(Duration::ZERO, rows);
+    coll.get_basic_runtime_stats(plan_id, true)
+        .unwrap()
+        .record(Duration::ZERO, rows);
 }
 
-fn walk(plan: &PhysicalPlan, coll: Option<&RuntimeStatsColl>) -> (StatementRuOperatorResult, StatementRuCalculator) {
+fn walk(
+    plan: &PhysicalPlan,
+    coll: Option<&RuntimeStatsColl>,
+) -> (StatementRuOperatorResult, StatementRuCalculator) {
     let flat = flatten_physical_plan(plan, false, &[]);
     let mut calculator = StatementRuCalculator::default();
     let mut operator_rus = None;
@@ -90,13 +104,19 @@ fn walk(plan: &PhysicalPlan, coll: Option<&RuntimeStatsColl>) -> (StatementRuOpe
 // "MemTable and Lock preserve child work".
 #[test]
 fn test_memtable_and_lock_preserve_child_work() {
-    let memtable = PhysicalPlan::MemTable(PhysicalMemTable { base: node(3, "MemTableScan", Vec::new()), ..Default::default() });
+    let memtable = PhysicalPlan::MemTable(PhysicalMemTable {
+        base: node(3, "MemTableScan", Vec::new()),
+        ..Default::default()
+    });
     let projection = PhysicalPlan::Projection(PhysicalProjection {
         base: node(2, "Projection", vec![memtable]),
         exprs: vec![column()],
         ..Default::default()
     });
-    let lock = PhysicalPlan::Lock(PhysicalLock { base: node(1, "SelectLock", vec![projection]), ..Default::default() });
+    let lock = PhysicalPlan::Lock(PhysicalLock {
+        base: node(1, "SelectLock", vec![projection]),
+        ..Default::default()
+    });
     for rows in [0, 3] {
         let coll = RuntimeStatsColl::new(None);
         for id in 1..=3 {
@@ -105,7 +125,14 @@ fn test_memtable_and_lock_preserve_child_work() {
         let (result, calculator) = walk(&lock, Some(&coll));
         assert_eq!(result.state, StatementRuOperatorState::Complete);
         assert_eq!(result.output_rows, rows);
-        assert_eq!(calculator.units, StmtUnits { cpu_work: rows as f64, operator_num: 3.0, ..StmtUnits::default() });
+        assert_eq!(
+            calculator.units,
+            StmtUnits {
+                cpu_work: rows as f64,
+                operator_num: 3.0,
+                ..StmtUnits::default()
+            }
+        );
     }
 }
 
@@ -123,7 +150,11 @@ fn test_dml_requires_typed_processed_work() {
         ("zero", Some(0.0), StatementRuOperatorState::Complete),
         ("processed", Some(6.0), StatementRuOperatorState::Complete),
         ("negative", Some(-1.0), StatementRuOperatorState::Invalid),
-        ("overflow", Some(f64::INFINITY), StatementRuOperatorState::Invalid),
+        (
+            "overflow",
+            Some(f64::INFINITY),
+            StatementRuOperatorState::Invalid,
+        ),
     ] {
         let coll = RuntimeStatsColl::new(None);
         if let Some(cpu_work) = stats {
@@ -145,13 +176,28 @@ fn join(kind: &str, other_conditions: usize) -> PhysicalPlan {
     let index_join = |outer_join_keys: usize, outer_hash_keys: usize| PhysicalIndexJoin {
         base: node(1, "IndexJoin", children.clone()),
         inner_child_idx: 1,
-        outer_join_keys: vec![Column::new(1, tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)); outer_join_keys],
-        outer_hash_keys: vec![Column::new(1, tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)); outer_hash_keys],
+        outer_join_keys: vec![
+            Column::new(
+                1,
+                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
+            );
+            outer_join_keys
+        ],
+        outer_hash_keys: vec![
+            Column::new(
+                1,
+                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
+            );
+            outer_hash_keys
+        ],
         left_conditions: conditions(2),
         right_conditions: conditions(3),
         other_conditions: conditions(other_conditions),
         compare_filters: Some(ColWithCmpFuncManager {
-            target_col: Column::new(1, tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)),
+            target_col: Column::new(
+                1,
+                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+            ),
             target_index_offset: 0,
             col_length: 0,
             ops: vec![IndexJoinCompareOp::Ge; 5],
@@ -197,7 +243,12 @@ fn record_join_rows(coll: &RuntimeStatsColl, joined: i64) {
 // "Join formula counts every expression family".
 #[test]
 fn test_join_formula_counts_every_expression_family() {
-    for (kind, expression_count, other_count) in [("hash", 12.0, 4.0), ("merge", 10.0, 4.0), ("index", 15.0, 4.0), ("index_hash", 15.0, 4.0)] {
+    for (kind, expression_count, other_count) in [
+        ("hash", 12.0, 4.0),
+        ("merge", 10.0, 4.0),
+        ("index", 15.0, 4.0),
+        ("index_hash", 15.0, 4.0),
+    ] {
         let plan = join(kind, 4);
         let coll = RuntimeStatsColl::new(None);
         record_join_rows(&coll, 4);
@@ -208,9 +259,17 @@ fn test_join_formula_counts_every_expression_family() {
         }
         let (result, calculator) = walk(&plan, Some(&coll));
         assert_eq!(result.state, StatementRuOperatorState::Complete, "{kind}");
-        assert_eq!(calculator.units.cpu_work, 5.0 * (expression_count - other_count) + 4.0 * other_count, "{kind}");
+        assert_eq!(
+            calculator.units.cpu_work,
+            5.0 * (expression_count - other_count) + 4.0 * other_count,
+            "{kind}"
+        );
         assert_eq!(calculator.units.join_output_rows, 4.0, "{kind}");
-        assert_eq!(calculator.units.hash_state_rows, if kind == "hash" { 2.0 } else { 0.0 }, "{kind}");
+        assert_eq!(
+            calculator.units.hash_state_rows,
+            if kind == "hash" { 2.0 } else { 0.0 },
+            "{kind}"
+        );
         // The join and the two pushed scans; the readers count their
         // pushed operators, not themselves (Go master 7c8e52827d).
         assert_eq!(calculator.units.operator_num, 3.0, "{kind}");
@@ -255,7 +314,12 @@ fn test_join_residual_work() {
                 // All candidates fail the residual filter: output cannot
                 // price the work.
                 record_root_rows(&coll, 1, 0);
-                coll.register_stats(1, Box::new(JoinedRowsRuntimeStats { rows: candidate_rows }));
+                coll.register_stats(
+                    1,
+                    Box::new(JoinedRowsRuntimeStats {
+                        rows: candidate_rows,
+                    }),
+                );
                 let (result, calculator) = walk(&plan, Some(&coll));
                 let case = format!("{kind} pairs {candidate_rows} expressions {other_count}");
                 if candidate_rows < 0 {
@@ -263,8 +327,15 @@ fn test_join_residual_work() {
                     continue;
                 }
                 assert_eq!(result.state, StatementRuOperatorState::Complete, "{case}");
-                assert_eq!(calculator.units.cpu_work, 7.0 + candidate_rows as f64 * other_count as f64, "{case}");
-                assert_eq!(calculator.units.join_output_rows, candidate_rows as f64, "{case}");
+                assert_eq!(
+                    calculator.units.cpu_work,
+                    7.0 + candidate_rows as f64 * other_count as f64,
+                    "{case}"
+                );
+                assert_eq!(
+                    calculator.units.join_output_rows, candidate_rows as f64,
+                    "{case}"
+                );
             }
         }
     }
@@ -279,7 +350,10 @@ fn test_join_state_and_type_contracts() {
     let state = HashStateRuntimeStats::new();
     state.add_rows(1 << 63);
     coll.register_stats(1, Box::new(state));
-    assert_eq!(walk(&join("hash", 4), Some(&coll)).0.state, StatementRuOperatorState::Invalid);
+    assert_eq!(
+        walk(&join("hash", 4), Some(&coll)).0.state,
+        StatementRuOperatorState::Invalid
+    );
 
     let coll = RuntimeStatsColl::new(None);
     record_root_rows(&coll, 2, 3);
@@ -302,7 +376,10 @@ fn test_join_state_and_type_contracts() {
     }
     let coll = RuntimeStatsColl::new(None);
     record_join_rows(&coll, 4);
-    assert_eq!(walk(&plan, Some(&coll)).0.state, StatementRuOperatorState::Unsupported);
+    assert_eq!(
+        walk(&plan, Some(&coll)).0.state,
+        StatementRuOperatorState::Unsupported
+    );
 }
 
 // "root Selection / Sort / TopN / Limit use direct child output rows",
@@ -318,37 +395,63 @@ fn test_root_operators_use_direct_child_output_rows() {
     let cases: Vec<(&str, PhysicalPlan, StatementRuOperatorState, f64)> = vec![
         (
             "selection",
-            PhysicalPlan::Selection(PhysicalSelection { base: node(1, "Selection", vec![child()]), conditions: vec![column(); 2], ..Default::default() }),
+            PhysicalPlan::Selection(PhysicalSelection {
+                base: node(1, "Selection", vec![child()]),
+                conditions: vec![column(); 2],
+                ..Default::default()
+            }),
             StatementRuOperatorState::Complete,
             16.0,
         ),
         (
             "sort",
-            PhysicalPlan::Sort(PhysicalSort { base: node(1, "Sort", vec![child()]), ..Default::default() }),
+            PhysicalPlan::Sort(PhysicalSort {
+                base: node(1, "Sort", vec![child()]),
+                ..Default::default()
+            }),
             StatementRuOperatorState::Complete,
             8.0 * 8f64.log2(),
         ),
         (
             "topn",
-            PhysicalPlan::TopN(PhysicalTopN { base: node(1, "TopN", vec![child()]), offset: 1, count: 2, ..Default::default() }),
+            PhysicalPlan::TopN(PhysicalTopN {
+                base: node(1, "TopN", vec![child()]),
+                offset: 1,
+                count: 2,
+                ..Default::default()
+            }),
             StatementRuOperatorState::Complete,
             8.0 * 3f64.log2(),
         ),
         (
             "topn count zero",
-            PhysicalPlan::TopN(PhysicalTopN { base: node(1, "TopN", vec![child()]), offset: u64::MAX, count: 0, ..Default::default() }),
+            PhysicalPlan::TopN(PhysicalTopN {
+                base: node(1, "TopN", vec![child()]),
+                offset: u64::MAX,
+                count: 0,
+                ..Default::default()
+            }),
             StatementRuOperatorState::Complete,
             0.0,
         ),
         (
             "topn overflow",
-            PhysicalPlan::TopN(PhysicalTopN { base: node(1, "TopN", vec![child()]), offset: u64::MAX, count: 1, ..Default::default() }),
+            PhysicalPlan::TopN(PhysicalTopN {
+                base: node(1, "TopN", vec![child()]),
+                offset: u64::MAX,
+                count: 1,
+                ..Default::default()
+            }),
             StatementRuOperatorState::Invalid,
             0.0,
         ),
         (
             "limit",
-            PhysicalPlan::Limit(PhysicalLimit { base: node(1, "Limit", vec![child()]), count: 1, ..Default::default() }),
+            PhysicalPlan::Limit(PhysicalLimit {
+                base: node(1, "Limit", vec![child()]),
+                count: 1,
+                ..Default::default()
+            }),
             StatementRuOperatorState::Complete,
             8.0,
         ),
@@ -358,7 +461,11 @@ fn test_root_operators_use_direct_child_output_rows() {
         assert_eq!(result.state, state, "{name}");
         if state == StatementRuOperatorState::Complete {
             assert_eq!(result.output_rows, 3, "{name}");
-            assert!((calculator.units.cpu_work - cpu_work).abs() < 1e-9, "{name}: {}", calculator.units.cpu_work);
+            assert!(
+                (calculator.units.cpu_work - cpu_work).abs() < 1e-9,
+                "{name}: {}",
+                calculator.units.cpu_work
+            );
         }
     }
 }
@@ -435,19 +542,23 @@ fn test_index_lookup_counts_only_executed_request_branches() {
         // an expected summary.
         ("probe scan detail only", 0, false, false, 2.0),
     ] {
-        let plan = PhysicalPlan::IndexLookUpReader(tidb_planner_core_operator_physicalop::PhysicalIndexLookUpReader {
-            base: node(1, "IndexLookUp", Vec::new()),
-            index_plan: Some(Box::new(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
-                base: node(2, "IndexFullScan", Vec::new()),
+        let plan = PhysicalPlan::IndexLookUpReader(
+            tidb_planner_core_operator_physicalop::PhysicalIndexLookUpReader {
+                base: node(1, "IndexLookUp", Vec::new()),
+                index_plan: Some(Box::new(PhysicalPlan::IndexScan(
+                    tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+                        base: node(2, "IndexFullScan", Vec::new()),
+                        ..Default::default()
+                    },
+                ))),
+                table_plan: Some(Box::new(PhysicalPlan::TableScan(PhysicalTableScan {
+                    base: node(3, "TableRowIDScan", Vec::new()),
+                    store_type: StoreType::TiKv,
+                    ..Default::default()
+                }))),
                 ..Default::default()
-            }))),
-            table_plan: Some(Box::new(PhysicalPlan::TableScan(PhysicalTableScan {
-                base: node(3, "TableRowIDScan", Vec::new()),
-                store_type: StoreType::TiKv,
-                ..Default::default()
-            }))),
-            ..Default::default()
-        });
+            },
+        );
         let coll = RuntimeStatsColl::new(None);
         record_root_rows(&coll, 1, 0);
         record_cop_rows(&coll, 2, build_rows);
@@ -476,14 +587,17 @@ fn test_index_lookup_counts_only_executed_request_branches() {
 // Go master 7c8e52827d: an IndexReader counts its pushed scan, not itself.
 #[test]
 fn test_index_reader_counts_its_pushed_scan() {
-    let plan = PhysicalPlan::IndexReader(tidb_planner_core_operator_physicalop::PhysicalIndexReader {
-        base: node(1, "IndexReader", Vec::new()),
-        index_plan: Some(Box::new(PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
-            base: node(2, "IndexFullScan", Vec::new()),
+    let plan =
+        PhysicalPlan::IndexReader(tidb_planner_core_operator_physicalop::PhysicalIndexReader {
+            base: node(1, "IndexReader", Vec::new()),
+            index_plan: Some(Box::new(PhysicalPlan::IndexScan(
+                tidb_planner_core_operator_physicalop::PhysicalIndexScan {
+                    base: node(2, "IndexFullScan", Vec::new()),
+                    ..Default::default()
+                },
+            ))),
             ..Default::default()
-        }))),
-        ..Default::default()
-    });
+        });
     let coll = RuntimeStatsColl::new(None);
     record_root_rows(&coll, 1, 1);
     record_cop_rows(&coll, 2, 1);

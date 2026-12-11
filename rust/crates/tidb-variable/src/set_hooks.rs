@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/sessionctx/variable/sysvar.go`'s hooks as a `SET` runs them:
 //! each variable's `Validation` closure (which may refuse a value or append a
 //! warning), the store, and its `SetSession` / `SetGlobal` hook, through
@@ -94,7 +93,11 @@ impl SessionVars {
     /// # Errors
     ///
     /// The variable is unknown, or [`Self::set_system_var`] refuses the value.
-    pub fn set_system_var_with_old_state_as_ret(&mut self, name: &str, value: String) -> Result<String, VarError> {
+    pub fn set_system_var_with_old_state_as_ret(
+        &mut self,
+        name: &str,
+        value: String,
+    ) -> Result<String, VarError> {
         let old = self.get_system(name)?;
         self.set_system_var(name, value)?;
         Ok(old)
@@ -129,7 +132,11 @@ impl SessionVars {
         self.run_set_closures(
             name,
             &value,
-            if is_global { crate::sysvar::SCOPE_GLOBAL } else { crate::sysvar::SCOPE_INSTANCE },
+            if is_global {
+                crate::sysvar::SCOPE_GLOBAL
+            } else {
+                crate::sysvar::SCOPE_INSTANCE
+            },
         )?;
         let truncated = if is_global {
             self.set_global(name, value.clone())
@@ -165,14 +172,6 @@ impl SessionVars {
         }
     }
 
-
-
-
-
-
-
-
-
     /// Go `SysVar.Validate` (the type check, then the variable's
     /// `Validation`), and for `SET GLOBAL` the variable's `SetGlobal`, as
     /// `SetGlobalSysVar` runs them before the value is stored: the warnings
@@ -190,7 +189,11 @@ impl SessionVars {
         };
         let validated = definition.validate_in_scope_with_lookup(value, scope, Some(&cx));
         for warning in cx.warnings.into_inner() {
-            let level = if warning.is_error { WarningLevel::Error } else { WarningLevel::Warning };
+            let level = if warning.is_error {
+                WarningLevel::Error
+            } else {
+                WarningLevel::Warning
+            };
             match warning.error {
                 Some(proto) => self.append_stmt_warning(level, proto, warning.message),
                 None => self.append_stmt_plain_warning(level, warning.message),
@@ -200,7 +203,11 @@ impl SessionVars {
         // statement's, once Go's `validateScope` would have admitted the
         // scope; a scope or type refusal is reported by the store that
         // follows, which checks them in Go's order.
-        if let Err(error @ (crate::sysvar::ValidationError::SqlError(_) | crate::sysvar::ValidationError::Refused(_))) = &validated {
+        if let Err(
+            error @ (crate::sysvar::ValidationError::SqlError(_)
+            | crate::sysvar::ValidationError::Refused(_)),
+        ) = &validated
+        {
             let in_scope = match scope {
                 crate::sysvar::SCOPE_SESSION => definition.has_session_scope(),
                 crate::sysvar::SCOPE_GLOBAL => definition.has_global_scope(),
@@ -219,7 +226,9 @@ impl SessionVars {
         // outside the registry gives it (Go `RegisterSysVar` from `domain`,
         // `ddl`, ...: the GC, MV-service and MDL switches), which the node
         // registers on the GLOBAL accessor.
-        if let (Ok(validated), crate::sysvar::SCOPE_GLOBAL | crate::sysvar::SCOPE_INSTANCE) = (validated, scope) {
+        if let (Ok(validated), crate::sysvar::SCOPE_GLOBAL | crate::sysvar::SCOPE_INSTANCE) =
+            (validated, scope)
+        {
             match definition.set_global {
                 Some(hook) => hook(self, &validated.value)?,
                 None => {

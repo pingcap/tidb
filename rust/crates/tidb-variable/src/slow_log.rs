@@ -27,8 +27,8 @@ use tidb_execdetails::exec_details::{
     IA_REMOTE_READ_SEGMENT_COUNT_STR, IA_REMOTE_READ_SEGMENT_SIZE_STR,
     IA_REMOTE_READ_SEGMENT_WAIT_TIME_STR,
 };
-use tidb_stmtctx::used_stats::UsedStatsInfoForTable;
 use tidb_hack::GoToLower;
+use tidb_stmtctx::used_stats::UsedStatsInfoForTable;
 
 /// Go `SlowLogRowPrefixStr`.
 pub const SLOW_LOG_ROW_PREFIX_STR: &str = "# ";
@@ -994,7 +994,11 @@ pub fn slow_log_max_per_sec() -> i64 {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .limit;
-    if limit > 0 { limit } else { i64::MIN }
+    if limit > 0 {
+        limit
+    } else {
+        i64::MIN
+    }
 }
 
 /// Go `vardef.GlobalSlowLogRateLimiter.Allow()`.
@@ -1035,8 +1039,8 @@ fn append_log_sql(output: &mut String, sql: &str) {
                 src
             };
         }
-        let text = simdutf8::basic::from_utf8(block)
-            .expect("replacing ASCII with ASCII preserves UTF-8");
+        let text =
+            simdutf8::basic::from_utf8(block).expect("replacing ASCII with ASCII preserves UTF-8");
         output.push_str(text);
         rest = tail;
     }
@@ -1101,15 +1105,16 @@ mod tests {
             ..ExecDetails::default()
         };
         exec_detail.cop_exec_details.backoff_time = Duration::from_millis(1);
-        exec_detail.cop_exec_details.scan_detail = Some(tidb_execdetails::exec_details::ScanDetail {
-            processed_keys: 20001,
-            total_keys: 10000,
-            ia_cache_hit_count: 2,
-            ia_remote_read_segment_count: 4,
-            ia_remote_read_segment_bytes: 4096,
-            ia_remote_read_segment_duration: Duration::from_millis(15),
-            ..tidb_execdetails::exec_details::ScanDetail::default()
-        });
+        exec_detail.cop_exec_details.scan_detail =
+            Some(tidb_execdetails::exec_details::ScanDetail {
+                processed_keys: 20001,
+                total_keys: 10000,
+                ia_cache_hit_count: 2,
+                ia_remote_read_segment_count: 4,
+                ia_remote_read_segment_bytes: 4096,
+                ia_remote_read_segment_duration: Duration::from_millis(15),
+                ..tidb_execdetails::exec_details::ScanDetail::default()
+            });
         exec_detail.cop_exec_details.time_detail.process_time = Duration::from_secs(2);
         exec_detail.cop_exec_details.time_detail.wait_time = Duration::from_secs(60);
         let statuses = |pairs: &[(i64, &str)]| {
@@ -1406,7 +1411,11 @@ mod tests {
                         expected.extend_from_slice(format!("(len:{})", input.len()).as_bytes());
                     }
                     let result = format_sql(&text, limit as i32);
-                    assert_eq!(str_to_bytes(&result).as_ref(), expected, "{input:?}, {limit}");
+                    assert_eq!(
+                        str_to_bytes(&result).as_ref(),
+                        expected,
+                        "{input:?}, {limit}"
+                    );
                 }
             }
         }

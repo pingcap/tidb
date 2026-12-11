@@ -2,8 +2,8 @@
 //! Go `pkg/ingestor/ingestctrl/iterator.go`; owned Rust buffers replace membuf,
 //! and merging extsort run cursors replaces the Pebble iterator.
 use crate::{
+    engine::{decode_duplicate_key, Engine},
     Error, Result,
-    engine::{Engine, decode_duplicate_key},
 };
 use std::sync::Arc;
 

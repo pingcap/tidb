@@ -128,24 +128,29 @@ pub(super) fn on_truncate_table(
                 DdlPlanError::Encode("TRUNCATE TABLE has nil args".to_owned()),
             )
         })?;
-    let mut info = checked_job_table(txn, active, false)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, false)?
+        .read()
+        .clone_like_go();
     let schema = active.job.schema_name.to_string();
     if info.view.is_some() || info.is_sequence() {
         return Err(cancel_ddl_job(
             active,
             DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(
-                    &[
-                        (schema.clone()).into(),
-                        (info.name.original().to_owned()).into(),
-                    ],
-                ),
+                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
+                    (schema.clone()).into(),
+                    (info.name.original().to_owned()).into(),
+                ]),
             ),
         ));
     }
     // Go master `onTruncateTable`: the executor's check, again in the owner.
-    if let Err(error) = super::materialized_view::check_table_materialized_view_constraints(&info, "TRUNCATE TABLE") {
-        return Err(cancel_ddl_job(active, DdlPlanError::from_mysql_error(error)));
+    if let Err(error) =
+        super::materialized_view::check_table_materialized_view_constraints(&info, "TRUNCATE TABLE")
+    {
+        return Err(cancel_ddl_job(
+            active,
+            DdlPlanError::from_mysql_error(error),
+        ));
     }
     // Copy the old table info for later usage.
     let stored = info.clone_like_go();
@@ -206,7 +211,9 @@ pub(super) fn on_truncate_table(
             return Err(cancel_ddl_job(active, error));
         }
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncateTableErr").is_some_and(|val| val.bool()) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncateTableErr")
+        .is_some_and(|val| val.bool())
+    {
         return Err(cancel_ddl_job(
             active,
             DdlPlanError::Encode("occur an error after dropping table".to_owned()),
@@ -222,7 +229,8 @@ pub(super) fn on_truncate_table(
         old_partition_ids = add_index::partition_ids(&info);
         // The new partition ids, since all the old data is encoded with the
         // old ones and can no longer be accessed.
-        new_partition_ids = truncate_table_by_reassign_partition_ids(txn, &info, new_partition_ids)?;
+        new_partition_ids =
+            truncate_table_by_reassign_partition_ids(txn, &info, new_partition_ids)?;
     }
     // Go `OldPartIDsWithPolicy` / `NewPartIDsWithPolicy`: the schema diff's
     // placement affects for the partitions with a placement policy.
@@ -247,7 +255,10 @@ pub(super) fn on_truncate_table(
         &label_table.name,
     )
     .map_err(|error| {
-        cancel_ddl_job(active, pd_step_error(Some("failed to get old label rules from PD"), error))
+        cancel_ddl_job(
+            active,
+            pd_step_error(Some("failed to get old label rules from PD"), error),
+        )
     })?;
     label_rules
         .push(
@@ -296,12 +307,13 @@ pub(super) fn on_truncate_table(
         })
     {
         let policies = load_policies(txn).map_err(|error| cancel_ddl_job(active, error))?;
-        placement_bundles = tidb_placement::new_full_table_bundles(&policies, &info).map_err(|error| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string())),
-            )
-        })?;
+        placement_bundles =
+            tidb_placement::new_full_table_bundles(&policies, &info).map_err(|error| {
+                cancel_ddl_job(
+                    active,
+                    DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string())),
+                )
+            })?;
     }
     {
         let meta = txn.meta();
@@ -338,9 +350,14 @@ pub(super) fn on_truncate_table(
     // 6cc48a0c639). The new groups keep the balance policies of the groups
     // they replace (Go master dae13f380e6).
     if info.affinity.is_some() {
-        let inherit_policy_from = crate::ddl_affinity::affinity_policy_sources_of_truncate_table(&stored, &info);
-        crate::ddl_affinity::create_replacement_affinity_groups_in_pd(&info, &inherit_policy_from, &[])
-            .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
+        let inherit_policy_from =
+            crate::ddl_affinity::affinity_policy_sources_of_truncate_table(&stored, &info);
+        crate::ddl_affinity::create_replacement_affinity_groups_in_pd(
+            &info,
+            &inherit_policy_from,
+            &[],
+        )
+        .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
     }
     let (schema_version, diff) = update_schema_version(
         &txn.meta(),
@@ -355,16 +372,24 @@ pub(super) fn on_truncate_table(
             affected_options: if old_part_ids_with_policy.is_empty() {
                 Default::default()
             } else {
-                super::partition::build_placement_affects(&old_part_ids_with_policy, &new_part_ids_with_policy).into()
+                super::partition::build_placement_affects(
+                    &old_part_ids_with_policy,
+                    &new_part_ids_with_policy,
+                )
+                .into()
             },
             ..SchemaDiff::default()
         },
     )?;
     if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
-        append_schema_change_mutations(txn, active.job.id, &[(
+        append_schema_change_mutations(
+            txn,
+            active.job.id,
+            &[(
                 -1,
                 SchemaChangeEvent::truncate_table(info.clone_like_go(), stored.clone_like_go()),
-            )])?;
+            )],
+        )?;
     }
     active.job.finish_table_job(
         JobState::DONE,
@@ -423,4 +448,3 @@ fn truncate_table_by_reassign_partition_ids(
     }
     Ok(pids)
 }
-

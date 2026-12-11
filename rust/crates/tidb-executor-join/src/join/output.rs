@@ -137,25 +137,13 @@ impl JoinOutput {
         req.append_partial_row_by_col_idxs(start, row, Some(columns));
     }
 
-    pub fn datum_pair(
-        &self,
-        req: &mut Chunk,
-        outer_left: bool,
-        outer: &[Datum],
-        inner: &[Datum],
-    ) {
+    pub fn datum_pair(&self, req: &mut Chunk, outer_left: bool, outer: &[Datum], inner: &[Datum]) {
         self.datum_side(req, outer_left, outer);
         self.datum_side(req, !outer_left, inner);
         Self::finish(req, 1);
     }
 
-    pub fn datum_chunk(
-        &self,
-        req: &mut Chunk,
-        outer_left: bool,
-        outer: &[Datum],
-        inner: Row<'_>,
-    ) {
+    pub fn datum_chunk(&self, req: &mut Chunk, outer_left: bool, outer: &[Datum], inner: Row<'_>) {
         self.datum_side(req, outer_left, outer);
         self.chunk_side(req, !outer_left, inner);
         Self::finish(req, 1);

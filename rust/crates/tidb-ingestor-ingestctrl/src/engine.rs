@@ -8,10 +8,10 @@ use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
+    Mutex,
 };
-use tidb_extsort::{DiskSorter, DiskSorterOptions, ExternalSorter, open_disk_sorter};
+use tidb_extsort::{open_disk_sorter, DiskSorter, DiskSorterOptions, ExternalSorter};
 
 /// Go `common.DupDetectKeyAdapter.Encode`.
 pub fn encode_duplicate_key(key: &[u8], row_id: &[u8]) -> Vec<u8> {
@@ -436,14 +436,18 @@ mod tests {
     /// encoded key.
     #[test]
     fn append_rows_stores_codec_encoded_keys() {
-        let codec: tidb_ingestor_simplesst::KeyCodec = std::sync::Arc::new(|key| [b"x\0\0\x01".as_slice(), key].concat());
+        let codec: tidb_ingestor_simplesst::KeyCodec =
+            std::sync::Arc::new(|key| [b"x\0\0\x01".as_slice(), key].concat());
         for duplicate_detection in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let engine = Engine::open(dir.path().join("engine"), 1, duplicate_detection, 1024)
                 .unwrap()
                 .with_tikv_codec(Some(std::sync::Arc::clone(&codec)));
             engine
-                .append_rows(0, &[b"a", b"c"].map(|k| (k.to_vec(), k.to_vec(), b"r".to_vec())))
+                .append_rows(
+                    0,
+                    &[b"a", b"c"].map(|k| (k.to_vec(), k.to_vec(), b"r".to_vec())),
+                )
                 .unwrap();
             engine.flush().unwrap();
             assert_eq!(
@@ -810,7 +814,8 @@ impl tidb_ingestor_engineapi::IngestData for Engine {
         &self,
         lower: &[u8],
         upper: &[u8],
-    ) -> std::result::Result<Option<tidb_ingestor_engineapi::Pair>, tidb_ingestor_engineapi::Error> {
+    ) -> std::result::Result<Option<tidb_ingestor_engineapi::Pair>, tidb_ingestor_engineapi::Error>
+    {
         Engine::get_first_and_last_key(self, lower, upper).map_err(|error| Box::new(error) as _)
     }
 
@@ -818,8 +823,13 @@ impl tidb_ingestor_engineapi::IngestData for Engine {
         &'a self,
         lower: &[u8],
         upper: &[u8],
-    ) -> std::result::Result<Box<dyn tidb_ingestor_engineapi::ForwardIter + 'a>, tidb_ingestor_engineapi::Error> {
-        Ok(Box::new(Engine::new_iter(self, lower, upper).map_err(|error| Box::new(error) as tidb_ingestor_engineapi::Error)?))
+    ) -> std::result::Result<
+        Box<dyn tidb_ingestor_engineapi::ForwardIter + 'a>,
+        tidb_ingestor_engineapi::Error,
+    > {
+        Ok(Box::new(Engine::new_iter(self, lower, upper).map_err(
+            |error| Box::new(error) as tidb_ingestor_engineapi::Error,
+        )?))
     }
 
     fn get_ts(&self) -> u64 {
@@ -832,7 +842,10 @@ impl tidb_ingestor_engineapi::IngestData for Engine {
 }
 
 impl tidb_ingestor_engineapi::ForwardIter for EngineIterator {
-    fn next_pair(&mut self) -> std::result::Result<Option<tidb_ingestor_engineapi::Pair>, tidb_ingestor_engineapi::Error> {
+    fn next_pair(
+        &mut self,
+    ) -> std::result::Result<Option<tidb_ingestor_engineapi::Pair>, tidb_ingestor_engineapi::Error>
+    {
         EngineIterator::next_pair(self).map_err(|error| Box::new(error) as _)
     }
 }

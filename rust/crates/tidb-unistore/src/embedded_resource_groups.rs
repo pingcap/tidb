@@ -112,18 +112,22 @@ impl ResourceGroupProvider for EmbeddedResourceGroupProvider {
     }
 
     async fn add_resource_group(&self, meta_group: ResourceGroup) -> tikv_client::Result<String> {
-        tidb_domain_infosync::resource_manager_client::add_resource_group(to_mock_group(&meta_group))
-            .map(|()| "Success!".to_owned())
-            .map_err(mock_error)
+        tidb_domain_infosync::resource_manager_client::add_resource_group(to_mock_group(
+            &meta_group,
+        ))
+        .map(|()| "Success!".to_owned())
+        .map_err(mock_error)
     }
 
     async fn modify_resource_group(
         &self,
         meta_group: ResourceGroup,
     ) -> tikv_client::Result<String> {
-        tidb_domain_infosync::resource_manager_client::modify_resource_group(to_mock_group(&meta_group))
-            .map(|()| "Success!".to_owned())
-            .map_err(mock_error)
+        tidb_domain_infosync::resource_manager_client::modify_resource_group(to_mock_group(
+            &meta_group,
+        ))
+        .map(|()| "Success!".to_owned())
+        .map_err(mock_error)
     }
 
     async fn delete_resource_group(

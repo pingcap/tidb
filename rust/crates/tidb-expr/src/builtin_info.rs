@@ -14,9 +14,7 @@
 
 //! `pkg/expression/builtin_info.go`: the information function classes.
 
-use crate::builtin::{
-    new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass,
-};
+use crate::builtin::{new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass};
 use crate::builtin_miscellaneous::{function_class, set_connection_charset};
 use crate::expression::Expression;
 use crate::wrap_cast::type_of;
@@ -138,14 +136,27 @@ impl FunctionClass for BenchmarkFunctionClass {
     ) -> Result<BaseBuiltinFunc, EvalError> {
         let same_eval_type = type_of(&args[1]).eval_type();
         let const_loop_count = match &args[0] {
-            Expression::Constant(constant) if matches!(constant.value, tidb_datatype::Datum::Int(_)) => {
-                match ctx.eval_constant(&args[0]) { Ok(tidb_datatype::Datum::Int(value)) => value, _ => 0 }
+            Expression::Constant(constant)
+                if matches!(constant.value, tidb_datatype::Datum::Int(_)) =>
+            {
+                match ctx.eval_constant(&args[0]) {
+                    Ok(tidb_datatype::Datum::Int(value)) => value,
+                    _ => 0,
+                }
             }
             _ => 0,
         };
-        let mut bf = new_base_builtin_func_with_tp(ctx, "benchmark", args, EvalType::Int, &[EvalType::Int, same_eval_type])?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            "benchmark",
+            args,
+            EvalType::Int,
+            &[EvalType::Int, same_eval_type],
+        )?;
         bf.sig = crate::builtin::SigFields::Benchmark { const_loop_count };
-        Ok(bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::benchmark)))
+        Ok(bf.evaluated_by(crate::scalar_function::Kernel::Row(
+            crate::scalar_function::class_kernels::benchmark,
+        )))
     }
 }
 
@@ -160,7 +171,9 @@ fn charset_or_collation(
     let mut bf = new_base_builtin_func_with_tp(ctx, func_name, args, EvalType::String, &arg_tps)?;
     set_connection_charset(&mut bf, ctx);
     bf.tp.set_flen(64);
-    Ok(bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::info_metadata)))
+    Ok(bf.evaluated_by(crate::scalar_function::Kernel::Row(
+        crate::scalar_function::class_kernels::info_metadata,
+    )))
 }
 
 /// Go `charsetFunctionClass`.
@@ -186,8 +199,13 @@ impl FunctionClass for CoercibilityFunctionClass {
         args: Vec<Expression>,
     ) -> Result<BaseBuiltinFunc, EvalError> {
         let arg_tps = eval_types(&args);
-        new_base_builtin_func_with_tp(ctx, "coercibility", args, EvalType::Int, &arg_tps)
-            .map(|bf| bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::info_metadata)))
+        new_base_builtin_func_with_tp(ctx, "coercibility", args, EvalType::Int, &arg_tps).map(
+            |bf| {
+                bf.evaluated_by(crate::scalar_function::Kernel::Row(
+                    crate::scalar_function::class_kernels::info_metadata,
+                ))
+            },
+        )
     }
 }
 
@@ -258,7 +276,11 @@ impl FunctionClass for TidbEncodeKeyClass {
         args: Vec<Expression>,
     ) -> Result<BaseBuiltinFunc, EvalError> {
         let mut eval_tps = vec![EvalType::String; self.leading];
-        eval_tps.extend(args[self.leading..].iter().map(|arg| type_of(arg).eval_type()));
+        eval_tps.extend(
+            args[self.leading..]
+                .iter()
+                .map(|arg| type_of(arg).eval_type()),
+        );
         let kernel = if self.func_name == "tidb_encode_index_key" {
             crate::scalar_function::class_kernels::tidb_encode_index_key
         } else {
@@ -288,7 +310,11 @@ impl FunctionClass for TidbDecodeSqlDigestsFunctionClass {
             EvalType::String,
             &arg_tps[..args_len],
         )
-        .map(|bf| bf.evaluated_by(crate::scalar_function::Kernel::Values(crate::scalar_function::class_kernels::tidb_decode_sql_digests)))
+        .map(|bf| {
+            bf.evaluated_by(crate::scalar_function::Kernel::Values(
+                crate::scalar_function::class_kernels::tidb_decode_sql_digests,
+            ))
+        })
     }
 }
 
@@ -317,9 +343,13 @@ impl FunctionClass for TidbDecodePlanFunctionClass {
             &[EvalType::String],
         )?;
         Ok(bf.evaluated_by(if self.func_name == "tidb_decode_plan" {
-            crate::scalar_function::Kernel::Values(crate::scalar_function::class_kernels::tidb_decode_plan)
+            crate::scalar_function::Kernel::Values(
+                crate::scalar_function::class_kernels::tidb_decode_plan,
+            )
         } else {
-            crate::scalar_function::Kernel::Values(crate::scalar_function::class_kernels::tidb_decode_binary_plan)
+            crate::scalar_function::Kernel::Values(
+                crate::scalar_function::class_kernels::tidb_decode_binary_plan,
+            )
         }))
     }
 }

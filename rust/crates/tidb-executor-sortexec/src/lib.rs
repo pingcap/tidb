@@ -32,31 +32,31 @@
 use tidb_jemalloc as _;
 
 pub mod parallel_sort;
+pub mod sort_partition;
 pub mod topn;
 pub mod topn_chunk_heap;
-pub mod sort_partition;
 pub mod topn_spill;
 
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::compare::ColumnCompareFunc;
 use tidb_chunk::row::Row;
 use tidb_datatype::{Datum, FieldType};
+use tidb_driver_error::ExecError;
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_memory::{ArcAction, Tracker};
 
-use tidb_variable::mem_quota::StatementMemory;
 use crate::parallel_sort::{
     ParallelSortContext, ParallelSortSpillAction, ParallelSortSpillHelper, SortKeys,
 };
 use crate::sort_partition::{spill_action, SortPartition, SPILL_CHUNK_SIZE};
+use tidb_variable::mem_quota::StatementMemory;
 
 use tidb_expression_aggregation::ByItems;
 
@@ -112,11 +112,7 @@ pub fn build_key_columns(by_items: &[ByItems]) -> Result<(), ExecError> {
 /// Each key compares under ITS OWN derived collation (Go builds `keyCmpFuncs`
 /// from the by-item's `RetType`): `ORDER BY ci_col` orders `a, A, b, B`, not
 /// the byte order `A, B, a, b`.
-pub fn less_row(
-    by_items: &[ByItems],
-    a: &[Datum],
-    b: &[Datum],
-) -> Result<Ordering, ExecError> {
+pub fn less_row(by_items: &[ByItems], a: &[Datum], b: &[Datum]) -> Result<Ordering, ExecError> {
     for (i, item) in by_items.iter().enumerate() {
         if matches!(&item.expr, Expression::Constant(_)) {
             // Go's `buildKeyColumns` excludes constants, so they cannot affect
@@ -472,7 +468,12 @@ where
                 }
             },
         );
-        current.sort_with_memory(&self.keys.by_items, &self.keys.compare_funcs, &self.keys.ctx, &self.memory)?;
+        current.sort_with_memory(
+            &self.keys.by_items,
+            &self.keys.compare_funcs,
+            &self.keys.ctx,
+            &self.memory,
+        )?;
         self.partitions.push(current);
         Ok(())
     }
@@ -506,8 +507,11 @@ where
             self.parallel_memory_usage = result.memory_usage;
         } else {
             self.parallel_spilled_runs = result.sorted_rows_in_disk.len();
-            self.parallel_spilled_rows =
-                result.sorted_rows_in_disk.iter().map(|run| run.num_rows() as i64).sum();
+            self.parallel_spilled_rows = result
+                .sorted_rows_in_disk
+                .iter()
+                .map(|run| run.num_rows() as i64)
+                .sum();
             self.partitions = result.sorted_rows_in_disk;
         }
         self.parallel_helper = Some(helper);
@@ -541,7 +545,9 @@ where
             spill_chunk_size: self.spill_chunk_size,
         };
         let mut runs = std::mem::take(&mut self.partitions);
-        let merged = runs.pop().expect("the in-memory parallel result is one run");
+        let merged = runs
+            .pop()
+            .expect("the in-memory parallel result is one run");
         let mut sorted_rows_in_disk = Vec::new();
         let tracker = Arc::clone(&self.tracker);
         let memory_usage = self.parallel_memory_usage;
@@ -556,11 +562,13 @@ where
             self.parallel_memory_usage = 0;
         }
         self.parallel_spilled_runs = sorted_rows_in_disk.len();
-        self.parallel_spilled_rows = sorted_rows_in_disk.iter().map(|run| run.num_rows() as i64).sum();
+        self.parallel_spilled_rows = sorted_rows_in_disk
+            .iter()
+            .map(|run| run.num_rows() as i64)
+            .sum();
         self.partitions = sorted_rows_in_disk;
         result
     }
-
 
     /// Go `onePartitionSorting` with one run, `externalSorting` (the
     /// multi-way merge over the runs) with several.
@@ -612,14 +620,8 @@ where
                 if let Some(key) = partitions[partition_id].head_key() {
                     self.merge_heads[0].key = key.to_vec();
                     let mut compare_error = None;
-                    tidb_goruntime::go_heap::fix(
-                        &mut self.merge_heads,
-                        0,
-                        &mut |left, right| match less_row(
-                            &self.keys.by_items,
-                            &left.key,
-                            &right.key,
-                        ) {
+                    tidb_goruntime::go_heap::fix(&mut self.merge_heads, 0, &mut |left, right| {
+                        match less_row(&self.keys.by_items, &left.key, &right.key) {
                             Ok(ordering) => ordering == Ordering::Less,
                             Err(error) => {
                                 if compare_error.is_none() {
@@ -627,8 +629,8 @@ where
                                 }
                                 false
                             }
-                        },
-                    );
+                        }
+                    });
                     if let Some(error) = compare_error {
                         return Err(error);
                     }
@@ -759,7 +761,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_vardef::OomAction;
     use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
@@ -768,6 +769,7 @@ mod tests {
     use tidb_expr::scalar_function::ScalarFunction;
     use tidb_exprctx::NoColumns;
     use tidb_sqlkiller::KillSignal;
+    use tidb_vardef::OomAction;
 
     fn long() -> FieldType {
         FieldType::new(FieldTypeCode::Long)
@@ -913,7 +915,8 @@ mod tests {
                 col_expr(idx),
                 Expression::Constant(Constant::new(Datum::Int(1), long())),
             ],
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     /// Builds a sort over one chunk whose rows are given per column as

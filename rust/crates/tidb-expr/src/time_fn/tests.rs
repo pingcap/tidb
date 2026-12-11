@@ -25,8 +25,10 @@ fn string_datum(value: &str) -> Datum {
 /// A source vector written against `builtin_time_test.go` states the SQL
 /// input, so it must enter through the same layer a query does.
 fn datetime_arg(value: Datum) -> Vec<Datum> {
-    vec![crate::cast::cast_arg_as_datetime(&value, None, &crate::NoColumns)
-        .expect("the ETDatetime argument cast")]
+    vec![
+        crate::cast::cast_arg_as_datetime(&value, None, &crate::NoColumns)
+            .expect("the ETDatetime argument cast"),
+    ]
 }
 
 /// [`datetime_arg`] for a string-valued argument.
@@ -384,13 +386,19 @@ fn month_and_monthname_source_vectors() {
     }
 
     let monthname_cases = [
-        ("2017-12-01", Datum::new_string_datum("December".to_string())),
+        (
+            "2017-12-01",
+            Datum::new_string_datum("December".to_string()),
+        ),
         ("2017-00-01", Datum::Null),
         ("0000-00-00", Datum::Null),
         ("0000-00-00 00:00:00.000000", Datum::Null),
         ("0000-00-00 00:00:11.000000", Datum::Null),
         ("2000-01-01", Datum::new_string_datum("January".to_string())),
-        ("2011-11-11", Datum::new_string_datum("November".to_string())),
+        (
+            "2011-11-11",
+            Datum::new_string_datum("November".to_string()),
+        ),
         ("0000-01-01", Datum::new_string_datum("January".to_string())),
         ("2008-13-01", Datum::Null),
     ];
@@ -473,7 +481,11 @@ fn current_clock_null_fsp_follows_each_go_signature() {
 #[test]
 fn go_time_vectors_cover_duration_scale_and_clamp() {
     assert_eq!(
-        sec_to_time(&[Datum::new_string_datum("123.4".to_string())], &crate::NoColumns).unwrap(),
+        sec_to_time(
+            &[Datum::new_string_datum("123.4".to_string())],
+            &crate::NoColumns
+        )
+        .unwrap(),
         Datum::new_string_datum("00:02:03.400000".to_string())
     );
     // Go's TestSecToTime pins this row with the constant's field type set
@@ -823,7 +835,9 @@ fn str_to_date_source_vectors() {
             &crate::NoColumns,
         )
         .unwrap();
-        let want = want.map_or(Datum::Null, |want| Datum::new_string_datum(want.to_string()));
+        let want = want.map_or(Datum::Null, |want| {
+            Datum::new_string_datum(want.to_string())
+        });
         assert_eq!(got, want, "STR_TO_DATE({date:?}, {format:?})");
     }
     assert_eq!(
@@ -1253,7 +1267,8 @@ fn time_diff_source_vectors() {
         ),
     ] {
         let got =
-            crate::tests::builtin_in("timediff", &[string_datum(left), string_datum(right)], &ctx).unwrap();
+            crate::tests::builtin_in("timediff", &[string_datum(left), string_datum(right)], &ctx)
+                .unwrap();
         let Datum::Duration(duration) = got else {
             panic!("TIMEDIFF({left:?}, {right:?}) = {got:?}");
         };
@@ -1267,13 +1282,15 @@ fn time_diff_source_vectors() {
         ("2016-12-00 12:00:00", ""),
     ] {
         assert_eq!(
-            crate::tests::builtin_in("timediff", &[string_datum(left), string_datum(right)], &ctx).unwrap(),
+            crate::tests::builtin_in("timediff", &[string_datum(left), string_datum(right)], &ctx)
+                .unwrap(),
             Datum::Null,
             "TIMEDIFF({left:?}, {right:?})"
         );
     }
     assert_eq!(
-        crate::tests::builtin_in("timediff", &[Datum::Null, string_datum("00:00:00")], &ctx).unwrap(),
+        crate::tests::builtin_in("timediff", &[Datum::Null, string_datum("00:00:00")], &ctx)
+            .unwrap(),
         Datum::Null
     );
 }

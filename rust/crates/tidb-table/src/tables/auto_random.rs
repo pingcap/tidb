@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::{TableAutoId, TableCommon};
 use tidb_autoid::{AutoIdError, AutoIdStoreError};
-use super::{TableCommon, TableAutoId};
 use tidb_datatype::Datum;
 
 /// The persisted bit layout of one `AUTO_RANDOM` handle column.

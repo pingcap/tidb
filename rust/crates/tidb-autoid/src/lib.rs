@@ -50,12 +50,12 @@ use tidb_jemalloc as _;
 #[cfg(test)]
 mod scripted_store;
 
+pub mod auto_id_client;
+pub mod autoid_errors;
+pub mod cluster_auto_id;
 pub mod cluster_sequence;
 pub mod sequence;
-pub mod autoid_errors;
 pub mod service_rpc;
-pub mod cluster_auto_id;
-pub mod auto_id_client;
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -108,10 +108,14 @@ const DEFAULT_CONSUME_TIME: Duration = Duration::from_secs(10);
 /// current one was consumed, bounded by `minStep` and `maxStep`.
 #[must_use]
 pub fn next_step(current_step: u64, consume_duration: Duration) -> u64 {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDCustomize").is_some_and(|val| val.bool()) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDCustomize")
+        .is_some_and(|val| val.bool())
+    {
         return 3;
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDChange").is_some_and(|val| val.bool()) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDChange")
+        .is_some_and(|val| val.bool())
+    {
         return get_step();
     }
     let consume_rate = DEFAULT_CONSUME_TIME.as_secs_f64() / consume_duration.as_secs_f64();
@@ -546,7 +550,8 @@ impl AutoIdCall {
     }
     /// Bounded internal operation (Go singlePointWriteOperationTimeout).
     pub fn with_timeout(timeout: Duration) -> Self {
-        let (rpc, cancel) = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout);
+        let (rpc, cancel) =
+            tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout);
         Self {
             rpc,
             cancel: Some(cancel),
@@ -566,7 +571,8 @@ impl AutoIdCall {
     }
     /// SQL allocation follows the statement killer; DML has no SELECT deadline.
     pub fn statement(memory: &tidb_variable::mem_quota::StatementMemory) -> Self {
-        let (rpc, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let (rpc, cancel) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         Self {
             rpc,
             cancel: Some(cancel),
@@ -661,8 +667,12 @@ impl AllocatorRuntimeStats {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone(),
             ),
-            alloc_count: std::sync::atomic::AtomicUsize::new(self.alloc_count.load(Ordering::Relaxed)),
-            rebase_count: std::sync::atomic::AtomicUsize::new(self.rebase_count.load(Ordering::Relaxed)),
+            alloc_count: std::sync::atomic::AtomicUsize::new(
+                self.alloc_count.load(Ordering::Relaxed),
+            ),
+            rebase_count: std::sync::atomic::AtomicUsize::new(
+                self.rebase_count.load(Ordering::Relaxed),
+            ),
         }
     }
 
@@ -915,7 +925,9 @@ impl AutoIdAllocator {
         offset: u64,
     ) -> Result<(u64, u64), AutoIdError> {
         match &self.backend {
-            AllocatorBackend::Cached(c) => c.alloc_batch(call.allocator_stats(), n, increment, offset),
+            AllocatorBackend::Cached(c) => {
+                c.alloc_batch(call.allocator_stats(), n, increment, offset)
+            }
             AllocatorBackend::Service(s) => s
                 .alloc(call, n, increment, offset)
                 .map_err(AutoIdError::Store),
@@ -1186,7 +1198,9 @@ impl CachedAutoIdAllocator {
     }
 
     fn store(&self) -> &Arc<dyn AutoIdStore> {
-        self.state.store.get_or_init(|| Arc::new(LocalAutoIdStore::new()))
+        self.state
+            .store
+            .get_or_init(|| Arc::new(LocalAutoIdStore::new()))
     }
 
     /// Whether `other` is a clone of this allocator rather than a second one
@@ -1346,7 +1360,8 @@ impl CachedAutoIdAllocator {
     /// 30000-wide reservation), not 101 (oracle-captured on g-view). The
     /// cached range keeps `end` INCLUSIVE, hence the +1.
     pub fn next(&self) -> u64 {
-        self.state.cache
+        self.state
+            .cache
             .lock()
             .expect("auto id cache poisoned")
             .end
@@ -1363,7 +1378,8 @@ impl CachedAutoIdAllocator {
     /// 103). A table whose allocator never drew reports base(0)+1 == 1 -- go
     /// renders that shape as 0, which nothing pins.
     pub fn allocated_next(&self) -> u64 {
-        self.state.cache
+        self.state
+            .cache
             .lock()
             .expect("auto id cache poisoned")
             .base
@@ -1426,7 +1442,9 @@ impl CachedAutoIdAllocator {
             if let Some(stats) = stats {
                 stats.record_rebase();
             }
-            let (base, end) = self.store().rebase_alloc(value, cache.step, self.unsigned, stats)?;
+            let (base, end) = self
+                .store()
+                .rebase_alloc(value, cache.step, self.unsigned, stats)?;
             cache.end = end;
             cache.base = base;
         } else {
@@ -1595,9 +1613,14 @@ mod tests {
             );
             assert_eq!(next_step(2_000_000, Duration::from_nanos(1)), 3);
         }
-        let _change =
-            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDChange", "return(true)");
-        assert_eq!(next_step(2_000_000, Duration::from_nanos(1)), DEFAULT_AUTO_ID_STEP);
+        let _change = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDChange",
+            "return(true)",
+        );
+        assert_eq!(
+            next_step(2_000_000, Duration::from_nanos(1)),
+            DEFAULT_AUTO_ID_STEP
+        );
     }
 
     #[test]

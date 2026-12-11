@@ -21,10 +21,7 @@ use tidb_jemalloc as _;
 use std::sync::Arc;
 
 use tidb_datatype::{FieldType, FieldTypeCode};
-use tidb_stats::{
-    CmsSketch, Column, HistColl, Histogram, Index, StatsLoadedStatus, Table,
-    TopN,
-};
+use tidb_stats::{CmsSketch, Column, HistColl, Histogram, Index, StatsLoadedStatus, Table, TopN};
 
 fn histogram() -> Histogram {
     Histogram::new(0, 10, 0, 0, &FieldType::new(FieldTypeCode::Blob), 1, 0)

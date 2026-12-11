@@ -22,19 +22,21 @@
 //! loses keys carried through projections, joins, and derived tables and can
 //! reverse later physical-join choices.
 
-use tidb_planner_core_operator_logicalop::base_arms;
-use tidb_planner_core_base::LogicalJoinType;
-use tidb_planner_core_base::PlanError;
 use tidb_datatype::{Datum, FieldType, FieldTypeFlags};
-use tidb_expression_aggregation::{names, AggFuncDesc, AggFunctionMode};
 use tidb_expr::constant::Constant;
 use tidb_expr::expr_util::builder::tiny_int_type;
 use tidb_expr::expression::Expression;
 use tidb_expr::simple_expr::compose_dnf_condition;
+use tidb_expression_aggregation::{names, AggFuncDesc, AggFunctionMode};
+use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::base_arms;
 
-use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewrite, RewriteFailure};
-use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
+use tidb_planner_core_operator_logicalop::fold::{
+    fold_owned, Descend, OwnedRewrite, RewriteFailure,
+};
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
+use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalAggregation, LogicalPlan};
 
 fn covers_key(columns: &[tidb_expr::column::Column], key: &[tidb_expr::column::Column]) -> bool {
@@ -140,7 +142,7 @@ fn rewrite_bit_function(
         argument,
         None,
     )
-        .map_err(|error| PlanError::internal(format!("cannot build integer cast: {error:?}")))?;
+    .map_err(|error| PlanError::internal(format!("cannot build integer cast: {error:?}")))?;
     let cast = wrap_cast(ctx, signed, target)?;
     let fallback = if function_name == names::BIT_AND {
         Expression::Constant(Constant::new(Datum::UInt(u64::MAX), target.clone()))

@@ -15,6 +15,9 @@
 #![allow(missing_docs)]
 
 use tidb_datatype::{Decimal, PackedTime};
+use tidb_format_textrow::result_encoder::ResultEncoder;
+use tidb_format_textrow::TYPE_LONGLONG;
+use tidb_param::PreparedValue;
 use tidb_server::prepared_statement::decode_prepared_statement_close;
 use tidb_server::prepared_statement::decode_prepared_statement_execute;
 use tidb_server::prepared_statement::decode_prepared_statement_execute_with_bound_params;
@@ -29,17 +32,14 @@ use tidb_server::prepared_statement::split_prepared_statement_execute;
 use tidb_server::prepared_statement::BinaryDateTimeType;
 use tidb_server::prepared_statement::BinaryResultCell;
 use tidb_server::prepared_statement::BinaryResultSetStream;
-use tidb_server_internal_column::ColumnInfo;
 use tidb_server::prepared_statement::PreparedParameterType;
 use tidb_server::prepared_statement::PreparedParameterTypes;
 use tidb_server::prepared_statement::PreparedStatementError;
 use tidb_server::prepared_statement::PreparedStatementSendLongData;
-use tidb_param::PreparedValue;
 use tidb_server::resultset::ResultSetOptions;
+use tidb_server_internal_column::ColumnInfo;
 use tidb_server_internal_column::BINARY_DEFAULT_COLLATION_ID;
 use tidb_server_internal_column::TYPE_JSON;
-use tidb_format_textrow::TYPE_LONGLONG;
-use tidb_format_textrow::result_encoder::ResultEncoder;
 
 /// pkg/server/internal/parse/parse.go:35-48 `StmtFetchCmd`.
 ///
@@ -469,7 +469,13 @@ fn wide_bigint_chunk_binary_rows_reuse_the_buffer_across_null_patterns() {
     const COLUMNS: usize = 17;
     let field = FieldType::new(FieldTypeCode::LongLong);
     let mut chunk = Chunk::new_chunk_with_capacity(&vec![field; COLUMNS], 4);
-    let columns = vec![ColumnInfo { type_code: TYPE_LONGLONG, ..ColumnInfo::default() }; COLUMNS];
+    let columns = vec![
+        ColumnInfo {
+            type_code: TYPE_LONGLONG,
+            ..ColumnInfo::default()
+        };
+        COLUMNS
+    ];
     let mut stream = BinaryResultSetStream::new(columns, ResultSetOptions::default()).unwrap();
     stream.metadata_packets().unwrap();
 
@@ -486,7 +492,9 @@ fn wide_bigint_chunk_binary_rows_reuse_the_buffer_across_null_patterns() {
                 cells.push(BinaryResultCell::LongLong(value));
             }
         }
-        stream.row_packet_chunk_into(chunk.get_row(row_index), &mut encoded).unwrap();
+        stream
+            .row_packet_chunk_into(chunk.get_row(row_index), &mut encoded)
+            .unwrap();
         assert_eq!(encoded, encode_binary_result_row(&cells));
     }
 }
@@ -673,17 +681,25 @@ fn reused_binary_row_buffer_matches_borrowed_encoding_and_retains_errors() {
         let mut stream = BinaryResultSetStream::new(
             vec![longlong_column("k"), varstring_column("c")],
             ResultSetOptions {
-                result_encoder: tidb_format_textrow::result_encoder::ResultEncoder::new(charset).unwrap(),
+                result_encoder: tidb_format_textrow::result_encoder::ResultEncoder::new(charset)
+                    .unwrap(),
                 ..ResultSetOptions::default()
             },
-        ).unwrap();
+        )
+        .unwrap();
         stream.metadata_packets().unwrap();
         let mut buffer = Vec::with_capacity(4096);
         let allocation = buffer.as_ptr();
         for cells in [
             vec![BinaryResultCell::Null, BinaryResultCell::Null],
-            vec![BinaryResultCell::LongLong(-1), BinaryResultCell::String("中文".as_bytes().to_vec())],
-            vec![BinaryResultCell::LongLong(9), BinaryResultCell::String(Vec::new())],
+            vec![
+                BinaryResultCell::LongLong(-1),
+                BinaryResultCell::String("中文".as_bytes().to_vec()),
+            ],
+            vec![
+                BinaryResultCell::LongLong(9),
+                BinaryResultCell::String(Vec::new()),
+            ],
         ] {
             let expected = stream.row_packet(&cells).unwrap();
             stream.row_packet_owned_into(cells, &mut buffer).unwrap();
@@ -691,12 +707,18 @@ fn reused_binary_row_buffer_matches_borrowed_encoding_and_retains_errors() {
             assert_eq!(buffer.as_ptr(), allocation);
         }
         let previous = buffer.clone();
-        for invalid in [vec![], vec![BinaryResultCell::Null; 3], vec![BinaryResultCell::Null, BinaryResultCell::LongLong(1)]] {
+        for invalid in [
+            vec![],
+            vec![BinaryResultCell::Null; 3],
+            vec![BinaryResultCell::Null, BinaryResultCell::LongLong(1)],
+        ] {
             assert!(stream.row_packet_owned_into(invalid, &mut buffer).is_err());
             assert_eq!(buffer, previous);
         }
         stream.finish_packet().unwrap();
-        assert!(stream.row_packet_owned_into(vec![BinaryResultCell::Null; 2], &mut buffer).is_err());
+        assert!(stream
+            .row_packet_owned_into(vec![BinaryResultCell::Null; 2], &mut buffer)
+            .is_err());
         assert_eq!(buffer, previous);
     }
 }
@@ -816,9 +838,7 @@ fn binary_string_rows_use_the_connection_result_charset() {
                 BinaryResultCell::String("一".as_bytes().to_vec()),
             ])
             .unwrap(),
-        vec![
-            0x00, 0x00, 0x02, 0xd2, 0xbb, 0x03, 0xe4, 0xb8, 0x80, 0x02, 0xd2, 0xbb,
-        ]
+        vec![0x00, 0x00, 0x02, 0xd2, 0xbb, 0x03, 0xe4, 0xb8, 0x80, 0x02, 0xd2, 0xbb,]
     );
 }
 

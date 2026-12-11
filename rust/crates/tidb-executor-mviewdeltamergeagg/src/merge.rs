@@ -75,7 +75,10 @@ pub(crate) struct DepRef {
 
 impl Default for DepRef {
     fn default() -> Self {
-        Self { source: DepRefSource::FromInput, idx: 0 }
+        Self {
+            source: DepRefSource::FromInput,
+            idx: 0,
+        }
     }
 }
 
@@ -86,14 +89,20 @@ pub(crate) fn resolve_dep_ref(
     delta_agg_col_count: i64,
 ) -> Result<DepRef, ExecError> {
     if let Some(&idx) = col_id_to_computed_idx.get(&dep_col_id) {
-        return Ok(DepRef { source: DepRefSource::FromComputed, idx: idx as i64 });
+        return Ok(DepRef {
+            source: DepRefSource::FromComputed,
+            idx: idx as i64,
+        });
     }
     if dep_col_id < 0 || dep_col_id >= delta_agg_col_count {
         return Err(err(format!(
             "dependency col id {dep_col_id} is invalid: expect delta agg range [0,{delta_agg_col_count}) or previously computed columns"
         )));
     }
-    Ok(DepRef { source: DepRefSource::FromInput, idx: dep_col_id })
+    Ok(DepRef {
+        source: DepRefSource::FromInput,
+        idx: dep_col_id,
+    })
 }
 
 /// A dependency column: an input column of the chunk or a column computed
@@ -123,7 +132,11 @@ pub(crate) fn get_dep_column<'a>(
     match dep.source {
         DepRefSource::FromInput => {
             if dep.idx < 0 || dep.idx >= input.num_cols() as i64 {
-                return Err(err(format!("input dependency col idx {} out of range [0,{})", dep.idx, input.num_cols())));
+                return Err(err(format!(
+                    "input dependency col idx {} out of range [0,{})",
+                    dep.idx,
+                    input.num_cols()
+                )));
             }
             Ok(DepColumn::Input(input.column(dep.idx as usize)))
         }
@@ -148,7 +161,10 @@ pub(crate) fn resolve_single_output_old_column<'a>(
     merger_output_cols: &[i64],
 ) -> Result<ColumnRead<'a>, ExecError> {
     if output_cols.len() != 1 {
-        return Err(err(format!("{merge_name} merger expects exactly 1 output column slot, got {}", output_cols.len())));
+        return Err(err(format!(
+            "{merge_name} merger expects exactly 1 output column slot, got {}",
+            output_cols.len()
+        )));
     }
     if merger_output_cols.len() != 1 {
         return Err(err(format!(
@@ -158,15 +174,23 @@ pub(crate) fn resolve_single_output_old_column<'a>(
     }
     let output_col_id = merger_output_cols[0];
     if output_col_id < 0 || output_col_id >= input.num_cols() as i64 {
-        return Err(err(format!("{merge_name} output col {output_col_id} out of input range")));
+        return Err(err(format!(
+            "{merge_name} output col {output_col_id} out of input range"
+        )));
     }
     Ok(input.column(output_col_id as usize))
 }
 
 /// Go `resolveFieldTypeByColID`.
-pub(crate) fn resolve_field_type_by_col_id(col_id: i64, child_types: &[FieldType]) -> Result<&FieldType, ExecError> {
+pub(crate) fn resolve_field_type_by_col_id(
+    col_id: i64,
+    child_types: &[FieldType],
+) -> Result<&FieldType, ExecError> {
     if col_id < 0 || col_id >= child_types.len() as i64 {
-        return Err(err(format!("col id {col_id} out of range [0,{})", child_types.len())));
+        return Err(err(format!(
+            "col id {col_id} out of range [0,{})",
+            child_types.len()
+        )));
     }
     Ok(&child_types[col_id as usize])
 }
@@ -174,7 +198,10 @@ pub(crate) fn resolve_field_type_by_col_id(col_id: i64, child_types: &[FieldType
 /// Go `validateSignedIntType`.
 pub(crate) fn validate_signed_int_type(tp: &FieldType) -> Result<(), ExecError> {
     if tp.eval_type() != EvalType::Int {
-        return Err(err(format!("eval type must be int, got {}", tp.eval_type())));
+        return Err(err(format!(
+            "eval type must be int, got {}",
+            tp.eval_type()
+        )));
     }
     if tidb_mysql::types::has_unsigned_flag(tp.flags() as usize) {
         return Err(err("type must be signed integer"));
@@ -200,16 +227,24 @@ fn dep_ref_source_name(source: DepRefSource) -> &'static str {
 }
 
 /// Go `validateDepRefSource`.
-pub(crate) fn validate_dep_ref_source(dep: DepRef, expected: DepRefSource) -> Result<(), ExecError> {
+pub(crate) fn validate_dep_ref_source(
+    dep: DepRef,
+    expected: DepRefSource,
+) -> Result<(), ExecError> {
     if dep.source != expected {
-        return Err(err(format!("must come from {}", dep_ref_source_name(expected))));
+        return Err(err(format!(
+            "must come from {}",
+            dep_ref_source_name(expected)
+        )));
     }
     Ok(())
 }
 
 /// Go `firstNegativeCountValue`.
 pub(crate) fn first_negative_count_value(col: &Column, num_rows: usize) -> Option<i64> {
-    (0..num_rows).map(|row| col.get_int64(row)).find(|&value| value < 0)
+    (0..num_rows)
+        .map(|row| col.get_int64(row))
+        .find(|&value| value < 0)
 }
 
 /// Go `chunk.Column.HasNull`.

@@ -52,7 +52,8 @@ pub fn rewrite_expr_resolved(
     resolver: &dyn ColumnResolver,
 ) -> Result<Expression, EvalError> {
     #[cfg(test)]
-    let rewrite = REWRITE_EXPR_FUNC.get_or_init(|| crate::planner_expression_rewriter::build_simple_expr);
+    let rewrite =
+        REWRITE_EXPR_FUNC.get_or_init(|| crate::planner_expression_rewriter::build_simple_expr);
     #[cfg(not(test))]
     let rewrite = REWRITE_EXPR_FUNC
         .get()

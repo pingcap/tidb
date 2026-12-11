@@ -14,7 +14,6 @@
 
 //! Connection routing for incremental result-set responses.
 
-use tidb_datatype::{Datum, PackedTime, TimeType};
 use crate::prepared_statement::is_binary_datetime_result_type;
 use crate::prepared_statement::is_binary_decimal_result_type;
 use crate::prepared_statement::is_binary_duration_result_type;
@@ -23,6 +22,7 @@ use crate::prepared_statement::BinaryDateTimeType;
 use crate::prepared_statement::BinaryResultCell;
 use crate::prepared_statement::BinaryResultSetStream;
 use crate::resultset::ResultSetOptions;
+use tidb_datatype::{Datum, PackedTime, TimeType};
 use tidb_format_textrow::TYPE_DOUBLE;
 use tidb_format_textrow::TYPE_FLOAT;
 use tidb_format_textrow::TYPE_INT24;
@@ -122,11 +122,11 @@ fn integer_cell(value: i64, type_code: u8) -> Option<BinaryResultCell> {
     }
 }
 
-use tidb_session::domain::resultset_source::ResultSetSource;
 use crate::resultset_writer::{
     write_result_set_tracked, FramedResultSetSink, ResultSetSink, ResultSetWriteError,
     ResultSetWriteOutcome,
 };
+use tidb_session::domain::resultset_source::ResultSetSource;
 
 /// Complete outcome of a connection-owned streaming response.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -331,7 +331,9 @@ fn write_binary_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
         .finish()
         .map_err(|message| binary_failure(message, sink, true))?;
     if let Some(status) = source.statement_status() {
-        stream.update_statement_status(|options| crate::resultset_writer::apply_statement_status(&status, options));
+        stream.update_statement_status(|options| {
+            crate::resultset_writer::apply_statement_status(&status, options)
+        });
     }
     stream
         .finish_packet_into(&mut payload)
@@ -392,11 +394,11 @@ fn flush_binary_payload<W: ResultSetSink>(
 #[cfg(test)]
 mod tests {
     use super::datum_to_binary_cell;
+    use crate::prepared_statement::encode_binary_result_row;
     use tidb_datatype::{
         BinaryJSON, CoreTime, Datum, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType,
         VectorFloat32,
     };
-    use crate::prepared_statement::encode_binary_result_row;
 
     /// The fixture was captured from production `column.DumpBinaryRow` over
     /// real chunk rows at the accepted source boundary. This asserts the
@@ -578,10 +580,7 @@ mod tests {
         );
         assert_eq!(
             row(
-                Datum::Set(
-                    MysqlSet::new("a,c", 5),
-                    tidb_charset::Collation::Utf8Mb4Bin
-                ),
+                Datum::Set(MysqlSet::new("a,c", 5), tidb_charset::Collation::Utf8Mb4Bin),
                 tidb_server_internal_column::TYPE_SET
             ),
             go_row("set")
@@ -632,7 +631,10 @@ mod tests {
             std::thread::sleep(self.pull_delay);
             self.inner.next_batch(max_rows)
         }
-        fn fields(&mut self) -> Result<Vec<tidb_executor::adapter::ResultFieldMetadata>, tidb_terror::MysqlError> {
+        fn fields(
+            &mut self,
+        ) -> Result<Vec<tidb_executor::adapter::ResultFieldMetadata>, tidb_terror::MysqlError>
+        {
             self.inner.fields()
         }
         fn finish(&mut self) -> Result<(), tidb_terror::MysqlError> {

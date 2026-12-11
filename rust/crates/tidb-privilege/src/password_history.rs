@@ -58,10 +58,8 @@ impl UserRecord {
                     }
                     .into();
                     object["auto_locked_last_changed"] =
-                        crate::account_policy::locking_epoch_text(
-                            locking.auto_locked_last_changed,
-                        )
-                        .into();
+                        crate::account_policy::locking_epoch_text(locking.auto_locked_last_changed)
+                            .into();
                 }
             }
         }
@@ -127,6 +125,4 @@ impl PrivilegeRegistry {
             .get(&(user.into(), host.into()))
             .and_then(UserRecord::export_attributes)
     }
-
 }
-

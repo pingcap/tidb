@@ -17,11 +17,11 @@
 //! by [`tidb_parser::auth`]; this module selects the plugin and maps account
 //! statement forms onto that single implementation.
 
-use tidb_terror::MysqlError;
 use tidb_mysql::consts::{
     AuthCachingSha2Password, AuthLDAPSASL, AuthLDAPSimple, AuthNativePassword, AuthSocket,
     AuthTiDBAuthToken, AuthTiDBSM3Password, PWDHashLen, SHAPWDHashLen, SM3PWDHashLen,
 };
+use tidb_terror::MysqlError;
 
 /// Go `pkg/parser/auth.EncodePassword`: the
 /// `mysql.user.authentication_string` of a `mysql_native_password` account is
@@ -229,8 +229,7 @@ pub fn encode_password_for_plugin(
                 Ok((*hash).to_owned())
             } else {
                 Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_exeerrors::ERR_PASSWORD_FORMAT
-                        .gen_with_stack_by_args(&[]),
+                    &tidb_exeerrors::ERR_PASSWORD_FORMAT.gen_with_stack_by_args(&[]),
                 ))
             }
         }

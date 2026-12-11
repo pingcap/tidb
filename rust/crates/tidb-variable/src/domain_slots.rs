@@ -26,7 +26,8 @@ use crate::error::VarError;
 pub type PdClientDynamicOption = Arc<dyn Fn(&str, &str) -> Result<(), VarError> + Send + Sync>;
 
 /// Go `variable.SetLowResolutionTSOUpdateInterval`'s function type.
-pub type LowResolutionTsoUpdateInterval = Arc<dyn Fn(Duration) -> Result<(), VarError> + Send + Sync>;
+pub type LowResolutionTsoUpdateInterval =
+    Arc<dyn Fn(Duration) -> Result<(), VarError> + Send + Sync>;
 
 static SET_PD_CLIENT_DYNAMIC_OPTION: RwLock<Option<PdClientDynamicOption>> = RwLock::new(None);
 static SET_LOW_RESOLUTION_TSO_UPDATE_INTERVAL: RwLock<Option<LowResolutionTsoUpdateInterval>> =
@@ -72,7 +73,8 @@ pub fn low_resolution_tso_update_interval(interval: Duration) -> Result<(), VarE
     set.map_or(Ok(()), |set| set(interval))
 }
 
-static EXTERNAL_TIMESTAMP: RwLock<Option<Arc<dyn crate::vars::ExternalTimestampProvider>>> = RwLock::new(None);
+static EXTERNAL_TIMESTAMP: RwLock<Option<Arc<dyn crate::vars::ExternalTimestampProvider>>> =
+    RwLock::new(None);
 
 /// Go `variable.SetExternalTimestamp = do.setExternalTimestamp` and
 /// `variable.GetExternalTimestamp = do.getExternalTimestamp`
@@ -96,7 +98,9 @@ fn external_timestamp() -> Option<Arc<dyn crate::vars::ExternalTimestampProvider
 ///
 /// The storage refused the timestamp.
 pub fn set_external_timestamp(ts: u64) -> Result<(), VarError> {
-    external_timestamp().map_or(Ok(()), |provider| provider.set(ts).map_err(VarError::unknown))
+    external_timestamp().map_or(Ok(()), |provider| {
+        provider.set(ts).map_err(VarError::unknown)
+    })
 }
 
 /// Go `variable.GetExternalTimestamp(ctx)`; no domain filled it: Go's

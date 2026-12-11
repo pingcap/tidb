@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE;
 use crate::types_errors::ERR_OVERFLOW;
 use crate::{ConversionContext, Datum, ScalarConversionError, ScalarConversionEvent};
+use tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE;
 use tidb_terror::TerrorError;
 
 /// Go Datum.ConvertTo's best-effort value and final error. Warnings are
@@ -34,8 +34,8 @@ mod tests {
         ConversionLocation, DatumKind, FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone,
         DEFAULT_STATEMENT_FLAGS,
     };
-    use tidb_context::ConversionWarningAppender;
     use std::cell::RefCell;
+    use tidb_context::ConversionWarningAppender;
 
     #[derive(Default)]
     struct Warnings(RefCell<Vec<String>>);
@@ -142,8 +142,16 @@ mod tests {
                 .with_truncate_as_warning(mode == 1)
                 .with_ignore_truncate_err(mode == 2);
             for (input, expected, warning) in [
-                (Datum::new_string_datum("12tail"), 2012, "DOUBLE value: '12tail'"),
-                (Datum::new_string_datum("0tail"), 2000, "DOUBLE value: '0tail'"),
+                (
+                    Datum::new_string_datum("12tail"),
+                    2012,
+                    "DOUBLE value: '12tail'",
+                ),
+                (
+                    Datum::new_string_datum("0tail"),
+                    2000,
+                    "DOUBLE value: '0tail'",
+                ),
                 (
                     Datum::Json(crate::BinaryJSON::parse(r#""1tail""#).unwrap()),
                     2001,

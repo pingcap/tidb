@@ -150,21 +150,18 @@ pub enum DecimalError {
 /// Go's pow10off81 literals preserve the nearest binary64 value of each
 /// decimal power, including the negative exponents used by ToFloat64.
 const DECIMAL_POWERS_OF_TEN: [f64; 163] = [
-    1e-81, 1e-80, 1e-79, 1e-78, 1e-77, 1e-76, 1e-75, 1e-74, 1e-73, 1e-72, 1e-71,
-    1e-70, 1e-69, 1e-68, 1e-67, 1e-66, 1e-65, 1e-64, 1e-63, 1e-62, 1e-61, 1e-60,
-    1e-59, 1e-58, 1e-57, 1e-56, 1e-55, 1e-54, 1e-53, 1e-52, 1e-51, 1e-50, 1e-49,
-    1e-48, 1e-47, 1e-46, 1e-45, 1e-44, 1e-43, 1e-42, 1e-41, 1e-40, 1e-39, 1e-38,
-    1e-37, 1e-36, 1e-35, 1e-34, 1e-33, 1e-32, 1e-31, 1e-30, 1e-29, 1e-28, 1e-27,
-    1e-26, 1e-25, 1e-24, 1e-23, 1e-22, 1e-21, 1e-20, 1e-19, 1e-18, 1e-17, 1e-16,
-    1e-15, 1e-14, 1e-13, 1e-12, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5,
-    1e-4, 1e-3, 1e-2, 1e-1, 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6,
-    1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17,
-    1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28,
-    1e29, 1e30, 1e31, 1e32, 1e33, 1e34, 1e35, 1e36, 1e37, 1e38, 1e39,
-    1e40, 1e41, 1e42, 1e43, 1e44, 1e45, 1e46, 1e47, 1e48, 1e49, 1e50,
-    1e51, 1e52, 1e53, 1e54, 1e55, 1e56, 1e57, 1e58, 1e59, 1e60, 1e61,
-    1e62, 1e63, 1e64, 1e65, 1e66, 1e67, 1e68, 1e69, 1e70, 1e71, 1e72,
-    1e73, 1e74, 1e75, 1e76, 1e77, 1e78, 1e79, 1e80, 1e81,
+    1e-81, 1e-80, 1e-79, 1e-78, 1e-77, 1e-76, 1e-75, 1e-74, 1e-73, 1e-72, 1e-71, 1e-70, 1e-69,
+    1e-68, 1e-67, 1e-66, 1e-65, 1e-64, 1e-63, 1e-62, 1e-61, 1e-60, 1e-59, 1e-58, 1e-57, 1e-56,
+    1e-55, 1e-54, 1e-53, 1e-52, 1e-51, 1e-50, 1e-49, 1e-48, 1e-47, 1e-46, 1e-45, 1e-44, 1e-43,
+    1e-42, 1e-41, 1e-40, 1e-39, 1e-38, 1e-37, 1e-36, 1e-35, 1e-34, 1e-33, 1e-32, 1e-31, 1e-30,
+    1e-29, 1e-28, 1e-27, 1e-26, 1e-25, 1e-24, 1e-23, 1e-22, 1e-21, 1e-20, 1e-19, 1e-18, 1e-17,
+    1e-16, 1e-15, 1e-14, 1e-13, 1e-12, 1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3,
+    1e-2, 1e-1, 1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14,
+    1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22, 1e23, 1e24, 1e25, 1e26, 1e27, 1e28, 1e29, 1e30,
+    1e31, 1e32, 1e33, 1e34, 1e35, 1e36, 1e37, 1e38, 1e39, 1e40, 1e41, 1e42, 1e43, 1e44, 1e45, 1e46,
+    1e47, 1e48, 1e49, 1e50, 1e51, 1e52, 1e53, 1e54, 1e55, 1e56, 1e57, 1e58, 1e59, 1e60, 1e61, 1e62,
+    1e63, 1e64, 1e65, 1e66, 1e67, 1e68, 1e69, 1e70, 1e71, 1e72, 1e73, 1e74, 1e75, 1e76, 1e77, 1e78,
+    1e79, 1e80, 1e81,
 ];
 
 fn pow10(exp: i32) -> f64 {
@@ -1742,7 +1739,9 @@ impl MyDecimal {
     /// decimal string. This is the hot `chunk.Row::datum_with_buffer` path:
     /// Go already has the base-1e9 words, so rebuilding a string only to parse
     /// it back loses the representation's main advantage.
-    pub(crate) fn to_decimal_parts(self) -> (bool, SmallVec<[u8; INLINE_DECIMAL_DIGITS]>, u32, u32) {
+    pub(crate) fn to_decimal_parts(
+        self,
+    ) -> (bool, SmallVec<[u8; INLINE_DECIMAL_DIGITS]>, u32, u32) {
         let (word_start_idx, digits_int) = self.remove_leading_zeros();
         let integer_len = digits_int.max(1) as usize;
         let fraction_len = i32::from(self.digits_frac).max(0) as usize;
@@ -1831,13 +1830,20 @@ impl MyDecimal {
     /// truncation path. The numeric result retains all fractional digits.
     pub fn checked_add_integer(self, offset: i32) -> Option<Self> {
         let integer_words = digits_to_words(i32::from(self.digits_int)) as usize;
-        let fraction_words = digits_to_words(i32::from(self.digits_frac.max(self.result_frac))) as usize;
-        if integer_words + fraction_words >= MAX_WORD_BUF_LEN || offset.unsigned_abs() >= WORD_BASE as u32 {
+        let fraction_words =
+            digits_to_words(i32::from(self.digits_frac.max(self.result_frac))) as usize;
+        if integer_words + fraction_words >= MAX_WORD_BUF_LEN
+            || offset.unsigned_abs() >= WORD_BASE as u32
+        {
             return None;
         }
 
         let mut value = self;
-        let mut carry = if self.negative { -i64::from(offset) } else { i64::from(offset) };
+        let mut carry = if self.negative {
+            -i64::from(offset)
+        } else {
+            i64::from(offset)
+        };
         for word in value.word_buf[..integer_words].iter_mut().rev() {
             let sum = i64::from(*word) + carry;
             *word = sum.rem_euclid(WORD_BASE as i64) as i32;
@@ -1849,13 +1855,23 @@ impl MyDecimal {
         if carry != 0 || integer_words == 0 || (integer_words > 1 && value.word_buf[0] == 0) {
             let (coefficient, scale) = self.to_i128_scaled()?;
             let delta = i128::from(offset).checked_mul(10i128.checked_pow(scale)?)?;
-            return Self::from_scaled_i128(coefficient.checked_add(delta)?, scale, self.result_frac as u32);
+            return Self::from_scaled_i128(
+                coefficient.checked_add(delta)?,
+                scale,
+                self.result_frac as u32,
+            );
         }
         let leading = value.word_buf[0] as u32;
         value.digits_int = ((integer_words - 1) * DIGITS_PER_WORD as usize
-            + leading.checked_ilog10().unwrap_or(0) as usize + 1) as i8;
+            + leading.checked_ilog10().unwrap_or(0) as usize
+            + 1) as i8;
         let stored_fraction_words = digits_to_words(i32::from(value.digits_frac)) as usize;
-        if value.negative && leading == 0 && value.word_buf[..integer_words + stored_fraction_words].iter().all(|&word| word == 0) {
+        if value.negative
+            && leading == 0
+            && value.word_buf[..integer_words + stored_fraction_words]
+                .iter()
+                .all(|&word| word == 0)
+        {
             value.negative = false;
         }
         Some(value)
@@ -1986,7 +2002,8 @@ impl MyDecimal {
         if (digits_int | digits_frac | result_frac) & 0x80 != 0 {
             return Err("invalid negative MyDecimal digit count");
         }
-        let words = digits_to_words(i32::from(digits_int)) + digits_to_words(i32::from(digits_frac));
+        let words =
+            digits_to_words(i32::from(digits_int)) + digits_to_words(i32::from(digits_frac));
         if words > MAX_WORD_BUF_LEN as i32 {
             return Err("MyDecimal digit counts exceed the word buffer");
         }
@@ -2041,7 +2058,11 @@ impl MyDecimal {
             let order = self.word_buf[0].cmp(&Self::packed_first_word(cell));
             if order != std::cmp::Ordering::Equal {
                 Self::validate_packed(cell)?;
-                return Ok(if self.negative { order.reverse() } else { order });
+                return Ok(if self.negative {
+                    order.reverse()
+                } else {
+                    order
+                });
             }
         }
         Ok(self.compare(&Self::from_raw_bytes(*cell)?))
@@ -2107,8 +2128,14 @@ mod tests {
                 let (expected, warning) = Decimal::from_my_decimal(&value)
                     .add_mysql(&Decimal::from_int(i64::from(offset)));
                 assert!(warning.is_none());
-                let actual = value.checked_add_integer(offset).expect("exact packed result");
-                assert_eq!(Decimal::from_my_decimal(&actual), expected, "{text} + {offset}");
+                let actual = value
+                    .checked_add_integer(offset)
+                    .expect("exact packed result");
+                assert_eq!(
+                    Decimal::from_my_decimal(&actual),
+                    expected,
+                    "{text} + {offset}"
+                );
             }
         }
         let (full, error) = super::MyDecimal::from_string(&[b'9'; 81]);
@@ -2699,11 +2726,17 @@ mod tests {
             MyDecimal::compare_packed(&left.to_raw_bytes(), &cell),
             Ok(std::cmp::Ordering::Less),
         );
-        assert_eq!(left.compare_with_packed(&cell), Ok(std::cmp::Ordering::Less));
+        assert_eq!(
+            left.compare_with_packed(&cell),
+            Ok(std::cmp::Ordering::Less)
+        );
 
         cell[8..12].copy_from_slice(&1_000_000_000_u32.to_ne_bytes());
         let error = MyDecimal::from_raw_bytes(cell).unwrap_err();
-        assert_eq!(MyDecimal::compare_packed(&left.to_raw_bytes(), &cell), Err(error));
+        assert_eq!(
+            MyDecimal::compare_packed(&left.to_raw_bytes(), &cell),
+            Err(error)
+        );
         assert_eq!(left.compare_with_packed(&cell), Err(error));
         let target = crate::Decimal::from_literal("-2.25");
         assert_eq!(target.compare_chunk_decimal(&cell), Err(error));

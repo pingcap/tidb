@@ -217,7 +217,11 @@ impl Drop for CommandMetrics {
             // `MultiStmt` for a multi-statement COM_QUERY. Go GetDBNames
             // returns the empty label by default: Status.RecordDBLabel is
             // disabled in the server configuration.
-            let sql_type = if self.code == 3 && self.multi_statement { "MultiStmt" } else { self.sql_type };
+            let sql_type = if self.code == 3 && self.multi_statement {
+                "MultiStmt"
+            } else {
+                self.sql_type
+            };
             let elapsed = self.started.elapsed().as_secs_f64();
             let mut durations = self.duration_group.durations.borrow_mut();
             if let Some((_, hist)) = durations
@@ -226,8 +230,11 @@ impl Drop for CommandMetrics {
             {
                 hist.observe(elapsed);
             } else {
-                let hist = tidb_metrics::server::COMMAND_DURATION_HISTOGRAM
-                    .with_label_values(&[sql_type, "", &self.duration_group.name]);
+                let hist = tidb_metrics::server::COMMAND_DURATION_HISTOGRAM.with_label_values(&[
+                    sql_type,
+                    "",
+                    &self.duration_group.name,
+                ]);
                 hist.observe(elapsed);
                 durations.push((sql_type, hist));
             }
@@ -296,8 +303,15 @@ mod tests {
                 metrics.sql_type = "Select";
                 metrics.multi_statement = multi_statement;
             }
-            let (multi, select) = (count("MultiStmt") - multi_before, count("Select") - select_before);
-            assert_eq!((multi, select), if label == "MultiStmt" { (1, 0) } else { (0, 1) }, "{code} {multi_statement}");
+            let (multi, select) = (
+                count("MultiStmt") - multi_before,
+                count("Select") - select_before,
+            );
+            assert_eq!(
+                (multi, select),
+                if label == "MultiStmt" { (1, 0) } else { (0, 1) },
+                "{code} {multi_statement}"
+            );
         }
     }
 
@@ -310,7 +324,12 @@ mod tests {
             guard.sql_type = "Select";
         }
         assert_eq!(
-            first.fast_counters.borrow().iter().filter(|e| e.is_some()).count()
+            first
+                .fast_counters
+                .borrow()
+                .iter()
+                .filter(|e| e.is_some())
+                .count()
                 + first.counters.borrow().len(),
             1
         );
@@ -320,6 +339,9 @@ mod tests {
         }
         GROUPS.with(|groups| assert!(groups.borrow().len() <= 64));
         // Cache eviction must not remove registered collectors or invalidate handles.
-        assert_eq!(first.fast_counters.borrow()[23].as_ref().unwrap().0.get(), 2);
+        assert_eq!(
+            first.fast_counters.borrow()[23].as_ref().unwrap().0.get(),
+            2
+        );
     }
 }

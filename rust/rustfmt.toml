@@ -1,0 +1,9 @@
+# Generated files keep the exact bytes their generators write, so that each
+# generator's `--check` and `cargo fmt --all -- --check` can both pass.
+# `ignore` is a nightly-only rustfmt option; the toolchain is pinned to a
+# nightly in rust-toolchain.toml.
+ignore = [
+    "crates/tidb-errno/src/errcode/codes_generated.rs",
+    "crates/tidb-errno/src/errname/catalog_generated.rs",
+    "crates/tidb-mysql/src/simple_case.rs",
+]

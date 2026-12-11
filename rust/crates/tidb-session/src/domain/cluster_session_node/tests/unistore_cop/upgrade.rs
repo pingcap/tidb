@@ -75,11 +75,17 @@ fn upgrade_from_version_zero_runs_every_upgrade_function_like_go() {
         return;
     }
     let (stack, _users) = cop_backed_stack();
-    let mut se = stack.factory.open_session(session_context(91)).expect("session opens");
+    let mut se = stack
+        .factory
+        .open_session(session_context(91))
+        .expect("session opens");
     rows(&mut se, "USE mysql");
 
     // bootstrap with currentBootstrapVersion
-    assert_eq!(server_version(&mut se), [[CURRENT_BOOTSTRAP_VERSION.to_string()]]);
+    assert_eq!(
+        server_version(&mut se),
+        [[CURRENT_BOOTSTRAP_VERSION.to_string()]]
+    );
     assert_eq!(
         must_get_store_bootstrap_version(&store(&stack)).unwrap(),
         CURRENT_BOOTSTRAP_VERSION
@@ -88,7 +94,10 @@ fn upgrade_from_version_zero_runs_every_upgrade_function_like_go() {
     // Do something to downgrade the store.
     // downgrade meta bootstrap version
     store(&stack).finish_bootstrap(1).unwrap();
-    rows(&mut se, r#"delete from mysql.TiDB where VARIABLE_NAME="tidb_server_version""#);
+    rows(
+        &mut se,
+        r#"delete from mysql.TiDB where VARIABLE_NAME="tidb_server_version""#,
+    );
     rows(
         &mut se,
         "update mysql.global_variables set variable_value='off' where variable_name='tidb_enable_dist_task'",
@@ -100,7 +109,10 @@ fn upgrade_from_version_zero_runs_every_upgrade_function_like_go() {
     revert_version_and_variables(&mut se, 0);
     // Go's bootstrapped root has no password; `upgradeToVer12` hex-decodes
     // every non-empty pre-4.1 password, which a modern `*...` hash is not.
-    rows(&mut se, "update mysql.user set authentication_string='' where user='root'");
+    rows(
+        &mut se,
+        "update mysql.user set authentication_string='' where user='root'",
+    );
     // Make sure the version is downgraded.
     assert!(server_version(&mut se).is_empty());
     let jobs_before = displayed(rows(&mut se, "admin show ddl jobs 1000")).len();
@@ -108,8 +120,14 @@ fn upgrade_from_version_zero_runs_every_upgrade_function_like_go() {
     // Create a new session then upgrade() will run automatically.
     bootstrap_session(&stack);
 
-    let mut se2 = stack.factory.open_session(session_context(92)).expect("session opens");
-    assert_eq!(server_version(&mut se2), [[CURRENT_BOOTSTRAP_VERSION.to_string()]]);
+    let mut se2 = stack
+        .factory
+        .open_session(session_context(92))
+        .expect("session opens");
+    assert_eq!(
+        server_version(&mut se2),
+        [[CURRENT_BOOTSTRAP_VERSION.to_string()]]
+    );
     assert_eq!(
         must_get_store_bootstrap_version(&store(&stack)).unwrap(),
         CURRENT_BOOTSTRAP_VERSION
@@ -145,44 +163,84 @@ fn upgrade_from_version_zero_runs_every_upgrade_function_like_go() {
         &stack.factory,
         &store(&stack),
         &tidb_ddl_serverstate::MemSyncer::new(),
-        crate::upgrade_run::init_mdl_for_bootstrap(&store(&stack), tidb_ddl::StartMode::Upgrade).unwrap(),
+        crate::upgrade_run::init_mdl_for_bootstrap(&store(&stack), tidb_ddl::StartMode::Upgrade)
+            .unwrap(),
     )
     .expect("the no-op upgrade runs");
-    assert_eq!(displayed(rows(&mut se2, "admin show ddl jobs 1000")).len(), jobs_after_first);
+    assert_eq!(
+        displayed(rows(&mut se2, "admin show ddl jobs 1000")).len(),
+        jobs_after_first
+    );
 }
 
 #[test]
 fn upgrade_to_ver252_widens_the_binding_timestamps_like_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut se_v250 = stack.factory.open_session(session_context(93)).expect("session opens");
+    let mut se_v250 = stack
+        .factory
+        .open_session(session_context(93))
+        .expect("session opens");
     store(&stack).finish_bootstrap(250).unwrap();
     revert_version_and_variables(&mut se_v250, 250);
 
     let create_tbl_sql = show_create_table(&mut se_v250, "bind_info");
-    assert!(create_tbl_sql.contains("`create_time` timestamp(6)"), "{create_tbl_sql}");
-    assert!(create_tbl_sql.contains("`update_time` timestamp(6)"), "{create_tbl_sql}");
+    assert!(
+        create_tbl_sql.contains("`create_time` timestamp(6)"),
+        "{create_tbl_sql}"
+    );
+    assert!(
+        create_tbl_sql.contains("`update_time` timestamp(6)"),
+        "{create_tbl_sql}"
+    );
     // revert it back to timestamp(3) for testing.
     rows(&mut se_v250, "set @@sql_mode = ''");
-    rows(&mut se_v250, "alter table mysql.bind_info modify create_time timestamp(3)");
-    rows(&mut se_v250, "alter table mysql.bind_info modify update_time timestamp(3)");
+    rows(
+        &mut se_v250,
+        "alter table mysql.bind_info modify create_time timestamp(3)",
+    );
+    rows(
+        &mut se_v250,
+        "alter table mysql.bind_info modify update_time timestamp(3)",
+    );
     let create_tbl_sql = show_create_table(&mut se_v250, "bind_info");
-    assert!(create_tbl_sql.contains("`create_time` timestamp(3)"), "{create_tbl_sql}");
-    assert!(create_tbl_sql.contains("`update_time` timestamp(3)"), "{create_tbl_sql}");
+    assert!(
+        create_tbl_sql.contains("`create_time` timestamp(3)"),
+        "{create_tbl_sql}"
+    );
+    assert!(
+        create_tbl_sql.contains("`update_time` timestamp(3)"),
+        "{create_tbl_sql}"
+    );
 
     // do upgrade to latest version
     bootstrap_session(&stack);
-    let mut se_cur_ver = stack.factory.open_session(session_context(94)).expect("session opens");
-    assert_eq!(server_version(&mut se_cur_ver), [[CURRENT_BOOTSTRAP_VERSION.to_string()]]);
+    let mut se_cur_ver = stack
+        .factory
+        .open_session(session_context(94))
+        .expect("session opens");
+    assert_eq!(
+        server_version(&mut se_cur_ver),
+        [[CURRENT_BOOTSTRAP_VERSION.to_string()]]
+    );
     // check if the columns have been changed to timestamp(6)
     let create_tbl_sql = show_create_table(&mut se_cur_ver, "bind_info");
-    assert!(create_tbl_sql.contains("`create_time` timestamp(6)"), "{create_tbl_sql}");
-    assert!(create_tbl_sql.contains("`update_time` timestamp(6)"), "{create_tbl_sql}");
+    assert!(
+        create_tbl_sql.contains("`create_time` timestamp(6)"),
+        "{create_tbl_sql}"
+    );
+    assert!(
+        create_tbl_sql.contains("`update_time` timestamp(6)"),
+        "{create_tbl_sql}"
+    );
 }
 
 #[test]
 fn upgrade_to_ver254_adds_the_runaway_watch_indexes_like_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut se_v253 = stack.factory.open_session(session_context(95)).expect("session opens");
+    let mut se_v253 = stack
+        .factory
+        .open_session(session_context(95))
+        .expect("session opens");
     store(&stack).finish_bootstrap(253).unwrap();
     revert_version_and_variables(&mut se_v253, 253);
 
@@ -191,19 +249,33 @@ fn upgrade_to_ver254_adds_the_runaway_watch_indexes_like_go() {
     assert!(show_create_table(&mut se_v253, "tidb_runaway_watch_done").contains("idx_done_time"));
 
     // Remove the indexes to simulate the old version
-    rows(&mut se_v253, "ALTER TABLE mysql.tidb_runaway_watch DROP INDEX idx_start_time");
-    rows(&mut se_v253, "ALTER TABLE mysql.tidb_runaway_watch_done DROP INDEX idx_done_time");
+    rows(
+        &mut se_v253,
+        "ALTER TABLE mysql.tidb_runaway_watch DROP INDEX idx_start_time",
+    );
+    rows(
+        &mut se_v253,
+        "ALTER TABLE mysql.tidb_runaway_watch_done DROP INDEX idx_done_time",
+    );
     assert!(!show_create_table(&mut se_v253, "tidb_runaway_watch").contains("idx_start_time"));
     assert!(!show_create_table(&mut se_v253, "tidb_runaway_watch_done").contains("idx_done_time"));
 
     // Upgrade to current version
     bootstrap_session(&stack);
-    let mut se_cur_ver = stack.factory.open_session(session_context(96)).expect("session opens");
-    assert_eq!(server_version(&mut se_cur_ver), [[CURRENT_BOOTSTRAP_VERSION.to_string()]]);
+    let mut se_cur_ver = stack
+        .factory
+        .open_session(session_context(96))
+        .expect("session opens");
+    assert_eq!(
+        server_version(&mut se_cur_ver),
+        [[CURRENT_BOOTSTRAP_VERSION.to_string()]]
+    );
 
     // Verify the indexes have been created after upgrade
     assert!(show_create_table(&mut se_cur_ver, "tidb_runaway_watch").contains("idx_start_time"));
-    assert!(show_create_table(&mut se_cur_ver, "tidb_runaway_watch_done").contains("idx_done_time"));
+    assert!(
+        show_create_table(&mut se_cur_ver, "tidb_runaway_watch_done").contains("idx_done_time")
+    );
 }
 
 /// Go `checkBootstrapped`: the store is bootstrapped when `mysql.tidb`'s
@@ -212,7 +284,10 @@ fn upgrade_to_ver254_adds_the_runaway_watch_indexes_like_go() {
 #[test]
 fn check_bootstrapped_reads_the_flag_on_the_bootstrap_session() {
     let (stack, _users) = cop_backed_stack();
-    let mut se = stack.factory.open_session(session_context(95)).expect("session opens");
+    let mut se = stack
+        .factory
+        .open_session(session_context(95))
+        .expect("session opens");
     let check = || {
         crate::domain::cluster_session_node::check_bootstrapped(
             &stack.factory,
@@ -223,13 +298,22 @@ fn check_bootstrapped_reads_the_flag_on_the_bootstrap_session() {
     };
     assert!(check());
 
-    rows(&mut se, "update mysql.tidb set variable_value='False' where variable_name='bootstrapped'");
+    rows(
+        &mut se,
+        "update mysql.tidb set variable_value='False' where variable_name='bootstrapped'",
+    );
     assert!(!check());
 
-    rows(&mut se, "delete from mysql.tidb where variable_name='bootstrapped'");
+    rows(
+        &mut se,
+        "delete from mysql.tidb where variable_name='bootstrapped'",
+    );
     assert!(!check());
 
-    rows(&mut se, "insert into mysql.tidb values ('bootstrapped', 'True', 'Bootstrap flag. Do not delete.')");
+    rows(
+        &mut se,
+        "insert into mysql.tidb values ('bootstrapped', 'True', 'Bootstrap flag. Do not delete.')",
+    );
     assert!(check());
 }
 
@@ -249,21 +333,36 @@ fn init_global_var_from_system_db_loads_the_collation_switch() {
     }
     let _restore = Restore(tidb_datatype::new_collation_enabled());
     let (stack, _users) = cop_backed_stack();
-    let mut se = stack.factory.open_session(session_context(94)).expect("session opens");
-    rows(&mut se, "update mysql.tidb set variable_value='False' where variable_name='new_collation_enabled'");
+    let mut se = stack
+        .factory
+        .open_session(session_context(94))
+        .expect("session opens");
+    rows(
+        &mut se,
+        "update mysql.tidb set variable_value='False' where variable_name='new_collation_enabled'",
+    );
     tidb_datatype::set_new_collation_enabled_for_test(true);
 
-    crate::domain::real_tikv_node::init_global_var_from_system_db(&stack.opener).expect("the variables load");
+    crate::domain::real_tikv_node::init_global_var_from_system_db(&stack.opener)
+        .expect("the variables load");
     assert!(!tidb_datatype::new_collation_enabled());
 
     // Go `loadCollationParameter`: any other value reads as False.
-    rows(&mut se, "update mysql.tidb set variable_value='maybe' where variable_name='new_collation_enabled'");
+    rows(
+        &mut se,
+        "update mysql.tidb set variable_value='maybe' where variable_name='new_collation_enabled'",
+    );
     tidb_datatype::set_new_collation_enabled_for_test(true);
-    crate::domain::real_tikv_node::init_global_var_from_system_db(&stack.opener).expect("the variables load");
+    crate::domain::real_tikv_node::init_global_var_from_system_db(&stack.opener)
+        .expect("the variables load");
     assert!(!tidb_datatype::new_collation_enabled());
 
-    rows(&mut se, "update mysql.tidb set variable_value='True' where variable_name='new_collation_enabled'");
-    crate::domain::real_tikv_node::init_global_var_from_system_db(&stack.opener).expect("the variables load");
+    rows(
+        &mut se,
+        "update mysql.tidb set variable_value='True' where variable_name='new_collation_enabled'",
+    );
+    crate::domain::real_tikv_node::init_global_var_from_system_db(&stack.opener)
+        .expect("the variables load");
     assert!(tidb_datatype::new_collation_enabled());
 }
 
@@ -275,20 +374,32 @@ fn upgrade_to_ver242_writes_the_cluster_id_like_go() {
         return;
     }
     let (stack, _users) = cop_backed_stack();
-    let mut se = stack.factory.open_session(session_context(97)).expect("session opens");
+    let mut se = stack
+        .factory
+        .open_session(session_context(97))
+        .expect("session opens");
     let cluster_id = stack.opener.cluster_id().to_string();
     let cluster_id_rows = |session: &mut Session| {
-        displayed(rows(session, "select VARIABLE_VALUE from mysql.tidb where VARIABLE_NAME='cluster_id'"))
+        displayed(rows(
+            session,
+            "select VARIABLE_VALUE from mysql.tidb where VARIABLE_NAME='cluster_id'",
+        ))
     };
     assert_eq!(cluster_id_rows(&mut se), [[cluster_id.clone()]]);
 
     store(&stack).finish_bootstrap(241).unwrap();
     revert_version_and_variables(&mut se, 241);
-    rows(&mut se, "delete from mysql.tidb where VARIABLE_NAME='cluster_id'");
+    rows(
+        &mut se,
+        "delete from mysql.tidb where VARIABLE_NAME='cluster_id'",
+    );
     assert!(cluster_id_rows(&mut se).is_empty());
 
     bootstrap_session(&stack);
-    let mut se_cur_ver = stack.factory.open_session(session_context(98)).expect("session opens");
+    let mut se_cur_ver = stack
+        .factory
+        .open_session(session_context(98))
+        .expect("session opens");
     assert_eq!(cluster_id_rows(&mut se_cur_ver), [[cluster_id]]);
 }
 
@@ -298,7 +409,10 @@ fn upgrade_to_ver242_writes_the_cluster_id_like_go() {
 #[test]
 fn upgrade_backfills_only_missing_global_variables_like_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut se = stack.factory.open_session(session_context(99)).expect("session opens");
+    let mut se = stack
+        .factory
+        .open_session(session_context(99))
+        .expect("session opens");
     store(&stack).finish_bootstrap(254).unwrap();
     revert_version_and_variables(&mut se, 254);
     for name in [
@@ -308,7 +422,10 @@ fn upgrade_backfills_only_missing_global_variables_like_go() {
         "tidb_enable_no_backslash_escapes_in_like",
         "tidb_analyze_distsql_scan_concurrency",
     ] {
-        rows(&mut se, &format!("delete from mysql.global_variables where VARIABLE_NAME='{name}'"));
+        rows(
+            &mut se,
+            &format!("delete from mysql.global_variables where VARIABLE_NAME='{name}'"),
+        );
     }
     // A user-set value survives the upgrade.
     rows(
@@ -325,19 +442,42 @@ fn upgrade_backfills_only_missing_global_variables_like_go() {
     );
 
     bootstrap_session(&stack);
-    let mut se_cur_ver = stack.factory.open_session(session_context(100)).expect("session opens");
+    let mut se_cur_ver = stack
+        .factory
+        .open_session(session_context(100))
+        .expect("session opens");
     let value = |session: &mut Session, name: &str| {
         displayed(rows(
             session,
-            &format!("select VARIABLE_VALUE from mysql.global_variables where VARIABLE_NAME='{name}'"),
+            &format!(
+                "select VARIABLE_VALUE from mysql.global_variables where VARIABLE_NAME='{name}'"
+            ),
         ))
     };
-    assert_eq!(value(&mut se_cur_ver, "tidb_analyze_default_num_buckets"), [["256"]]);
-    assert_eq!(value(&mut se_cur_ver, "tidb_analyze_default_num_topn"), [["7"]]);
-    assert_eq!(value(&mut se_cur_ver, "tidb_default_string_match_selectivity"), [["0.8"]]);
-    assert_eq!(value(&mut se_cur_ver, "tidb_ignore_inlist_plan_digest"), [["OFF"]]);
-    assert_eq!(value(&mut se_cur_ver, "tidb_enable_no_backslash_escapes_in_like"), [["OFF"]]);
-    assert_eq!(value(&mut se_cur_ver, "tidb_analyze_distsql_scan_concurrency"), [["9"]]);
+    assert_eq!(
+        value(&mut se_cur_ver, "tidb_analyze_default_num_buckets"),
+        [["256"]]
+    );
+    assert_eq!(
+        value(&mut se_cur_ver, "tidb_analyze_default_num_topn"),
+        [["7"]]
+    );
+    assert_eq!(
+        value(&mut se_cur_ver, "tidb_default_string_match_selectivity"),
+        [["0.8"]]
+    );
+    assert_eq!(
+        value(&mut se_cur_ver, "tidb_ignore_inlist_plan_digest"),
+        [["OFF"]]
+    );
+    assert_eq!(
+        value(&mut se_cur_ver, "tidb_enable_no_backslash_escapes_in_like"),
+        [["OFF"]]
+    );
+    assert_eq!(
+        value(&mut se_cur_ver, "tidb_analyze_distsql_scan_concurrency"),
+        [["9"]]
+    );
     assert_eq!(value(&mut se_cur_ver, "tidb_analyze_version"), [["2"]]);
 }
 
@@ -346,7 +486,10 @@ fn upgrade_backfills_only_missing_global_variables_like_go() {
 #[test]
 fn the_upgrade_runs_under_the_bootstrap_request_source() {
     let (stack, _users) = cop_backed_stack();
-    let mut se_v250 = stack.factory.open_session(session_context(95)).expect("session opens");
+    let mut se_v250 = stack
+        .factory
+        .open_session(session_context(95))
+        .expect("session opens");
     store(&stack).finish_bootstrap(250).unwrap();
     revert_version_and_variables(&mut se_v250, 250);
     let sources: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
@@ -354,17 +497,26 @@ fn the_upgrade_runs_under_the_bootstrap_request_source() {
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         use tikv_client::proto::kvrpcpb;
         if let Some(request) = request.as_any().downcast_ref::<kvrpcpb::PrewriteRequest>() {
-            recorded
-                .lock()
-                .unwrap()
-                .push(request.context.as_ref().map(|context| context.request_source.clone()).unwrap_or_default());
+            recorded.lock().unwrap().push(
+                request
+                    .context
+                    .as_ref()
+                    .map(|context| context.request_source.clone())
+                    .unwrap_or_default(),
+            );
         }
     })));
     bootstrap_session(&stack);
     stack.rpc.set_send_hook(None);
     let sources = sources.lock().unwrap().clone();
-    assert!(sources.contains(&"internal_others".to_owned()), "{sources:?}");
-    assert!(!sources.iter().any(|source| source == "unknown"), "{sources:?}");
+    assert!(
+        sources.contains(&"internal_others".to_owned()),
+        "{sources:?}"
+    );
+    assert!(
+        !sources.iter().any(|source| source == "unknown"),
+        "{sources:?}"
+    );
 }
 
 /// Go `TestInitLegacyECDSASessionToken` (`pkg/session/session_test.go`): a
@@ -392,7 +544,8 @@ fn test_init_legacy_ecdsa_session_token() {
         tidb_kv::INTERNAL_TXN_BOOTSTRAP,
         false,
         &mut |txn| {
-            disabled = tidb_meta::transaction::Mutator::new(txn).get_legacy_ecdsa_session_token_disabled()?;
+            disabled = tidb_meta::transaction::Mutator::new(txn)
+                .get_legacy_ecdsa_session_token_disabled()?;
             Ok(())
         },
     )
@@ -417,11 +570,18 @@ fn test_init_legacy_ecdsa_session_token() {
 #[test]
 fn must_get_store_bootstrap_version_retries_transaction() {
     let (stack, _users) = cop_backed_stack();
-    store(&stack).finish_bootstrap(CURRENT_BOOTSTRAP_VERSION).unwrap();
+    store(&stack)
+        .finish_bootstrap(CURRENT_BOOTSTRAP_VERSION)
+        .unwrap();
 
-    let _retry_once =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/kv/mockCommitErrorInNewTxn", r#"return("retry_once")"#);
-    assert_eq!(must_get_store_bootstrap_version(&store(&stack)).unwrap(), CURRENT_BOOTSTRAP_VERSION);
+    let _retry_once = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/kv/mockCommitErrorInNewTxn",
+        r#"return("retry_once")"#,
+    );
+    assert_eq!(
+        must_get_store_bootstrap_version(&store(&stack)).unwrap(),
+        CURRENT_BOOTSTRAP_VERSION
+    );
 }
 
 /// Go `TestUpgradeVersion284EnableTxnFile`
@@ -445,11 +605,41 @@ fn test_upgrade_version284_enable_txn_file() {
         rollback: bool,
     }
     let tests = [
-        Case { name: "legacy ON", legacy_value: "ON", new_value: "ON", expected_value: "OFF", rollback: false },
-        Case { name: "legacy OFF", legacy_value: "OFF", new_value: "OFF", expected_value: "ON", rollback: false },
-        Case { name: "target absent", legacy_value: "ON", new_value: "", expected_value: "OFF", rollback: false },
-        Case { name: "legacy absent", legacy_value: "", new_value: "ON", expected_value: "ON", rollback: false },
-        Case { name: "rollback on error", legacy_value: "ON", new_value: "ON", expected_value: "ON", rollback: true },
+        Case {
+            name: "legacy ON",
+            legacy_value: "ON",
+            new_value: "ON",
+            expected_value: "OFF",
+            rollback: false,
+        },
+        Case {
+            name: "legacy OFF",
+            legacy_value: "OFF",
+            new_value: "OFF",
+            expected_value: "ON",
+            rollback: false,
+        },
+        Case {
+            name: "target absent",
+            legacy_value: "ON",
+            new_value: "",
+            expected_value: "OFF",
+            rollback: false,
+        },
+        Case {
+            name: "legacy absent",
+            legacy_value: "",
+            new_value: "ON",
+            expected_value: "ON",
+            rollback: false,
+        },
+        Case {
+            name: "rollback on error",
+            legacy_value: "ON",
+            new_value: "ON",
+            expected_value: "ON",
+            rollback: true,
+        },
     ];
     let next_gen = tidb_config_kerneltype::is_next_gen();
     for (i, tt) in tests.iter().enumerate() {
@@ -461,26 +651,46 @@ fn test_upgrade_version284_enable_txn_file() {
         let (committed, read, replaced, rolled_back) = (flag(), flag(), flag(), flag());
         let on = |path: &str, fired: &Arc<AtomicBool>| {
             let fired = Arc::clone(fired);
-            tidb_failpoint::enable_call_for_test(&format!("github.com/pingcap/tidb/pkg/session/{path}"), move |_| {
-                fired.store(true, Ordering::SeqCst);
-            })
+            tidb_failpoint::enable_call_for_test(
+                &format!("github.com/pingcap/tidb/pkg/session/{path}"),
+                move |_| {
+                    fired.store(true, Ordering::SeqCst);
+                },
+            )
         };
         let _commit = on("afterUpgradeToVer284Commit", &committed);
         let _read = on("afterUpgradeToVer284Read", &read);
         let _replace = on("afterUpgradeToVer284Replace", &replaced);
         let _rollback = on("afterUpgradeToVer284Rollback", &rolled_back);
         let _error = (next_gen && tt.rollback).then(|| {
-            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/mockUpgradeToVer284Error", "return()")
+            tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/session/mockUpgradeToVer284Error",
+                "return()",
+            )
         });
 
-        let mut se = stack.factory.open_session(session_context(110 + i as u64 * 2)).expect("session opens");
-        store(&stack).finish_bootstrap(UPGRADE_FROM_VERSION).unwrap();
+        let mut se = stack
+            .factory
+            .open_session(session_context(110 + i as u64 * 2))
+            .expect("session opens");
+        store(&stack)
+            .finish_bootstrap(UPGRADE_FROM_VERSION)
+            .unwrap();
         revert_version_and_variables(&mut se, UPGRADE_FROM_VERSION);
-        for (name, value) in [("tidb_disable_txn_file", tt.legacy_value), ("tidb_enable_txn_file", tt.new_value)] {
+        for (name, value) in [
+            ("tidb_disable_txn_file", tt.legacy_value),
+            ("tidb_enable_txn_file", tt.new_value),
+        ] {
             if value.is_empty() {
-                rows(&mut se, &format!("DELETE FROM mysql.global_variables WHERE variable_name='{name}'"));
+                rows(
+                    &mut se,
+                    &format!("DELETE FROM mysql.global_variables WHERE variable_name='{name}'"),
+                );
             } else {
-                rows(&mut se, &format!("REPLACE INTO mysql.global_variables VALUES ('{name}', '{value}')"));
+                rows(
+                    &mut se,
+                    &format!("REPLACE INTO mysql.global_variables VALUES ('{name}', '{value}')"),
+                );
             }
         }
 
@@ -490,24 +700,44 @@ fn test_upgrade_version284_enable_txn_file() {
                 &stack.factory,
                 &store,
                 &tidb_ddl_serverstate::MemSyncer::new(),
-                crate::upgrade_run::init_mdl_for_bootstrap(&store, tidb_ddl::StartMode::Upgrade).unwrap(),
+                crate::upgrade_run::init_mdl_for_bootstrap(&store, tidb_ddl::StartMode::Upgrade)
+                    .unwrap(),
             )
             .expect_err("the failed ver284 step stops the upgrade");
-            assert!(format!("{error:?}").contains("upgradeToVer284 error"), "{}: {error:?}", tt.name);
+            assert!(
+                format!("{error:?}").contains("upgradeToVer284 error"),
+                "{}: {error:?}",
+                tt.name
+            );
         } else {
             bootstrap_session(&stack);
         }
 
-        let mut tk = stack.factory.open_session(session_context(111 + i as u64 * 2)).expect("session opens");
-        let mut expected_rows = vec![vec!["tidb_enable_txn_file".to_owned(), tt.expected_value.to_owned()]];
+        let mut tk = stack
+            .factory
+            .open_session(session_context(111 + i as u64 * 2))
+            .expect("session opens");
+        let mut expected_rows = vec![vec![
+            "tidb_enable_txn_file".to_owned(),
+            tt.expected_value.to_owned(),
+        ]];
         if next_gen && !tt.legacy_value.is_empty() {
-            expected_rows.insert(0, vec!["tidb_disable_txn_file".to_owned(), tt.legacy_value.to_owned()]);
+            expected_rows.insert(
+                0,
+                vec![
+                    "tidb_disable_txn_file".to_owned(),
+                    tt.legacy_value.to_owned(),
+                ],
+            );
         } else if !next_gen {
-            expected_rows = [("tidb_disable_txn_file", tt.legacy_value), ("tidb_enable_txn_file", tt.new_value)]
-                .into_iter()
-                .filter(|(_, value)| !value.is_empty())
-                .map(|(name, value)| vec![name.to_owned(), value.to_owned()])
-                .collect();
+            expected_rows = [
+                ("tidb_disable_txn_file", tt.legacy_value),
+                ("tidb_enable_txn_file", tt.new_value),
+            ]
+            .into_iter()
+            .filter(|(_, value)| !value.is_empty())
+            .map(|(name, value)| vec![name.to_owned(), value.to_owned()])
+            .collect();
         }
         assert_eq!(
             displayed(rows(
@@ -531,7 +761,11 @@ fn test_upgrade_version284_enable_txn_file() {
             }
         } else {
             for fired in [&committed, &read, &replaced, &rolled_back] {
-                assert!(!fired.load(Ordering::SeqCst), "{}: classic runs no ver284 step", tt.name);
+                assert!(
+                    !fired.load(Ordering::SeqCst),
+                    "{}: classic runs no ver284 step",
+                    tt.name
+                );
             }
         }
     }
@@ -557,24 +791,71 @@ fn check_materialized_view_bootstrap_schema(session: &mut Session) {
         );
     }
     let column_names: [(&str, &[&str]); 5] = [
-        ("tidb_mview_refresh_info", &["MVIEW_ID", "LAST_SUCCESS_READ_TSO", "LAST_SUCCESS_REFRESH_END_UNIX_SECONDS", "NEXT_REFRESH_UNIX_SECONDS"]),
-        ("tidb_mlog_purge_info", &["MLOG_ID", "NEXT_PURGE_UNIX_SECONDS", "LAST_PURGED_TSO"]),
+        (
+            "tidb_mview_refresh_info",
+            &[
+                "MVIEW_ID",
+                "LAST_SUCCESS_READ_TSO",
+                "LAST_SUCCESS_REFRESH_END_UNIX_SECONDS",
+                "NEXT_REFRESH_UNIX_SECONDS",
+            ],
+        ),
+        (
+            "tidb_mlog_purge_info",
+            &["MLOG_ID", "NEXT_PURGE_UNIX_SECONDS", "LAST_PURGED_TSO"],
+        ),
         (
             "tidb_mview_refresh_hist",
             &[
-                "REFRESH_JOB_ID", "MVIEW_ID", "MVIEW_SCHEMA", "MVIEW_NAME", "REFRESH_METHOD",
-                "REFRESH_START_TIME", "REFRESH_END_TIME", "REFRESH_DURATION_SEC", "REFRESH_SCHEDULE_DURATION_SEC",
-                "REFRESH_STATUS", "REFRESH_ROWS", "REFRESH_READ_TSO", "REFRESH_COMMIT_TSO", "REFRESH_FAILED_REASON",
-                "CANCEL_REQUEST_TIME", "CANCEL_REQUESTED_BY", "LAST_HEARTBEAT_TIME",
+                "REFRESH_JOB_ID",
+                "MVIEW_ID",
+                "MVIEW_SCHEMA",
+                "MVIEW_NAME",
+                "REFRESH_METHOD",
+                "REFRESH_START_TIME",
+                "REFRESH_END_TIME",
+                "REFRESH_DURATION_SEC",
+                "REFRESH_SCHEDULE_DURATION_SEC",
+                "REFRESH_STATUS",
+                "REFRESH_ROWS",
+                "REFRESH_READ_TSO",
+                "REFRESH_COMMIT_TSO",
+                "REFRESH_FAILED_REASON",
+                "CANCEL_REQUEST_TIME",
+                "CANCEL_REQUESTED_BY",
+                "LAST_HEARTBEAT_TIME",
             ],
         ),
-        ("tidb_mview_refresh_alert", &["MVIEW_ID", "MVIEW_SCHEMA", "MVIEW_NAME", "ALERT_LEVEL", "REFRESH_FAILED", "LAST_SUCCESS_SNAPSHOT_TIME", "UPDATE_TIME"]),
+        (
+            "tidb_mview_refresh_alert",
+            &[
+                "MVIEW_ID",
+                "MVIEW_SCHEMA",
+                "MVIEW_NAME",
+                "ALERT_LEVEL",
+                "REFRESH_FAILED",
+                "LAST_SUCCESS_SNAPSHOT_TIME",
+                "UPDATE_TIME",
+            ],
+        ),
         (
             "tidb_mlog_purge_hist",
             &[
-                "PURGE_JOB_ID", "MLOG_ID", "BASE_TABLE_SCHEMA", "BASE_TABLE_NAME", "PURGE_METHOD",
-                "PURGE_START_TIME", "PURGE_END_TIME", "PURGE_DURATION_SEC", "PURGE_ROWS", "PURGE_STATUS",
-                "PURGE_CUTOFF_TSO", "PURGE_FAILED_REASON", "CANCEL_REQUEST_TIME", "CANCEL_REQUESTED_BY", "LAST_HEARTBEAT_TIME",
+                "PURGE_JOB_ID",
+                "MLOG_ID",
+                "BASE_TABLE_SCHEMA",
+                "BASE_TABLE_NAME",
+                "PURGE_METHOD",
+                "PURGE_START_TIME",
+                "PURGE_END_TIME",
+                "PURGE_DURATION_SEC",
+                "PURGE_ROWS",
+                "PURGE_STATUS",
+                "PURGE_CUTOFF_TSO",
+                "PURGE_FAILED_REASON",
+                "CANCEL_REQUEST_TIME",
+                "CANCEL_REQUESTED_BY",
+                "LAST_HEARTBEAT_TIME",
             ],
         ),
     ];
@@ -583,7 +864,13 @@ fn check_materialized_view_bootstrap_schema(session: &mut Session) {
             session,
             &format!("SELECT column_name FROM information_schema.columns WHERE table_schema='mysql' AND table_name='{table}' ORDER BY ordinal_position"),
         ));
-        assert_eq!(got, cols.iter().map(|col| vec![(*col).to_owned()]).collect::<Vec<_>>(), "{table}");
+        assert_eq!(
+            got,
+            cols.iter()
+                .map(|col| vec![(*col).to_owned()])
+                .collect::<Vec<_>>(),
+            "{table}"
+        );
     }
     let index_names: [(&str, &[&str]); 5] = [
         ("tidb_mview_refresh_info", &["PRIMARY"]),
@@ -591,17 +878,28 @@ fn check_materialized_view_bootstrap_schema(session: &mut Session) {
         (
             "tidb_mview_refresh_hist",
             &[
-                "PRIMARY", "idx_mview_name_commit_tso", "idx_mview_name_start_time", "idx_mview_start_time",
-                "idx_mview_status_start_time", "idx_refresh_duration_sec", "idx_refresh_schedule_duration_sec",
-                "idx_refresh_start_time", "idx_refresh_status_start_time",
+                "PRIMARY",
+                "idx_mview_name_commit_tso",
+                "idx_mview_name_start_time",
+                "idx_mview_start_time",
+                "idx_mview_status_start_time",
+                "idx_refresh_duration_sec",
+                "idx_refresh_schedule_duration_sec",
+                "idx_refresh_start_time",
+                "idx_refresh_status_start_time",
             ],
         ),
         ("tidb_mview_refresh_alert", &["PRIMARY"]),
         (
             "tidb_mlog_purge_hist",
             &[
-                "PRIMARY", "idx_mlog_start_time", "idx_mlog_status_start_time", "idx_purge_duration_sec",
-                "idx_purge_start_time", "idx_purge_status_start_time", "idx_table_name_start_time",
+                "PRIMARY",
+                "idx_mlog_start_time",
+                "idx_mlog_status_start_time",
+                "idx_purge_duration_sec",
+                "idx_purge_start_time",
+                "idx_purge_status_start_time",
+                "idx_table_name_start_time",
             ],
         ),
     ];
@@ -610,7 +908,14 @@ fn check_materialized_view_bootstrap_schema(session: &mut Session) {
             session,
             &format!("SELECT DISTINCT index_name FROM information_schema.statistics WHERE table_schema='mysql' AND table_name='{table}' ORDER BY index_name"),
         ));
-        assert_eq!(got, indexes.iter().map(|index| vec![(*index).to_owned()]).collect::<Vec<_>>(), "{table}");
+        assert_eq!(
+            got,
+            indexes
+                .iter()
+                .map(|index| vec![(*index).to_owned()])
+                .collect::<Vec<_>>(),
+            "{table}"
+        );
     }
 }
 
@@ -626,7 +931,10 @@ fn test_upgrade_materialized_view_bootstrap() {
     }
     for (i, previous_version) in [315_i64, 320].into_iter().enumerate() {
         let (stack, _users) = cop_backed_stack();
-        let mut se = stack.factory.open_session(session_context(130 + i as u64 * 2)).expect("session opens");
+        let mut se = stack
+            .factory
+            .open_session(session_context(130 + i as u64 * 2))
+            .expect("session opens");
         let mut tables = vec!["tidb_mview_fast_refresh_source_info"];
         if previous_version < 316 {
             tables.extend([
@@ -645,11 +953,21 @@ fn test_upgrade_materialized_view_bootstrap() {
         assert_eq!(server_version(&mut se), [[previous_version.to_string()]]);
 
         bootstrap_session(&stack);
-        let mut tk = stack.factory.open_session(session_context(131 + i as u64 * 2)).expect("session opens");
-        assert_eq!(server_version(&mut tk), [[CURRENT_BOOTSTRAP_VERSION.to_string()]]);
+        let mut tk = stack
+            .factory
+            .open_session(session_context(131 + i as u64 * 2))
+            .expect("session opens");
+        assert_eq!(
+            server_version(&mut tk),
+            [[CURRENT_BOOTSTRAP_VERSION.to_string()]]
+        );
         check_materialized_view_bootstrap_schema(&mut tk);
         assert!(
-            rows(&mut tk, "SELECT MVIEW_ID, MLOG_ID FROM mysql.tidb_mview_fast_refresh_source_info").is_empty(),
+            rows(
+                &mut tk,
+                "SELECT MVIEW_ID, MLOG_ID FROM mysql.tidb_mview_fast_refresh_source_info"
+            )
+            .is_empty(),
             "from {previous_version}"
         );
     }
@@ -676,7 +994,10 @@ fn check_operate_view_privilege_bootstrap_schema(session: &mut Session) {
         [["1"]]
     );
     assert_eq!(
-        displayed(rows(session, "SELECT Operate_view_priv FROM mysql.user WHERE User='root' AND Host='%'")),
+        displayed(rows(
+            session,
+            "SELECT Operate_view_priv FROM mysql.user WHERE User='root' AND Host='%'"
+        )),
         [["Y"]]
     );
 }
@@ -690,9 +1011,18 @@ fn test_upgrade_version317_operate_view_privilege() {
         return;
     }
     let (stack, _users) = cop_backed_stack();
-    let mut se = stack.factory.open_session(session_context(136)).expect("session opens");
-    rows(&mut se, "ALTER TABLE mysql.user DROP COLUMN Operate_view_priv");
-    rows(&mut se, "ALTER TABLE mysql.db DROP COLUMN Operate_view_priv");
+    let mut se = stack
+        .factory
+        .open_session(session_context(136))
+        .expect("session opens");
+    rows(
+        &mut se,
+        "ALTER TABLE mysql.user DROP COLUMN Operate_view_priv",
+    );
+    rows(
+        &mut se,
+        "ALTER TABLE mysql.db DROP COLUMN Operate_view_priv",
+    );
     rows(
         &mut se,
         "ALTER TABLE mysql.tables_priv MODIFY COLUMN Table_priv SET('Select','Insert','Update','Delete','Create','Drop','Grant','Index','Alter','Create View','Show View','Trigger','References')",
@@ -701,7 +1031,13 @@ fn test_upgrade_version317_operate_view_privilege() {
     revert_version_and_variables(&mut se, 317 - 1);
 
     bootstrap_session(&stack);
-    let mut tk = stack.factory.open_session(session_context(137)).expect("session opens");
-    assert_eq!(server_version(&mut tk), [[CURRENT_BOOTSTRAP_VERSION.to_string()]]);
+    let mut tk = stack
+        .factory
+        .open_session(session_context(137))
+        .expect("session opens");
+    assert_eq!(
+        server_version(&mut tk),
+        [[CURRENT_BOOTSTRAP_VERSION.to_string()]]
+    );
     check_operate_view_privilege_bootstrap_schema(&mut tk);
 }

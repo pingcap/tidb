@@ -23,7 +23,9 @@ use tidb_domainutil::REPAIR_INFO;
 
 /// Go `dbterror.ErrRepairTableFail.GenWithStackByArgs(reason)`.
 fn repair_table_fail(reason: String) -> DdlPlanError {
-    DdlPlanError::from(tidb_dbterror::ERR_REPAIR_TABLE_FAIL.gen_with_stack_by_args(&[reason.into()]))
+    DdlPlanError::from(
+        tidb_dbterror::ERR_REPAIR_TABLE_FAIL.gen_with_stack_by_args(&[reason.into()]),
+    )
 }
 
 /// Go `checkAndOverridePartitionID`.

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! YEAR, BIT and ZEROFILL columns carry Go's `UnsignedFlag`
 //! (`processColumnFlags`), visible in arithmetic and in the catalog's column
 //! text, over the cop-backed TestKit stack (X11).
@@ -21,10 +20,13 @@ use super::sql_kit::*;
 use super::*;
 
 fn flag_table(tk: &mut Session) {
-    exec_all(tk, &[
-        "CREATE TABLE y (a YEAR, b BIT(8), c INT UNSIGNED, d INT ZEROFILL, e VARCHAR(5))",
-        "INSERT INTO y VALUES (1990, 1, 1, 1, 'x')",
-    ]);
+    exec_all(
+        tk,
+        &[
+            "CREATE TABLE y (a YEAR, b BIT(8), c INT UNSIGNED, d INT ZEROFILL, e VARCHAR(5))",
+            "INSERT INTO y VALUES (1990, 1, 1, 1, 'x')",
+        ],
+    );
 }
 
 #[test]
@@ -37,14 +39,30 @@ fn year_and_bit_columns_are_unsigned() {
         let refused = error(&mut tk, &sql);
         assert_eq!(
             (refused.code, refused.message.as_str()),
-            (1690, format!("BIGINT UNSIGNED value is out of range in '(test.y.{column} - 2000)'").as_str()),
+            (
+                1690,
+                format!("BIGINT UNSIGNED value is out of range in '(test.y.{column} - 2000)'")
+                    .as_str()
+            ),
             "{sql}"
         );
     }
-    assert_eq!(rows(&mut tk, "SELECT a + 0 FROM y"), vec![vec![Datum::UInt(1990)]]);
-    assert_eq!(rows(&mut tk, "SELECT a - 1000 FROM y"), vec![vec![Datum::UInt(990)]]);
-    assert_eq!(rows(&mut tk, "SELECT b + 0 FROM y"), vec![vec![Datum::UInt(1)]]);
-    assert_eq!(rows(&mut tk, "SELECT LENGTH(e) - 2000 FROM y"), vec![vec![Datum::Int(-1999)]]);
+    assert_eq!(
+        rows(&mut tk, "SELECT a + 0 FROM y"),
+        vec![vec![Datum::UInt(1990)]]
+    );
+    assert_eq!(
+        rows(&mut tk, "SELECT a - 1000 FROM y"),
+        vec![vec![Datum::UInt(990)]]
+    );
+    assert_eq!(
+        rows(&mut tk, "SELECT b + 0 FROM y"),
+        vec![vec![Datum::UInt(1)]]
+    );
+    assert_eq!(
+        rows(&mut tk, "SELECT LENGTH(e) - 2000 FROM y"),
+        vec![vec![Datum::Int(-1999)]]
+    );
 }
 
 /// The flags change no catalog text: `COLUMN_TYPE` is Go's `InfoSchemaStr`,
@@ -60,4 +78,3 @@ fn the_new_flags_change_no_catalog_text() {
         [["a", "year(4)"], ["b", "bit(8)"], ["c", "int unsigned"], ["d", "int(10) unsigned"], ["e", "varchar(5)"]]
     );
 }
-

@@ -437,21 +437,54 @@ pub const ACTION_MAP: &[(ActionType, &str)] = &[
         ActionType::ACTION_ALTER_TABLE_SET_REGION_SPLIT_POLICY,
         "alter table set region split policy",
     ),
-    (ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG, "create materialized view log"),
-    (ActionType::ACTION_CREATE_MATERIALIZED_VIEW, "create materialized view"),
-    (ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG, "drop materialized view log"),
-    (ActionType::ACTION_DROP_MATERIALIZED_VIEW, "drop materialized view"),
-    (ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH, "alter materialized view refresh"),
-    (ActionType::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE, "alter materialized view log purge"),
-    (ActionType::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES, "alter materialized view attributes"),
+    (
+        ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG,
+        "create materialized view log",
+    ),
+    (
+        ActionType::ACTION_CREATE_MATERIALIZED_VIEW,
+        "create materialized view",
+    ),
+    (
+        ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG,
+        "drop materialized view log",
+    ),
+    (
+        ActionType::ACTION_DROP_MATERIALIZED_VIEW,
+        "drop materialized view",
+    ),
+    (
+        ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH,
+        "alter materialized view refresh",
+    ),
+    (
+        ActionType::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE,
+        "alter materialized view log purge",
+    ),
+    (
+        ActionType::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES,
+        "alter materialized view attributes",
+    ),
     (
         ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
         "refresh materialized view complete out-of-place cutover",
     ),
-    (ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW, "create materialized view shadow table"),
-    (ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW, "drop materialized view shadow table"),
-    (ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY, "alter table affinity policy"),
-    (ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL, "recalculate storage class interval"),
+    (
+        ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW,
+        "create materialized view shadow table",
+    ),
+    (
+        ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW,
+        "drop materialized view shadow table",
+    ),
+    (
+        ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY,
+        "alter table affinity policy",
+    ),
+    (
+        ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL,
+        "recalculate storage class interval",
+    ),
     (
         ActionType::DEPRECATEDACTION_ALTER_TABLE_ALTER_PARTITION,
         "alter partition",

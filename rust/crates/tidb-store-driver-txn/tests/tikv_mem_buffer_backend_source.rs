@@ -21,12 +21,12 @@
 //! snapshot semantics come from the transcreated client-go `MemDB` in the
 //! vendored `tikv-client` crate — the composition Go ships in production.
 
-use tikv_client::transaction::unionstore::MemDb;
-use tidb_kv::{AssertionOp, BatchGetOptions, FlagsOp, Getter, GetOptions, Key, KvIterator};
-use tidb_store_driver_txn::driver::tikv_mem_buffer::TikvMemBufferError;
-use tidb_store_driver_txn::driver::tikv_mem_buffer::TikvMemBufferBackend;
-use tidb_store_driver_txn::driver::mem_buffer::MemBufferDriver;
+use tidb_kv::{AssertionOp, BatchGetOptions, FlagsOp, GetOptions, Getter, Key, KvIterator};
 use tidb_store_driver_txn::driver::mem_buffer::MemBufferBackend;
+use tidb_store_driver_txn::driver::mem_buffer::MemBufferDriver;
+use tidb_store_driver_txn::driver::tikv_mem_buffer::TikvMemBufferBackend;
+use tidb_store_driver_txn::driver::tikv_mem_buffer::TikvMemBufferError;
+use tikv_client::transaction::unionstore::MemDb;
 
 fn k(value: &str) -> Key {
     Key::from(value.as_bytes().to_vec())
@@ -155,11 +155,16 @@ fn staging_rolls_back_releases_and_exposes_touched_entries() {
     backend.set(k("staged"), b"1".to_vec()).unwrap();
     backend.cleanup(stage);
     assert_eq!(
-        backend.get(&k("base"), GetOptions::default()).unwrap().value,
+        backend
+            .get(&k("base"), GetOptions::default())
+            .unwrap()
+            .value,
         b"0".to_vec()
     );
     assert_eq!(
-        backend.get(&k("staged"), GetOptions::default()).unwrap_err(),
+        backend
+            .get(&k("staged"), GetOptions::default())
+            .unwrap_err(),
         TikvMemBufferError::NotFound
     );
 
@@ -167,7 +172,11 @@ fn staging_rolls_back_releases_and_exposes_touched_entries() {
     // entries the stage touched, with their flags.
     let stage = backend.staging();
     backend
-        .set_with_flags(k("staged"), b"2".to_vec(), &[FlagsOp::SetPresumeKeyNotExists])
+        .set_with_flags(
+            k("staged"),
+            b"2".to_vec(),
+            &[FlagsOp::SetPresumeKeyNotExists],
+        )
         .unwrap();
     let mut inspected = Vec::new();
     backend.inspect_stage(stage, &mut |key, flags, value| {
@@ -179,7 +188,10 @@ fn staging_rolls_back_releases_and_exposes_touched_entries() {
     assert_eq!(inspected[0].2, b"2".to_vec());
     backend.release(stage);
     assert_eq!(
-        backend.get(&k("staged"), GetOptions::default()).unwrap().value,
+        backend
+            .get(&k("staged"), GetOptions::default())
+            .unwrap()
+            .value,
         b"2".to_vec()
     );
 
@@ -195,7 +207,10 @@ fn staging_rolls_back_releases_and_exposes_touched_entries() {
     );
     backend.release(outer);
     assert_eq!(
-        backend.get(&k("outer"), GetOptions::default()).unwrap().value,
+        backend
+            .get(&k("outer"), GetOptions::default())
+            .unwrap()
+            .value,
         b"o".to_vec()
     );
 }
@@ -257,7 +272,10 @@ fn buffer_snapshots_exclude_the_active_stage_and_pipelined_views_are_empty() {
     let entries = drain(&mut iterator);
     assert_eq!(
         entries,
-        vec![(k("a"), b"staged".to_vec()), (k("b"), b"staged-only".to_vec())]
+        vec![
+            (k("a"), b"staged".to_vec()),
+            (k("b"), b"staged-only".to_vec())
+        ]
     );
 
     // Pipelined DML suppresses stable snapshot views through the driver.

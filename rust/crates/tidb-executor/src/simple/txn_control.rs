@@ -108,7 +108,11 @@ pub trait TxnControlExec<TxnOps: ?Sized>: TxnControlSession<TxnOps> {
     /// # Errors
     ///
     /// The statement's failure.
-    fn control_transaction_stmt(&mut self, stmt: &Stmt, txn: &mut TxnOps) -> Result<Option<bool>, DriverError> {
+    fn control_transaction_stmt(
+        &mut self,
+        stmt: &Stmt,
+        txn: &mut TxnOps,
+    ) -> Result<Option<bool>, DriverError> {
         let Stmt::Session(session_stmt) = stmt else {
             return Ok(None);
         };
@@ -148,7 +152,11 @@ pub trait TxnControlExec<TxnOps: ?Sized>: TxnControlSession<TxnOps> {
     /// # Errors
     ///
     /// The statement's failure.
-    fn execute_begin(&mut self, begin: &tidb_ast::BeginStmt, txn: &mut TxnOps) -> Result<(), DriverError> {
+    fn execute_begin(
+        &mut self,
+        begin: &tidb_ast::BeginStmt,
+        txn: &mut TxnOps,
+    ) -> Result<(), DriverError> {
         // `START TRANSACTION READ ONLY` is a no-op clause -- TiDB does not
         // actually stop writes -- so it goes through
         // `tidb_enable_noop_functions`, refusing with 1235 at the OFF
@@ -200,7 +208,11 @@ pub trait TxnControlExec<TxnOps: ?Sized>: TxnControlSession<TxnOps> {
     /// # Errors
     ///
     /// 1305 for an unknown savepoint.
-    fn execute_rollback_to_savepoint(&mut self, name: &str, txn: &mut TxnOps) -> Result<(), DriverError> {
+    fn execute_rollback_to_savepoint(
+        &mut self,
+        name: &str,
+        txn: &mut TxnOps,
+    ) -> Result<(), DriverError> {
         if self.rollback_to_savepoint(name, txn) {
             return Ok(());
         }
@@ -233,6 +245,7 @@ impl<TxnOps: ?Sized, T: TxnControlSession<TxnOps> + ?Sized> TxnControlExec<TxnOp
 /// Go `exeerrors.ErrSavepointNotExists`.
 fn savepoint_not_exists(name: &str) -> DriverError {
     DriverError::from(
-        tidb_exeerrors::ERR_SAVEPOINT_NOT_EXISTS.gen_with_stack_by_args(&["SAVEPOINT".into(), name.to_owned().into()]),
+        tidb_exeerrors::ERR_SAVEPOINT_NOT_EXISTS
+            .gen_with_stack_by_args(&["SAVEPOINT".into(), name.to_owned().into()]),
     )
 }

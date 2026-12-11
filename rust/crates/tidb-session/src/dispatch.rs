@@ -21,21 +21,19 @@
 //! DDL's implicit commit), then transaction control and `SET`, then the parsed
 //! dispatch over query/DML/DDL.
 
+use tidb_ast::{DmlStmt, SessionStmt, Stmt};
+use tidb_driver_error::DriverError;
+use tidb_executor::compiler::PlanCacheableChecker;
+use tidb_executor::compiler::PrepareExec;
 use tidb_executor::ddl_exec::TemporaryTableDdlExec;
 use tidb_executor::mem_table_retrieval::StmtMemTableRetrieval as _;
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
-use tidb_executor::compiler::PrepareExec;
-use tidb_planner::optimize::PlanCacheContext as _;
-use tidb_executor::compiler::PlanCacheableChecker;
-use tidb_ast::{DmlStmt, SessionStmt, Stmt};
 use tidb_infoschema::SessionExtendedInfoSchema;
-use tidb_driver_error::DriverError;
+use tidb_planner::optimize::PlanCacheContext as _;
 
-pub(crate) use tidb_executor::compiler::explain::variant_name;
 use crate::record_set::{PendingExecution, PendingQuery, QueryTransactionEnd};
-use crate::{
-    statement_kind_of, Session, StatementKind, StmtOutput, WarningLevel,
-};
+use crate::{statement_kind_of, Session, StatementKind, StmtOutput, WarningLevel};
+pub(crate) use tidb_executor::compiler::explain::variant_name;
 
 /// The `SELECT <exprs>` whose execution is Go `buildDo`'s Projection over a
 /// one-row TableDual.
@@ -85,9 +83,7 @@ fn sem_table_option(option: &tidb_ast::TableOption) -> tidb_sem_v2::TableOptionT
     match option {
         tidb_ast::TableOption::Ttl { .. } => tidb_sem_v2::TableOptionType::Ttl,
         tidb_ast::TableOption::TtlEnable(_) => tidb_sem_v2::TableOptionType::TtlEnable,
-        tidb_ast::TableOption::TtlJobInterval(_) => {
-            tidb_sem_v2::TableOptionType::TtlJobInterval
-        }
+        tidb_ast::TableOption::TtlJobInterval(_) => tidb_sem_v2::TableOptionType::TtlJobInterval,
         _ => tidb_sem_v2::TableOptionType::Other,
     }
 }
@@ -339,19 +335,30 @@ fn update_schema_if_necessary(
                 .fast_gen_by_args(&[tidb_hack::GoToLower::go_to_lower(&db).into(), table.into()]),
         )));
     };
-    let (tidb_infoschema::TableEntry::Kv(new_table), Some(tidb_infoschema::TableEntry::Kv(old_table))) =
-        (entry.as_ref(), catalog.get_in(db, table))
+    let (
+        tidb_infoschema::TableEntry::Kv(new_table),
+        Some(tidb_infoschema::TableEntry::Kv(old_table)),
+    ) = (entry.as_ref(), catalog.get_in(db, table))
     else {
         return Ok((
-            catalog.related_table_id_for_mdl(db, table).flatten().unwrap_or_default(),
+            catalog
+                .related_table_id_for_mdl(db, table)
+                .flatten()
+                .unwrap_or_default(),
             domain_schema_ver,
             false,
         ));
     };
     let new_info = new_table.meta();
     let old_info = old_table.meta();
-    let (new_id, new_revision) = { let info = new_info.read(); (info.id, info.revision) };
-    let (old_id, old_revision) = { let info = old_info.read(); (info.id, info.revision) };
+    let (new_id, new_revision) = {
+        let info = new_info.read();
+        (info.id, info.revision)
+    };
+    let (old_id, old_revision) = {
+        let info = old_info.read();
+        (info.id, info.revision)
+    };
     if new_id == old_id && new_revision == old_revision {
         // The same table: Go's overlay would hold what the image holds.
         return Ok((new_id, domain_schema_ver, false));
@@ -384,21 +391,24 @@ fn update_schema_if_necessary(
                 if column.state != tidb_model::SchemaState::PUBLIC {
                     continue;
                 }
-                let old_column = old
-                    .columns
-                    .iter_deref()
-                    .find(|old_column| old_column.read().name.lowercase() == column.name.lowercase());
+                let old_column = old.columns.iter_deref().find(|old_column| {
+                    old_column.read().name.lowercase() == column.name.lowercase()
+                });
                 if old_column.is_some_and(|old_column| old_column.read().id != column.id) {
                     tidb_log::info(
                         "public column changed",
                         &[
-                            tidb_log::Field::new("column", tidb_log::Value::Str(column.name.lowercase().to_owned())),
+                            tidb_log::Field::new(
+                                "column",
+                                tidb_log::Value::Str(column.name.lowercase().to_owned()),
+                            ),
                             tidb_log::Field::new("new id", tidb_log::Value::I64(column.id)),
                         ],
                     );
                     return Err(DriverError::from(
-                        tidb_domain::domain_errors::ERR_INFO_SCHEMA_CHANGED
-                            .gen_with_stack(format!("public column {} has changed", column.name.original())),
+                        tidb_domain::domain_errors::ERR_INFO_SCHEMA_CHANGED.gen_with_stack(
+                            format!("public column {} has changed", column.name.original()),
+                        ),
                     ));
                 }
             }
@@ -408,7 +418,9 @@ fn update_schema_if_necessary(
             let rebuilt = latest
                 .table_from_meta(&copy, db_id)
                 .map_err(DriverError::unsupported)?;
-            entry = std::sync::Arc::new(tidb_infoschema::TableEntry::Kv(std::sync::Arc::new(rebuilt)));
+            entry = std::sync::Arc::new(tidb_infoschema::TableEntry::Kv(std::sync::Arc::new(
+                rebuilt,
+            )));
         }
     }
     catalog.update_table_info(db, table, entry);
@@ -448,7 +460,9 @@ fn reads_as_select(stmt: &Stmt) -> bool {
     match stmt {
         Stmt::Query(_) => true,
         Stmt::Admin(admin) => match admin.as_ref() {
-            tidb_ast::AdminStmt::Explain(explain) => explain.statement().is_some_and(reads_as_select),
+            tidb_ast::AdminStmt::Explain(explain) => {
+                explain.statement().is_some_and(reads_as_select)
+            }
             _ => false,
         },
         _ => false,
@@ -465,8 +479,12 @@ impl Session {
         self.statement_is_staleness = reads_as_select(stmt) && self.is_staleness_txn();
         // Go `ExecStmt.Exec` verifies the statement provider's read timestamp.
         if self.statement_is_staleness {
-            if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertStaleTSO") {
-                let ts = self.historical_read_ts().expect("staleness statement read timestamp");
+            if let Some(value) =
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertStaleTSO")
+            {
+                let ts = self
+                    .historical_read_ts()
+                    .expect("staleness statement read timestamp");
                 assert_eq!((ts >> 18) / 1000, value.int() as u64, "different tso");
             }
         }
@@ -475,23 +493,34 @@ impl Session {
         let dml_ms = self.vars.dml_max_execution_time();
         let max_ms = match stmt {
             Stmt::Query(_) => {
-                if self.stmt_hints.has_max_execution_time { self.stmt_hints.max_execution_time }
-                else { self.vars.max_execution_time() }
+                if self.stmt_hints.has_max_execution_time {
+                    self.stmt_hints.max_execution_time
+                } else {
+                    self.vars.max_execution_time()
+                }
             }
             Stmt::Dml(dml) if dml_ms > 0 => {
-                let exempt = tidb_executor::stmt_ctx_build::ResetContextOfStmt::dml_timeout_exempt(self);
+                let exempt =
+                    tidb_executor::stmt_ctx_build::ResetContextOfStmt::dml_timeout_exempt(self);
                 let batch = match dml.as_ref() {
                     DmlStmt::Insert(_) => exempt.batch_insert,
                     DmlStmt::Delete(_) => exempt.batch_delete,
                     _ => false,
                 };
-                if exempt.all || batch { 0 } else { dml_ms }
+                if exempt.all || batch {
+                    0
+                } else {
+                    dml_ms
+                }
             }
             _ => 0,
         };
         let mut kv_context = self.statement_kv_context.get();
         kv_context.max_execution_deadline = (max_ms > 0).then(|| {
-            let elapsed = self.statement_observation.as_ref().map_or(std::time::Duration::ZERO, |obs| obs.started.elapsed());
+            let elapsed = self
+                .statement_observation
+                .as_ref()
+                .map_or(std::time::Duration::ZERO, |obs| obs.started.elapsed());
             std::time::SystemTime::now() - elapsed + std::time::Duration::from_millis(max_ms)
         });
         self.statement_kv_context.publish(kv_context);
@@ -583,7 +612,9 @@ impl Session {
         read: &tidb_executor::mem_table_retrieval::MemTableRead,
     ) -> Option<std::sync::Arc<dyn tidb_executor::mem_table_retrieval::MemTableRetriever>> {
         let retriever = crate::query_watch::RunawayWatchesRetriever(
-            self.domain_services().and_then(|services| services.domain.upgrade()).and_then(|domain| domain.runaway_manager()),
+            self.domain_services()
+                .and_then(|services| services.domain.upgrade())
+                .and_then(|domain| domain.runaway_manager()),
         );
         if tidb_executor::mem_table_retrieval::MemTableRetriever::serves(&retriever, read) {
             return Some(std::sync::Arc::new(retriever));
@@ -595,7 +626,8 @@ impl Session {
         if tidb_executor::mem_table_retrieval::MemTableRetriever::serves(&retriever, read) {
             return Some(std::sync::Arc::new(retriever));
         }
-        let retriever = tidb_executor::memtable_reader::InstanceStateRetriever::new(self.viewer_state());
+        let retriever =
+            tidb_executor::memtable_reader::InstanceStateRetriever::new(self.viewer_state());
         if tidb_executor::mem_table_retrieval::MemTableRetriever::serves(&retriever, read) {
             return Some(std::sync::Arc::new(retriever));
         }
@@ -614,11 +646,13 @@ impl Session {
         if tidb_executor::mem_table_retrieval::MemTableRetriever::serves(&retriever, read) {
             return Some(std::sync::Arc::new(retriever));
         }
-        let retriever = tidb_executor::account_state::VariablesRetriever::new(self.variables_state());
+        let retriever =
+            tidb_executor::account_state::VariablesRetriever::new(self.variables_state());
         if tidb_executor::mem_table_retrieval::MemTableRetriever::serves(&retriever, read) {
             return Some(std::sync::Arc::new(retriever));
         }
-        let retriever = tidb_executor::cluster_state::ClusterTablesRetriever::new(self.viewer_state());
+        let retriever =
+            tidb_executor::cluster_state::ClusterTablesRetriever::new(self.viewer_state());
         tidb_executor::mem_table_retrieval::MemTableRetriever::serves(&retriever, read)
             .then(|| std::sync::Arc::new(retriever) as _)
     }
@@ -930,7 +964,8 @@ impl Session {
         let parameters = execution.parameters();
         let plan_digest = execution.plan_digest_cell();
         self.set_statement_arbitration_key(prepared.sql());
-        self.active_resource_group.clone_from(&self.vars.resource_group);
+        self.active_resource_group
+            .clone_from(&self.vars.resource_group);
         self.statement_retargets_txn_resource_group = false;
         self.publish_statement_resource_group();
         self.begin_cached_prepared_query_boundary();
@@ -942,10 +977,13 @@ impl Session {
         // read's included) compiles again on the statement path, which sets
         // the statement's transaction context up first.
         let mut check_compile = false;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile", |_| {
-            self.record_assert("assertTxnManagerInCompile");
-            check_compile = true;
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile",
+            |_| {
+                self.record_assert("assertTxnManagerInCompile");
+                check_compile = true;
+            },
+        );
 
         let opened = execution.with_plan(|statement, physical| {
             self.apply_set_var_hints(statement)?;
@@ -998,7 +1036,9 @@ impl Session {
         if check_compile {
             self.assert_txn_manager_info_schema(None);
         }
-        if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertStmtCtxIsStaleness") {
+        if let Some(val) =
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertStmtCtxIsStaleness")
+        {
             self.assert_stmt_staleness(val.bool());
         }
         self.assert_executed_statement_path();
@@ -1195,7 +1235,11 @@ impl Session {
     /// autocommit records nothing (`IsAutoCommitTxn && IsReadOnly` returns
     /// before the store), so the hot point-read path pays nothing here
     /// either.
-    fn record_mdl_related_tables(&mut self, stmt: &Stmt, names: &[(String, String)]) -> Result<(), DriverError> {
+    fn record_mdl_related_tables(
+        &mut self,
+        stmt: &Stmt,
+        names: &[(String, String)],
+    ) -> Result<(), DriverError> {
         // Go's `IsAutoCommitTxn && StmtCtx.IsReadOnly` exemption does not
         // apply to locking reads. `SELECT ... FOR UPDATE/FOR SHARE` enters
         // the transaction's related-table map even when autocommit is on.
@@ -1244,7 +1288,10 @@ impl Session {
     /// `tryLockMDLAndUpdateSchemaIfNecessary` before the cached plan is looked
     /// up, so a table changed since the transaction began is the one the
     /// lookup's `RelateVersion` reads.
-    pub fn update_prepared_tables_for_plan_cache(&mut self, template: &Stmt) -> Result<(), DriverError> {
+    pub fn update_prepared_tables_for_plan_cache(
+        &mut self,
+        template: &Stmt,
+    ) -> Result<(), DriverError> {
         if !self.in_transaction() {
             return Ok(());
         }
@@ -1254,19 +1301,20 @@ impl Session {
             locked.clear();
         }
         let mut stmt = template.clone();
-        let names = tidb_planner::preprocess::preprocess(
-            &mut stmt,
-            &*self,
-        )
-        .map_err(tidb_executor::driver::planner_error_to_driver)?
-        .table_names;
+        let names = tidb_planner::preprocess::preprocess(&mut stmt, &*self)
+            .map_err(tidb_executor::driver::planner_error_to_driver)?
+            .table_names;
         self.record_mdl_related_tables(&stmt, &names)
     }
 
     /// Returns whether a table changed since the transaction began was
     /// swapped in: Go's `GetPlanFromPlanCache` step 3 then finds the cached
     /// plan's `RelateVersion` stale (`schemaNotMatch`) and replans.
-    fn record_mdl_related_table_names(&mut self, names: &[(String, String)], read_only: bool) -> Result<bool, DriverError> {
+    fn record_mdl_related_table_names(
+        &mut self,
+        names: &[(String, String)],
+        read_only: bool,
+    ) -> Result<bool, DriverError> {
         if let Ok(mut locked) = self.mdl_statement_tables.lock() {
             locked.clear();
         }
@@ -1301,7 +1349,8 @@ impl Session {
             .clone()
             .filter(|_| tidb_vardef::is_mdl_enabled(false))
             .filter(|_| self.snapshot_schema.is_none() && !self.is_staleness_txn());
-        let pessimistic_read_consistency = self.statement_is_pessimistic() && self.is_read_committed();
+        let pessimistic_read_consistency =
+            self.statement_is_pessimistic() && self.is_read_committed();
         let mut catalog = match self.lock_catalog() {
             Ok(catalog) => catalog,
             Err(_) => {
@@ -1318,7 +1367,10 @@ impl Session {
                     // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s
                     // internal-session skips (fd418040e3b).
                     if mode.skips_lock(
-                        crate::is_ddl_system_table(&tidb_hack::go_to_lower(db), &tidb_hack::go_to_lower(table)),
+                        crate::is_ddl_system_table(
+                            &tidb_hack::go_to_lower(db),
+                            &tidb_hack::go_to_lower(table),
+                        ),
                         sink.related_table(table_id).is_some(),
                         |read_only| sink.record_skipped(table_id, read_only),
                     ) {
@@ -1366,10 +1418,16 @@ impl Session {
     /// base table's log, the transaction schema's or else the latest one's,
     /// goes through the same lock and schema update as a named table.
     fn record_mdl_implicit_mlogs(&mut self, names: &[(String, String)]) -> Result<(), DriverError> {
-        let (Some(_), Some(latest)) = (self.mdl_related_tables.as_ref(), self.latest_info_schema.clone()) else {
+        let (Some(_), Some(latest)) = (
+            self.mdl_related_tables.as_ref(),
+            self.latest_info_schema.clone(),
+        ) else {
             return Ok(());
         };
-        if !tidb_vardef::is_mdl_enabled(false) || self.snapshot_schema.is_some() || self.is_staleness_txn() {
+        if !tidb_vardef::is_mdl_enabled(false)
+            || self.snapshot_schema.is_some()
+            || self.is_staleness_txn()
+        {
             return Ok(());
         }
         let latest = latest.latest();
@@ -1389,13 +1447,18 @@ impl Session {
                     if info.state != tidb_model::SchemaState::PUBLIC {
                         continue;
                     }
-                    let mlog_id = info.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+                    let mlog_id = info
+                        .materialized_view_base
+                        .as_ref()
+                        .map_or(0, |base| base.read().mlog_id);
                     (mlog_id, info.name.original().to_owned(), info.id)
                 };
                 if mlog_id == 0 {
                     continue;
                 }
-                let name_of = |table: &tidb_table::tables::TableCommon| table.meta().read().name.lowercase().to_owned();
+                let name_of = |table: &tidb_table::tables::TableCommon| {
+                    table.meta().read().name.lowercase().to_owned()
+                };
                 let mlog_name = match catalog.table_by_id(mlog_id) {
                     Some((_, mlog)) => name_of(mlog),
                     None => {
@@ -1408,9 +1471,9 @@ impl Session {
                             )));
                         };
                         let mlog_name = name_of(mlog);
-                        if let Some(entry) =
-                            latest.table_handle_by_key(&tidb_infoschema::CatalogTableKey::new(mlog_db, &mlog_name))
-                        {
+                        if let Some(entry) = latest.table_handle_by_key(
+                            &tidb_infoschema::CatalogTableKey::new(mlog_db, &mlog_name),
+                        ) {
                             catalog.update_table_info(mlog_db, &mlog_name, entry);
                         }
                         mlog_name
@@ -1692,7 +1755,10 @@ impl Session {
             locked.clear();
         }
         // Go `ResetContextOfStmt`'s new `StmtCtx`: no related tables yet.
-        self.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        self.stmt_related_table_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         // Go `ResetContextOfStmt`'s `PreserveFoundRows`, by the statement it
         // compiles (an EXECUTE's prepared statement).
         self.stmt_ctx_shared
@@ -1936,7 +2002,12 @@ impl Session {
             Some(ctx) => ctx,
             None => self.dml_stmt_ctx(&compiled.stmt)?,
         };
-        let CompiledDml { stmt, current_db, plan, .. } = &mut compiled;
+        let CompiledDml {
+            stmt,
+            current_db,
+            plan,
+            ..
+        } = &mut compiled;
         let Stmt::Dml(dml) = &*stmt else {
             unreachable!("a compiled DML statement")
         };
@@ -1944,7 +2015,9 @@ impl Session {
             (DmlStmt::Insert(insert), CompiledDmlPlan::Insert(plan)) => {
                 let result = self.retrieving_memory_tables(&ctx, |session| {
                     session.with_staged_catalog(|catalog| {
-                        tidb_executor::driver::run_compiled_insert(insert, catalog, current_db, &ctx, plan)
+                        tidb_executor::driver::run_compiled_insert(
+                            insert, catalog, current_db, &ctx, plan,
+                        )
                     })
                 });
                 self.drain_eval_warnings(&ctx);
@@ -1962,7 +2035,13 @@ impl Session {
             (DmlStmt::Update(update), CompiledDmlPlan::Update(plan)) => {
                 let result = self.retrieving_memory_tables(&ctx, |session| {
                     session.with_staged_catalog(|catalog| {
-                        tidb_executor::run_update_stmt_with_physical(update, catalog, current_db, &ctx, Some(&mut *plan))
+                        tidb_executor::run_update_stmt_with_physical(
+                            update,
+                            catalog,
+                            current_db,
+                            &ctx,
+                            Some(&mut *plan),
+                        )
                     })
                 });
                 self.drain_eval_warnings(&ctx);
@@ -1972,7 +2051,13 @@ impl Session {
             (DmlStmt::Delete(delete), CompiledDmlPlan::Delete(plan)) => {
                 let result = self.retrieving_memory_tables(&ctx, |session| {
                     session.with_staged_catalog(|catalog| {
-                        tidb_executor::run_delete_stmt_with_physical(delete, catalog, current_db, &ctx, Some(&mut *plan))
+                        tidb_executor::run_delete_stmt_with_physical(
+                            delete,
+                            catalog,
+                            current_db,
+                            &ctx,
+                            Some(&mut *plan),
+                        )
                     })
                 });
                 self.drain_eval_warnings(&ctx);
@@ -2002,7 +2087,8 @@ impl Session {
         warnings_start: usize,
     ) -> Result<(CompiledQuery, tidb_sessionctx::StmtContext), DriverError> {
         let current_db = self.vars.current_db.clone();
-        let ctx = self.with_plan_privilege_check(self.statement_context_for_stmt(&stmt, false), &stmt)?;
+        let ctx =
+            self.with_plan_privilege_check(self.statement_context_for_stmt(&stmt, false), &stmt)?;
         let Stmt::Query(query) = &stmt else {
             unreachable!("a locking SELECT")
         };
@@ -2142,25 +2228,31 @@ impl Session {
         self.with_catalog_retrieving(ctx, |catalog| {
             compiled = match select_plan {
                 Some(retained) if retained.schema_version == catalog.schema_version() => None,
-                _ => Some(tidb_executor::driver::compile_query_plan(query, catalog, current_db, ctx)?),
+                _ => Some(tidb_executor::driver::compile_query_plan(
+                    query, catalog, current_db, ctx,
+                )?),
             };
             Ok(())
         })?;
-        self.with_catalog_retrieving(ctx, |catalog| match (compiled.as_mut(), select_plan.as_mut()) {
-            (Some(physical), _) => {
-                tidb_executor::driver::open_compiled_query(query, physical, catalog, ctx)
+        self.with_catalog_retrieving(ctx, |catalog| {
+            match (compiled.as_mut(), select_plan.as_mut()) {
+                (Some(physical), _) => {
+                    tidb_executor::driver::open_compiled_query(query, physical, catalog, ctx)
+                }
+                (None, Some(retained)) => {
+                    *retained.used = true;
+                    tidb_executor::driver::open_query_meta_stmt_with_physical(
+                        query,
+                        Some(&mut *retained.physical),
+                        catalog,
+                        current_db,
+                        ctx,
+                    )
+                }
+                (None, None) => {
+                    unreachable!("a query compiles to a plan or keeps its retained one")
+                }
             }
-            (None, Some(retained)) => {
-                *retained.used = true;
-                tidb_executor::driver::open_query_meta_stmt_with_physical(
-                    query,
-                    Some(&mut *retained.physical),
-                    catalog,
-                    current_db,
-                    ctx,
-                )
-            }
-            (None, None) => unreachable!("a query compiles to a plan or keeps its retained one"),
         })
     }
 
@@ -2190,7 +2282,6 @@ impl Session {
         self.statement_in_select = self.statement_kind == StatementKind::Select;
     }
 
-
     /// Go `Compiler.Compile`, `runStmt` and `ExecStmt.buildExecutor` for the
     /// statement: their `assertTxnManagerInCompile`, `...InRunStmt` and
     /// `...AfterBuildExecutor` checks around the planning and execution below.
@@ -2206,21 +2297,30 @@ impl Session {
         // run once the statement set up its transaction context (a stale
         // read's, which a prepared `AS OF` sets while it plans), below.
         let mut check_compile = false;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile", |_| {
-            self.record_assert("assertTxnManagerInCompile");
-            check_compile = true;
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile",
+            |_| {
+                self.record_assert("assertTxnManagerInCompile");
+                check_compile = true;
+            },
+        );
         let mut check_run_stmt = false;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt", |_| {
-            self.record_assert("assertTxnManagerInRunStmt");
-            check_run_stmt = true;
-        });
-        let execution = self.plan_and_execute_parsed_statement(sql, stmt, prepared, select_plan, dml_plan);
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt",
+            |_| {
+                self.record_assert("assertTxnManagerInRunStmt");
+                check_run_stmt = true;
+            },
+        );
+        let execution =
+            self.plan_and_execute_parsed_statement(sql, stmt, prepared, select_plan, dml_plan);
         if execution.is_ok() && (check_compile || check_run_stmt) {
             self.assert_txn_manager_info_schema(None);
         }
         if execution.is_ok() {
-            if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertStmtCtxIsStaleness") {
+            if let Some(val) = tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/executor/assertStmtCtxIsStaleness",
+            ) {
                 self.assert_stmt_staleness(val.bool());
             }
             // Go `executorBuilder.buildExecute` (a text EXECUTE).
@@ -2254,20 +2354,32 @@ impl Session {
     /// inside the PREPARE, which Go's PREPARE does not run.)
     fn assert_executed_statement_path(&mut self) {
         if self.stmt_ctx_shared.short_point_get() {
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInShortPointGetPlan", |_| {
-                self.record_assert("assertTxnManagerInShortPointGetPlan");
-                assert!(!self.is_stmt_staleness(), "stale read should not reach the short point get");
-                self.assert_txn_manager_info_schema(None);
-            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/executor/assertTxnManagerInShortPointGetPlan",
+                |_| {
+                    self.record_assert("assertTxnManagerInShortPointGetPlan");
+                    assert!(
+                        !self.is_stmt_staleness(),
+                        "stale read should not reach the short point get"
+                    );
+                    self.assert_txn_manager_info_schema(None);
+                },
+            );
         }
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt", |_| {
-            self.record_assert("assertTxnManagerInRunStmt");
-            self.assert_txn_manager_info_schema(None);
-        });
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
-            self.record_assert("assertTxnManagerAfterBuildExecutor");
-            self.assert_txn_manager_info_schema(None);
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt",
+            |_| {
+                self.record_assert("assertTxnManagerInRunStmt");
+                self.assert_txn_manager_info_schema(None);
+            },
+        );
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor",
+            |_| {
+                self.record_assert("assertTxnManagerAfterBuildExecutor");
+                self.assert_txn_manager_info_schema(None);
+            },
+        );
     }
 
     fn plan_and_execute_parsed_statement(
@@ -2286,7 +2398,8 @@ impl Session {
         // Go `ResetContextOfStmt`: every statement's `StmtCtx.ResourceGroupName`
         // starts as the session's group (a RESOURCE_GROUP hint replaces it
         // after binding selection, below).
-        self.active_resource_group.clone_from(&self.vars.resource_group);
+        self.active_resource_group
+            .clone_from(&self.vars.resource_group);
         self.statement_retargets_txn_resource_group = false;
         self.publish_statement_resource_group();
         // Go `ResetContextOfStmt` sets the `In*Stmt` bits before any
@@ -2512,7 +2625,8 @@ impl Session {
         // pessimistic retry re-opens.
         if select_plan.is_none()
             && non_prepared.is_none()
-            && self.statement_read_shape_bound(&stmt) == tidb_executor::access_path::StatementReadShape::LockingRead
+            && self.statement_read_shape_bound(&stmt)
+                == tidb_executor::access_path::StatementReadShape::LockingRead
             && matches!(&stmt, Stmt::Query(query) if matches!(query.as_ref(),
                 tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_none()))
         {
@@ -2536,22 +2650,26 @@ impl Session {
                 // Go `buildSelectInto` wraps the target plan in a
                 // `SelectIntoExec`, which drains it into the file and answers
                 // no rows (the statement's affected rows are the rows written).
-                let finish_select = |mut record_set: tidb_executor::driver::RecordSet, ctx: tidb_sessionctx::StmtContext| {
-                    let into = match query.as_ref() {
-                        tidb_ast::QueryStmt::Select(select) => select.into_outfile.as_ref(),
-                        tidb_ast::QueryStmt::SetOpr(_) => None,
+                let finish_select =
+                    |mut record_set: tidb_executor::driver::RecordSet,
+                     ctx: tidb_sessionctx::StmtContext| {
+                        let into = match query.as_ref() {
+                            tidb_ast::QueryStmt::Select(select) => select.into_outfile.as_ref(),
+                            tidb_ast::QueryStmt::SetOpr(_) => None,
+                        };
+                        let Some(into) = into else {
+                            return Ok(PendingExecution::Query(PendingQuery::new(record_set, ctx)));
+                        };
+                        let mut exec = tidb_executor::select_into::SelectIntoExec::new(into);
+                        exec.open()?;
+                        let drained = exec.next(&mut record_set, &ctx);
+                        let closed = exec.close();
+                        record_set.finish()?;
+                        drained?;
+                        Ok(PendingExecution::Complete(
+                            tidb_executor::StmtOutput::Affected(closed?),
+                        ))
                     };
-                    let Some(into) = into else {
-                        return Ok(PendingExecution::Query(PendingQuery::new(record_set, ctx)));
-                    };
-                    let mut exec = tidb_executor::select_into::SelectIntoExec::new(into);
-                    exec.open()?;
-                    let drained = exec.next(&mut record_set, &ctx);
-                    let closed = exec.close();
-                    record_set.finish()?;
-                    drained?;
-                    Ok(PendingExecution::Complete(tidb_executor::StmtOutput::Affected(closed?)))
-                };
                 let tidb_ast::QueryStmt::Select(_) = &**query else {
                     let record_set =
                         self.compile_and_open_query(query, &mut select_plan, &current_db, &ctx)?;
@@ -2612,9 +2730,12 @@ impl Session {
                 // `tidb_enable_non_prepared_plan_cache_for_dml` switch, true
                 // by default) and sends the retained marker-bearing statement
                 // through the same plan cache as PREPARE.
-                if let Some(cached) =
-                    self.execute_non_prepared_cached_dml(&stmt, prepared, binding_sql.as_deref(), sql)?
-                {
+                if let Some(cached) = self.execute_non_prepared_cached_dml(
+                    &stmt,
+                    prepared,
+                    binding_sql.as_deref(),
+                    sql,
+                )? {
                     return Ok(cached);
                 }
                 match &**dml {
@@ -2778,10 +2899,12 @@ impl Session {
                         self.check_table_mode(&stmt)?;
                         // Physical ingest and the import task owner are still
                         // absent; successful validation must not write rows.
-                        tidb_executor_importer::import_into_options::validate_import_into_options(import)
-                            .and_then(|()| {
-                                Err(DriverError::unsupported("IMPORT INTO is not supported yet"))
-                            })
+                        tidb_executor_importer::import_into_options::validate_import_into_options(
+                            import,
+                        )
+                        .and_then(|()| {
+                            Err(DriverError::unsupported("IMPORT INTO is not supported yet"))
+                        })
                     }
                     DmlStmt::Call(_) => {
                         // go's unsupported-statement wall names the AST node:
@@ -2837,10 +2960,16 @@ impl Session {
             return Ok(());
         }
         let refused = |stmt: &Stmt| match stmt {
-            Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::ImportInto(_)) => Some("IMPORT INTO"),
+            Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::ImportInto(_)) => {
+                Some("IMPORT INTO")
+            }
             Stmt::Admin(admin) => match admin.as_ref() {
-                tidb_ast::AdminStmt::PurgeMaterializedViewLog(_) => Some("PURGE MATERIALIZED VIEW LOG"),
-                tidb_ast::AdminStmt::RefreshMaterializedView(_) => Some("REFRESH MATERIALIZED VIEW"),
+                tidb_ast::AdminStmt::PurgeMaterializedViewLog(_) => {
+                    Some("PURGE MATERIALIZED VIEW LOG")
+                }
+                tidb_ast::AdminStmt::RefreshMaterializedView(_) => {
+                    Some("REFRESH MATERIALIZED VIEW")
+                }
                 _ => None,
             },
             _ => None,
@@ -2856,9 +2985,9 @@ impl Session {
             stmt => refused(stmt),
         };
         if let Some(statement) = refused {
-            return Err(DriverError::from(tidb_terror::MysqlError::unknown(format!(
-                "cannot run {statement} in explicit transaction"
-            ))));
+            return Err(DriverError::from(tidb_terror::MysqlError::unknown(
+                format!("cannot run {statement} in explicit transaction"),
+            )));
         }
         Ok(())
     }
@@ -2897,7 +3026,10 @@ impl Session {
     /// itself: a top-level SELECT's lock, the read-only question for the
     /// statements it lists, and any DML; a lock inside a derived table or a
     /// view body, and every DDL, pass it.
-    pub fn validate_statement_read_only_in_staleness(&self, stmt: &Stmt) -> Result<(), DriverError> {
+    pub fn validate_statement_read_only_in_staleness(
+        &self,
+        stmt: &Stmt,
+    ) -> Result<(), DriverError> {
         // Go's server driver hands a `NonTransactionalDMLStmt` to
         // `HandleNonTransactionalDML` instead of `ExecuteStmt`, so this check
         // never sees it: `checkConstraint` refuses a pending snapshot or
@@ -2922,7 +3054,9 @@ impl Session {
             if let Stmt::Session(session) = stmt {
                 if let tidb_ast::SessionStmt::Execute { name, .. } = session.as_ref() {
                     return self.validate_execute_read_only_in_staleness(
-                        self.prepared_statements.get(name).map(|prepared| &prepared.statement),
+                        self.prepared_statements
+                            .get(name)
+                            .map(|prepared| &prepared.statement),
                     );
                 }
             }
@@ -2970,7 +3104,9 @@ impl Session {
                 tidb_ast::DmlStmt::Insert(_) | tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
             )
         ) {
-            return Err(DriverError::unsupported("GetForUpdateTS not supported for stalenessTxnProvider"));
+            return Err(DriverError::unsupported(
+                "GetForUpdateTS not supported for stalenessTxnProvider",
+            ));
         }
         Ok(())
     }
@@ -3032,7 +3168,9 @@ impl Session {
 
     /// The plan advisor of the session transaction's provider (Go
     /// `AdviseOptimizeWithPlan`), as its `OnStmtStart` published it.
-    pub(crate) fn txn_plan_advisor(&self) -> Option<std::sync::Arc<dyn tidb_sessionctx::TxnPlanAdvisor>> {
+    pub(crate) fn txn_plan_advisor(
+        &self,
+    ) -> Option<std::sync::Arc<dyn tidb_sessionctx::TxnPlanAdvisor>> {
         self.stmt_txn_plan_advisor.clone()
     }
 
@@ -3055,9 +3193,10 @@ impl Session {
     ) {
         // Go `IsAutoCommitTxn`.
         let auto_commit_txn = self.is_autocommit() && !self.in_transaction();
-        self.stmt_txn_plan_advisor = (self.historical_read_ts().is_none() && !self.txn_is_stale_read())
-            .then(|| provider.plan_advisor(self.retrying, self.rc_write_check_ts(), auto_commit_txn))
-            .flatten();
+        self.stmt_txn_plan_advisor = (self.historical_read_ts().is_none()
+            && !self.txn_is_stale_read())
+        .then(|| provider.plan_advisor(self.retrying, self.rc_write_check_ts(), auto_commit_txn))
+        .flatten();
     }
 
     /// Go `SessionVars.RcWriteCheckTS`, set by `tidb_rc_write_check_ts`.
@@ -3143,7 +3282,9 @@ impl Session {
     > {
         use tidb_planner::plan_cache_utils::SnapshotTsEvaluator;
         let as_of_error = |cause: &str| {
-            DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
+            DriverError::from(
+                tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]),
+            )
         };
         if !reads_as_select(statement) || preprocessed.table_names.is_empty() {
             return Ok((None, None));
@@ -3169,7 +3310,9 @@ impl Session {
         // Go `evaluateFromStmtTSOrSysVariable`.
         let txn_read_ts = self.vars.use_txn_read_ts();
         if txn_read_ts > 0 && stmt_ts > 0 {
-            return Err(as_of_error("can't use select as of while already set transaction as of"));
+            return Err(as_of_error(
+                "can't use select as of while already set transaction as of",
+            ));
         }
         let (ts, evaluator) = if stmt_ts > 0 {
             (stmt_ts, Some(SnapshotTsEvaluator::AsOf))
@@ -3207,7 +3350,10 @@ impl Session {
     /// Go `GetSessionSnapshotInfoSchema`: the information schema at `ts`,
     /// the one `@@tx_read_ts` or `tidb_snapshot` already loaded when it is
     /// that instant's. The store refuses a future ts.
-    fn snapshot_info_schema_at(&mut self, ts: u64) -> Result<SessionExtendedInfoSchema, DriverError> {
+    fn snapshot_info_schema_at(
+        &mut self,
+        ts: u64,
+    ) -> Result<SessionExtendedInfoSchema, DriverError> {
         if let Some((selected, catalog)) = &self.snapshot_schema {
             if *selected == ts {
                 return Ok(catalog.clone());
@@ -3236,19 +3382,27 @@ impl Session {
     ) -> Result<u64, DriverError> {
         use tidb_planner::plan_cache_utils::SnapshotTsEvaluator;
         let as_of_error = |cause: &str| {
-            DriverError::from(tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]))
+            DriverError::from(
+                tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[cause.to_owned().into()]),
+            )
         };
         if self.in_transaction() {
             return Err(as_of_error("as of timestamp can't be set in transaction."));
         }
         let stmt_ts = match evaluator {
-            SnapshotTsEvaluator::AsOf => unreachable!("the statement's own AS OF is evaluated with it"),
+            SnapshotTsEvaluator::AsOf => {
+                unreachable!("the statement's own AS OF is evaluated with it")
+            }
             SnapshotTsEvaluator::Ts(ts) => ts,
-            SnapshotTsEvaluator::ReadStaleness(seconds) => self.calculate_ts_with_read_staleness(seconds)?,
+            SnapshotTsEvaluator::ReadStaleness(seconds) => {
+                self.calculate_ts_with_read_staleness(seconds)?
+            }
         };
         // Go `evaluateFromStmtTSOrSysVariable`.
         if self.vars.use_txn_read_ts() > 0 {
-            return Err(as_of_error("can't use select as of while already set transaction as of"));
+            return Err(as_of_error(
+                "can't use select as of while already set transaction as of",
+            ));
         }
         Ok(stmt_ts)
     }
@@ -3303,13 +3457,13 @@ impl Session {
         // SafeTS (`GetStmtMinSafeTime`; zero without a store). A read above
         // the SafeTS is validated when its snapshot opens
         // (`ValidateSnapshotReadTS`).
-        let staleness_ms = i64::try_from(seconds.unsigned_abs().saturating_mul(1000)).unwrap_or(i64::MAX);
+        let staleness_ms =
+            i64::try_from(seconds.unsigned_abs().saturating_mul(1000)).unwrap_or(i64::MAX);
         let now_physical = tikv_client::oracle::extract_physical(now_ts);
         let min_physical = now_physical.saturating_sub(staleness_ms).max(0);
-        let min_safe_ts = self
-            .min_safe_ts_provider
-            .as_ref()
-            .map_or(0, |provider| provider(&tidb_config::tikvcfg::get_txn_scope_from_config()));
+        let min_safe_ts = self.min_safe_ts_provider.as_ref().map_or(0, |provider| {
+            provider(&tidb_config::tikvcfg::get_txn_scope_from_config())
+        });
         let safe_physical = tikv_client::oracle::extract_physical(min_safe_ts);
         let read_physical = safe_physical.clamp(min_physical, now_physical);
         Ok(tikv_client::oracle::compose_ts(read_physical, 0))
@@ -3359,27 +3513,40 @@ impl tidb_executor::builder::BuildSession for Session {
     ) -> Result<Vec<tidb_domain::cluster_topology::ClusterServer>, String> {
         match &self.test_set_config_server_info {
             Some(server_info) => server_info(),
-            None => tidb_executor::calibrate_resource::get_cluster_server_info(self.cluster_topology.as_deref(), warnings),
+            None => tidb_executor::calibrate_resource::get_cluster_server_info(
+                self.cluster_topology.as_deref(),
+                warnings,
+            ),
         }
     }
 
-    fn cluster_config_client(&self) -> Result<std::sync::Arc<tidb_executor::cluster_config::ClusterConfigClient>, String> {
+    fn cluster_config_client(
+        &self,
+    ) -> Result<std::sync::Arc<tidb_executor::cluster_config::ClusterConfigClient>, String> {
         match &self.cluster_config {
             Some(client) => Ok(std::sync::Arc::clone(client)),
-            None => tidb_executor::cluster_config::ClusterConfigClient::new(&Default::default()).map(std::sync::Arc::new),
+            None => tidb_executor::cluster_config::ClusterConfigClient::new(&Default::default())
+                .map(std::sync::Arc::new),
         }
     }
 
     fn set_config_http_handler(
         &self,
-    ) -> Option<std::sync::Arc<dyn Fn(&str, String) -> Result<(u16, String, String), String> + Send + Sync>> {
+    ) -> Option<
+        std::sync::Arc<dyn Fn(&str, String) -> Result<(u16, String, String), String> + Send + Sync>,
+    > {
         self.test_set_config_http_handler.clone()
     }
 
-    fn alter_ddl_job(&mut self, alter: &tidb_planner::common_plans::AlterDdlJob) -> Result<(), DriverError> {
+    fn alter_ddl_job(
+        &mut self,
+        alter: &tidb_planner::common_plans::AlterDdlJob,
+    ) -> Result<(), DriverError> {
         match self.domain_services() {
             Some(services) => services.ddl.alter_ddl_job(alter),
-            None => Err(DriverError::Mysql(tidb_executor::operate_ddl_jobs::ddl_job_not_running(alter.job_id))),
+            None => Err(DriverError::Mysql(
+                tidb_executor::operate_ddl_jobs::ddl_job_not_running(alter.job_id),
+            )),
         }
     }
 }

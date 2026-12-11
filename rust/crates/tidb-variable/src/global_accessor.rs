@@ -131,9 +131,10 @@ pub trait GlobalVarAccessor: crate::GlobalSysvarAccessor + std::fmt::Debug {
     /// Go's typed `vardef.EnableNoopVariables` (`tidb_enable_noop_variables`).
     fn enable_noop_variables(&self) -> bool {
         self.get(tidb_vardef::tidb_vars::TIDB_ENABLE_NOOP_VARIABLES)
-            .map_or(tidb_vardef::defaults::DEF_TIDB_ENABLE_NOOP_VARIABLES, |value| {
-                value.eq_ignore_ascii_case("ON") || value == "1"
-            })
+            .map_or(
+                tidb_vardef::defaults::DEF_TIDB_ENABLE_NOOP_VARIABLES,
+                |value| value.eq_ignore_ascii_case("ON") || value == "1",
+            )
     }
 
     /// Go `SysVar.SetGlobal` for a variable another package registered

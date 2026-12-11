@@ -22,9 +22,9 @@
 //! with no front end has none of it, which is why every check falls back to
 //! "unrestricted" rather than "denied".
 
+use std::sync::Arc;
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use tidb_privilege::PrivilegeTypeExt;
-use std::sync::Arc;
 
 use tidb_ast::{SessionStmt, Stmt};
 
@@ -101,7 +101,9 @@ impl Session {
     /// manager as "miss privilege checker" and refuse; this tier's in-process
     /// sessions legitimately have none, so they pass instead -- the rule
     /// every check here already followed, now stated once.
-    pub(crate) fn privilege_context(&self) -> Option<(&tidb_privilege::PrivilegeRegistry, &str, &str)> {
+    pub(crate) fn privilege_context(
+        &self,
+    ) -> Option<(&tidb_privilege::PrivilegeRegistry, &str, &str)> {
         if self.privilege_bypassed {
             return None;
         }
@@ -165,7 +167,11 @@ impl Session {
             extension_access_check_funcs: &[],
             auth_plugin: None,
         }
-        .has_explicitly_granted_dynamic_privilege(self.active_roles(), REPLICA_WRITER_ADMIN_PRIV, false)
+        .has_explicitly_granted_dynamic_privilege(
+            self.active_roles(),
+            REPLICA_WRITER_ADMIN_PRIV,
+            false,
+        )
     }
 
     /// Go `privilege.CanWriteReadOnlySchema` (bf712cf67f6): the explicit
@@ -175,14 +181,19 @@ impl Session {
     #[must_use]
     pub fn can_write_read_only_schema(&self, database: &str) -> bool {
         self.has_explicit_replica_writer_admin()
-            || self.schema_read_only_bypass.iter().any(|target| target == database)
+            || self
+                .schema_read_only_bypass
+                .iter()
+                .any(|target| target == database)
     }
 
     /// An owned [`Self::has_explicit_replica_writer_admin`] (asked with
     /// `None`) and [`Self::can_write_read_only_schema`] (`Some(database)`)
     /// for the statement context.
     #[must_use]
-    pub(crate) fn schema_read_only_write_check(&self) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
+    pub(crate) fn schema_read_only_write_check(
+        &self,
+    ) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
         let bypass = self.schema_read_only_bypass.clone();
         let account = match (self.current_identity(), self.privileges.as_ref()) {
             (Some((user, host)), Some(registry)) => Some((
@@ -198,17 +209,23 @@ impl Session {
             return None;
         }
         Some(Arc::new(move |database: Option<&str>| {
-            let admin = account.as_ref().is_some_and(|(registry, user, host, roles, bypassed)| {
-                *bypassed
-                    || tidb_privilege::UserPrivileges {
-                        user,
-                        host,
-                        handle: registry,
-                        extension_access_check_funcs: &[],
-                        auth_plugin: None,
-                    }
-                    .has_explicitly_granted_dynamic_privilege(roles, REPLICA_WRITER_ADMIN_PRIV, false)
-            });
+            let admin = account
+                .as_ref()
+                .is_some_and(|(registry, user, host, roles, bypassed)| {
+                    *bypassed
+                        || tidb_privilege::UserPrivileges {
+                            user,
+                            host,
+                            handle: registry,
+                            extension_access_check_funcs: &[],
+                            auth_plugin: None,
+                        }
+                        .has_explicitly_granted_dynamic_privilege(
+                            roles,
+                            REPLICA_WRITER_ADMIN_PRIV,
+                            false,
+                        )
+                });
             admin || database.is_some_and(|database| bypass.iter().any(|target| target == database))
         }))
     }
@@ -555,17 +572,17 @@ impl Session {
             &self.vars.current_db,
             |dml| {
                 self.with_planning_catalog(|catalog| {
-                    tidb_executor::driver::dml_visit_info(
-                        dml,
-                        catalog,
-                        &self.vars.current_db,
-                        &ctx,
-                    )
+                    tidb_executor::driver::dml_visit_info(dml, catalog, &self.vars.current_db, &ctx)
                 })
             },
             |query| {
                 self.with_planning_catalog(|catalog| {
-                    tidb_executor::driver::query_visit_info(query, catalog, &self.vars.current_db, &ctx)
+                    tidb_executor::driver::query_visit_info(
+                        query,
+                        catalog,
+                        &self.vars.current_db,
+                        &ctx,
+                    )
                 })
             },
             |stmt| self.statement_visit_infos(stmt, &ctx),
@@ -638,17 +655,28 @@ impl Session {
     ) -> Result<(), DriverError> {
         let current_db = self.vars.current_db.clone();
         self.with_planning_catalog(|catalog| {
-            tidb_executor::driver::optimize_refresh_implement(plan, catalog, &current_db, ctx, self, retained_upper_tso)
+            tidb_executor::driver::optimize_refresh_implement(
+                plan,
+                catalog,
+                &current_db,
+                ctx,
+                self,
+                retained_upper_tso,
+            )
         })
     }
 
     /// Go `GetTxnManager(sctx).GetStmtForUpdateTS()` under the statement's
     /// provider, through the statement's bound store.
     fn stmt_for_update_ts_of(ctx: &tidb_sessionctx::StmtContext) -> Result<u64, DriverError> {
-        let store = ctx
-            .txn_store()
-            .ok_or_else(|| DriverError::from(tidb_terror::MysqlError::unknown("RefreshMaterializedViewImplementStmt: invalid transaction")))?;
-        store.stmt_for_update_ts().map_err(|error| DriverError::from(tidb_terror::MysqlError::unknown(error.to_string())))
+        let store = ctx.txn_store().ok_or_else(|| {
+            DriverError::from(tidb_terror::MysqlError::unknown(
+                "RefreshMaterializedViewImplementStmt: invalid transaction",
+            ))
+        })?;
+        store
+            .stmt_for_update_ts()
+            .map_err(|error| DriverError::from(tidb_terror::MysqlError::unknown(error.to_string())))
     }
 
     /// Go `Compile` for a statement that is not a query or DML: the plan,
@@ -674,7 +702,9 @@ impl Session {
             let Some((mut plan, _, ctx)) = self.build_statement_plan(stmt)? else {
                 return Ok(None);
             };
-            self.optimize_refresh_implement(&mut plan, &ctx, &|| Self::stmt_for_update_ts_of(&ctx))?;
+            self.optimize_refresh_implement(&mut plan, &ctx, &|| {
+                Self::stmt_for_update_ts_of(&ctx)
+            })?;
             self.drain_eval_warnings(&ctx);
             return Ok(Some(plan));
         }
@@ -711,7 +741,12 @@ impl Session {
         if self.vars.in_set_session_states_stmt {
             return;
         }
-        self.vars.prev_row_count = if self.statement_kind == crate::classify::StatementKind::Select { -1 } else { 0 };
+        self.vars.prev_row_count = if self.statement_kind == crate::classify::StatementKind::Select
+        {
+            -1
+        } else {
+            0
+        };
     }
 
     pub fn compile_statement(
@@ -739,7 +774,9 @@ impl Session {
         let executor = match CompiledExecutor::of(&plan) {
             // A routed ANALYZE is not built again, so its planner warnings
             // stay with the plan.
-            CompiledExecutor::Analyze(plan, _) => CompiledExecutor::Analyze(plan, Some(BuildContext(build_ctx))),
+            CompiledExecutor::Analyze(plan, _) => {
+                CompiledExecutor::Analyze(plan, Some(BuildContext(build_ctx)))
+            }
             executor => executor,
         };
         let requests: Vec<_> = visits
@@ -751,7 +788,11 @@ impl Session {
         self.precompiled = Some(PrecompiledStatement {
             stmt: walked.clone(),
             requests,
-            preprocessed: Some(PrecompiledPreprocess { original: stmt.clone(), walked, scan }),
+            preprocessed: Some(PrecompiledPreprocess {
+                original: stmt.clone(),
+                walked,
+                scan,
+            }),
         });
         Ok(executor)
     }
@@ -866,7 +907,10 @@ impl Session {
             let insert_target = match stmt {
                 tidb_ast::Stmt::Dml(dml) => match &**dml {
                     tidb_ast::DmlStmt::Insert(insert) => {
-                        tidb_executor::table_privilege::split_path(&insert.table, &self.vars.current_db)
+                        tidb_executor::table_privilege::split_path(
+                            &insert.table,
+                            &self.vars.current_db,
+                        )
                     }
                     _ => None,
                 },
@@ -874,7 +918,10 @@ impl Session {
             };
             insert_target
                 .into_iter()
-                .chain(tidb_executor::table_privilege::read_tables(stmt, &self.vars.current_db))
+                .chain(tidb_executor::table_privilege::read_tables(
+                    stmt,
+                    &self.vars.current_db,
+                ))
                 .filter(|(schema, table)| {
                     catalog.table_in(schema, table).is_none()
                         && !self.is_local_temporary_table(schema, table)
@@ -884,9 +931,12 @@ impl Session {
         for (schema, table) in missing {
             if !self.has_any_scoped_privilege(&schema, &table, u64::MAX) {
                 return Err(DriverError::from(
-                    tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(
-                        &[command.into(), user.into(), host.into(), table.into()],
-                    ),
+                    tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
+                        command.into(),
+                        user.into(),
+                        host.into(),
+                        table.into(),
+                    ]),
                 ));
             }
         }
@@ -988,7 +1038,10 @@ impl Session {
         }
         for warning in std::mem::take(&mut scan.noop_warnings) {
             if warning.message().contains("SQL_CALC_FOUND_ROWS")
-                && self.warnings.iter().any(|existing| existing.message() == warning.message())
+                && self
+                    .warnings
+                    .iter()
+                    .any(|existing| existing.message() == warning.message())
             {
                 continue;
             }
@@ -1048,7 +1101,9 @@ impl Session {
     /// statement's `PlanBuilder` visit infos
     /// ([`tidb_executor::table_privilege::check_plan_privilege`]), and filing
     /// the tables it checked with the statement's observation.
-    pub(crate) fn plan_privilege_check(&self) -> tidb_executor::table_privilege::PlanPrivilegeCheck {
+    pub(crate) fn plan_privilege_check(
+        &self,
+    ) -> tidb_executor::table_privilege::PlanPrivilegeCheck {
         let account = self.privilege_context().map(|(registry, user, host)| {
             (
                 registry.clone(),
@@ -1212,11 +1267,9 @@ fn check_privilege_requests(
                     {
                         true
                     }
-                    TemporaryPrivilege::CreateLocal => has_scoped(
-                        &request.database,
-                        "",
-                        tidb_mysql::CreateTMPTablePriv,
-                    ),
+                    TemporaryPrivilege::CreateLocal => {
+                        has_scoped(&request.database, "", tidb_mysql::CreateTMPTablePriv)
+                    }
                     _ => {
                         has_scoped(&request.database, &request.table, request.privilege)
                             || request.also_granted_by.iter().any(|privilege| {
@@ -1238,12 +1291,9 @@ fn check_privilege_requests(
                 // Go `ErrPrivilegeCheckFail.GenWithStackByArgs(v.dynamicPrivs)`
                 // prints the slice.
                 return Err(DriverError::from(
-                    tidb_plannererrors::ERR_PRIVILEGE_CHECK_FAIL
-                        .gen_with_stack_by_args(&[(format!(
-                            "[{}]",
-                            request.dynamic_privileges.join(" ")
-                        ))
-                        .into()]),
+                    tidb_plannererrors::ERR_PRIVILEGE_CHECK_FAIL.gen_with_stack_by_args(&[
+                        (format!("[{}]", request.dynamic_privileges.join(" "))).into(),
+                    ]),
                 ));
             }
             if request.view_no_explain {
@@ -1268,32 +1318,27 @@ fn check_privilege_requests(
                 // `requireInsertAndSelectPriv`).
                 match &request.table_error_override {
                     Some((command, table)) => DriverError::from(
-                        tidb_plannererrors::ERR_TABLEACCESS_DENIED
-                            .gen_with_stack_by_args(&[
-                                command.into(),
-                                user.into(),
-                                host.into(),
-                                table.clone().into(),
-                            ]),
+                        tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
+                            command.into(),
+                            user.into(),
+                            host.into(),
+                            table.clone().into(),
+                        ]),
                     ),
                     None => DriverError::from(
-                        tidb_plannererrors::ERR_TABLEACCESS_DENIED
-                            .gen_with_stack_by_args(&[
-                                request.privilege.print_name().into(),
-                                user.into(),
-                                host.into(),
-                                (go_to_lower(&request.table)).into(),
-                            ]),
+                        tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
+                            request.privilege.print_name().into(),
+                            user.into(),
+                            host.into(),
+                            (go_to_lower(&request.table)).into(),
+                        ]),
                     ),
                 }
             } else {
                 DriverError::from(
-                    tidb_plannererrors::ERR_PRIVILEGE_CHECK_FAIL
-                        .gen_with_stack_by_args(&[(request
-                            .privilege
-                            .check_fail_name()
-                            .to_owned())
-                        .into()]),
+                    tidb_plannererrors::ERR_PRIVILEGE_CHECK_FAIL.gen_with_stack_by_args(&[
+                        (request.privilege.check_fail_name().to_owned()).into(),
+                    ]),
                 )
             });
         }
@@ -1364,7 +1409,11 @@ impl Session {
     pub fn retain_process_statement(&self, sql: &str) -> Option<process::ProcessStatementGuard> {
         let text = self.statement_text(sql);
         self.process.as_ref().map(|guard| {
-            guard.statement_started(&text, self.vars.current_db.clone(), self.server_status_2_str())
+            guard.statement_started(
+                &text,
+                self.vars.current_db.clone(),
+                self.server_status_2_str(),
+            )
         })
     }
 
@@ -1409,7 +1458,10 @@ impl Session {
     /// one session hands them all the same handle to reproduce that; a
     /// session that never gets one keeps its own empty pair, which is what a
     /// single-session embedding wants.
-    pub fn attach_pushdown_blacklists(&mut self, blacklists: tidb_executor::blacklist::PushdownBlacklists) {
+    pub fn attach_pushdown_blacklists(
+        &mut self,
+        blacklists: tidb_executor::blacklist::PushdownBlacklists,
+    ) {
         self.pushdown_blacklists = blacklists;
     }
 
@@ -1641,7 +1693,8 @@ impl Session {
         service: std::sync::Arc<dyn tidb_sessionctx::advisory_lock_state::AdvisoryLockService>,
     ) {
         self.advisory_locks.release_all();
-        self.advisory_locks = tidb_sessionctx::advisory_lock_state::AdvisoryLockSession::new(service);
+        self.advisory_locks =
+            tidb_sessionctx::advisory_lock_state::AdvisoryLockSession::new(service);
         if let Some(connection_id) = self.vars.connection_id {
             self.advisory_locks.set_owner(connection_id);
         }
@@ -1686,12 +1739,10 @@ impl Session {
             Stmt::Session(session) if matches!(*session, SessionStmt::SetPassword(_)) => Ok(()),
             Stmt::Admin(admin) if matches!(*admin, tidb_ast::AdminStmt::AlterUser(_)) => Ok(()),
             _ => Err(DriverError::from(
-                tidb_exeerrors::ERR_MUST_CHANGE_PASSWORD
-                    .gen_with_stack_by_args(&[]),
+                tidb_exeerrors::ERR_MUST_CHANGE_PASSWORD.gen_with_stack_by_args(&[]),
             )),
         }
     }
-
 }
 
 /// Go `plannererrors.ErrViewNoExplain` (1345).
@@ -1764,7 +1815,10 @@ pub enum CompiledExecutor {
     Ddl,
     /// Go `AnalyzeExec` (`core.Analyze`), with the plan it executes and the
     /// statement context its build appended the planner's warnings to.
-    Analyze(Box<tidb_planner::plan_builder::analyze::Analyze>, Option<BuildContext>),
+    Analyze(
+        Box<tidb_planner::plan_builder::analyze::Analyze>,
+        Option<BuildContext>,
+    ),
     /// Go `LoadStatsExec` (`core.LoadStats`).
     LoadStats,
     /// Go `LockStatsExec` / `UnlockStatsExec`.
@@ -1838,7 +1892,9 @@ impl Session {
     /// The session's half of `sequenceOperator.checkReadOnly`: the latest
     /// schema's read-only databases (`GetLatestISWithoutSessExt`) and the
     /// replica-writer bypass, for the statement context.
-    pub(crate) fn sequence_read_only_check(&self) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
+    pub(crate) fn sequence_read_only_check(
+        &self,
+    ) -> Option<tidb_sessionctx::SequenceReadOnlyCheck> {
         // The flags are read when the statement context is built: evaluation
         // runs under the session's catalog lock.
         let read_only: std::collections::BTreeMap<String, String> = {
@@ -1849,9 +1905,12 @@ impl Session {
                 .into_iter()
                 .filter_map(|database| {
                     let database = database.read();
-                    database
-                        .read_only
-                        .then(|| (database.name.lowercase().to_owned(), database.name.original().to_owned()))
+                    database.read_only.then(|| {
+                        (
+                            database.name.lowercase().to_owned(),
+                            database.name.original().to_owned(),
+                        )
+                    })
                 })
                 .collect()
         };
@@ -1863,10 +1922,14 @@ impl Session {
             let Some(name) = read_only.get(&tidb_hack::go_to_lower(db.to_owned())) else {
                 return Ok(());
             };
-            if can_write.as_ref().is_some_and(|check| check(Some(&tidb_hack::go_to_lower(name.clone())))) {
+            if can_write
+                .as_ref()
+                .is_some_and(|check| check(Some(&tidb_hack::go_to_lower(name.clone()))))
+            {
                 return Ok(());
             }
-            Err(tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.clone().into()]))
+            Err(tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE
+                .gen_with_stack_by_args(&[name.clone().into()]))
         }))
     }
 }
@@ -1921,7 +1984,9 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
 
     fn auth_user(&self) -> Option<(String, String)> {
         self.vars.current_user.as_ref().and_then(|identity| {
-            identity.split_once('@').map(|(user, host)| (user.to_owned(), host.to_owned()))
+            identity
+                .split_once('@')
+                .map(|(user, host)| (user.to_owned(), host.to_owned()))
         })
     }
 
@@ -1929,17 +1994,25 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         self.in_prepare || self.binary_prepared_execution
     }
 
-    fn table_by_name(&self, path: &[String], verb: &'static str) -> Result<(), tidb_planner_core_base::PlanError> {
+    fn table_by_name(
+        &self,
+        path: &[String],
+        verb: &'static str,
+    ) -> Result<(), tidb_planner_core_base::PlanError> {
         use tidb_planner_core_base::PlanError;
         let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)
-            .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
+            .map_err(|_| {
+            PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]))
+        })?;
         let (database, name) = (tidb_hack::go_to_lower(database), name.to_owned());
         // The session's infoschema Go resolves through carries its LOCAL
         // temporary tables (`AttachLocalTemporaryTableInfoSchema`).
         if self.is_local_temporary_table(&database, &name) {
             return Ok(());
         }
-        let shared = self.lock_catalog().map_err(|error| PlanError::internal(error.to_string()))?;
+        let shared = self
+            .lock_catalog()
+            .map_err(|error| PlanError::internal(error.to_string()))?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
         if catalog.table_in(&database, &name).is_some() {
             return Ok(());
@@ -1947,12 +2020,14 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         drop(shared);
         if let Some((_, user, host)) = self.privilege_context() {
             if !self.has_any_scoped_privilege(&database, &name, tidb_privilege::all_priv_mask()) {
-                return Err(PlanError::from(tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
-                    verb.into(),
-                    user.to_owned().into(),
-                    host.to_owned().into(),
-                    name.into(),
-                ])));
+                return Err(PlanError::from(
+                    tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
+                        verb.into(),
+                        user.to_owned().into(),
+                        host.to_owned().into(),
+                        name.into(),
+                    ]),
+                ));
             }
         }
         Err(PlanError::from(
@@ -1964,11 +2039,18 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
     fn like_source_info(
         &self,
         path: &[String],
-    ) -> Result<Option<tidb_model::GoShared<tidb_model::TableInfo>>, tidb_planner_core_base::PlanError> {
+    ) -> Result<
+        Option<tidb_model::GoShared<tidb_model::TableInfo>>,
+        tidb_planner_core_base::PlanError,
+    > {
         use tidb_planner_core_base::PlanError;
         let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)
-            .map_err(|_| PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])))?;
-        let shared = self.lock_catalog().map_err(|error| PlanError::internal(error.to_string()))?;
+            .map_err(|_| {
+            PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]))
+        })?;
+        let shared = self
+            .lock_catalog()
+            .map_err(|error| PlanError::internal(error.to_string()))?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
         match catalog.table_in(database, name) {
             Some(tidb_infoschema::TableEntry::Kv(table)) => Ok(Some(table.meta())),
@@ -1985,25 +2067,38 @@ impl tidb_planner::preprocess::PreprocessContext for Session {
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
         let database = catalog.schema_by_name(db)?;
         let database = database.read();
-        database.read_only.then(|| database.name.original().to_owned())
+        database
+            .read_only
+            .then(|| database.name.original().to_owned())
     }
 
     fn latest_read_only_schema(&self, db: &str) -> Option<String> {
         let shared = self.lock_catalog().ok()?;
         let database = shared.schema_by_name(db)?;
         let database = database.read();
-        database.read_only.then(|| database.name.original().to_owned())
+        database
+            .read_only
+            .then(|| database.name.original().to_owned())
     }
 
     fn can_write_read_only_schema(&self, db_lower: &str) -> bool {
         Session::can_write_read_only_schema(self, db_lower)
     }
 
-    fn resolved_table(&self, path: &[String]) -> Option<(String, tidb_model::GoShared<tidb_model::TableInfo>)> {
-        let (database, name) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db).ok()?;
+    fn resolved_table(
+        &self,
+        path: &[String],
+    ) -> Option<(String, tidb_model::GoShared<tidb_model::TableInfo>)> {
+        let (database, name) =
+            tidb_infoschema::split_table_path_pub(path, &self.vars.current_db).ok()?;
         let shared = self.lock_catalog().ok()?;
         let catalog = self.txn_ctx_stale_catalog().unwrap_or(&*shared);
-        let stored = catalog.schema_by_name(database)?.read().name.original().to_owned();
+        let stored = catalog
+            .schema_by_name(database)?
+            .read()
+            .name
+            .original()
+            .to_owned();
         if let Some(table) = self.local_temporary_table(&tidb_hack::go_to_lower(database), name) {
             return Some((stored, table.meta()));
         }

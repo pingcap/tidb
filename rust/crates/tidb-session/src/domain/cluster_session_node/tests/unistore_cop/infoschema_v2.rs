@@ -338,7 +338,10 @@ fn test_info_schema_cached_auto_increment() {
     rows(&mut tk, "use test");
     tidb_autoid::set_step(1);
     rows(&mut tk, "set @@global.tidb_schema_cache_size = 0;");
-    rows(&mut tk, "create table t (a int primary key auto_increment);");
+    rows(
+        &mut tk,
+        "create table t (a int primary key auto_increment);",
+    );
     let auto_inc_query =
         "select auto_increment from information_schema.tables where table_name = 't' and table_schema = 'test';";
     let auto_inc = |tk: &mut Session| displayed(rows(tk, auto_inc_query));
@@ -347,7 +350,10 @@ fn test_info_schema_cached_auto_increment() {
     rows(&mut tk, "insert into t values (),(),();");
     assert_eq!(auto_inc(&mut tk), [["4"]]);
 
-    rows(&mut tk, "set @@global.tidb_schema_cache_size = 1024 * 1024 * 1024;");
+    rows(
+        &mut tk,
+        "set @@global.tidb_schema_cache_size = 1024 * 1024 * 1024;",
+    );
     rows(&mut tk, "create table t1 (a int);"); // trigger infoschema cache reload
     assert_eq!(auto_inc(&mut tk), [["0"]]);
     rows(&mut tk, "insert into t values ();");

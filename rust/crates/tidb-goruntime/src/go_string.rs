@@ -46,7 +46,10 @@ enum GoStringBacking {
     Vec(Arc<Vec<u8>>, Range<usize>),
     Bytes(Arc<bytes::Bytes>, Range<usize>),
     Utf8(Arc<String>, Range<usize>),
-    Inline { bytes: [u8; INLINE_SNAPSHOT_BYTES], len: u8 },
+    Inline {
+        bytes: [u8; INLINE_SNAPSHOT_BYTES],
+        len: u8,
+    },
 }
 
 #[derive(Clone)]
@@ -291,7 +294,10 @@ impl GoString {
         }
         let mut buffer = [0; INLINE_SNAPSHOT_BYTES];
         buffer[..bytes.len()].copy_from_slice(bytes);
-        GoStringBacking::Inline { bytes: buffer, len: bytes.len() as u8 }
+        GoStringBacking::Inline {
+            bytes: buffer,
+            len: bytes.len() as u8,
+        }
     }
 
     /// Constructs a string from an owned byte allocation.
@@ -451,18 +457,15 @@ impl GoString {
                 Arc::clone(bytes),
                 range.start + start as u32..range.start + end as u32,
             ),
-            GoStringBacking::Vec(bytes, range) => GoStringBacking::Vec(
-                Arc::clone(bytes),
-                range.start + start..range.start + end,
-            ),
-            GoStringBacking::Bytes(bytes, range) => GoStringBacking::Bytes(
-                Arc::clone(bytes),
-                range.start + start..range.start + end,
-            ),
-            GoStringBacking::Utf8(text, range) => GoStringBacking::Utf8(
-                Arc::clone(text),
-                range.start + start..range.start + end,
-            ),
+            GoStringBacking::Vec(bytes, range) => {
+                GoStringBacking::Vec(Arc::clone(bytes), range.start + start..range.start + end)
+            }
+            GoStringBacking::Bytes(bytes, range) => {
+                GoStringBacking::Bytes(Arc::clone(bytes), range.start + start..range.start + end)
+            }
+            GoStringBacking::Utf8(text, range) => {
+                GoStringBacking::Utf8(Arc::clone(text), range.start + start..range.start + end)
+            }
         })
     }
 
@@ -544,10 +547,10 @@ fn utf8_with_incomplete_tail(bytes: &[u8]) -> Option<(&str, usize)> {
 }
 
 const JSON_CONTROL_ESCAPES: [&str; 32] = [
-    "\\u0000", "\\u0001", "\\u0002", "\\u0003", "\\u0004", "\\u0005", "\\u0006", "\\u0007",
-    "\\b", "\\t", "\\n", "\\u000b", "\\f", "\\r", "\\u000e", "\\u000f",
-    "\\u0010", "\\u0011", "\\u0012", "\\u0013", "\\u0014", "\\u0015", "\\u0016", "\\u0017",
-    "\\u0018", "\\u0019", "\\u001a", "\\u001b", "\\u001c", "\\u001d", "\\u001e", "\\u001f",
+    "\\u0000", "\\u0001", "\\u0002", "\\u0003", "\\u0004", "\\u0005", "\\u0006", "\\u0007", "\\b",
+    "\\t", "\\n", "\\u000b", "\\f", "\\r", "\\u000e", "\\u000f", "\\u0010", "\\u0011", "\\u0012",
+    "\\u0013", "\\u0014", "\\u0015", "\\u0016", "\\u0017", "\\u0018", "\\u0019", "\\u001a",
+    "\\u001b", "\\u001c", "\\u001d", "\\u001e", "\\u001f",
 ];
 
 fn append_go_json_valid_utf8(output: &mut String, valid: &str) {
@@ -653,8 +656,7 @@ fn json_word_stops(word: u64) -> u64 {
         | zero_bytes(word ^ (LOW * u64::from(b'\\')));
     // U+2028 and U+2029 differ only in the last bit. A lead byte in the
     // final two positions may complete the match in the next word.
-    let separator_tail = ((word >> 8) ^ (LOW * 0x80))
-        | (((word >> 16) & !LOW) ^ (LOW * 0xa8));
+    let separator_tail = ((word >> 8) ^ (LOW * 0x80)) | (((word >> 16) & !LOW) ^ (LOW * 0xa8));
     let separators = zero_bytes((word ^ (LOW * 0xe2)) | (separator_tail & COMPLETE_SEPARATOR));
     ascii_stops | separators
 }
@@ -1012,7 +1014,7 @@ impl<'de> Deserialize<'de> for GoString {
 
 #[cfg(test)]
 mod tests {
-    use super::{GoString, INLINE_SNAPSHOT_BYTES, go_chars};
+    use super::{go_chars, GoString, INLINE_SNAPSHOT_BYTES};
     use std::{ops::Range, sync::Arc};
 
     #[test]
@@ -1045,7 +1047,10 @@ mod tests {
             for offset in 0..len {
                 let mut bytes = vec![b'a'; len];
                 bytes[offset] = b'b';
-                assert_ne!(value, GoString::from(String::from_utf8(bytes.clone()).unwrap()));
+                assert_ne!(
+                    value,
+                    GoString::from(String::from_utf8(bytes.clone()).unwrap())
+                );
                 assert_ne!(value, GoString::from_bytes(bytes));
             }
         }
@@ -1097,7 +1102,10 @@ mod tests {
         out.push(',');
         super::append_go_json_string(&mut out, b"\xe2\x82x\xe2\x80\xa8");
         out.push(']');
-        assert_eq!(out, r#"["\u003c\u003c\u003c\u003c\u0026\u0026\u0026\u003e","\ufffd\ufffdx\u2028"]"#);
+        assert_eq!(
+            out,
+            r#"["\u003c\u003c\u003c\u003c\u0026\u0026\u0026\u003e","\ufffd\ufffdx\u2028"]"#
+        );
     }
 
     #[test]
@@ -1129,7 +1137,10 @@ mod tests {
             r##""01234567\"#\u003c= \u003e?""##
         );
         let token = GoString::from_bytes(b"leading plain text\xe2\x82".to_vec());
-        assert_eq!(token.to_go_json_literal(), r#""leading plain text\ufffd\ufffd""#);
+        assert_eq!(
+            token.to_go_json_literal(),
+            r#""leading plain text\ufffd\ufffd""#
+        );
     }
 
     #[test]
@@ -1181,8 +1192,8 @@ mod tests {
         assert_eq!(snapshot.slice(1..3).clone().as_bytes(), [0xff, 0xff]);
         assert!(snapshot.slice(..0).is_empty());
         assert!(GoString::try_inline_snapshot(&[0; INLINE_SNAPSHOT_BYTES + 1]).is_none());
-        let allocated = size_of::<(Arc<Vec<u8>>, Range<usize>)>()
-            .max(size_of::<(Arc<[u8]>, Range<u32>)>());
+        let allocated =
+            size_of::<(Arc<Vec<u8>>, Range<usize>)>().max(size_of::<(Arc<[u8]>, Range<u32>)>());
         assert!(size_of::<GoString>() <= allocated + align_of::<usize>());
     }
 
@@ -1193,8 +1204,7 @@ mod tests {
 
         let doc = r#""a界b""#;
         let borrowed = serde_json::from_str::<GoString>(doc).unwrap();
-        let escaped =
-            serde_json::from_reader::<_, GoString>(br#""a\u754cb""#.as_slice()).unwrap();
+        let escaped = serde_json::from_reader::<_, GoString>(br#""a\u754cb""#.as_slice()).unwrap();
         let owned =
             GoString::deserialize(StringDeserializer::<Error>::new("a界b".to_owned())).unwrap();
         for text in [borrowed, escaped, owned] {

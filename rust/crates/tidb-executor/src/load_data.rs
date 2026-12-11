@@ -24,14 +24,13 @@
 //! ([`crate::driver::check_and_insert_one_batch`]), in Go's batches of 1000, inside
 //! the statement's own transaction.
 
-
 use tidb_ast::{ColumnOrUserVar, LoadDataOnDuplicate, LoadDataStmt};
 use tidb_datatype::Datum;
 
-use crate::{SessionExtendedInfoSchema, DriverError, TableEntry};
-use tidb_lightning_mydump::{CharsetConvertor, CsvConfig, CsvError, CsvParser};
+use crate::{DriverError, SessionExtendedInfoSchema, TableEntry};
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
+use tidb_lightning_mydump::{CharsetConvertor, CsvConfig, CsvError, CsvParser};
 use tidb_privilege::PrivilegeTypeExt;
 
 /// Go `maxRowsInBatch` for LOAD DATA's `InsertValues`.
@@ -95,10 +94,7 @@ fn wrong_format_config_by_args(detail: &str) -> DriverError {
 }
 
 fn wrong_format_config(detail: String) -> DriverError {
-    DriverError::from(
-        (&tidb_exeerrors::ERR_LOAD_DATA_WRONG_FORMAT_CONFIG)
-            .gen_with_stack(detail),
-    )
+    DriverError::from((&tidb_exeerrors::ERR_LOAD_DATA_WRONG_FORMAT_CONFIG).gen_with_stack(detail))
 }
 
 fn plain_error(message: impl Into<String>) -> DriverError {
@@ -136,8 +132,13 @@ pub fn build_load_data(
     if let TableEntry::Kv(table) = entry {
         let info = table.meta();
         let info = info.read();
-        tidb_planner::util::check_mview_updatable(&env.mview_session_vars, &info, info.name.original(), "LOAD")
-            .map_err(crate::driver::planner_error_to_driver)?;
+        tidb_planner::util::check_mview_updatable(
+            &env.mview_session_vars,
+            &info,
+            info.name.original(),
+            "LOAD",
+        )
+        .map_err(crate::driver::planner_error_to_driver)?;
     }
     check_privileges(&database, &name)?;
     let TableEntry::Kv(table) = entry else {
@@ -215,7 +216,11 @@ pub fn build_load_data(
 
     // Go `buildFieldMappings`: an unknown column maps to nothing here and
     // fails in `buildInsertColumns`.
-    let visible: Vec<_> = table.visible_columns().into_iter().map(|(_, column)| column).collect();
+    let visible: Vec<_> = table
+        .visible_columns()
+        .into_iter()
+        .map(|(_, column)| column)
+        .collect();
     let find_visible = |wanted: &str| {
         visible
             .iter()
@@ -417,9 +422,10 @@ pub fn run_load_data(
         .table_in(&prepared.database, &prepared.table)
         .ok_or_else(|| {
             DriverError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(
-                    &[(&prepared.database).into(), (&prepared.table).into()],
-                ),
+                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
+                    (&prepared.database).into(),
+                    (&prepared.table).into(),
+                ]),
             )
         })?
     else {
@@ -484,8 +490,10 @@ pub fn run_load_data(
     let user_vars = ctx.user_vars().cloned();
     // Go `InsertValues.getColDefaultValue` over the table's columns: a
     // non-expression default is computed once and reused for later rows.
-    let default_meta: Vec<crate::driver::ColumnDefaultMeta> =
-        columns.iter().map(crate::driver::kv_column_metadata).collect();
+    let default_meta: Vec<crate::driver::ColumnDefaultMeta> = columns
+        .iter()
+        .map(crate::driver::kv_column_metadata)
+        .collect();
     let mut default_cache: Vec<Option<Datum>> = vec![None; columns.len()];
     let field_count = prepared.field_mappings.len();
     let restrictive = prepared.restrictive;
@@ -581,11 +589,11 @@ pub fn run_load_data(
                     }
                     let rendered = error.to_mysql_error();
                     ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            rendered.code,
-            rendered.message.clone(),
-            rendered.identity,
-        ));
+                        tidb_context::WarningLevel::Warning,
+                        rendered.code,
+                        rendered.message.clone(),
+                        rendered.identity,
+                    ));
                     row.push(Datum::Null);
                 }
             }
@@ -617,7 +625,10 @@ pub fn run_load_data(
     let mut totals = crate::driver::LoadDataCounts::default();
     let mut first_allocated = None;
     // Go `processOneStream` / `commitWork`: batches of `maxRowsInBatch`.
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/BeforeCommitWork", |_| {});
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/executor/BeforeCommitWork",
+        |_| {},
+    );
     while !at_eof {
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/CommitWorkError").is_some() {
             return Err(plain_error("mock commit work error"));
@@ -695,7 +706,9 @@ pub trait LoadDataExec: crate::show::exec::ShowExec {
             mview_session_vars: tidb_planner::util::MViewSessionVars {
                 in_mview_maintenance: self.session_vars().in_mview_maintenance,
                 in_restricted_sql: self.session_vars().restricted_sql,
-                auth_user: self.privilege_context().map(|(_, user, host)| (user.to_owned(), host.to_owned())),
+                auth_user: self
+                    .privilege_context()
+                    .map(|(_, user, host)| (user.to_owned(), host.to_owned())),
             },
         }
     }
@@ -721,14 +734,12 @@ pub trait LoadDataExec: crate::show::exec::ShowExec {
                     .unwrap_or_else(|| self.has_scoped_privilege(schema, table, privilege));
             if !granted {
                 return Err(DriverError::from(
-                    tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(
-                        &[
-                            privilege.print_name().into(),
-                            user.to_owned().into(),
-                            host.to_owned().into(),
-                            table.to_owned().into(),
-                        ],
-                    ),
+                    tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
+                        privilege.print_name().into(),
+                        user.to_owned().into(),
+                        host.to_owned().into(),
+                        table.to_owned().into(),
+                    ]),
                 ));
             }
         }

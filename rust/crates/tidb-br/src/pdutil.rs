@@ -47,10 +47,21 @@ pub const PD_REQUEST_RETRY_TIME: i64 = 120;
 const MAX_PENDING_PEER_UNLIMITED: u64 = i32::MAX as u64;
 
 /// Go `pauseConfigVersion`.
-static PAUSE_CONFIG_VERSION: Version = Version { major: 4, minor: 0, patch: 8, pre_release: String::new(), metadata: String::new() };
+static PAUSE_CONFIG_VERSION: Version = Version {
+    major: 4,
+    minor: 0,
+    patch: 8,
+    pre_release: String::new(),
+    metadata: String::new(),
+};
 /// Go `minVersionForRegionLabelTTL`.
-static MIN_VERSION_FOR_REGION_LABEL_TTL: Version =
-    Version { major: 6, minor: 1, patch: 0, pre_release: String::new(), metadata: String::new() };
+static MIN_VERSION_FOR_REGION_LABEL_TTL: Version = Version {
+    major: 6,
+    minor: 1,
+    patch: 0,
+    pre_release: String::new(),
+    metadata: String::new(),
+};
 
 /// Go `Schedulers`: the schedulers BR pauses.
 pub const SCHEDULERS: &[&str] = &[
@@ -102,11 +113,23 @@ fn const_config_generator(val: Json) -> PauseConfigGenerator {
 pub fn default_expect_pd_cfg_generators() -> BTreeMap<String, PauseConfigGenerator> {
     BTreeMap::from([
         ("merge-schedule-limit".to_owned(), zero_pause_config()),
-        ("leader-schedule-limit".to_owned(), pause_config_mul_stores()),
-        ("region-schedule-limit".to_owned(), pause_config_mul_stores()),
+        (
+            "leader-schedule-limit".to_owned(),
+            pause_config_mul_stores(),
+        ),
+        (
+            "region-schedule-limit".to_owned(),
+            pause_config_mul_stores(),
+        ),
         ("max-snapshot-count".to_owned(), pause_config_mul_stores()),
-        ("enable-location-replacement".to_owned(), pause_config_false()),
-        ("max-pending-peer-count".to_owned(), const_config_generator(Json::from(MAX_PENDING_PEER_UNLIMITED))),
+        (
+            "enable-location-replacement".to_owned(),
+            pause_config_false(),
+        ),
+        (
+            "max-pending-peer-count".to_owned(),
+            const_config_generator(Json::from(MAX_PENDING_PEER_UNLIMITED)),
+        ),
     ])
 }
 
@@ -165,12 +188,20 @@ pub fn parse_version(version_str: &str) -> Version {
     let mut version = tidb_go_semver::new_version(v).unwrap_or_else(|err| {
         tidb_log::warn(
             "fail back to v0.0.0 version",
-            &[Field::new("version", Value::Str(version_str.into())), Field::new("error", Value::Str(err))],
+            &[
+                Field::new("version", Value::Str(version_str.into())),
+                Field::new("error", Value::Str(err)),
+            ],
         );
         Version::default()
     });
-    if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/pdutil/PDEnabledPauseConfig").is_some_and(|v| v.bool()) {
-        version = Version { major: 5, ..Version::default() };
+    if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/pdutil/PDEnabledPauseConfig")
+        .is_some_and(|v| v.bool())
+    {
+        version = Version {
+            major: 5,
+            ..Version::default()
+        };
     }
     version
 }
@@ -194,8 +225,15 @@ impl PdController {
             PD_REQUEST_RETRY_TIME * second,
         ));
         let http = pd_http.clone();
-        let version_str = runtime.block_on(async move { http.get_pd_version().await }).map_err(pd_err)?;
-        Ok(Self::with_pd_client(pd_client, pd_http, parse_version(&version_str), runtime))
+        let version_str = runtime
+            .block_on(async move { http.get_pd_version().await })
+            .map_err(pd_err)?;
+        Ok(Self::with_pd_client(
+            pd_client,
+            pd_http,
+            parse_version(&version_str),
+            runtime,
+        ))
     }
 
     /// Go `NewPdControllerWithPDClient`.
@@ -206,7 +244,14 @@ impl PdController {
         version: Version,
         runtime: Arc<tokio::runtime::Runtime>,
     ) -> Self {
-        Self { pd_client, pd_http, version, runtime, scheduler_pause: Mutex::new(None), scheduler_pause_ttl: Duration::ZERO }
+        Self {
+            pd_client,
+            pd_http,
+            version,
+            runtime,
+            scheduler_pause: Mutex::new(None),
+            scheduler_pause_ttl: Duration::ZERO,
+        }
     }
 
     fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
@@ -235,7 +280,8 @@ impl PdController {
     /// # Errors
     /// PD's error.
     pub fn get_cluster_version(&self, _: &Context) -> Result<String> {
-        self.block_on(self.pd_http.get_cluster_version()).map_err(pd_err)
+        self.block_on(self.pd_http.get_cluster_version())
+            .map_err(pd_err)
     }
 
     /// Go `GetRegionCount`: the regions in `[start_key, end_key)`; an empty
@@ -251,7 +297,9 @@ impl PdController {
             tidb_codec::encode_bytes(&mut end, end_key);
         }
         let range = pd_http::new_key_range(start, end);
-        let status = self.block_on(self.pd_http.get_region_status_by_key_range(&range, true)).map_err(pd_err)?;
+        let status = self
+            .block_on(self.pd_http.get_region_status_by_key_range(&range, true))
+            .map_err(pd_err)?;
         Ok(status.count)
     }
 
@@ -260,7 +308,8 @@ impl PdController {
     /// # Errors
     /// PD's error.
     pub fn get_store_info(&self, _: &Context, store_id: u64) -> Result<pd_http::StoreInfo> {
-        self.block_on(self.pd_http.get_store(store_id)).map_err(pd_err)
+        self.block_on(self.pd_http.get_store(store_id))
+            .map_err(pd_err)
     }
 
     /// Go `ttlOfPausing`.
@@ -299,20 +348,32 @@ impl PdController {
         if let Some(err) = err {
             tidb_log::error(
                 "failed to pause scheduler at beginning",
-                &[Field::new("name", Value::Str(format!("{schedulers:?}"))), Field::new("error", Value::Str(err.to_string()))],
+                &[
+                    Field::new("name", Value::Str(format!("{schedulers:?}"))),
+                    Field::new("error", Value::Str(err.to_string())),
+                ],
             );
             return Err(err);
         }
-        tidb_log::info("pause scheduler successful at beginning", &[Field::new("name", Value::Str(format!("{schedulers:?}")))]);
+        tidb_log::info(
+            "pause scheduler successful at beginning",
+            &[Field::new("name", Value::Str(format!("{schedulers:?}")))],
+        );
         if let Some(cfg) = &scheduler_cfg {
             if let Err(err) = self.do_pause_configs(cfg) {
                 tidb_log::error(
                     "failed to pause config at beginning",
-                    &[Field::new("cfg", Value::Str(json_text(cfg))), Field::new("error", Value::Str(err.to_string()))],
+                    &[
+                        Field::new("cfg", Value::Str(json_text(cfg))),
+                        Field::new("error", Value::Str(err.to_string())),
+                    ],
                 );
                 return Err(err);
             }
-            tidb_log::info("pause configs successful at beginning", &[Field::new("cfg", Value::Str(json_text(cfg)))]);
+            tidb_log::info(
+                "pause configs successful at beginning",
+                &[Field::new("cfg", Value::Str(json_text(cfg)))],
+            );
         }
         let (tx, rx) = crossbeam_channel::bounded(1);
         *self.scheduler_pause.lock().unwrap() = Some(tx);
@@ -367,19 +428,31 @@ impl PdController {
         if rule_id.is_empty() {
             return;
         }
-        let rules = self.block_on(self.pd_http.get_region_label_rules_by_ids(&[rule_id.to_owned()]));
-        let Ok(rules) = rules.map_err(|_| ()).and_then(|r| if r.is_empty() { Err(()) } else { Ok(r) }) else {
+        let rules = self.block_on(
+            self.pd_http
+                .get_region_label_rules_by_ids(&[rule_id.to_owned()]),
+        );
+        let Ok(rules) = rules
+            .map_err(|_| ())
+            .and_then(|r| if r.is_empty() { Err(()) } else { Ok(r) })
+        else {
             tidb_log::warn(
                 "failed to get the region label rule, the rule may have been removed",
                 &[Field::new("rule-id", Value::Str(rule_id.into()))],
             );
             return;
         };
-        let patch = pd_http::LabelRulePatch { set_rules: Vec::new(), delete_rules: vec![rule_id.to_owned()] };
+        let patch = pd_http::LabelRulePatch {
+            set_rules: Vec::new(),
+            delete_rules: vec![rule_id.to_owned()],
+        };
         if let Err(err) = self.block_on(self.pd_http.patch_region_label_rules(&patch)) {
             tidb_log::warn(
                 "failed to delete region label rule, the rule will be removed after ttl expires",
-                &[Field::new("rule-id", Value::Str(rules[0].id.clone())), Field::new("error", Value::Str(err.to_string()))],
+                &[
+                    Field::new("rule-id", Value::Str(rules[0].id.clone())),
+                    Field::new("error", Value::Str(err.to_string())),
+                ],
             );
         }
     }
@@ -389,7 +462,13 @@ impl PdController {
         if schedulers.is_empty() {
             return Ok(());
         }
-        tidb_log::info("resume scheduler", &[Field::new("schedulers", Value::Str(format!("{schedulers:?}")))]);
+        tidb_log::info(
+            "resume scheduler",
+            &[Field::new(
+                "schedulers",
+                Value::Str(format!("{schedulers:?}")),
+            )],
+        );
         if let Some(tx) = self.scheduler_pause.lock().unwrap().as_ref() {
             let _ = tx.try_send(());
         }
@@ -418,7 +497,9 @@ impl PdController {
     /// # Errors
     /// PD's error.
     pub fn get_pd_schedule_config(&self, _: &Context) -> Result<BTreeMap<String, Json>> {
-        self.block_on(self.pd_http.get_schedule_config()).map(|m| m.into_iter().collect()).map_err(pd_err)
+        self.block_on(self.pd_http.get_schedule_config())
+            .map(|m| m.into_iter().collect())
+            .map_err(pd_err)
     }
 
     /// Go `UpdatePDScheduleConfig`: PD's default schedule limits.
@@ -427,17 +508,30 @@ impl PdController {
     /// [`ERR_PD_UPDATE_FAILED`].
     pub fn update_pd_schedule_config(&self, _: &Context) -> Result<()> {
         let cfg = default_pd_cfg();
-        tidb_log::info("update pd with default config", &[Field::new("cfg", Value::Str(json_text(&cfg)))]);
+        tidb_log::info(
+            "update pd with default config",
+            &[Field::new("cfg", Value::Str(json_text(&cfg)))],
+        );
         self.do_update_pd_schedule_config(&cfg, None)
     }
 
     /// Go `doUpdatePDScheduleConfig`: `schedule.<key>` for every key.
-    fn do_update_pd_schedule_config(&self, cfg: &BTreeMap<String, Json>, ttl_seconds: Option<f64>) -> Result<()> {
-        let new_cfg: std::collections::HashMap<String, Json> =
-            cfg.iter().map(|(k, v)| (format!("schedule.{k}"), v.clone())).collect();
-        self.block_on(self.pd_http.set_config(&new_cfg, ttl_seconds)).map_err(|err| {
-            errors::annotatef(&ERR_PD_UPDATE_FAILED, format!("failed to update PD schedule config: {err}"))
-        })
+    fn do_update_pd_schedule_config(
+        &self,
+        cfg: &BTreeMap<String, Json>,
+        ttl_seconds: Option<f64>,
+    ) -> Result<()> {
+        let new_cfg: std::collections::HashMap<String, Json> = cfg
+            .iter()
+            .map(|(k, v)| (format!("schedule.{k}"), v.clone()))
+            .collect();
+        self.block_on(self.pd_http.set_config(&new_cfg, ttl_seconds))
+            .map_err(|err| {
+                errors::annotatef(
+                    &ERR_PD_UPDATE_FAILED,
+                    format!("failed to update PD schedule config: {err}"),
+                )
+            })
     }
 
     /// Go `doPauseConfigs`.
@@ -495,7 +589,10 @@ impl PdController {
     ///
     /// # Errors
     /// PD's error.
-    pub fn remove_schedulers_with_config(self: &Arc<Self>, ctx: &Context) -> (UndoFunc, Option<ClusterConfig>, Result<()>) {
+    pub fn remove_schedulers_with_config(
+        self: &Arc<Self>,
+        ctx: &Context,
+    ) -> (UndoFunc, Option<ClusterConfig>, Result<()>) {
         match self.remove_schedulers_with_origin(ctx) {
             Err(err) => (nop(), None, Err(err)),
             Ok((origin, _)) => {
@@ -542,7 +639,10 @@ impl PdController {
     ///
     /// # Errors
     /// PD's error.
-    pub fn remove_schedulers_with_origin(self: &Arc<Self>, ctx: &Context) -> Result<(ClusterConfig, ClusterConfig)> {
+    pub fn remove_schedulers_with_origin(
+        self: &Arc<Self>,
+        ctx: &Context,
+    ) -> Result<(ClusterConfig, ClusterConfig)> {
         self.remove_schedulers_with_config_generator(ctx, &default_expect_pd_cfg_generators())
     }
 
@@ -556,7 +656,9 @@ impl PdController {
         ctx: &Context,
         generators: &BTreeMap<String, PauseConfigGenerator>,
     ) -> Result<(ClusterConfig, ClusterConfig)> {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/pdutil/removeSchedulersError").is_some() {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/pdutil/removeSchedulersError")
+            .is_some()
+        {
             return Err(errors::errorf("injected scheduler removal failure"));
         }
         let mut origin = ClusterConfig::default();
@@ -566,15 +668,23 @@ impl PdController {
         let mut disable = BTreeMap::new();
         let mut original = BTreeMap::new();
         for (key, gen) in generators {
-            let Some(value) = schedule_cfg.get(key) else { continue };
+            let Some(value) = schedule_cfg.get(key) else {
+                continue;
+            };
             disable.insert(key.clone(), gen(stores.len(), value));
             original.insert(key.clone(), value.clone());
         }
         origin.schedule_cfg = Some(original);
         removed.schedule_cfg = Some(disable.clone());
-        tidb_log::debug("saved PD config", &[Field::new("config", Value::Str(json_text(&schedule_cfg)))]);
+        tidb_log::debug(
+            "saved PD config",
+            &[Field::new("config", Value::Str(json_text(&schedule_cfg)))],
+        );
         let exist = self.list_schedulers(ctx)?;
-        let need: Vec<String> = exist.into_iter().filter(|s| SCHEDULERS.contains(&s.as_str())).collect();
+        let need: Vec<String> = exist
+            .into_iter()
+            .filter(|s| SCHEDULERS.contains(&s.as_str()))
+            .collect();
         let removed_schedulers = self.do_remove_schedulers_with(ctx, need, Some(disable))?;
         origin.schedulers = Some(removed_schedulers.clone());
         removed.schedulers = Some(removed_schedulers);
@@ -587,8 +697,14 @@ impl PdController {
     /// PD's error.
     pub fn get_origin_pd_config(&self, ctx: &Context) -> Result<ClusterConfig> {
         let cfg = self.get_pd_schedule_config(ctx)?;
-        tidb_log::debug("saved PD config", &[Field::new("config", Value::Str(json_text(&cfg)))]);
-        Ok(ClusterConfig { schedule_cfg: Some(cfg), ..ClusterConfig::default() })
+        tidb_log::debug(
+            "saved PD config",
+            &[Field::new("config", Value::Str(json_text(&cfg)))],
+        );
+        Ok(ClusterConfig {
+            schedule_cfg: Some(cfg),
+            ..ClusterConfig::default()
+        })
     }
 
     /// Go `RemoveSchedulersOnRegion`: pauses PD's schedulers on the key
@@ -631,8 +747,13 @@ impl PdController {
     ///
     /// # Errors
     /// PD's error.
-    pub fn remove_schedulers_with_cfg(self: &Arc<Self>, ctx: &Context, cfg: ClusterConfig) -> Result<()> {
-        self.do_remove_schedulers_with(ctx, cfg.schedulers.unwrap_or_default(), cfg.schedule_cfg).map(|_| ())
+    pub fn remove_schedulers_with_cfg(
+        self: &Arc<Self>,
+        ctx: &Context,
+        cfg: ClusterConfig,
+    ) -> Result<()> {
+        self.do_remove_schedulers_with(ctx, cfg.schedulers.unwrap_or_default(), cfg.schedule_cfg)
+            .map(|_| ())
     }
 
     /// Go `doRemoveSchedulersWith`.
@@ -656,7 +777,9 @@ impl PdController {
     /// # Errors
     /// PD's error.
     pub fn get_min_resolved_ts(&self, _: &Context) -> Result<u64> {
-        self.block_on(self.pd_http.get_min_resolved_ts_by_stores_ids(&[])).map(|(ts, _)| ts).map_err(pd_err)
+        self.block_on(self.pd_http.get_min_resolved_ts_by_stores_ids(&[]))
+            .map(|(ts, _)| ts)
+            .map_err(pd_err)
     }
 
     /// Go `ResetTS`: PD's TSO moved to at least `ts`, past the default
@@ -705,13 +828,22 @@ fn restore_schedulers(
         .map_err(|e| errors::annotate(e, "fail to add PD schedulers"))?;
     pd.resume_region_label_rule(ctx, &cfg.rule_id);
     let schedule = cfg.schedule_cfg.clone().unwrap_or_default();
-    tidb_log::info("restoring config", &[Field::new("config", Value::Str(json_text(&schedule)))]);
+    tidb_log::info(
+        "restoring config",
+        &[Field::new("config", Value::Str(json_text(&schedule)))],
+    );
     let merge: BTreeMap<String, Json> = configs_need_restore
         .keys()
-        .filter_map(|k| schedule.get(k).filter(|v| !v.is_null()).map(|v| (k.clone(), v.clone())))
+        .filter_map(|k| {
+            schedule
+                .get(k)
+                .filter(|v| !v.is_null())
+                .map(|v| (k.clone(), v.clone()))
+        })
         .collect();
     let ttl = pd.is_pause_config_enabled().then_some(0.0);
-    pd.do_update_pd_schedule_config(&merge, ttl).map_err(|e| errors::annotate(e, "fail to update PD merge config"))
+    pd.do_update_pd_schedule_config(&merge, ttl)
+        .map_err(|e| errors::annotate(e, "fail to update PD merge config"))
 }
 
 /// Go `KeyRangeRule`.
@@ -743,7 +875,9 @@ pub trait LabelRuleClient: Send + Sync {
 
 impl LabelRuleClient for pd_http::Client {
     fn set_region_label_rule(&self, rule: &pd_http::LabelRule) -> std::result::Result<(), String> {
-        tidb_store_driver_txn::cluster_http::block_on_pd_http(pd_http::Client::set_region_label_rule(self, rule))
+        tidb_store_driver_txn::cluster_http::block_on_pd_http(
+            pd_http::Client::set_region_label_rule(self, rule),
+        )
     }
 
     fn patch_region_label_rules(
@@ -758,7 +892,11 @@ impl LabelRuleClient for pd_http::Client {
         tidb_store_driver_txn::cluster_http::block_on_pd_http(async move {
             tokio::time::timeout(timeout, patch_rules)
                 .await
-                .unwrap_or_else(|_| Err(tikv_client::Error::StringError("context deadline exceeded".to_owned())))
+                .unwrap_or_else(|_| {
+                    Err(tikv_client::Error::StringError(
+                        "context deadline exceeded".to_owned(),
+                    ))
+                })
         })
     }
 }
@@ -804,7 +942,10 @@ pub fn pause_schedulers_by_key_range(
     // `patrol-region-interval`.
     std::thread::sleep(Duration::from_millis(20));
     let (done, _) = paused?;
-    Ok(PausedSchedulers { cancel: Some(cancel), done })
+    Ok(PausedSchedulers {
+        cancel: Some(cancel),
+        done,
+    })
 }
 
 /// Go `pauseSchedulerByKeyRangeWithTTL`: a `schedule=deny` label rule over
@@ -819,8 +960,13 @@ fn pause_scheduler_by_key_range_with_ttl(
     if key_ranges.is_empty() || key_ranges[0].0.is_empty() {
         return Ok((None, String::new()));
     }
-    let data: Vec<KeyRangeRule> =
-        key_ranges.iter().map(|(s, e)| KeyRangeRule { start_key: hex::encode(s), end_key: hex::encode(e) }).collect();
+    let data: Vec<KeyRangeRule> = key_ranges
+        .iter()
+        .map(|(s, e)| KeyRangeRule {
+            start_key: hex::encode(s),
+            end_key: hex::encode(e),
+        })
+        .collect();
     let rule = pd_http::LabelRule {
         id: uuid::Uuid::new_v4().to_string(),
         index: 0,

@@ -421,7 +421,11 @@ impl PdClient for MockPdClient {
         })
     }
 
-    async fn delete_keyspace_gc_barrier(self: Arc<Self>, _keyspace_id: u32, barrier_id: &str) -> Result<()> {
+    async fn delete_keyspace_gc_barrier(
+        self: Arc<Self>,
+        _keyspace_id: u32,
+        barrier_id: &str,
+    ) -> Result<()> {
         MockPdClient::delete_gc_barrier(&self, barrier_id);
         Ok(())
     }

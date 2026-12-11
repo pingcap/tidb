@@ -34,14 +34,19 @@ fn create_sample_testkit() -> TestKit {
 fn table_sample_reads_columns_added_after_the_rows() {
     let mut tk = create_sample_testkit();
     tk.must_exec("create table t (a int)");
-    tk.must_query("select * from t tablesample regions()").check_empty();
+    tk.must_query("select * from t tablesample regions()")
+        .check_empty();
 
     tk.must_exec("insert into t values (0), (1000), (2000)");
-    tk.must_query("select * from t tablesample regions()").check(["0"]);
+    tk.must_query("select * from t tablesample regions()")
+        .check(["0"]);
     tk.must_exec("alter table t add column b varchar(255) not null default 'abc'");
-    tk.must_query("select b from t tablesample regions()").check(["abc"]);
+    tk.must_query("select b from t tablesample regions()")
+        .check(["abc"]);
     tk.must_exec("alter table t add column c int as (a + 1)");
-    tk.must_query("select c from t tablesample regions()").check(["1"]);
-    tk.must_query("select c, _tidb_rowid from t tablesample regions()").check(["1 1"]);
+    tk.must_query("select c from t tablesample regions()")
+        .check(["1"]);
+    tk.must_query("select c, _tidb_rowid from t tablesample regions()")
+        .check(["1 1"]);
     tk.must_have_plan("select * from t tablesample regions()", "TableSample");
 }

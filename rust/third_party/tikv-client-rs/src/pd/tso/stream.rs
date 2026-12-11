@@ -325,7 +325,10 @@ impl TsoStream {
     /// `ErrClientTSOStreamClosed`, which callers retry as a leader change.
     fn canceled_err(&self) -> Error {
         if self.evicted.load(Ordering::Acquire) {
-            return errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into();
+            return errs::ERR_CLIENT_TSO_STREAM_CLOSED
+                .error()
+                .with_stack()
+                .into();
         }
         Error::ContextCanceled
     }

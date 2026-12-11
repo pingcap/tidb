@@ -25,15 +25,14 @@ use crate::builtin_miscellaneous::{function_class, set_connection_charset};
 use crate::builtin_string::string_class;
 use crate::constant::Constant;
 use crate::expression::Expression;
-use crate::wrap_cast::{
-    ret_type_mut, type_of, wrap_with_cast_as_string, wrap_with_cast_as_time,
-};
+use crate::wrap_cast::{ret_type_mut, type_of, wrap_with_cast_as_string, wrap_with_cast_as_time};
 use crate::EvalError;
-use tidb_datatype::{
-    date_fsp, get_format_type_bytes, get_fsp, is_clock_unit, is_date_unit, is_microsecond_unit, Datum,
-    EvalType, FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_WIDTH, UNSPECIFIED_LENGTH,
-};
 use tidb_chunk::row::Row;
+use tidb_datatype::{
+    date_fsp, get_format_type_bytes, get_fsp, is_clock_unit, is_date_unit, is_microsecond_unit,
+    Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_WIDTH,
+    UNSPECIFIED_LENGTH,
+};
 use tidb_proto::tipb::ScalarFuncSig;
 use tidb_terror::{TerrorCode, TerrorError};
 
@@ -68,8 +67,11 @@ fn get_expression_fsp(ctx: &dyn BuildContext, expression: &Expression) -> Result
     if matches!(expression, Expression::Constant(_)) {
         return Ok(eval_string(ctx, expression)?.map_or(0, |value| i64::from(get_fsp(&value))));
     }
-    let wrapped =
-        wrap_with_cast_as_time(ctx, expression.clone(), FieldType::new(FieldTypeCode::Datetime))?;
+    let wrapped = wrap_with_cast_as_time(
+        ctx,
+        expression.clone(),
+        FieldType::new(FieldTypeCode::Datetime),
+    )?;
     Ok(type_of(&wrapped).decimal().min(MAX_FSP))
 }
 
@@ -419,8 +421,8 @@ fn str_to_date_ret_tp(ctx: &dyn BuildContext, arg: &Expression) -> (FieldTypeCod
     if !matches!(arg, Expression::Constant(_)) {
         return (tp, MAX_FSP);
     }
-    let format = wrap_with_cast_as_string(ctx, arg.clone())
-        .and_then(|str_arg| ctx.eval_constant(&str_arg));
+    let format =
+        wrap_with_cast_as_string(ctx, arg.clone()).and_then(|str_arg| ctx.eval_constant(&str_arg));
     let Ok(format) = format else {
         return (tp, 0);
     };
@@ -433,7 +435,11 @@ fn str_to_date_ret_tp(ctx: &dyn BuildContext, arg: &Expression) -> (FieldTypeCod
         (false, true) => FieldTypeCode::Date,
         _ => tp,
     };
-    let fsp = if format.windows(2).any(|pair| pair == b"%f") { MAX_FSP } else { 0 };
+    let fsp = if format.windows(2).any(|pair| pair == b"%f") {
+        MAX_FSP
+    } else {
+        0
+    };
     (tp, fsp)
 }
 
@@ -798,7 +804,11 @@ impl FunctionClass for AddSubDateFunctionClass {
                 Sig::SubDateDurationDecimalDatetime,
             ),
             // Go's switch has no arm here and returns a nil signature.
-            _ => return Err(EvalError::Unsupported("ADDDATE has no signature for these types")),
+            _ => {
+                return Err(EvalError::Unsupported(
+                    "ADDDATE has no signature for these types",
+                ))
+            }
         };
         bf.pb_code = (self.set_pb_code_op)(add_op, sub_op);
         Ok(bf)
@@ -1260,10 +1270,20 @@ pub(crate) struct TimeLiteralFunctionClass;
 pub(crate) struct TimestampLiteralFunctionClass;
 
 /// Go the literal classes' `getFunction`: parse once and keep no argument expressions.
-fn literal_function(ctx: &dyn BuildContext, args: Vec<Expression>, name: &str, kind: u8) -> Result<BaseBuiltinFunc, EvalError> {
-    assert!(matches!(args[0], Expression::Constant(_)), "Unexpected parameter for temporal literal");
+fn literal_function(
+    ctx: &dyn BuildContext,
+    args: Vec<Expression>,
+    name: &str,
+    kind: u8,
+) -> Result<BaseBuiltinFunc, EvalError> {
+    assert!(
+        matches!(args[0], Expression::Constant(_)),
+        "Unexpected parameter for temporal literal"
+    );
     // Go `dt.GetString()`: the parser's literal text is UTF-8.
-    let text = ctx.eval_constant(&args[0])?.sql_string()
+    let text = ctx
+        .eval_constant(&args[0])?
+        .sql_string()
         .map_err(|_| EvalError::Unsupported("invalid UTF-8 string coercion"))?;
     let mut modes = ctx.date_modes();
     let zone = ctx.time_zone();
@@ -1274,8 +1294,18 @@ fn literal_function(ctx: &dyn BuildContext, args: Vec<Expression>, name: &str, k
         let (value, field) = crate::time_literal::time_literal(&text, &zone, modes)?;
         (field, SigFields::DurationLiteral { value })
     } else {
-        let (value, field) = if kind == 0 { crate::time_literal::date_literal(&text, &zone, modes)? } else { crate::time_literal::timestamp_literal(&text, &zone, modes)? };
-        (field, SigFields::TimeLiteral { value, date: kind == 0 })
+        let (value, field) = if kind == 0 {
+            crate::time_literal::date_literal(&text, &zone, modes)?
+        } else {
+            crate::time_literal::timestamp_literal(&text, &zone, modes)?
+        };
+        (
+            field,
+            SigFields::TimeLiteral {
+                value,
+                date: kind == 0,
+            },
+        )
     };
     let mut bf = new_base_builtin_func_with_tp(ctx, name, Vec::new(), field.eval_type(), &[])?;
     bf.tp.set_code(field.code());
@@ -1286,12 +1316,22 @@ fn literal_function(ctx: &dyn BuildContext, args: Vec<Expression>, name: &str, k
 }
 
 /// Go `builtin{Date,Time,Timestamp}LiteralSig.eval*`.
-pub(crate) fn literal_value(function: &crate::scalar_function::ScalarFunction, _: &[Datum], ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
+pub(crate) fn literal_value(
+    function: &crate::scalar_function::ScalarFunction,
+    _: &[Datum],
+    ctx: &dyn crate::Columns,
+) -> Result<Datum, EvalError> {
     match function.signature_fields() {
         SigFields::TimeLiteral { value, date } => {
             let mode = ctx.date_modes();
-            if date && ((mode.no_zero_date && value.is_zero()) || (mode.no_zero_in_date && value.invalid_zero() && !value.is_zero())) {
-                return Err(EvalError::WrongTemporalLiteral { code: 1292, message: format!("Incorrect date value: '{}'", value) });
+            if date
+                && ((mode.no_zero_date && value.is_zero())
+                    || (mode.no_zero_in_date && value.invalid_zero() && !value.is_zero()))
+            {
+                return Err(EvalError::WrongTemporalLiteral {
+                    code: 1292,
+                    message: format!("Incorrect date value: '{}'", value),
+                });
             }
             Ok(Datum::Time(value))
         }
@@ -1301,11 +1341,29 @@ pub(crate) fn literal_value(function: &crate::scalar_function::ScalarFunction, _
 }
 
 impl FunctionClass for DateLiteralFunctionClass {
-    fn get_function(&self, ctx: &dyn BuildContext, args: Vec<Expression>) -> Result<BaseBuiltinFunc, EvalError> { literal_function(ctx, args, "'tidb`.(dateliteral", 0) }
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<Expression>,
+    ) -> Result<BaseBuiltinFunc, EvalError> {
+        literal_function(ctx, args, "'tidb`.(dateliteral", 0)
+    }
 }
 impl FunctionClass for TimeLiteralFunctionClass {
-    fn get_function(&self, ctx: &dyn BuildContext, args: Vec<Expression>) -> Result<BaseBuiltinFunc, EvalError> { literal_function(ctx, args, "'tidb`.(timeliteral", 1) }
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<Expression>,
+    ) -> Result<BaseBuiltinFunc, EvalError> {
+        literal_function(ctx, args, "'tidb`.(timeliteral", 1)
+    }
 }
 impl FunctionClass for TimestampLiteralFunctionClass {
-    fn get_function(&self, ctx: &dyn BuildContext, args: Vec<Expression>) -> Result<BaseBuiltinFunc, EvalError> { literal_function(ctx, args, "'tidb`.(timestampliteral", 2) }
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<Expression>,
+    ) -> Result<BaseBuiltinFunc, EvalError> {
+        literal_function(ctx, args, "'tidb`.(timestampliteral", 2)
+    }
 }

@@ -17,11 +17,11 @@
 //! (`checkFKIgnoreErr`); otherwise its keys join the statement's checks,
 //! which run once every row is written. Statement staging owns rollback.
 
-use crate::WithStatementStore as _;
 use super::{kv_read_error, TableHandle};
-use crate::driver::{SessionExtendedInfoSchema, DriverError, TableEntry};
+use crate::driver::{DriverError, SessionExtendedInfoSchema, TableEntry};
 use crate::foreign_key::WithForeignKeyTrigger;
 use crate::StmtContext;
+use crate::WithStatementStore as _;
 use std::cell::RefCell;
 use tidb_datatype::Datum;
 
@@ -68,8 +68,10 @@ impl<'a> DeleteRecords<'a> {
             Some(TableEntry::Kv(kv)) => {
                 let handle = id;
                 let kv = std::sync::Arc::make_mut(kv);
-                kv.with_statement_store(ctx, |table, store| table.delete_row_with_old_context(store, handle, old, ctx))
-                    .map_err(|error| kv_read_error("row delete failed", error))?;
+                kv.with_statement_store(ctx, |table, store| {
+                    table.delete_row_with_old_context(store, handle, old, ctx)
+                })
+                .map_err(|error| kv_read_error("row delete failed", error))?;
                 // Go `mlogTable.RemoveRecord`: the removed row's MV log row.
                 if let Some(mlog) = self.mlogs.and_then(|mlogs| mlogs.get(database, name)) {
                     let mut store = crate::statement_store(ctx);

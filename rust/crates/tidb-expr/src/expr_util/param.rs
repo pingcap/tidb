@@ -20,9 +20,9 @@
 //! (`GetIntFromConstant`).
 
 use crate::constant::{Constant, ParamMarker};
-use tidb_exprctx::context::{Columns, EvalError};
 use crate::expression::Expression;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_exprctx::context::{Columns, EvalError};
 
 /// Go `DatumToConstant` (`util.go:1371`): a `Constant` carrying `d`, typed as
 /// `tp` with `flag` added.

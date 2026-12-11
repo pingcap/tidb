@@ -19,9 +19,9 @@
 //! answers without a PD HTTP client: `PENDING`. A database with no table at
 //! all never asks, so it stays at the accumulator's start, `SCHEDULED`.
 
-use tidb_datatype::Datum;
 use crate::show_regions::get_policy_placement;
 use crate::{SessionExtendedInfoSchema, TableEntry};
+use tidb_datatype::Datum;
 use tidb_hack::GoCaseCompare;
 use tidb_model::PlacementSettings;
 
@@ -62,8 +62,8 @@ pub fn table_rows(
                 .placement_policy_ref
                 .as_ref()
                 .map(|reference| reference.read().clone());
-            let placement = get_policy_placement(catalog, policy.as_ref())?
-                .or_else(|| table_placement.clone());
+            let placement =
+                get_policy_placement(catalog, policy.as_ref())?.or_else(|| table_placement.clone());
             if let Some(placement) = placement {
                 rows.push(row(
                     format!(
@@ -81,8 +81,14 @@ pub fn table_rows(
 
 /// The schema's own placement row, if it has a policy. Its state is
 /// `PENDING` while any table exists.
-pub fn database_rows(catalog: &SessionExtendedInfoSchema, database: &str) -> Result<Option<Vec<Datum>>, DriverError> {
-    let Some(placement) = get_policy_placement(catalog, catalog.database_placement_policy(database).as_ref())?
+pub fn database_rows(
+    catalog: &SessionExtendedInfoSchema,
+    database: &str,
+) -> Result<Option<Vec<Datum>>, DriverError> {
+    let Some(placement) = get_policy_placement(
+        catalog,
+        catalog.database_placement_policy(database).as_ref(),
+    )?
     else {
         return Ok(None);
     };

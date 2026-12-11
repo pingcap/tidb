@@ -26,15 +26,15 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use tidb_table::sequence::SequenceDef;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_datatype::FieldType;
-use tidb_table::tables::TableCommon;
 use tidb_driver_error::DriverError;
-use tidb_table::tables::TableCharset;
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
+use tidb_table::sequence::SequenceDef;
+use tidb_table::tables::TableCharset;
+use tidb_table::tables::TableCommon;
 
 // Cache versions must distinguish independently rebuilt catalogs and schema
 // mutations on divergent clones, not just count mutations in one instance.
@@ -66,27 +66,27 @@ impl CatalogTableKey {
     }
 }
 
-pub mod infoschema_errors;
-pub mod masking_policy;
-pub mod sieve;
-pub mod cache;
-pub mod infoschema_v2;
 mod bundle_builder;
-pub mod metric_table_def;
-pub mod session_tables;
-pub mod virtual_tables;
+pub mod cache;
+pub mod infoschema_errors;
 pub mod infoschema_meta;
+pub mod infoschema_v2;
+pub mod masking_policy;
+pub mod metric_table_def;
 pub mod metricsschema;
+pub mod session_tables;
+pub mod sieve;
 pub mod tidb_decode_key;
+pub mod virtual_tables;
 use tidb_decode_key::TidbDecodeKeySnapshot;
 pub mod planner_view;
-pub mod table_source;
 pub mod sequence;
-pub use sequence::SequenceSnapshot;
+pub mod table_source;
 pub use planner_view::{PlannerCatalog, PlannerSchemaView};
+pub use sequence::SequenceSnapshot;
+pub mod cluster_catalog;
 pub mod statistics_access;
 pub mod temporary;
-pub mod cluster_catalog;
 
 /// Go `dbutil.CheckTableModeIsNormal` (`pkg/util/dbutil/table.go:48`): only a
 /// table in `TableModeNormal` can be accessed; `table_name` is reported as
@@ -251,7 +251,11 @@ fn db_info(id: i64, name: &str, charset: TableCharset) -> tidb_model::db::DBInfo
 #[derive(Debug)]
 struct V1StoredTableIndex {
     schemas: Vec<tidb_model::GoShared<tidb_model::db::DBInfo>>,
-    tables: HashMap<i64, (usize, tidb_model::GoShared<tidb_model::TableInfo>), foldhash::fast::RandomState>,
+    tables: HashMap<
+        i64,
+        (usize, tidb_model::GoShared<tidb_model::TableInfo>),
+        foldhash::fast::RandomState,
+    >,
 }
 
 /// Positions of runtime tables in the catalog, indexed by table and partition ID.
@@ -415,20 +419,35 @@ impl SessionExtendedInfoSchema {
     ) {
         let version = self.schema_meta_version();
         data.table_cache.set_capacity(capacity);
-        let origin = self.v2_origin.take().filter(|origin| Arc::ptr_eq(&origin.source.data, &data));
+        let origin = self
+            .v2_origin
+            .take()
+            .filter(|origin| Arc::ptr_eq(&origin.source.data, &data));
         if let Some(origin) = &origin {
             let mut origin = (**origin).clone();
-            for (version, image) in std::mem::take(&mut self.v2_steps) { origin.apply_image(&data, version, image); }
+            for (version, image) in std::mem::take(&mut self.v2_steps) {
+                origin.apply_image(&data, version, image);
+            }
             origin.apply_image(&data, version, self.stored_schemas());
-        } else { data.reset_before_full_load(version); self.v2_steps.clear(); }
+        } else {
+            data.reset_before_full_load(version);
+            self.v2_steps.clear();
+        }
         for database in self.stored_schemas() {
             let db = database.read();
-            if origin.is_none() { data.add_db(version, db.clone()); }
+            if origin.is_none() {
+                data.add_db(version, db.clone());
+            }
             if origin.is_none() {
                 if let Some(names) = &db.table_name2id {
                     for (name, id) in names.read().iter() {
-                        data.add_table_item(infoschema_v2::TableItem { db_name: db.name.clone(), db_id: db.id,
-                            table_name: tidb_ast::CiString::new(name), table_id: *id, schema_version: version });
+                        data.add_table_item(infoschema_v2::TableItem {
+                            db_name: db.name.clone(),
+                            db_id: db.id,
+                            table_name: tidb_ast::CiString::new(name),
+                            table_id: *id,
+                            schema_version: version,
+                        });
                     }
                 }
             }
@@ -437,28 +456,80 @@ impl SessionExtendedInfoSchema {
                 self.schema_mut().foreign_keys_present |= !ti.foreign_keys.is_empty();
                 self.schema_mut().table_locks_present |= ti.lock.is_some();
                 self.schema_mut().table_modes_present |= ti.mode != tidb_model::TableMode::NORMAL;
-                if origin.is_none() { data.add_table_info(infoschema_v2::TableItem { db_name: db.name.clone(), db_id: db.id,
-                    table_name: ti.name.clone(), table_id: ti.id, schema_version: version }, table.clone()); }
-                let changed = origin.as_ref().and_then(|o| o.tables.get(&(db.id, ti.id)))
+                if origin.is_none() {
+                    data.add_table_info(
+                        infoschema_v2::TableItem {
+                            db_name: db.name.clone(),
+                            db_id: db.id,
+                            table_name: ti.name.clone(),
+                            table_id: ti.id,
+                            schema_version: version,
+                        },
+                        table.clone(),
+                    );
+                }
+                let changed = origin
+                    .as_ref()
+                    .and_then(|o| o.tables.get(&(db.id, ti.id)))
                     .is_none_or(|(name, old)| name != &db.name || !old.ptr_eq(&table));
                 if changed {
-                    if let Some(entry) = self.schema.databases.get(db.name.lowercase()).and_then(|db| db.tables.get(ti.name.lowercase())) {
-                        let info = match entry.as_ref() { TableEntry::Kv(t) => t.meta(), _ => table.clone() };
+                    if let Some(entry) = self
+                        .schema
+                        .databases
+                        .get(db.name.lowercase())
+                        .and_then(|db| db.tables.get(ti.name.lowercase()))
+                    {
+                        let info = match entry.as_ref() {
+                            TableEntry::Kv(t) => t.meta(),
+                            _ => table.clone(),
+                        };
                         let size = infoschema_v2::table_cache_entry_size(&info.read(), entry);
-                        let table_version = data.table_item_version(ti.id, version).unwrap_or(version);
-                        data.table_cache.set(infoschema_v2::TableCacheKey { table_id: ti.id, schema_version: table_version },
-                            Arc::new(infoschema_v2::CachedTable { info, table: entry.clone(), size }), size);
+                        let table_version =
+                            data.table_item_version(ti.id, version).unwrap_or(version);
+                        data.table_cache.set(
+                            infoschema_v2::TableCacheKey {
+                                table_id: ti.id,
+                                schema_version: table_version,
+                            },
+                            Arc::new(infoschema_v2::CachedTable {
+                                info,
+                                table: entry.clone(),
+                                size,
+                            }),
+                            size,
+                        );
                     }
                 }
             }
         }
-        for database in self.schema.databases.values().filter(|db| infoschema_v2::is_special_db(&db.name().go_to_lower())) {
+        for database in self
+            .schema
+            .databases
+            .values()
+            .filter(|db| infoschema_v2::is_special_db(&db.name().go_to_lower()))
+        {
             let mut tables = HashMap::new();
             for (name, entry) in &database.tables {
                 if let TableEntry::Kv(table) = entry.as_ref() {
                     let info = table.meta().clone();
-                    data.add_table_info(infoschema_v2::TableItem { db_name: database.info.read().name.clone(), db_id: database.id(), table_name: info.read().name.clone(), table_id: info.read().id, schema_version: version }, info.clone());
-                    tables.insert(name.clone(), Arc::new(infoschema_v2::CachedTable { info, table: entry.clone(), size: 0 }));
+                    data.add_table_info(
+                        infoschema_v2::TableItem {
+                            db_name: database.info.read().name.clone(),
+                            db_id: database.id(),
+                            table_name: info.read().name.clone(),
+                            table_id: info.read().id,
+                            schema_version: version,
+                        },
+                        info.clone(),
+                    );
+                    tables.insert(
+                        name.clone(),
+                        Arc::new(infoschema_v2::CachedTable {
+                            info,
+                            table: entry.clone(),
+                            size: 0,
+                        }),
+                    );
                 }
             }
             data.add_special_db(database.info.clone(), tables);
@@ -466,7 +537,9 @@ impl SessionExtendedInfoSchema {
         let v2 = infoschema_v2::InfoSchemaV2::new(data, loader, version, self.schema_ts());
         self.v2_pins = infoschema_v2::ReaderPins::new(&v2);
         for database in Arc::make_mut(&mut self.schema_mut().databases).values_mut() {
-            if infoschema_v2::is_special_db(&database.name().go_to_lower()) { continue; }
+            if infoschema_v2::is_special_db(&database.name().go_to_lower()) {
+                continue;
+            }
             let database = Arc::make_mut(database);
             let mut db = database.info.read().clone();
             db.deprecated_tables = Default::default();
@@ -506,88 +579,182 @@ impl SessionExtendedInfoSchema {
     }
 
     /// Go `IsV2` with the underlying implementation.
-    pub fn v2(&self) -> Option<&infoschema_v2::InfoSchemaV2> { self.schema.v2.as_ref() }
+    pub fn v2(&self) -> Option<&infoschema_v2::InfoSchemaV2> {
+        self.schema.v2.as_ref()
+    }
 
     /// Go `InfoSchema.SchemaTableInfos`, including fallible lazy storage reads.
-    pub fn schema_table_infos(&self, schema: &str) -> Result<Vec<tidb_model::GoShared<tidb_model::TableInfo>>, cluster_catalog::ClusterCatalogError> {
-        if let Some(v2) = self.v2().filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower())) {
+    pub fn schema_table_infos(
+        &self,
+        schema: &str,
+    ) -> Result<
+        Vec<tidb_model::GoShared<tidb_model::TableInfo>>,
+        cluster_catalog::ClusterCatalogError,
+    > {
+        if let Some(v2) = self
+            .v2()
+            .filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower()))
+        {
             return v2.schema_table_infos(schema);
         }
-        Ok(self.schema_by_name(schema).map(|db| db.read().deprecated_tables.iter_deref().collect()).unwrap_or_default())
+        Ok(self
+            .schema_by_name(schema)
+            .map(|db| db.read().deprecated_tables.iter_deref().collect())
+            .unwrap_or_default())
     }
 
     /// Go `SessionExtendedInfoSchema.TableExists`: a local temporary table,
     /// else the stored table by name -- under V2 from the name index alone,
     /// without loading the table (Go `infoschemaV2.TableExists`).
     pub fn table_exists(&self, schema: &str, table: &str) -> bool {
-        if self.local_temporary_entry(&CatalogTableKey::new(schema, table)).is_some() {
+        if self
+            .local_temporary_entry(&CatalogTableKey::new(schema, table))
+            .is_some()
+        {
             return true;
         }
-        if let Some(v2) = self.v2().filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower())) {
+        if let Some(v2) = self
+            .v2()
+            .filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower()))
+        {
             return v2.table_item_by_name(schema, table).is_some();
         }
         self.schema_by_name(schema).is_some_and(|db| {
-            db.read().deprecated_tables.iter_deref().any(|candidate| candidate.read().name.original().go_lower_eq(table))
+            db.read()
+                .deprecated_tables
+                .iter_deref()
+                .any(|candidate| candidate.read().name.original().go_lower_eq(table))
         })
     }
 
     /// Go `InfoSchema.SchemaSimpleTableInfos`: enumerate IDs and names without loads.
     pub fn schema_simple_table_infos(&self, schema: &str) -> Vec<infoschema_v2::TableItem> {
-        if let Some(v2) = self.v2() { return v2.schema_simple_table_infos(schema); }
-        let Some(db) = self.schema_by_name(schema) else { return Vec::new(); };
+        if let Some(v2) = self.v2() {
+            return v2.schema_simple_table_infos(schema);
+        }
+        let Some(db) = self.schema_by_name(schema) else {
+            return Vec::new();
+        };
         let db = db.read();
-        db.deprecated_tables.iter_deref().map(|table| {
-            let table = table.read();
-            infoschema_v2::TableItem { db_name: db.name.clone(), db_id: db.id, table_name: table.name.clone(), table_id: table.id, schema_version: self.schema_meta_version() }
-        }).collect()
+        db.deprecated_tables
+            .iter_deref()
+            .map(|table| {
+                let table = table.read();
+                infoschema_v2::TableItem {
+                    db_name: db.name.clone(),
+                    db_id: db.id,
+                    table_name: table.name.clone(),
+                    table_id: table.id,
+                    schema_version: self.schema_meta_version(),
+                }
+            })
+            .collect()
     }
 
     /// Go `InfoSchema.ListTablesWithSpecialAttribute`: resident metadata in V2.
-    pub fn list_tables_with_special_attribute(&self, filter: impl Fn(&tidb_model::TableInfo) -> bool) -> Vec<(tidb_ast::CiString, Vec<tidb_model::GoShared<tidb_model::TableInfo>>)> {
+    pub fn list_tables_with_special_attribute(
+        &self,
+        filter: impl Fn(&tidb_model::TableInfo) -> bool,
+    ) -> Vec<(
+        tidb_ast::CiString,
+        Vec<tidb_model::GoShared<tidb_model::TableInfo>>,
+    )> {
         if let Some(v2) = self.v2() {
-            return v2.list_tables_with_special_attribute(filter).into_iter().map(|(db, tables)| {
-                let name = v2.schema_by_name(&db).map(|s| s.read().name.clone()).unwrap_or_else(|| tidb_ast::CiString::new(db));
-                (name, tables)
-            }).collect();
+            return v2
+                .list_tables_with_special_attribute(filter)
+                .into_iter()
+                .map(|(db, tables)| {
+                    let name = v2
+                        .schema_by_name(&db)
+                        .map(|s| s.read().name.clone())
+                        .unwrap_or_else(|| tidb_ast::CiString::new(db));
+                    (name, tables)
+                })
+                .collect();
         }
-        self.stored_schemas().into_iter().filter_map(|db| {
-            let db = db.read();
-            let tables: Vec<_> = db.deprecated_tables.iter_deref().filter(|t| filter(&t.read())).collect();
-            (!tables.is_empty()).then(|| (db.name.clone(), tables))
-        }).collect()
+        self.stored_schemas()
+            .into_iter()
+            .filter_map(|db| {
+                let db = db.read();
+                let tables: Vec<_> = db
+                    .deprecated_tables
+                    .iter_deref()
+                    .filter(|t| filter(&t.read()))
+                    .collect();
+                (!tables.is_empty()).then(|| (db.name.clone(), tables))
+            })
+            .collect()
     }
 
     /// Go `InfoSchema.TableInfoByName`, preserving lazy storage failures.
-    pub fn try_table_info_by_name(&self, schema: &str, table: &str) -> Result<Option<(tidb_model::GoShared<tidb_model::db::DBInfo>, tidb_model::GoShared<tidb_model::TableInfo>)>, cluster_catalog::ClusterCatalogError> {
-        if let Some(v2) = self.v2().filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower())) { v2.keep_alive(); }
-        let Some(db) = self.schema_by_name(schema) else { return Ok(None); };
-        if let Some(v2) = self.v2().filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower())) {
-            if v2.table_item_by_name(schema, table).is_none() { return Ok(None); }
-            return v2.table_by_name(schema, table, None).map(|t| Some((db, t.info.clone())));
+    pub fn try_table_info_by_name(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Result<
+        Option<(
+            tidb_model::GoShared<tidb_model::db::DBInfo>,
+            tidb_model::GoShared<tidb_model::TableInfo>,
+        )>,
+        cluster_catalog::ClusterCatalogError,
+    > {
+        if let Some(v2) = self
+            .v2()
+            .filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower()))
+        {
+            v2.keep_alive();
+        }
+        let Some(db) = self.schema_by_name(schema) else {
+            return Ok(None);
+        };
+        if let Some(v2) = self
+            .v2()
+            .filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower()))
+        {
+            if v2.table_item_by_name(schema, table).is_none() {
+                return Ok(None);
+            }
+            return v2
+                .table_by_name(schema, table, None)
+                .map(|t| Some((db, t.info.clone())));
         }
         Ok(self.table_info_by_name(schema, table))
     }
 
     /// Go `Builder.InitWithOldInfoSchema` / `applyDropTableV2`: load only
     /// old table metadata addressed by the diff; dropping a schema lists it.
-    pub fn metadata_copy_for_diff(&self, selection: Option<(&std::collections::HashSet<i64>, &std::collections::HashSet<i64>)>) -> Result<Self, cluster_catalog::ClusterCatalogError> {
+    pub fn metadata_copy_for_diff(
+        &self,
+        selection: Option<(
+            &std::collections::HashSet<i64>,
+            &std::collections::HashSet<i64>,
+        )>,
+    ) -> Result<Self, cluster_catalog::ClusterCatalogError> {
         let mut databases = Vec::new();
         for database in self.stored_schemas() {
             if self.is_v2() {
                 let mut db = database.read().clone();
                 let tables = match selection {
                     None => self.schema_table_infos(db.name.original())?,
-                    Some((_, dropped_schemas)) if dropped_schemas.contains(&db.id) => self.schema_table_infos(db.name.original())?,
+                    Some((_, dropped_schemas)) if dropped_schemas.contains(&db.id) => {
+                        self.schema_table_infos(db.name.original())?
+                    }
                     Some((ids, _)) => {
                         let source = self.v2().unwrap();
                         let mut tables = Vec::new();
                         let mut loaded = std::collections::HashSet::new();
                         for &id in ids {
-                            if let Some(item) = source.table_item_by_id(id).or_else(|| source.table_item_by_partition_id(id)).filter(|item| item.db_id == db.id) {
+                            if let Some(item) = source
+                                .table_item_by_id(id)
+                                .or_else(|| source.table_item_by_partition_id(id))
+                                .filter(|item| item.db_id == db.id)
+                            {
                                 // A table and its partitions resolve to one
                                 // table, loaded once: a duplicate survived the
                                 // diff's drop of the table.
-                                if !loaded.insert(item.table_id) { continue; }
+                                if !loaded.insert(item.table_id) {
+                                    continue;
+                                }
                                 // Go applies a diff over `TableByID(diff.OldTableID)`:
                                 // by id, since a re-partitioned table's old and new
                                 // ids share its name.
@@ -597,25 +764,43 @@ impl SessionExtendedInfoSchema {
                         tables
                     }
                 };
-                if tables.is_empty() { databases.push(database.clone()); }
-                else {
-                    db.deprecated_tables = tidb_model::GoSharedPointerSlice::from_handles(tables.into_iter().map(Some).collect());
+                if tables.is_empty() {
+                    databases.push(database.clone());
+                } else {
+                    db.deprecated_tables = tidb_model::GoSharedPointerSlice::from_handles(
+                        tables.into_iter().map(Some).collect(),
+                    );
                     databases.push(tidb_model::GoShared::new(db));
                 }
-            } else { databases.push(database); }
+            } else {
+                databases.push(database);
+            }
         }
-        let mut schema = Self::init_with_db_infos(databases, self.policies().cloned().collect(), self.resource_groups().cloned().collect(), self.schema_meta_version());
-        schema.schema_mut().masking_policies = Arc::new(self.schema.masking_policies.clone_for_builder());
+        let mut schema = Self::init_with_db_infos(
+            databases,
+            self.policies().cloned().collect(),
+            self.resource_groups().cloned().collect(),
+            self.schema_meta_version(),
+        );
+        schema.schema_mut().masking_policies =
+            Arc::new(self.schema.masking_policies.clone_for_builder());
         schema.set_schema_ts(self.schema_ts());
         schema.set_schema_commit_ts(self.schema_commit_ts());
         schema.schema_mut().uses_infoschema_v2 = self.schema.uses_infoschema_v2;
 
         if let Some(source) = self.v2() {
-            let mut origin = infoschema_v2::BuilderOrigin { source: source.clone(), databases: HashMap::new(), tables: HashMap::new() };
+            let mut origin = infoschema_v2::BuilderOrigin {
+                source: source.clone(),
+                databases: HashMap::new(),
+                tables: HashMap::new(),
+            };
             for db in schema.stored_schemas() {
                 let di = db.read();
                 origin.databases.insert(di.id, db.clone());
-                for table in di.deprecated_tables.iter_deref() { let id = table.read().id; origin.tables.insert((di.id, id), (di.name.clone(), table)); }
+                for table in di.deprecated_tables.iter_deref() {
+                    let id = table.read().id;
+                    origin.tables.insert((di.id, id), (di.name.clone(), table));
+                }
             }
             schema.v2_origin = Some(Arc::new(origin));
             schema.schema_mut().foreign_keys_present = self.schema.foreign_keys_present;
@@ -628,38 +813,67 @@ impl SessionExtendedInfoSchema {
     /// Go `Builder.ApplyDiff`: retain each successful diff's metadata so the
     /// shared btrees receive the table's change version, not the final batch version.
     pub fn record_v2_diff_image(&mut self, version: i64) {
-        if self.v2_origin.is_some() { self.v2_steps.push((version, self.stored_schemas())); }
+        if self.v2_origin.is_some() {
+            self.v2_steps.push((version, self.stored_schemas()));
+        }
     }
 
     /// Go `SessionExtendedInfoSchema.TableByName`: fallible owned lookup.
-    pub fn try_table_handle_by_key(&self, key: &CatalogTableKey) -> Result<Option<Arc<TableEntry>>, cluster_catalog::ClusterCatalogError> {
-        if let Some(entry) = self.local_temporary_entry(key).or_else(|| self.schema.databases.get(&key.database).and_then(|db| db.tables.get(&key.table))) {
+    pub fn try_table_handle_by_key(
+        &self,
+        key: &CatalogTableKey,
+    ) -> Result<Option<Arc<TableEntry>>, cluster_catalog::ClusterCatalogError> {
+        if let Some(entry) = self.local_temporary_entry(key).or_else(|| {
+            self.schema
+                .databases
+                .get(&key.database)
+                .and_then(|db| db.tables.get(&key.table))
+        }) {
             return Ok(Some(entry.clone()));
         }
         match self.v2() {
-            Some(v2) => self.v2_pins.get(v2, key).map(|t| t.map(|t| t.table.clone())),
+            Some(v2) => self
+                .v2_pins
+                .get(v2, key)
+                .map(|t| t.map(|t| t.table.clone())),
             None => Ok(None),
         }
     }
 
     /// Go `InfoSchema.TableInfoByID` (storage failures return not found).
     pub fn table_info_by_id(&self, id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
-        if let Some(v2) = self.v2() { return v2.table_by_id(id, None).map(|t| t.info.clone()); }
+        if let Some(v2) = self.v2() {
+            return v2.table_by_id(id, None).map(|t| t.info.clone());
+        }
         if let Some(metadata) = &self.schema.v1_metadata_by_id {
             return metadata.tables.get(&id).map(|(_, table)| table.clone());
         }
-        self.stored_schemas().iter().flat_map(|db| db.read().deprecated_tables.iter_deref()).find(|t| t.read().id == id)
+        self.stored_schemas()
+            .iter()
+            .flat_map(|db| db.read().deprecated_tables.iter_deref())
+            .find(|t| t.read().id == id)
     }
 
     /// Go `InfoSchema.FindTableInfoByPartitionID`'s table metadata.
-    pub fn physical_table_info_by_id(&self, id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
-        if let Some(v2) = self.v2() { return self.table_info_by_id(v2.table_id_by_partition_id(id).unwrap_or(id)); }
-        self.stored_schemas().iter().flat_map(|db| db.read().deprecated_tables.iter_deref()).find(|t| {
-            let t = t.read();
-            t.id == id || t.get_partition_info().is_some_and(|pi| {
-                pi.read().definitions.with_visible(|partitions| partitions.iter().any(|part| part.id == id))
+    pub fn physical_table_info_by_id(
+        &self,
+        id: i64,
+    ) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
+        if let Some(v2) = self.v2() {
+            return self.table_info_by_id(v2.table_id_by_partition_id(id).unwrap_or(id));
+        }
+        self.stored_schemas()
+            .iter()
+            .flat_map(|db| db.read().deprecated_tables.iter_deref())
+            .find(|t| {
+                let t = t.read();
+                t.id == id
+                    || t.get_partition_info().is_some_and(|pi| {
+                        pi.read()
+                            .definitions
+                            .with_visible(|partitions| partitions.iter().any(|part| part.id == id))
+                    })
             })
-        })
     }
 
     /// Go `InfoSchema.TableItemByID`: the table's schema and table names,
@@ -670,12 +884,18 @@ impl SessionExtendedInfoSchema {
         }
         if let Some(metadata) = &self.schema.v1_metadata_by_id {
             return metadata.tables.get(&id).map(|(schema, table)| {
-                (metadata.schemas[*schema].read().name.clone(), table.read().name.clone())
+                (
+                    metadata.schemas[*schema].read().name.clone(),
+                    table.read().name.clone(),
+                )
             });
         }
         self.stored_schemas().iter().find_map(|db| {
             let db = db.read();
-            let table = db.deprecated_tables.iter_deref().find(|t| t.read().id == id)?;
+            let table = db
+                .deprecated_tables
+                .iter_deref()
+                .find(|t| t.read().id == id)?;
             let name = table.read().name.clone();
             Some((db.name.clone(), name))
         })
@@ -683,40 +903,73 @@ impl SessionExtendedInfoSchema {
 
     /// Go `InfoSchema.TableItemByID`'s schema name, without table loading.
     pub fn schema_name_by_table_id(&self, id: i64) -> Option<String> {
-        if let Some(v2) = self.v2() { return v2.table_item_by_id(id).map(|t| t.db_name.original().to_owned()); }
-        if let Some(metadata) = &self.schema.v1_metadata_by_id {
-            return metadata.tables.get(&id).map(|(schema, _)| {
-                metadata.schemas[*schema].read().name.original().to_owned()
-            });
+        if let Some(v2) = self.v2() {
+            return v2
+                .table_item_by_id(id)
+                .map(|t| t.db_name.original().to_owned());
         }
-        self.stored_schemas().iter().find_map(|db| db.read().deprecated_tables.iter_deref().any(|t| t.read().id == id).then(|| db.read().name.original().to_owned()))
+        if let Some(metadata) = &self.schema.v1_metadata_by_id {
+            return metadata
+                .tables
+                .get(&id)
+                .map(|(schema, _)| metadata.schemas[*schema].read().name.original().to_owned());
+        }
+        self.stored_schemas().iter().find_map(|db| {
+            db.read()
+                .deprecated_tables
+                .iter_deref()
+                .any(|t| t.read().id == id)
+                .then(|| db.read().name.original().to_owned())
+        })
     }
 
     /// Go `TableByName`: preserve storage errors at fallible SQL entrypoints.
-    pub fn try_get_in(&self, database: &str, name: &str) -> Result<Option<&TableEntry>, DriverError> {
+    pub fn try_get_in(
+        &self,
+        database: &str,
+        name: &str,
+    ) -> Result<Option<&TableEntry>, DriverError> {
         let key = CatalogTableKey::new(database, name);
-        if let Some(entry) = self.local_temporary_entry(&key).or_else(|| self.schema.databases.get(&key.database).and_then(|db| db.tables.get(&key.table))) {
+        if let Some(entry) = self.local_temporary_entry(&key).or_else(|| {
+            self.schema
+                .databases
+                .get(&key.database)
+                .and_then(|db| db.tables.get(&key.table))
+        }) {
             return Ok(Some(entry.as_ref()));
         }
         match self.v2() {
-            Some(v2) => self.v2_pins.get(v2, &key).map(|t| t.map(|t| t.table.as_ref())).map_err(|e| DriverError::from(e.to_mysql_error())),
+            Some(v2) => self
+                .v2_pins
+                .get(v2, &key)
+                .map(|t| t.map(|t| t.table.as_ref()))
+                .map_err(|e| DriverError::from(e.to_mysql_error())),
             None => Ok(None),
         }
     }
 
     /// Go IsV2.
-    pub fn is_v2(&self) -> bool { self.schema.v2.is_some() }
+    pub fn is_v2(&self) -> bool {
+        self.schema.v2.is_some()
+    }
     /// Go schemaAndTimestamp.timestamp (schema-diff commit timestamp).
-    pub fn schema_commit_ts(&self) -> u64 { self.schema.schema_commit_ts }
+    pub fn schema_commit_ts(&self) -> u64 {
+        self.schema.schema_commit_ts
+    }
     /// Go `tryLoadSchemaDiffs`: versions whose schema diff is absent.
-    pub fn empty_schema_versions(&self) -> &[i64] { &self.schema.empty_schema_versions }
+    pub fn empty_schema_versions(&self) -> &[i64] {
+        &self.schema.empty_schema_versions
+    }
     /// Records a version for the cache's `insert_empty_schema_version` at
     /// publication.
-    pub fn record_empty_schema_version(&mut self, version: i64) { self.schema_mut().empty_schema_versions.push(version); }
-
+    pub fn record_empty_schema_version(&mut self, version: i64) {
+        self.schema_mut().empty_schema_versions.push(version);
+    }
 
     /// Go Loader.getTimestampForSchemaVersionWithNonEmptyDiff.
-    pub fn set_schema_commit_ts(&mut self, ts: u64) { self.schema_mut().schema_commit_ts = ts; }
+    pub fn set_schema_commit_ts(&mut self, ts: u64) {
+        self.schema_mut().schema_commit_ts = ts;
+    }
 
     /// Go `infoschema.NewBuilder(...).InitWithDBInfos` before any stored
     /// schema: only the memory schemas Go's `initVirtualTables` builds from
@@ -768,36 +1021,44 @@ impl SessionExtendedInfoSchema {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        crate::virtual_tables::register_virtual_table(
-            tidb_model::db::DBInfo {
-                id: db_id,
-                name: tidb_ast::CiString::new(name.to_owned()),
-                charset: tidb_mysql::charset::DefaultCharset.to_owned(),
-                collate: tidb_mysql::charset::DefaultCollationName.to_owned(),
-                state: tidb_model::SchemaState::PUBLIC,
-                deprecated_tables: tables.into(),
-                ..tidb_model::db::DBInfo::default()
-            },
-        );
+        crate::virtual_tables::register_virtual_table(tidb_model::db::DBInfo {
+            id: db_id,
+            name: tidb_ast::CiString::new(name.to_owned()),
+            charset: tidb_mysql::charset::DefaultCharset.to_owned(),
+            collate: tidb_mysql::charset::DefaultCollationName.to_owned(),
+            state: tidb_model::SchemaState::PUBLIC,
+            deprecated_tables: tables.into(),
+            ..tidb_model::db::DBInfo::default()
+        });
     }
 
     /// The tables of `database` (a lowercase key), by stored name.
-    pub fn tables_of(
-        &self,
-        database: &str,
-    ) -> impl Iterator<Item = (&String, &Arc<TableEntry>)> {
+    pub fn tables_of(&self, database: &str) -> impl Iterator<Item = (&String, &Arc<TableEntry>)> {
         let database = database.to_owned();
-        self.schema.databases
+        self.schema
+            .databases
             .get(&database)
             .into_iter()
             .flat_map(|database| database.tables.iter())
             .chain(self.v2().into_iter().flat_map(move |v2| {
-                v2.schema_simple_table_infos(&database).into_iter().filter_map(move |item| {
-                    let key = CatalogTableKey::new(item.db_name.lowercase(), item.table_name.lowercase());
-                    if self.schema.databases.get(&key.database).is_some_and(|db| db.tables.contains_key(&key.table)) { return None; }
-                    let (key, table) = self.v2_pins.get_entry(v2, &key, false).ok()??;
-                    Some((&key.table, &table.table))
-                })
+                v2.schema_simple_table_infos(&database)
+                    .into_iter()
+                    .filter_map(move |item| {
+                        let key = CatalogTableKey::new(
+                            item.db_name.lowercase(),
+                            item.table_name.lowercase(),
+                        );
+                        if self
+                            .schema
+                            .databases
+                            .get(&key.database)
+                            .is_some_and(|db| db.tables.contains_key(&key.table))
+                        {
+                            return None;
+                        }
+                        let (key, table) = self.v2_pins.get_entry(v2, &key, false).ok()??;
+                        Some((&key.table, &table.table))
+                    })
             }))
     }
 
@@ -853,10 +1114,13 @@ impl SessionExtendedInfoSchema {
             let info = crate::virtual_tables::virtual_schema(key).unwrap_or_else(|| {
                 tidb_model::GoShared::new(db_info(id, display, TableCharset::default()))
             });
-            databases.insert(key.to_owned(), Arc::new(Database {
-                info,
-                tables: tables.into_iter().collect(),
-            }));
+            databases.insert(
+                key.to_owned(),
+                Arc::new(Database {
+                    info,
+                    tables: tables.into_iter().collect(),
+                }),
+            );
         }
         let catalog = SessionExtendedInfoSchema {
             v2_pins: Default::default(),
@@ -1140,7 +1404,8 @@ impl SessionExtendedInfoSchema {
     #[must_use]
     pub fn database_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
-            .schema.databases
+            .schema
+            .databases
             .values()
             .map(|database| database.name())
             .collect();
@@ -1166,9 +1431,16 @@ impl SessionExtendedInfoSchema {
     /// sorts them; the catalog's keys are lower-cased and only for lookup.
     #[must_use]
     pub fn table_names(&self, database: &str) -> Option<Vec<String>> {
-        if let Some(v2) = self.v2().filter(|_| !infoschema_v2::is_special_db(&database.go_to_lower())) {
+        if let Some(v2) = self
+            .v2()
+            .filter(|_| !infoschema_v2::is_special_db(&database.go_to_lower()))
+        {
             v2.schema_by_name(database)?;
-            let mut names: Vec<_> = v2.schema_simple_table_infos(database).iter().map(|t| t.table_name.original().to_owned()).collect();
+            let mut names: Vec<_> = v2
+                .schema_simple_table_infos(database)
+                .iter()
+                .map(|t| t.table_name.original().to_owned())
+                .collect();
             names.sort();
             return Some(names);
         }
@@ -1195,7 +1467,8 @@ impl SessionExtendedInfoSchema {
     /// The effective defaults stored on a database.
     #[must_use]
     pub fn database_charset(&self, database: &str) -> Option<TableCharset> {
-        self.schema.databases
+        self.schema
+            .databases
             .get(&database.go_to_lower())
             .map(|database| database.charset())
     }
@@ -1203,7 +1476,8 @@ impl SessionExtendedInfoSchema {
     /// Go `DBInfo.PlacementPolicyRef` of `database`.
     #[must_use]
     pub fn database_placement_policy(&self, database: &str) -> Option<tidb_model::PolicyRefInfo> {
-        self.schema.databases
+        self.schema
+            .databases
             .get(&database.go_to_lower())?
             .placement_policy()
     }
@@ -1230,7 +1504,8 @@ impl SessionExtendedInfoSchema {
     /// The stored name and defaults needed by `SHOW CREATE DATABASE`.
     #[must_use]
     pub fn database_definition(&self, database: &str) -> Option<(String, TableCharset)> {
-        self.schema.databases
+        self.schema
+            .databases
             .get(&database.go_to_lower())
             .map(|database| (database.name(), database.charset()))
     }
@@ -1238,7 +1513,8 @@ impl SessionExtendedInfoSchema {
     /// Go `infoschema.PolicyByName`: the policy a name refers to, folded.
     #[must_use]
     pub fn policy(&self, name: &str) -> Option<&tidb_model::PolicyInfo> {
-        self.schema.policies
+        self.schema
+            .policies
             .get(&tidb_ast::CiString::new(name).lowercase().to_owned())
     }
 
@@ -1272,7 +1548,10 @@ impl SessionExtendedInfoSchema {
 
     /// Go `InfoSchema.SchemaByName`: the stored schema's `DBInfo`.
     #[must_use]
-    pub fn schema_by_name(&self, schema: &str) -> Option<tidb_model::GoShared<tidb_model::db::DBInfo>> {
+    pub fn schema_by_name(
+        &self,
+        schema: &str,
+    ) -> Option<tidb_model::GoShared<tidb_model::db::DBInfo>> {
         self.schema
             .databases
             .get(&schema.go_to_lower())
@@ -1293,10 +1572,21 @@ impl SessionExtendedInfoSchema {
         tidb_model::GoShared<tidb_model::db::DBInfo>,
         tidb_model::GoShared<tidb_model::TableInfo>,
     )> {
-        if let Some(v2) = self.v2().filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower())) { v2.keep_alive(); }
+        if let Some(v2) = self
+            .v2()
+            .filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower()))
+        {
+            v2.keep_alive();
+        }
         let info = self.schema_by_name(schema)?;
-        if let Some(v2) = self.v2().filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower())) {
-            return v2.table_by_name(schema, table, None).ok().map(|table| (info, table.info.clone()));
+        if let Some(v2) = self
+            .v2()
+            .filter(|_| !infoschema_v2::is_special_db(&schema.go_to_lower()))
+        {
+            return v2
+                .table_by_name(schema, table, None)
+                .ok()
+                .map(|table| (info, table.info.clone()));
         }
         let found = info
             .read()
@@ -1328,7 +1618,8 @@ impl SessionExtendedInfoSchema {
     /// stored.
     pub fn set_resource_group(&mut self, group: tidb_model::ResourceGroupInfo) {
         self.bump_metadata_version();
-        self.schema_mut().resource_groups
+        self.schema_mut()
+            .resource_groups
             .insert(group.name.lowercase().to_owned(), group);
         self.bump_version();
     }
@@ -1336,9 +1627,12 @@ impl SessionExtendedInfoSchema {
     /// Go `infoSchemaMisc.setPolicy`: a policy loaded from meta, as stored
     /// (the references to it are by id).
     pub fn set_policy(&mut self, policy: tidb_model::PolicyInfo) {
-        self.schema_mut().policies
+        self.schema_mut()
+            .policies
             .insert(policy.name.lowercase().to_owned(), policy);
-        if self.is_v2() { self.update_info_schema_bundles_v2(); }
+        if self.is_v2() {
+            self.update_info_schema_bundles_v2();
+        }
     }
 
     /// Go `CheckPlacementPolicyNotInUseFromInfoSchema`: the first table or
@@ -1351,10 +1645,26 @@ impl SessionExtendedInfoSchema {
     pub fn check_placement_policy_not_in_use_from_info_schema(&self, name: &str) -> bool {
         let folded = tidb_ast::CiString::new(name).lowercase().to_owned();
         if let Some(v2) = self.v2() {
-            if v2.list_tables_with_special_attribute(|t| {
-                t.placement_policy_ref.as_ref().is_some_and(|p| p.read().name.lowercase() == folded)
-                    || t.partition.as_ref().is_some_and(|p| p.read().definitions.with_visible(|defs| defs.iter().any(|d| d.placement_policy_ref.as_ref().is_some_and(|p| p.read().name.lowercase() == folded))))
-            }).iter().any(|(_, tables)| !tables.is_empty()) { return true; }
+            if v2
+                .list_tables_with_special_attribute(|t| {
+                    t.placement_policy_ref
+                        .as_ref()
+                        .is_some_and(|p| p.read().name.lowercase() == folded)
+                        || t.partition.as_ref().is_some_and(|p| {
+                            p.read().definitions.with_visible(|defs| {
+                                defs.iter().any(|d| {
+                                    d.placement_policy_ref
+                                        .as_ref()
+                                        .is_some_and(|p| p.read().name.lowercase() == folded)
+                                })
+                            })
+                        })
+                })
+                .iter()
+                .any(|(_, tables)| !tables.is_empty())
+            {
+                return true;
+            }
         }
         self.schema.databases.values().any(|database| {
             // Go `checkPlacementPolicyNotInUseFromInfoSchema` checks each
@@ -1407,9 +1717,8 @@ impl SessionExtendedInfoSchema {
         self.bump_metadata_version();
         let key = database.go_to_lower();
         if let Some(existing) = self.database_mut(&key) {
-            let changed = existing.id() != id
-                || existing.name() != database
-                || existing.charset() != charset;
+            let changed =
+                existing.id() != id || existing.name() != database || existing.charset() != charset;
             if changed {
                 let mut info = existing.info.read().clone();
                 info.id = id;
@@ -1458,7 +1767,10 @@ impl SessionExtendedInfoSchema {
     /// Indexes the source metadata once for a database whose tables may be
     /// reused while applying a schema diff.
     pub fn built_table_templates(&self, database: &str) -> Option<BuiltTableTemplates<'_>> {
-        let (database_name, built) = self.schema.databases.get_key_value(&database.go_to_lower())?;
+        let (database_name, built) = self
+            .schema
+            .databases
+            .get_key_value(&database.go_to_lower())?;
         let sources = built
             .info
             .read()
@@ -1523,7 +1835,10 @@ impl SessionExtendedInfoSchema {
     ) {
         let (database_key, stored) = {
             let info = info.read();
-            (info.name.original().go_to_lower(), info.deprecated_tables.clone())
+            (
+                info.name.original().go_to_lower(),
+                info.deprecated_tables.clone(),
+            )
         };
         self.create_schema_tables_for_db(info);
         let mut database = self.database_mut(&database_key);
@@ -1583,7 +1898,10 @@ impl SessionExtendedInfoSchema {
     /// Go `Builder.createSchemaTablesForDB`: the schema `info` names, holding
     /// that very `DBInfo` pointer. `false` when the schema already existed
     /// (its pointer is replaced).
-    pub fn create_schema_tables_for_db(&mut self, info: tidb_model::GoShared<tidb_model::db::DBInfo>) -> bool {
+    pub fn create_schema_tables_for_db(
+        &mut self,
+        info: tidb_model::GoShared<tidb_model::db::DBInfo>,
+    ) -> bool {
         self.bump_metadata_version();
         let key = info.read().name.lowercase().to_owned();
         if let Some(existing) = self.database_mut(&key) {
@@ -1635,8 +1953,10 @@ impl SessionExtendedInfoSchema {
         resource_groups: Vec<tidb_model::ResourceGroupInfo>,
         schema_version: i64,
     ) -> Self {
-        let mut schema = Self::init_with_db_infos(databases, policies, resource_groups, schema_version);
-        Arc::make_mut(&mut schema.schema_mut().databases).retain(|name, _| !tidb_metadef::is_mem_db(name));
+        let mut schema =
+            Self::init_with_db_infos(databases, policies, resource_groups, schema_version);
+        Arc::make_mut(&mut schema.schema_mut().databases)
+            .retain(|name, _| !tidb_metadef::is_mem_db(name));
         schema
     }
 
@@ -1654,7 +1974,8 @@ impl SessionExtendedInfoSchema {
         );
         copied.schema_mut().schema_ts = self.schema.schema_ts;
         copied.schema_mut().uses_infoschema_v2 = self.schema.uses_infoschema_v2;
-        copied.schema_mut().masking_policies = Arc::new(self.schema.masking_policies.clone_for_builder());
+        copied.schema_mut().masking_policies =
+            Arc::new(self.schema.masking_policies.clone_for_builder());
         copied.v2_origin = self.v2_origin.clone();
         copied.v2_steps = self.v2_steps.clone();
         copied.set_schema_commit_ts(self.schema_commit_ts());
@@ -1750,7 +2071,9 @@ impl SessionExtendedInfoSchema {
         ctx: &tidb_gocontext::Context,
         name: &tidb_ast::CiString,
     ) -> Result<Option<tidb_model::MaskingPolicyInfo>, tidb_terror::MysqlError> {
-        self.schema.masking_policies.masking_policy_by_name(ctx, name)
+        self.schema
+            .masking_policies
+            .masking_policy_by_name(ctx, name)
     }
 
     /// Go `infoSchema.AllMaskingPolicies`.
@@ -1818,7 +2141,10 @@ impl SessionExtendedInfoSchema {
 
     /// Go `applyDropSchema`'s `delete(b.infoSchema.schemaMap, di.Name.L)`:
     /// the stored schema with `id` leaves the image; its `DBInfo` is answered.
-    pub fn drop_schema_by_id(&mut self, id: i64) -> Option<tidb_model::GoShared<tidb_model::db::DBInfo>> {
+    pub fn drop_schema_by_id(
+        &mut self,
+        id: i64,
+    ) -> Option<tidb_model::GoShared<tidb_model::db::DBInfo>> {
         let key = self
             .schema
             .databases
@@ -1835,7 +2161,11 @@ impl SessionExtendedInfoSchema {
     /// schema with `id` holds a copy of its `DBInfo` that `edit` changed,
     /// never a change through the pointer an older image shares. `false`
     /// when no schema has that id.
-    pub fn edit_schema_by_id(&mut self, id: i64, edit: impl FnOnce(&mut tidb_model::db::DBInfo)) -> bool {
+    pub fn edit_schema_by_id(
+        &mut self,
+        id: i64,
+        edit: impl FnOnce(&mut tidb_model::db::DBInfo),
+    ) -> bool {
         let Some(info) = self
             .schema
             .databases
@@ -1856,15 +2186,21 @@ impl SessionExtendedInfoSchema {
     /// Go `applyDropPolicy`'s `deletePolicy`: the policy with `id` leaves the
     /// map.
     pub fn delete_policy_by_id(&mut self, id: i64) {
-        self.schema_mut().policies.retain(|_, policy| policy.id != id);
-        if self.is_v2() { self.update_info_schema_bundles_v2(); }
+        self.schema_mut()
+            .policies
+            .retain(|_, policy| policy.id != id);
+        if self.is_v2() {
+            self.update_info_schema_bundles_v2();
+        }
     }
 
     /// Go `applyDropResourceGroup`'s `deleteResourceGroup`: the group with
     /// `id` leaves the map.
     pub fn delete_resource_group_by_id(&mut self, id: i64) {
         self.bump_metadata_version();
-        self.schema_mut().resource_groups.retain(|_, group| group.id != id);
+        self.schema_mut()
+            .resource_groups
+            .retain(|_, group| group.id != id);
         self.bump_version();
     }
 
@@ -1919,7 +2255,8 @@ impl SessionExtendedInfoSchema {
     pub fn get_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
         let db = Self::lower_cow(database);
         let tbl = Self::lower_cow(name);
-        self.table_handle_ref_by_strs(&db, &tbl).map(|entry| &**entry)
+        self.table_handle_ref_by_strs(&db, &tbl)
+            .map(|entry| &**entry)
     }
 
     fn table_handle_ref_by_strs(&self, database: &str, table: &str) -> Option<&Arc<TableEntry>> {
@@ -1934,7 +2271,9 @@ impl SessionExtendedInfoSchema {
                     .and_then(|db| db.tables.get(table))
                     .or_else(|| {
                         self.v2()
-                            .and_then(|v2| self.v2_pins.get_by_strs(v2, database, table).ok().flatten())
+                            .and_then(|v2| {
+                                self.v2_pins.get_by_strs(v2, database, table).ok().flatten()
+                            })
                             .map(|t| &t.table)
                     })
             })
@@ -1961,8 +2300,15 @@ impl SessionExtendedInfoSchema {
     /// The shared schema's entry, without the session's temporary tables
     /// (Go `DetachLocalTemporaryTableInfoSchema`).
     fn schema_entry(&self, key: &CatalogTableKey) -> Option<&Arc<TableEntry>> {
-        self.schema.databases.get(&key.database).and_then(|db| db.tables.get(&key.table))
-            .or_else(|| self.v2().and_then(|v2| self.v2_pins.get(v2, key).ok().flatten()).map(|t| &t.table))
+        self.schema
+            .databases
+            .get(&key.database)
+            .and_then(|db| db.tables.get(&key.table))
+            .or_else(|| {
+                self.v2()
+                    .and_then(|v2| self.v2_pins.get(v2, key).ok().flatten())
+                    .map(|t| &t.table)
+            })
     }
 
     fn local_temporary_entry(&self, key: &CatalogTableKey) -> Option<&Arc<TableEntry>> {
@@ -1980,22 +2326,43 @@ impl SessionExtendedInfoSchema {
     /// them through the catalog again. Callers impose ordering only on the
     /// entries they need; hash-map traversal itself is unordered.
     pub fn table_entries(&self) -> impl Iterator<Item = (String, &str, &TableEntry)> {
-        self.schema.databases.values().flat_map(|database| {
-            let schema = database.name();
-            database
-                .tables
-                .iter()
-                .map(move |(name, entry)| (schema.clone(), name.as_str(), entry.as_ref()))
-        }).chain({
-            let mut items = Vec::new();
-            if let Some(v2) = self.v2() { v2.iterate_all_table_items(|item| { items.push(item); true }); }
-            items.into_iter().filter_map(|item| {
-                let key = CatalogTableKey::new(item.db_name.lowercase(), item.table_name.lowercase());
-                if self.schema.databases.get(&key.database).is_some_and(|db| db.tables.contains_key(&key.table)) { return None; }
-                let (key, table) = self.v2_pins.get_entry(self.v2()?, &key, true).ok()??;
-                Some((key.database.clone(), key.table.as_str(), table.table.as_ref()))
+        self.schema
+            .databases
+            .values()
+            .flat_map(|database| {
+                let schema = database.name();
+                database
+                    .tables
+                    .iter()
+                    .map(move |(name, entry)| (schema.clone(), name.as_str(), entry.as_ref()))
             })
-        })
+            .chain({
+                let mut items = Vec::new();
+                if let Some(v2) = self.v2() {
+                    v2.iterate_all_table_items(|item| {
+                        items.push(item);
+                        true
+                    });
+                }
+                items.into_iter().filter_map(|item| {
+                    let key =
+                        CatalogTableKey::new(item.db_name.lowercase(), item.table_name.lowercase());
+                    if self
+                        .schema
+                        .databases
+                        .get(&key.database)
+                        .is_some_and(|db| db.tables.contains_key(&key.table))
+                    {
+                        return None;
+                    }
+                    let (key, table) = self.v2_pins.get_entry(self.v2()?, &key, true).ok()??;
+                    Some((
+                        key.database.clone(),
+                        key.table.as_str(),
+                        table.table.as_ref(),
+                    ))
+                })
+            })
     }
 
     /// Whether any stored table declares a foreign key.
@@ -2054,7 +2421,8 @@ impl SessionExtendedInfoSchema {
     /// Go `DBInfo.ID` of `database`.
     #[must_use]
     pub fn database_id(&self, database: &str) -> Option<i64> {
-        self.schema.databases
+        self.schema
+            .databases
             .get(&database.go_to_lower())
             .map(|database| database.id())
     }
@@ -2063,7 +2431,8 @@ impl SessionExtendedInfoSchema {
     /// `is.SchemaByID` finds it.
     #[must_use]
     pub fn database_name_by_id(&self, id: i64) -> Option<String> {
-        self.schema.databases
+        self.schema
+            .databases
             .values()
             .find(|schema| schema.id() == id)
             .map(|database| database.name())
@@ -2082,7 +2451,8 @@ impl SessionExtendedInfoSchema {
             .table_by_id(table_id)
             .filter(|(_, table)| table.table_id() == table_id)?;
         let database = self
-            .schema.databases
+            .schema
+            .databases
             .get(database)
             .map_or_else(|| database.to_owned(), |schema| schema.name());
         Some((database, table.name()))
@@ -2095,17 +2465,20 @@ impl SessionExtendedInfoSchema {
         if let Some(v2) = self.v2() {
             let item = v2.table_item_by_partition_id(partition_id)?;
             let table = v2.table_by_id(item.table_id, None)?;
-            return Some((item.db_name.original().to_owned(), table.info.read().name.original().to_owned()));
+            return Some((
+                item.db_name.original().to_owned(),
+                table.info.read().name.original().to_owned(),
+            ));
         }
         let (_, schema, entry) = self.v1_table_entry_by_id(partition_id)?;
         match entry {
             TableEntry::Kv(table)
                 if table.meta().read().get_partition_info().is_some_and(|pi| {
-                    pi.read()
-                        .definitions
-                        .with_visible(|definitions| {
-                            definitions.iter().any(|definition| definition.id == partition_id)
-                        })
+                    pi.read().definitions.with_visible(|definitions| {
+                        definitions
+                            .iter()
+                            .any(|definition| definition.id == partition_id)
+                    })
                 }) =>
             {
                 Some((schema.name(), table.name()))
@@ -2120,7 +2493,8 @@ impl SessionExtendedInfoSchema {
         let mut result = Vec::new();
         if self.schema.table_locks_present {
             if let Some(v2) = self.v2() {
-                for (schema, tables) in v2.list_tables_with_special_attribute(|t| t.lock.is_some()) {
+                for (schema, tables) in v2.list_tables_with_special_attribute(|t| t.lock.is_some())
+                {
                     for table in tables {
                         let name = table.read().name.original().to_owned();
                         if let Some(TableEntry::Kv(table)) = self.table_in(&schema, &name) {
@@ -2129,10 +2503,15 @@ impl SessionExtendedInfoSchema {
                     }
                 }
             } else {
-                result.extend(self.table_entries().filter_map(|(schema, _, entry)| match entry {
-                    TableEntry::Kv(table) if table.lock().is_some() => Some((schema, &**table)),
-                    _ => None,
-                }));
+                result.extend(
+                    self.table_entries()
+                        .filter_map(|(schema, _, entry)| match entry {
+                            TableEntry::Kv(table) if table.lock().is_some() => {
+                                Some((schema, &**table))
+                            }
+                            _ => None,
+                        }),
+                );
             }
         }
         result.into_iter()
@@ -2156,20 +2535,32 @@ impl SessionExtendedInfoSchema {
     /// metadata only -- Go's `InfoSchema` does not move when rows do. A
     /// caller must not change the table's schema through this handle; a
     /// schema change takes [`SessionExtendedInfoSchema::table_mut_in`].
-    pub fn get_rows_mut_in(
-        &mut self,
-        database: &str,
-        name: &str,
-    ) -> Option<&mut TableEntry> {
+    pub fn get_rows_mut_in(&mut self, database: &str, name: &str) -> Option<&mut TableEntry> {
         self.schema_mut().version += 1;
         let key = CatalogTableKey::new(database, name);
-        if self.is_v2() && self.local_temporary_entry(&key).is_none() && !self.schema.databases.get(&key.database).is_some_and(|db| db.tables.contains_key(&key.table)) {
+        if self.is_v2()
+            && self.local_temporary_entry(&key).is_none()
+            && !self
+                .schema
+                .databases
+                .get(&key.database)
+                .is_some_and(|db| db.tables.contains_key(&key.table))
+        {
             let table = self.try_table_handle_by_key(&key).ok().flatten()?;
-            self.database_mut(&key.database)?.tables.insert(key.table.clone(), table);
+            self.database_mut(&key.database)?
+                .tables
+                .insert(key.table.clone(), table);
         }
-        let entry = match self.local_temporary.iter().position(|(local, _)| *local == key) {
+        let entry = match self
+            .local_temporary
+            .iter()
+            .position(|(local, _)| *local == key)
+        {
             Some(position) => &mut self.local_temporary[position].1,
-            None => self.database_mut(&key.database)?.tables.get_mut(&key.table)?,
+            None => self
+                .database_mut(&key.database)?
+                .tables
+                .get_mut(&key.table)?,
         };
         // Go's write paths build a new `TableInfo` rather than editing the
         // shared one; `make_mut` is the same copy-on-write at the entry level.
@@ -2181,7 +2572,6 @@ impl SessionExtendedInfoSchema {
     pub fn version(&self) -> u64 {
         self.schema.version
     }
-
 
     /// Process-local identity of this schema metadata image. Unlike a local
     /// mutation count, this cannot collide when a cluster catalog is rebuilt
@@ -2288,32 +2678,46 @@ impl SessionExtendedInfoSchema {
     /// for a partition's id): the session's LOCAL temporary table with that
     /// id, else the shared schema's table owning it, with its folded
     /// database.
-    pub fn table_by_id(
-        &self,
-        physical_id: i64,
-    ) -> Option<(&str, &Arc<crate::TableCommon>)> {
-        let local = self.local_temporary.iter().find_map(|(key, entry)| match entry.as_ref() {
-            TableEntry::Kv(table) if table.table_id() == physical_id => {
-                Some((key.database.as_str(), table))
-            }
-            _ => None,
-        });
+    pub fn table_by_id(&self, physical_id: i64) -> Option<(&str, &Arc<crate::TableCommon>)> {
+        let local = self
+            .local_temporary
+            .iter()
+            .find_map(|(key, entry)| match entry.as_ref() {
+                TableEntry::Kv(table) if table.table_id() == physical_id => {
+                    Some((key.database.as_str(), table))
+                }
+                _ => None,
+            });
         local.or_else(|| {
             if let Some(v2) = self.v2() {
-                let Some(item) = v2.table_item_by_partition_id(physical_id).or_else(|| v2.table_item_by_id(physical_id)) else {
+                let Some(item) = v2
+                    .table_item_by_partition_id(physical_id)
+                    .or_else(|| v2.table_item_by_id(physical_id))
+                else {
                     // Go `SessionExtendedInfoSchema.TableByID` reads `MdlTables`
                     // first: a table the transaction pinned that its snapshot
                     // lacks (an MLog created since it began) is only there.
-                    return self.schema.databases.iter().find_map(|(database_name, database)| {
-                        database.tables.values().find_map(|entry| match entry.as_ref() {
-                            TableEntry::Kv(table) if table.table_id() == physical_id => Some((database_name.as_str(), table)),
-                            _ => None,
-                        })
-                    });
+                    return self
+                        .schema
+                        .databases
+                        .iter()
+                        .find_map(|(database_name, database)| {
+                            database
+                                .tables
+                                .values()
+                                .find_map(|entry| match entry.as_ref() {
+                                    TableEntry::Kv(table) if table.table_id() == physical_id => {
+                                        Some((database_name.as_str(), table))
+                                    }
+                                    _ => None,
+                                })
+                        });
                 };
                 let db_lower = item.db_name.lowercase();
                 let tbl_lower = item.table_name.lowercase();
-                if let Some((database_name, database)) = self.schema.databases.get_key_value(db_lower) {
+                if let Some((database_name, database)) =
+                    self.schema.databases.get_key_value(db_lower)
+                {
                     if let Some(entry) = database.tables.get(tbl_lower) {
                         if let TableEntry::Kv(table) = entry.as_ref() {
                             return Some((database_name.as_str(), table));
@@ -2364,13 +2768,20 @@ impl SessionExtendedInfoSchema {
 
     fn build_v1_metadata_by_id(&self) -> V1StoredTableIndex {
         let schemas = self.stored_schemas();
-        let count = schemas.iter().map(|schema| schema.read().deprecated_tables.len()).sum();
-        let mut tables = HashMap::with_capacity_and_hasher(count, foldhash::fast::RandomState::default());
+        let count = schemas
+            .iter()
+            .map(|schema| schema.read().deprecated_tables.len())
+            .sum();
+        let mut tables =
+            HashMap::with_capacity_and_hasher(count, foldhash::fast::RandomState::default());
         for (schema_index, schema) in schemas.iter().enumerate() {
-            let result: std::ops::ControlFlow<()> = schema.read().deprecated_tables.visit_deref(|table, info| {
-                tables.entry(info.id).or_insert_with(|| (schema_index, table.clone()));
-                std::ops::ControlFlow::Continue(())
-            });
+            let result: std::ops::ControlFlow<()> =
+                schema.read().deprecated_tables.visit_deref(|table, info| {
+                    tables
+                        .entry(info.id)
+                        .or_insert_with(|| (schema_index, table.clone()));
+                    std::ops::ControlFlow::Continue(())
+                });
             debug_assert!(result.is_continue());
         }
         V1StoredTableIndex { schemas, tables }
@@ -2399,7 +2810,12 @@ impl SessionExtendedInfoSchema {
 
     fn table_id_names(&self) -> &V1TableNameIndex {
         self.table_id_names.get_or_init(|| {
-            let table_count = self.schema.databases.values().map(|db| db.tables.len()).sum();
+            let table_count = self
+                .schema
+                .databases
+                .values()
+                .map(|db| db.tables.len())
+                .sum();
             let mut index = V1TableNameIndex {
                 by_id: HashMap::with_capacity_and_hasher(
                     table_count,
@@ -2415,7 +2831,9 @@ impl SessionExtendedInfoSchema {
                     index.by_id.insert(table.table_id(), position);
                     if let Some(pi) = table.read_meta().get_partition_info() {
                         pi.read().definitions.with_visible(|definitions| {
-                            index.by_id.extend(definitions.iter().map(|part| (part.id, position)));
+                            index
+                                .by_id
+                                .extend(definitions.iter().map(|part| (part.id, position)));
                         });
                     }
                 }
@@ -2476,7 +2894,8 @@ impl SessionExtendedInfoSchema {
         {
             return;
         }
-        let Some(database) = Arc::make_mut(&mut self.schema_mut().databases).get_mut(database) else {
+        let Some(database) = Arc::make_mut(&mut self.schema_mut().databases).get_mut(database)
+        else {
             return;
         };
         let database = std::sync::Arc::make_mut(database);
@@ -2497,7 +2916,12 @@ impl SessionExtendedInfoSchema {
     /// table, for `database`.`name`. The image keeps the schema version the
     /// transaction pinned, as Go's overlay does; only the views derived from
     /// its tables are dropped.
-    pub fn update_table_info(&mut self, database: &str, name: &str, entry: Arc<TableEntry>) -> bool {
+    pub fn update_table_info(
+        &mut self,
+        database: &str,
+        name: &str,
+        entry: Arc<TableEntry>,
+    ) -> bool {
         let key = CatalogTableKey::new(database, name);
         let Some(db) = self.database_mut(&key.database) else {
             return false;
@@ -2576,14 +3000,12 @@ impl SessionExtendedInfoSchema {
     }
 }
 
-
 /// Go `perfschema`'s `init` registering its virtual tables
 /// (`infoschema.RegisterVirtualTable`): the builder of the
 /// `performance_schema` tables, which every catalog's memory schemas include
 /// once it is set. tidb-infoschema-perfschema sets it (its `register`).
-static PERFORMANCE_SCHEMA_TABLES: std::sync::OnceLock<
-    fn() -> HashMap<String, Arc<TableEntry>>,
-> = std::sync::OnceLock::new();
+static PERFORMANCE_SCHEMA_TABLES: std::sync::OnceLock<fn() -> HashMap<String, Arc<TableEntry>>> =
+    std::sync::OnceLock::new();
 
 /// Sets the `performance_schema` table builder; the first call wins.
 pub fn register_performance_schema(tables: fn() -> HashMap<String, Arc<TableEntry>>) {
@@ -2600,12 +3022,18 @@ mod pr_t3_tests {
     fn lower_cow_borrows_ascii_lowercase_and_matches_go_to_lower_for_non_ascii() {
         for ascii_lower in ["", "sbtest", "sbtest1", "orders_01"] {
             let cow = SessionExtendedInfoSchema::lower_cow(ascii_lower);
-            assert!(matches!(cow, std::borrow::Cow::Borrowed(_)), "{ascii_lower}");
+            assert!(
+                matches!(cow, std::borrow::Cow::Borrowed(_)),
+                "{ascii_lower}"
+            );
             assert_eq!(cow.as_ref(), ascii_lower.go_to_lower());
         }
         for mixed_or_unicode in ["SBTEST", "SbTest1", "ÄBC", "Σ", "İstanbul", "Über_Table"] {
             let cow = SessionExtendedInfoSchema::lower_cow(mixed_or_unicode);
-            assert!(matches!(cow, std::borrow::Cow::Owned(_)), "{mixed_or_unicode}");
+            assert!(
+                matches!(cow, std::borrow::Cow::Owned(_)),
+                "{mixed_or_unicode}"
+            );
             assert_eq!(cow.as_ref(), mixed_or_unicode.go_to_lower());
         }
     }
@@ -2617,7 +3045,11 @@ tidb_planner_init::link!();
 /// Go `IsSystemTableInNextGen`: identifies system tables by reserved ID in
 /// native NextGen keyspaces, or by loaded built-in names in
 /// Classic-bootstrapped NextGen keyspaces. It does not access storage.
-pub fn is_system_table_in_next_gen(is: &SessionExtendedInfoSchema, is_legacy_next_gen: bool, id: i64) -> bool {
+pub fn is_system_table_in_next_gen(
+    is: &SessionExtendedInfoSchema,
+    is_legacy_next_gen: bool,
+    id: i64,
+) -> bool {
     if tidb_config_kerneltype::is_classic() {
         return false;
     }
@@ -2627,9 +3059,11 @@ pub fn is_system_table_in_next_gen(is: &SessionExtendedInfoSchema, is_legacy_nex
         // created built-ins may not yet be in this InfoSchema. The
         // cross-keyspace loader resolves those IDs from snapshot metadata
         // before applying diffs, so they can participate in MDL once loaded.
-        return is.table_item_by_id(id).is_some_and(|(db_name, table_name)| {
-            tidb_metadef::is_builtin_system_table(db_name.lowercase(), table_name.lowercase())
-        });
+        return is
+            .table_item_by_id(id)
+            .is_some_and(|(db_name, table_name)| {
+                tidb_metadef::is_builtin_system_table(db_name.lowercase(), table_name.lowercase())
+            });
     }
     tidb_metadef::is_reserved_id(id)
 }

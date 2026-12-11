@@ -42,41 +42,41 @@
 use tidb_jemalloc as _;
 
 mod cluster_bdr;
+pub mod cluster_ddl;
+pub mod ddl_history;
+pub mod ddl_running_jobs;
 /// Go `pkg/ddl/index.go` distributed-task control.
 pub mod index;
-pub mod stat;
-pub mod ddl_history;
-pub mod cluster_ddl;
-pub mod ddl_running_jobs;
 pub mod job_control;
 mod job_ctx;
+pub mod stat;
 pub use job_ctx::SchemaVersionManager;
 pub use job_submitter::LimitJobCh;
-pub mod job_txn;
-mod job_submitter;
-mod storage_class_interval_recalc;
 pub mod ddl_affinity;
 pub mod ddl_delete_range;
 pub mod ddl_job_scheduler;
 pub mod ddl_reorg_table;
-pub mod foreign_key_build;
-pub mod placement_delivery;
-pub mod real_tikv_ddl;
-pub mod tiflash_replica_manager;
 pub mod embedded_store;
 pub mod etcd_ops;
-pub mod owner_mgr;
-pub mod schema_sync;
-pub mod worker;
-pub mod pre_split;
-pub mod testutil;
+pub mod foreign_key_build;
 mod index_presplit;
+mod job_submitter;
+pub mod job_txn;
+pub mod owner_mgr;
+pub mod placement_delivery;
+pub mod pre_split;
+pub mod real_tikv_ddl;
+pub mod schema_sync;
+mod storage_class_interval_recalc;
+pub mod testutil;
+pub mod tiflash_replica_manager;
+pub mod worker;
 
-pub use worker::{ClusterDdl, RealClusterDdl};
 /// Go `ddl.DefaultAnalyzeCheckInterval`.
 pub use cluster_ddl::analyze::DEFAULT_ANALYZE_CHECK_INTERVAL_MILLIS;
 /// Go `executor`'s statement methods, over any [`ExecutorStore`].
 pub use worker::{executor, ExecutorStore};
+pub use worker::{ClusterDdl, RealClusterDdl};
 
 /// Go `JobWrapper`: a job, typed arguments and its ID-allocation ownership.
 pub use tidb_ddl_jobsubmit::JobSpec as JobWrapper;
@@ -172,7 +172,8 @@ pub mod backfilling_dist_scheduler;
 /// Go `EnableSplitTableRegion` (`pkg/ddl/ddl.go`): whether a newly created
 /// table gets a Region of its own. Off unless the server's `split-table`
 /// turns it on (`setGlobalVars`), so a test's tables share one Region.
-pub static ENABLE_SPLIT_TABLE_REGION: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static ENABLE_SPLIT_TABLE_REGION: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 
 /// Go `delayForAsyncCommit` (`pkg/ddl/ddl.go`): without the metadata lock,
 /// a DDL step that must not race an async-commit or 1PC transaction still
@@ -184,7 +185,8 @@ pub(crate) fn delay_for_async_commit() {
         return;
     }
     let config = tikv_client::config::get_global_config();
-    let duration = config.tikv_client.async_commit.safe_window + config.tikv_client.async_commit.allowed_clock_drift;
+    let duration = config.tikv_client.async_commit.safe_window
+        + config.tikv_client.async_commit.allowed_clock_drift;
     tidb_ddl_logutil::ddl_logger().info(
         "sleep before DDL finishes to make async commit and 1PC safe",
         &[tidb_log::Field::new(

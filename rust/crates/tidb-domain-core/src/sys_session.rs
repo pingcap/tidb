@@ -95,7 +95,8 @@ pub type DomainSysSessionPool = tidb_syssession::AdvancedSessionPool<dyn DomainS
 
 /// Go `Domain.dxfSessionPool`: the distributed execution framework's own
 /// internal sessions.
-pub type DxfSessionPool = tidb_syssession::AdvancedSessionPool<dyn tidb_dxf_storage::SessionContext>;
+pub type DxfSessionPool =
+    tidb_syssession::AdvancedSessionPool<dyn tidb_dxf_storage::SessionContext>;
 
 /// A statistics session's failure as its MySQL error: a statement's own, or
 /// an unknown error naming any other failure.
@@ -104,7 +105,9 @@ pub fn stats_session_sql_error(
 ) -> tidb_store_driver_error::sql_query_error::SqlQueryError {
     match error.downcast::<tidb_store_driver_error::sql_query_error::SqlQueryError>() {
         Ok(error) => *error,
-        Err(error) => tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(error.to_string()),
+        Err(error) => {
+            tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(error.to_string())
+        }
     }
 }
 
@@ -115,7 +118,9 @@ pub struct OwnedStatsPool(pub std::sync::Arc<DomainSysSessionPool>);
 impl tidb_stats_handle_storage::stats_read_writer::StatsSessionPool for OwnedStatsPool {
     fn call_with_sctx(
         &self,
-        f: &mut dyn FnMut(&dyn tidb_stats_handle_util::StatsSessionContext) -> Result<(), tidb_sqlexec::SqlExecError>,
+        f: &mut dyn FnMut(
+            &dyn tidb_stats_handle_util::StatsSessionContext,
+        ) -> Result<(), tidb_sqlexec::SqlExecError>,
         flags: &[i32],
     ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
         StatsPool {
@@ -134,11 +139,15 @@ pub struct StatsPool<'a> {
 impl tidb_stats_handle_storage::stats_read_writer::StatsSessionPool for StatsPool<'_> {
     fn call_with_sctx(
         &self,
-        f: &mut dyn FnMut(&dyn tidb_stats_handle_util::StatsSessionContext) -> Result<(), tidb_sqlexec::SqlExecError>,
+        f: &mut dyn FnMut(
+            &dyn tidb_stats_handle_util::StatsSessionContext,
+        ) -> Result<(), tidb_sqlexec::SqlExecError>,
         flags: &[i32],
     ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
         let pool = self.session_pool.ok_or_else(|| {
-            tidb_store_driver_error::sql_query_error::SqlQueryError::unknown("the node's domain is closed")
+            tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(
+                "the node's domain is closed",
+            )
         })?;
         tidb_stats_handle_util::call_with_sctx(pool.as_ref(), |sctx| f(sctx), flags)
             .map_err(stats_session_sql_error)

@@ -22,8 +22,8 @@ use std::time::Duration;
 
 use tidb_br::errors::{errorf, Result};
 use tidb_domain_core::domain::Domain;
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, TikvTxn};
 use tidb_kv::driver::tikv_store::TikvStore;
+use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, TikvTxn};
 
 /// Each snapshot read's deadline.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -92,7 +92,11 @@ impl Drop for BrSnapshot {
 
 impl tidb_br::glue::KvSnapshot for BrSnapshot {
     fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), READ_TIMEOUT).0;
+        let call = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            READ_TIMEOUT,
+        )
+        .0;
         self.txn()
             .snapshot_get(key, &call)
             .map(|r| r.value)
@@ -105,7 +109,11 @@ impl tidb_br::glue::KvSnapshot for BrSnapshot {
         end: &[u8],
         limit: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), READ_TIMEOUT).0;
+        let call = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            READ_TIMEOUT,
+        )
+        .0;
         self.txn()
             .snapshot_scan(start, end, limit, &call)
             .map_err(|e| errorf(e.to_string()))

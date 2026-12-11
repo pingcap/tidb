@@ -20,8 +20,8 @@
 //! `true` means the histogram payload is required; `false` means metadata such
 //! as NDV is sufficient.
 
-use tidb_planner_property::stats_info::HistCollExt as _;
 use std::collections::{HashMap, HashSet};
+use tidb_planner_property::stats_info::HistCollExt as _;
 
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::extract_columns_and_cor_columns_from_expressions;
@@ -29,15 +29,14 @@ use tidb_expr::expression::Expression;
 use tidb_expr::simple_expr::extract_columns;
 use tidb_model::TableItemID;
 
-use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_core_operator_logicalop::data_source::DataSource;
-use tidb_planner_core_operator_logicalop::fold::{Descend, OwnedRewrite, fold_owned};
-use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
 use crate::rule_prune_indexes::prune_data_source_with_options;
 use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::data_source::DataSource;
+use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewrite};
+use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
+use tidb_planner_core_operator_logicalop::LogicalPlan;
 
 use tidb_stats::table_statistics::ColumnStatsUsage;
-
 
 /// Go `SyncWaitStatsLoadPoint`.
 pub struct SyncWaitStatsLoadPoint;
@@ -131,7 +130,8 @@ pub fn request_load_stats(
 ) -> Result<(), PlanError> {
     use tidb_stats_handle::catalog_statistics::CatalogStatistics as _;
     use tidb_stats_handle::stmt_ctx::StatsStmtCtx as _;
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/core/rule/assertSyncWaitFailed").is_some_and(|val| val.bool())
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/planner/core/rule/assertSyncWaitFailed")
+        .is_some_and(|val| val.bool())
         && sync_wait != 1
     {
         panic!("syncWait should be 1(ms)");
@@ -165,7 +165,9 @@ pub fn sync_wait_stats_load(ctx: &tidb_sessionctx::StmtContext) -> Result<(), Pl
     struct RecordStatsSyncWait<'a>(&'a tidb_sessionctx::StmtContext, std::time::Instant);
     impl Drop for RecordStatsSyncWait<'_> {
         fn drop(&mut self) {
-            self.0.phase_durations().set_stats_sync_wait(self.1.elapsed());
+            self.0
+                .phase_durations()
+                .set_stats_sync_wait(self.1.elapsed());
         }
     }
     if ctx.sync_stats_failed() {
@@ -212,7 +214,10 @@ struct InterestingColumnPruner {
 
 /// Recompute Go's asked-group NDVs after attaching a loaded table histogram.
 pub fn refresh_source_group_ndvs(source: &mut DataSource) {
-    refresh_source_group_ndvs_with_scale_ratio(source, tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO);
+    refresh_source_group_ndvs_with_scale_ratio(
+        source,
+        tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
+    );
 }
 
 /// Refresh loaded group profiles with the statement's NDV scale blend.
@@ -221,7 +226,11 @@ pub fn refresh_source_group_ndvs_with_scale_ratio(source: &mut DataSource, ratio
 }
 
 impl InterestingColumnPruner {
-    fn record_asked_groups(source: &mut DataSource, groups: &[Vec<Column>], scale_ndv_skew_ratio: f64) {
+    fn record_asked_groups(
+        source: &mut DataSource,
+        groups: &[Vec<Column>],
+        scale_ndv_skew_ratio: f64,
+    ) {
         if tidb_filter::is_system_schema(&tidb_mysql::to_lowercase(&source.db_name)) {
             return;
         }
@@ -338,7 +347,8 @@ impl InterestingColumnPruner {
                 for function in &aggregation.agg_funcs {
                     if matches!(
                         function.name(),
-                        tidb_planner_core_operator_logicalop::aggregation::AGG_FUNC_MIN | tidb_planner_core_operator_logicalop::aggregation::AGG_FUNC_MAX
+                        tidb_planner_core_operator_logicalop::aggregation::AGG_FUNC_MIN
+                            | tidb_planner_core_operator_logicalop::aggregation::AGG_FUNC_MAX
                     ) {
                         for argument in function.args() {
                             down.ordering_columns.extend(extract_columns(argument));
@@ -395,9 +405,12 @@ impl InterestingColumnPruner {
 
     fn prune_source(&mut self, source: &mut DataSource, down: &InterestingColumnsDown) {
         source.interesting_columns = Self::collect_for_source(source, down);
-        if let Some(kept) =
-            prune_data_source_with_options(source, self.threshold, self.prefix_single_scan, self.prefer_index_merge_by_fix_control)
-        {
+        if let Some(kept) = prune_data_source_with_options(
+            source,
+            self.threshold,
+            self.prefix_single_scan,
+            self.prefer_index_merge_by_fix_control,
+        ) {
             self.kept_index_ids
                 .entry(source.physical_table_id)
                 .or_default()
@@ -421,7 +434,11 @@ impl OwnedRewrite for InterestingColumnPruner {
         }
         match node {
             LogicalPlan::DataSource(source) => {
-                Self::record_asked_groups(source, &down.asked_col_groups, self.scale_ndv_skew_ratio);
+                Self::record_asked_groups(
+                    source,
+                    &down.asked_col_groups,
+                    self.scale_ndv_skew_ratio,
+                );
                 if self.threshold >= 0 {
                     self.prune_source(source, &down);
                 }
@@ -429,11 +446,20 @@ impl OwnedRewrite for InterestingColumnPruner {
             }
             LogicalPlan::IndexScan(scan) => {
                 if let Some(source) = scan.source.as_deref_mut() {
-                    Self::record_asked_groups(source, &down.asked_col_groups, self.scale_ndv_skew_ratio);
+                    Self::record_asked_groups(
+                        source,
+                        &down.asked_col_groups,
+                        self.scale_ndv_skew_ratio,
+                    );
                     // Go does not populate InterestingColumns for scan-source
                     // wrappers in `CollectColumnStatsUsage`.
                     if self.threshold >= 0 {
-                        if let Some(kept) = prune_data_source_with_options(source, self.threshold, self.prefix_single_scan, self.prefer_index_merge_by_fix_control) {
+                        if let Some(kept) = prune_data_source_with_options(
+                            source,
+                            self.threshold,
+                            self.prefix_single_scan,
+                            self.prefer_index_merge_by_fix_control,
+                        ) {
                             self.kept_index_ids
                                 .entry(source.physical_table_id)
                                 .or_default()
@@ -446,9 +472,18 @@ impl OwnedRewrite for InterestingColumnPruner {
             }
             LogicalPlan::TableScan(scan) => {
                 if let Some(source) = scan.source.as_deref_mut() {
-                    Self::record_asked_groups(source, &down.asked_col_groups, self.scale_ndv_skew_ratio);
+                    Self::record_asked_groups(
+                        source,
+                        &down.asked_col_groups,
+                        self.scale_ndv_skew_ratio,
+                    );
                     if self.threshold >= 0 {
-                        if let Some(kept) = prune_data_source_with_options(source, self.threshold, self.prefix_single_scan, self.prefer_index_merge_by_fix_control) {
+                        if let Some(kept) = prune_data_source_with_options(
+                            source,
+                            self.threshold,
+                            self.prefix_single_scan,
+                            self.prefer_index_merge_by_fix_control,
+                        ) {
                             self.kept_index_ids
                                 .entry(source.physical_table_id)
                                 .or_default()
@@ -580,8 +615,9 @@ impl Collector {
                 // A virtual generated column has no statistics of its own.
                 // Conditions on one that reads a single stored column are
                 // estimated from that column's statistics, so load them too.
-                if let Some(base) = tidb_planner_cardinality::virtual_column::virtual_column_base_column(column)
-                    .filter(|base| base.id > 0)
+                if let Some(base) =
+                    tidb_planner_cardinality::virtual_column::virtual_column_base_column(column)
+                        .filter(|base| base.id > 0)
                 {
                     items.insert(
                         TableItemID {
@@ -794,7 +830,13 @@ pub fn collect_column_stats_usage(
     plan: LogicalPlan,
     opt_index_prune_threshold: i32,
 ) -> (LogicalPlan, ColumnStatsUsage) {
-    collect_column_stats_usage_with_options(plan, opt_index_prune_threshold, false, false, tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO)
+    collect_column_stats_usage_with_options(
+        plan,
+        opt_index_prune_threshold,
+        false,
+        false,
+        tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
+    )
 }
 
 fn collect_column_stats_usage_with_options(
@@ -828,15 +870,15 @@ mod tests {
     use tidb_expr::schema::Schema;
 
     use super::*;
-    use tidb_planner_core_operator_logicalop::plan_context::StatisticsLoadRequester;
-    use tidb_planner_util::path::AccessPath;
-    use tidb_planner_core_operator_logicalop::join::LogicalJoin;
-    use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
     use crate::test_support::{test_context, TEST_BUILDER};
+    use tidb_planner_core_base::PlanIdAllocator;
+    use tidb_planner_core_operator_logicalop::join::LogicalJoin;
+    use tidb_planner_core_operator_logicalop::plan_context::StatisticsLoadRequester;
+    use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
     use tidb_planner_core_operator_logicalop::selection::LogicalSelection;
     use tidb_planner_core_operator_logicalop::BaseLogicalPlan;
-    use tidb_planner_core_base::PlanIdAllocator;
     use tidb_planner_property::stats_info::StatsInfo;
+    use tidb_planner_util::path::AccessPath;
 
     fn column(id: i64) -> Column {
         let mut column = Column::new(id, FieldType::new(FieldTypeCode::LongLong));
@@ -861,7 +903,10 @@ mod tests {
                 Expression::Column(column(left)),
                 Expression::Column(column(right)),
             ],
-        ).unwrap().into_scalar_function().unwrap()
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap()
     }
 
     fn source(plan_id: i32, table_id: i64, columns: &[(i64, i64)]) -> LogicalPlan {
@@ -880,7 +925,8 @@ mod tests {
         source.db_name = "test".to_owned();
         source.columns = columns
             .iter()
-            .map(|(id, _)| tidb_model::GoShared::new({
+            .map(|(id, _)| {
+                tidb_model::GoShared::new({
                     let info = tidb_model::ColumnInfo {
                         id: *id,
                         name: tidb_ast::CiString::new(format!("c{id}")),
@@ -888,7 +934,8 @@ mod tests {
                         ..tidb_model::ColumnInfo::default()
                     };
                     info
-                }))
+                })
+            })
             .collect();
         // Go `DataSource.TableInfo`, whose `Columns` index offsets address.
         source.table_info = Some(tidb_model::GoShared::new(tidb_model::TableInfo {
@@ -1151,7 +1198,8 @@ mod tests {
                 columns: vec![tidb_model::IndexColumn {
                     offset: 0,
                     ..tidb_model::IndexColumn::default()
-                }].into(),
+                }]
+                .into(),
                 ..tidb_model::IndexInfo::default()
             }),
             tidb_model::GoShared::new(tidb_model::IndexInfo {
@@ -1159,7 +1207,8 @@ mod tests {
                 columns: vec![tidb_model::IndexColumn {
                     offset: 1,
                     ..tidb_model::IndexColumn::default()
-                }].into(),
+                }]
+                .into(),
                 ..tidb_model::IndexInfo::default()
             }),
         ]);
@@ -1173,7 +1222,8 @@ mod tests {
             "eq",
             FieldType::new(FieldTypeCode::Tiny),
             vec![Expression::Column(first.clone()), Expression::Column(first)],
-        ).unwrap()];
+        )
+        .unwrap()];
 
         let (returned, changed) = CollectPredicateColumnsPoint
             .optimize(&context, plan)
@@ -1293,14 +1343,12 @@ mod tests {
             assert_eq!(
                 error,
                 PlanError::from(
-                    tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[
-                        (if fail_wait {
-                            "wait failed"
-                        } else {
-                            "estimation failed"
-                        })
-                        .into()
-                    ])
+                    tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[(if fail_wait {
+                        "wait failed"
+                    } else {
+                        "estimation failed"
+                    })
+                    .into()])
                 )
             );
             assert_eq!(requester.initializations.get(), usize::from(!fail_wait));
@@ -1334,7 +1382,10 @@ mod tests {
             1_000,
             0,
             [],
-            [(5, index(5, 800, 2), vec![2, 1]), (6, index(6, 900, 1), vec![1])],
+            [
+                (5, index(5, 800, 2), vec![2, 1]),
+                (6, index(6, 900, 1), vec![1]),
+            ],
         );
         source.table_stats =
             Some(StatsInfo::new(1_000.0, [(1, 500.0), (2, 400.0)]).with_hist_coll(hist_coll));
@@ -1345,7 +1396,10 @@ mod tests {
             .base
             .set_stats(Some(StatsInfo::new(100.0, [(1, 50.0), (2, 40.0)])));
 
-        InterestingColumnPruner::refresh_group_ndvs(source, tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO);
+        InterestingColumnPruner::refresh_group_ndvs(
+            source,
+            tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
+        );
 
         let table_stats = source.table_stats.as_ref().expect("table statistics");
         assert_eq!(table_stats.group_ndvs().len(), 1);

@@ -19,8 +19,10 @@
 use crate::support::testkit::*;
 use serde_json::Value;
 
-const PREPARE_SUITE_IN: &str = include_str!("../../../../pkg/executor/testdata/prepare_suite_in.json");
-const PREPARE_SUITE_OUT: &str = include_str!("../../../../pkg/executor/testdata/prepare_suite_out.json");
+const PREPARE_SUITE_IN: &str =
+    include_str!("../../../../pkg/executor/testdata/prepare_suite_in.json");
+const PREPARE_SUITE_OUT: &str =
+    include_str!("../../../../pkg/executor/testdata/prepare_suite_out.json");
 
 /// Go `prepareMergeSuiteData.LoadTestCases(t, &input, &output)` for `name`.
 fn load_test_cases(name: &str) -> (Vec<Value>, Vec<Value>) {
@@ -28,17 +30,31 @@ fn load_test_cases(name: &str) -> (Vec<Value>, Vec<Value>) {
         let suites: Vec<Value> = serde_json::from_str(text).expect("prepare suite json");
         suites
             .into_iter()
-            .find(|suite| suite.get("name").or_else(|| suite.get("Name")).and_then(Value::as_str) == Some(name))
+            .find(|suite| {
+                suite
+                    .get("name")
+                    .or_else(|| suite.get("Name"))
+                    .and_then(Value::as_str)
+                    == Some(name)
+            })
             .and_then(|suite| suite.get(key).and_then(Value::as_array).cloned())
             .unwrap_or_else(|| panic!("no {name} cases"))
     };
-    (cases(PREPARE_SUITE_IN, "cases"), cases(PREPARE_SUITE_OUT, "Cases"))
+    (
+        cases(PREPARE_SUITE_IN, "cases"),
+        cases(PREPARE_SUITE_OUT, "Cases"),
+    )
 }
 
 fn strings(value: &Value) -> Vec<String> {
     value
         .as_array()
-        .map(|items| items.iter().map(|item| item.as_str().unwrap_or_default().to_owned()).collect())
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| item.as_str().unwrap_or_default().to_owned())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -58,8 +74,16 @@ fn test_plan_cache_with_different_variable_types() {
     for (i, tt) in input.iter().enumerate() {
         let prepare_stmt = tt["PrepareStmt"].as_str().expect("PrepareStmt");
         tk.must_exec(prepare_stmt);
-        assert_eq!(prepare_stmt, output[i]["PrepareStmt"].as_str().unwrap_or_default());
-        for (j, exec) in tt["Executes"].as_array().expect("Executes").iter().enumerate() {
+        assert_eq!(
+            prepare_stmt,
+            output[i]["PrepareStmt"].as_str().unwrap_or_default()
+        );
+        for (j, exec) in tt["Executes"]
+            .as_array()
+            .expect("Executes")
+            .iter()
+            .enumerate()
+        {
             let expected = &output[i]["Executes"][j];
             for v in exec["Vars"].as_array().into_iter().flatten() {
                 tk.must_exec(&format!(
@@ -70,13 +94,18 @@ fn test_plan_cache_with_different_variable_types() {
             }
             let execute_sql = exec["ExecuteSQL"].as_str().expect("ExecuteSQL");
             let res = tk.must_query(execute_sql);
-            let last_plan_use_cache = tk.must_query("select @@last_plan_from_cache").rows()[0][0].clone();
+            let last_plan_use_cache =
+                tk.must_query("select @@last_plan_from_cache").rows()[0][0].clone();
             tk.must_query(execute_sql);
             let plan = tk.must_query(&format!("explain for connection {}", tk.connection_id()));
             assert_eq!(execute_sql, expected["SQL"].as_str().unwrap_or_default());
             plan.check(strings(&expected["Plan"]));
             assert_eq!(exec["Vars"], expected["Vars"]);
-            assert_eq!(last_plan_use_cache, expected["LastPlanUseCache"].as_str().unwrap_or_default(), "{execute_sql}");
+            assert_eq!(
+                last_plan_use_cache,
+                expected["LastPlanUseCache"].as_str().unwrap_or_default(),
+                "{execute_sql}"
+            );
             res.check(strings(&expected["Result"]));
         }
     }
@@ -90,7 +119,9 @@ fn test_parameter_push_down() {
     tk.must_exec("use test");
     tk.must_exec("drop table if exists t");
     tk.must_exec("create table t (a int, b int, c int, key(a))");
-    tk.must_exec("insert into t values (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (5, 5, 5), (6, 6, 6)");
+    tk.must_exec(
+        "insert into t values (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (5, 5, 5), (6, 6, 6)",
+    );
     tk.must_exec("set @@tidb_enable_collect_execution_info=0;");
     tk.must_exec("set @x1=1,@x5=5,@x10=10,@x20=20");
     let (input, output) = load_test_cases("TestParameterPushDown");
@@ -103,7 +134,11 @@ fn test_parameter_push_down() {
             let plan = tk.must_query(&format!("explain for connection {}", tk.connection_id()));
             res.check(strings(&output[i]["Result"]));
             plan.check(strings(&output[i]["Plan"]));
-            assert_eq!(from_cache, output[i]["FromCache"].as_str().unwrap_or_default(), "{sql}");
+            assert_eq!(
+                from_cache,
+                output[i]["FromCache"].as_str().unwrap_or_default(),
+                "{sql}"
+            );
         } else {
             tk.must_exec(sql);
         }

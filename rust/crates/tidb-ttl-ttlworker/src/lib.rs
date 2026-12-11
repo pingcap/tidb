@@ -172,7 +172,11 @@ pub trait InfoSchema: Send + Sync {
     /// `TTLInfo`, grouped by schema name.
     fn list_ttl_tables(&self) -> Vec<(CiString, Vec<GoShared<TableInfo>>)>;
     /// Go `TableInfoByName(schema, table)`.
-    fn table_info_by_name(&self, schema: &CiString, table: &CiString) -> Result<GoShared<TableInfo>>;
+    fn table_info_by_name(
+        &self,
+        schema: &CiString,
+        table: &CiString,
+    ) -> Result<GoShared<TableInfo>>;
     /// Go `TableByID(ctx, id)`'s `Meta()`.
     fn table_by_id(&self, id: i64) -> Option<GoShared<TableInfo>>;
 }
@@ -213,7 +217,7 @@ impl<T> TtlSessionContext for T where
             Row = Row,
             Store = Store,
             InfoSchema = InfoSchemaRef,
-                SessionVars = dyn SessionVars,
+            SessionVars = dyn SessionVars,
         > + Send
         + Sync
 {

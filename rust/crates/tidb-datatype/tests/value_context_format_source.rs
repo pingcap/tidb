@@ -20,9 +20,12 @@
 
 use std::sync::Mutex;
 
-use tidb_datatype::{parse_hex_str, ConversionContext, ConversionLocation, Datum, DatumKind, FieldType, FieldTypeCode, STRICT_FLAGS};
-use tidb_parser_format::output_format;
 use tidb_context::ConversionWarningAppender;
+use tidb_datatype::{
+    parse_hex_str, ConversionContext, ConversionLocation, Datum, DatumKind, FieldType,
+    FieldTypeCode, STRICT_FLAGS,
+};
+use tidb_parser_format::output_format;
 use tidb_terror::TerrorError;
 
 #[derive(Default)]

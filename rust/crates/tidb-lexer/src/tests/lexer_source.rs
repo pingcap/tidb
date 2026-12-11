@@ -753,7 +753,10 @@ fn charset_lookup_folds_non_ascii_with_gos_simple_case_mapping() {
     assert_eq!(tidb_charset::known_charset_name("UTF8MB4"), Some("utf8mb4"));
     assert_eq!(tidb_charset::known_charset_name("utf8mb3"), Some("utf8"));
     assert_eq!(tidb_charset::known_charset_name("nosuchcharset"), None);
-    assert_eq!(tidb_charset::known_charset_name("LAT\u{130}N1"), Some("latin1"));
+    assert_eq!(
+        tidb_charset::known_charset_name("LAT\u{130}N1"),
+        Some("latin1")
+    );
 }
 
 /// Divergence item 9: under ANSI_QUOTES, Go flips only the token kind and
@@ -1533,7 +1536,9 @@ fn quoted_string_search_handles_utf8_escapes_and_end_of_input() {
         ..SqlMode::default()
     };
     assert_eq!(
-        Lexer::new("'a\\'").with_sql_mode(no_backslash).next_literal(),
+        Lexer::new("'a\\'")
+            .with_sql_mode(no_backslash)
+            .next_literal(),
         LiteralValue::String(b"a\\".to_vec()),
     );
 }

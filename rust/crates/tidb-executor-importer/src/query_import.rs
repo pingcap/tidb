@@ -26,14 +26,19 @@ impl LoadDataController {
     ///
     /// # Errors
     /// The node's CPU count cannot be read.
-    pub fn init_query_source(&mut self, ctx: &tidb_gocontext::Context, query: QuerySource) -> Result<(), DriverError> {
+    pub fn init_query_source(
+        &mut self,
+        ctx: &tidb_gocontext::Context,
+        query: QuerySource,
+    ) -> Result<(), DriverError> {
         self.plan.query_source = Some(query);
         // TODO: split I/O-bound single-table queries into range subtasks, and
         // remove this cap, which also keeps the later steps on one node.
         self.plan.max_node_cnt = 1;
         // The query takes all slots of a DXF node.
-        let cpu_cnt = tidb_dxf_handle::get_cpu_count_of_node(ctx)
-            .map_err(|error| DriverError::from(tidb_terror::MysqlError::unknown(error.to_string())))?;
+        let cpu_cnt = tidb_dxf_handle::get_cpu_count_of_node(ctx).map_err(|error| {
+            DriverError::from(tidb_terror::MysqlError::unknown(error.to_string()))
+        })?;
         self.plan.thread_cnt = usize::try_from(cpu_cnt).unwrap_or_default();
         Ok(())
     }

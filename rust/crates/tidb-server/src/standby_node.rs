@@ -38,7 +38,11 @@ pub(crate) const TIDB_GATEWAY_ATTRS_CONN_KEY: &str = "TiDB-Gateway-ConnID";
 const NORMAL_CLOSED_CONNS_CAPACITY: usize = 1000;
 /// Go `Server.normalClosedConns`, keyed as `normalCloseConnKey.Hash`.
 static NORMAL_CLOSED_CONNS: LazyLock<Mutex<tidb_kvcache::SimpleLruCache<String, String>>> =
-    LazyLock::new(|| Mutex::new(tidb_kvcache::SimpleLruCache::new(NORMAL_CLOSED_CONNS_CAPACITY)));
+    LazyLock::new(|| {
+        Mutex::new(tidb_kvcache::SimpleLruCache::new(
+            NORMAL_CLOSED_CONNS_CAPACITY,
+        ))
+    });
 
 /// Go `normalCloseConnKey.Hash`.
 fn normal_close_conn_key(keyspace_name: &str, conn_id: &str) -> String {
@@ -54,7 +58,10 @@ pub(crate) fn set_normal_closed_conn(keyspace_name: &str, conn_id: &str, msg: &s
     NORMAL_CLOSED_CONNS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .put(normal_close_conn_key(keyspace_name, conn_id), msg.to_owned());
+        .put(
+            normal_close_conn_key(keyspace_name, conn_id),
+            msg.to_owned(),
+        );
 }
 
 /// Go `Server.GetNormalClosedConn`.
@@ -189,21 +196,27 @@ impl IdleServer for NodeStandbyServer {
     /// carry the two facts the idle watcher reads: whether a command runs
     /// and whether the session is in a transaction.
     fn get_user_process_list(&self) -> Vec<(u8, u16)> {
-        self.session_manager.as_ref().map_or_else(Vec::new, |manager| {
-            manager
-                .show_process_list()
-                .iter()
-                .map(|process| {
-                    let command = if process.info.is_empty() { COM_SLEEP } else { COM_QUERY };
-                    let state = if process.state.contains("in transaction") {
-                        SERVER_STATUS_IN_TRANS
-                    } else {
-                        0
-                    };
-                    (command, state)
-                })
-                .collect()
-        })
+        self.session_manager
+            .as_ref()
+            .map_or_else(Vec::new, |manager| {
+                manager
+                    .show_process_list()
+                    .iter()
+                    .map(|process| {
+                        let command = if process.info.is_empty() {
+                            COM_SLEEP
+                        } else {
+                            COM_QUERY
+                        };
+                        let state = if process.state.contains("in transaction") {
+                            SERVER_STATUS_IN_TRANS
+                        } else {
+                            0
+                        };
+                        (command, state)
+                    })
+                    .collect()
+            })
     }
     fn get_client_capability_list(&self) -> Vec<u32> {
         self.session_manager
@@ -243,11 +256,16 @@ pub fn standby_controller() -> Option<&'static Arc<LoadKeyspaceController>> {
 /// The message Go prints before exiting.
 pub fn check_kernel_config() -> Result<(), &'static str> {
     let config = tidb_config::config_tree::config::get_global_config();
-    if tidb_config_kerneltype::is_next_gen() && config.keyspace_name.is_empty() && !config.standby.standby_mode {
+    if tidb_config_kerneltype::is_next_gen()
+        && config.keyspace_name.is_empty()
+        && !config.standby.standby_mode
+    {
         return Err("invalid config: keyspace name or standby mode is required for nextgen TiDB");
     }
     if tidb_config_kerneltype::is_classic()
-        && (!config.keyspace_name.is_empty() || config.standby.standby_mode || config.keyspace_activate_mode)
+        && (!config.keyspace_name.is_empty()
+            || config.standby.standby_mode
+            || config.keyspace_activate_mode)
     {
         return Err(
             "invalid config: keyspace name, standby mode or keyspace-activate mode is not supported for classic TiDB",
@@ -279,14 +297,20 @@ pub(crate) fn parse_starter_additional_params(raw: &str) -> Result<StarterParams
             return Err("starter additional params contains an empty item".to_owned());
         }
         let Some((key, value)) = item.split_once('=') else {
-            return Err(format!("starter additional param {item:?} must be in k=v format"));
+            return Err(format!(
+                "starter additional param {item:?} must be in k=v format"
+            ));
         };
         let (key, value) = (key.trim(), value.trim());
         if key.is_empty() {
-            return Err(format!("starter additional param {item:?} has an empty key"));
+            return Err(format!(
+                "starter additional param {item:?} has an empty key"
+            ));
         }
         if value.is_empty() {
-            return Err(format!("starter additional param {key:?} has an empty value"));
+            return Err(format!(
+                "starter additional param {key:?} has an empty value"
+            ));
         }
         if !seen.insert(key.to_owned()) {
             return Err(format!("starter additional param {key:?} is duplicated"));
@@ -332,12 +356,20 @@ fn create_mgr_client_for_starter(
     }
     // Go `clusterSecurity.ToTLSConfig()`, read before the parameters.
     let tls = cluster_tls_client_builder(&cluster_security())?;
-    Ok(Some(tidb_tidbmanager::new_client(&manager_addr, tls, &params.pod_name, &params.pod_ip, &params.pod_namespace)))
+    Ok(Some(tidb_tidbmanager::new_client(
+        &manager_addr,
+        tls,
+        &params.pod_name,
+        &params.pod_ip,
+        &params.pod_namespace,
+    )))
 }
 
 /// Go `cfg.Security.ClusterSecurity()`.
 fn cluster_security() -> tidb_pd_client::ClusterSecurity {
-    let security = tidb_config::config_tree::config::get_global_config().security.clone();
+    let security = tidb_config::config_tree::config::get_global_config()
+        .security
+        .clone();
     tidb_pd_client::ClusterSecurity::new(
         security.cluster_ssl_ca,
         security.cluster_ssl_cert,
@@ -354,8 +386,11 @@ fn cluster_tls_client_builder(
     if !security.is_tls_enabled() {
         return Ok(None);
     }
-    tidb_store_driver_txn::cluster_http::with_cluster_tls(reqwest::blocking::Client::builder(), security)
-        .map(Some)
+    tidb_store_driver_txn::cluster_http::with_cluster_tls(
+        reqwest::blocking::Client::builder(),
+        security,
+    )
+    .map(Some)
 }
 
 /// Go `main`: in standby mode, creates the controller and waits for the
@@ -366,7 +401,10 @@ fn cluster_tls_client_builder(
 ///
 /// The manager client could not be created.
 pub fn wait_for_activate_if_standby(starter_additional_params: &str) -> Result<bool, String> {
-    if !tidb_config::config_tree::config::get_global_config().standby.standby_mode {
+    if !tidb_config::config_tree::config::get_global_config()
+        .standby
+        .standby_mode
+    {
         return Ok(false);
     }
     let mgr_cli = create_mgr_client_for_starter(starter_additional_params)?;
@@ -387,22 +425,31 @@ pub fn wait_for_activate_if_standby(starter_additional_params: &str) -> Result<b
 /// The activated configuration is invalid.
 pub fn activated_node_config(
     previous: &tidb_domain_core::node_config::NodeConfig,
-) -> Result<tidb_domain_core::node_config::NodeConfig, tidb_domain_core::node_config::NodeConfigError> {
+) -> Result<tidb_domain_core::node_config::NodeConfig, tidb_domain_core::node_config::NodeConfigError>
+{
     let global = tidb_config::config_tree::config::get_global_config();
     tidb_domain_core::node_config::NodeConfig::from_config(
         (*global).clone(),
-        tidb_domain_core::node_config::NodeOptions { affinity_cpus: previous.affinity_cpus.clone() },
+        tidb_domain_core::node_config::NodeOptions {
+            affinity_cpus: previous.affinity_cpus.clone(),
+        },
     )
 }
 
 /// Go `WaitForActivate`'s temporary HTTP server on the status address.
 fn listen_standby(controller: Arc<LoadKeyspaceController>) -> Box<dyn FnOnce() + Send> {
     let config = tidb_config::config_tree::config::get_global_config();
-    let addr = (config.status.status_host.clone(), config.status.status_port as u16);
+    let addr = (
+        config.status.status_host.clone(),
+        config.status.status_port as u16,
+    );
     let listener = match std::net::TcpListener::bind(addr) {
         Ok(listener) => listener,
         Err(error) => {
-            tidb_logutil::bg_logger().warn("failed to listen", &[tidb_logutil::zap_error(error.to_string())]);
+            tidb_logutil::bg_logger().warn(
+                "failed to listen",
+                &[tidb_logutil::zap_error(error.to_string())],
+            );
             std::process::exit(1);
         }
     };
@@ -410,39 +457,45 @@ fn listen_standby(controller: Arc<LoadKeyspaceController>) -> Box<dyn FnOnce() +
     let tls = match crate::status_transport::server_tls_config(&cluster_security()) {
         Ok(tls) => tls,
         Err(error) => {
-            tidb_logutil::bg_logger()
-                .warn("failed to get tls config", &[tidb_logutil::zap_error(error.to_string())]);
+            tidb_logutil::bg_logger().warn(
+                "failed to get tls config",
+                &[tidb_logutil::zap_error(error.to_string())],
+            );
             std::process::exit(1);
         }
     };
     let local = listener.local_addr().ok();
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
-    let _ = std::thread::Builder::new().name("standby-http".to_owned()).spawn(move || {
-        for stream in listener.incoming() {
-            if stopped.load(Ordering::SeqCst) {
-                return;
-            }
-            let Ok(stream) = stream else { continue };
-            let controller = Arc::clone(&controller);
-            let tls = tls.clone();
-            let _ = std::thread::Builder::new().name("standby-http-conn".to_owned()).spawn(move || {
-                let peer = stream.try_clone().ok();
-                match tls {
-                    Some(config) => {
-                        if let Ok(session) = rustls::ServerConnection::new(config) {
-                            serve_standby_connection(
-                                &controller,
-                                rustls::StreamOwned::new(session, stream),
-                                peer,
-                            );
-                        }
-                    }
-                    None => serve_standby_connection(&controller, stream, peer),
+    let _ = std::thread::Builder::new()
+        .name("standby-http".to_owned())
+        .spawn(move || {
+            for stream in listener.incoming() {
+                if stopped.load(Ordering::SeqCst) {
+                    return;
                 }
-            });
-        }
-    });
+                let Ok(stream) = stream else { continue };
+                let controller = Arc::clone(&controller);
+                let tls = tls.clone();
+                let _ = std::thread::Builder::new()
+                    .name("standby-http-conn".to_owned())
+                    .spawn(move || {
+                        let peer = stream.try_clone().ok();
+                        match tls {
+                            Some(config) => {
+                                if let Ok(session) = rustls::ServerConnection::new(config) {
+                                    serve_standby_connection(
+                                        &controller,
+                                        rustls::StreamOwned::new(session, stream),
+                                        peer,
+                                    );
+                                }
+                            }
+                            None => serve_standby_connection(&controller, stream, peer),
+                        }
+                    });
+            }
+        });
     Box::new(move || {
         stop.store(true, Ordering::SeqCst);
         // Wake the accept loop so it sees the stop.
@@ -486,7 +539,12 @@ fn serve_standby_connection<S: Read + Write>(
         }
     }
     let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
-    let target = head.lines().next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or("/").to_owned();
+    let target = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_owned();
     let (path, raw_query) = target.split_once('?').unwrap_or((&target, ""));
     let query = decode_query(raw_query);
     // Go `r.Context().Done()`: the client's socket reached its end.
@@ -495,24 +553,41 @@ fn serve_standby_connection<S: Read + Write>(
     }
     let client_closed = || {
         let mut probe = [0_u8; 1];
-        peer.as_ref().is_some_and(|peer| matches!(peer.peek(&mut probe), Ok(0)))
+        peer.as_ref()
+            .is_some_and(|peer| matches!(peer.peek(&mut probe), Ok(0)))
     };
     let response = tidb_standby::standby_probe(path)
         .or_else(|| {
             controller.serve(
                 None,
-                &Request { path, query: &query, body: &buffer[head_end.min(buffer.len())..], client_closed: &client_closed },
+                &Request {
+                    path,
+                    query: &query,
+                    body: &buffer[head_end.min(buffer.len())..],
+                    client_closed: &client_closed,
+                },
             )
         })
-        .unwrap_or(Response { status: 404, content_type: None, body: b"404 page not found\n".to_vec() });
+        .unwrap_or(Response {
+            status: 404,
+            content_type: None,
+            body: b"404 page not found\n".to_vec(),
+        });
     if let Some(peer) = &peer {
         let _ = peer.set_nonblocking(false);
     }
-    let mut out = format!("HTTP/1.1 {} {}\r\n", response.status, reason(response.status));
+    let mut out = format!(
+        "HTTP/1.1 {} {}\r\n",
+        response.status,
+        reason(response.status)
+    );
     if let Some(content_type) = response.content_type {
         out.push_str(&format!("Content-Type: {content_type}\r\n"));
     }
-    out.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", response.body.len()));
+    out.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        response.body.len()
+    ));
     let _ = stream.write_all(out.as_bytes());
     let _ = stream.write_all(&response.body);
 }
@@ -555,7 +630,9 @@ pub(crate) fn decode_query(raw: &str) -> Vec<(String, String)> {
 pub(crate) fn init_external_workload_manager(
     meta: Option<&tikv_client::proto::keyspacepb::KeyspaceMeta>,
 ) -> Option<Box<dyn tidb_extworkload::Manager>> {
-    let cfg = tidb_config::config_tree::config::get_global_config().external_workload.clone();
+    let cfg = tidb_config::config_tree::config::get_global_config()
+        .external_workload
+        .clone();
     if !cfg.enable {
         return None;
     }
@@ -631,19 +708,32 @@ impl StandbyServer for NodeServer {
 
 /// Go `svr.StandbyController.Handler(svr)` on the status server: the
 /// `/tidb-pool/` API of an activated node.
-pub(crate) fn serve(path: &str, body: &str, is_auto_id_owner: bool) -> Option<axum::response::Response> {
+pub(crate) fn serve(
+    path: &str,
+    body: &str,
+    is_auto_id_owner: bool,
+) -> Option<axum::response::Response> {
     let controller = standby_controller()?;
     let (route, raw_query) = path.split_once('?').unwrap_or((path, ""));
     let query = decode_query(raw_query);
     let response = controller.serve(
         Some(&NodeServer(is_auto_id_owner)),
-        &Request { path: route, query: &query, body: body.as_bytes(), client_closed: &|| false },
+        &Request {
+            path: route,
+            query: &query,
+            body: body.as_bytes(),
+            client_closed: &|| false,
+        },
     )?;
     let mut builder = axum::http::Response::builder().status(response.status);
     if let Some(content_type) = response.content_type {
         builder = builder.header("content-type", content_type);
     }
-    Some(builder.body(axum::body::Body::from(response.body)).expect("standby response"))
+    Some(
+        builder
+            .body(axum::body::Body::from(response.body))
+            .expect("standby response"),
+    )
 }
 
 /// Go `AutoIDOwnerHandler.ServeHTTP` (`/owner_manager/auto_id_service`, a
@@ -667,8 +757,14 @@ mod tests {
         SERVER_HEALTH.store(false, Ordering::Release);
         assert_eq!(auto_id_owner_status(true), Err(()));
         SERVER_HEALTH.store(true, Ordering::Release);
-        assert_eq!(auto_id_owner_status(true), Ok("{\"is_owner\":true}".to_owned()));
-        assert_eq!(auto_id_owner_status(false), Ok("{\"is_owner\":false}".to_owned()));
+        assert_eq!(
+            auto_id_owner_status(true),
+            Ok("{\"is_owner\":true}".to_owned())
+        );
+        assert_eq!(
+            auto_id_owner_status(false),
+            Ok("{\"is_owner\":false}".to_owned())
+        );
     }
 
     /// Go `TestServerShutdownFlags`.
@@ -731,7 +827,10 @@ mod tests {
         let (kill_conn, _guard) = new_conn(101, "gw-kill-connection");
         assert!(get_normal_closed_conn(&keyspace_name, "gw-kill-connection").is_empty());
         registry.kill_with_normal_close_msg(101, false, false, false, normal_close_msg);
-        assert_eq!(get_normal_closed_conn(&keyspace_name, "gw-kill-connection"), normal_close_msg);
+        assert_eq!(
+            get_normal_closed_conn(&keyspace_name, "gw-kill-connection"),
+            normal_close_msg
+        );
         // Go `connStatusWaitShutdown`.
         assert!(kill_conn.is_closed());
 
@@ -745,10 +844,15 @@ mod tests {
     /// Go `TestParseStarterAdditionalParams`.
     #[test]
     fn test_parse_starter_additional_params() {
-        assert_eq!(parse_starter_additional_params("  ").unwrap(), StarterParams::default());
         assert_eq!(
-            parse_starter_additional_params("pod-name=pod-1, pod-ip=10.0.0.1,pod-namespace=ns-1,manager-namespace=m")
-                .unwrap(),
+            parse_starter_additional_params("  ").unwrap(),
+            StarterParams::default()
+        );
+        assert_eq!(
+            parse_starter_additional_params(
+                "pod-name=pod-1, pod-ip=10.0.0.1,pod-namespace=ns-1,manager-namespace=m"
+            )
+            .unwrap(),
             StarterParams {
                 manager_namespace: "m".to_owned(),
                 pod_name: "pod-1".to_owned(),
@@ -757,13 +861,29 @@ mod tests {
             }
         );
         for (raw, want) in [
-            ("pod-name=a,,pod-ip=b", "starter additional params contains an empty item"),
-            ("pod-name", "starter additional param \"pod-name\" must be in k=v format"),
+            (
+                "pod-name=a,,pod-ip=b",
+                "starter additional params contains an empty item",
+            ),
+            (
+                "pod-name",
+                "starter additional param \"pod-name\" must be in k=v format",
+            ),
             ("=x", "starter additional param \"=x\" has an empty key"),
-            ("pod-name=", "starter additional param \"pod-name\" has an empty value"),
-            ("pod-name=a,pod-name=b", "starter additional param \"pod-name\" is duplicated"),
+            (
+                "pod-name=",
+                "starter additional param \"pod-name\" has an empty value",
+            ),
+            (
+                "pod-name=a,pod-name=b",
+                "starter additional param \"pod-name\" is duplicated",
+            ),
         ] {
-            assert_eq!(parse_starter_additional_params(raw).unwrap_err(), want, "{raw}");
+            assert_eq!(
+                parse_starter_additional_params(raw).unwrap_err(),
+                want,
+                "{raw}"
+            );
         }
     }
 
@@ -778,6 +898,9 @@ mod tests {
             ]
         );
         // Go drops a pair it cannot unescape.
-        assert_eq!(decode_query("a=%zz&b=1"), [("b".to_owned(), "1".to_owned())]);
+        assert_eq!(
+            decode_query("a=%zz&b=1"),
+            [("b".to_owned(), "1".to_owned())]
+        );
     }
 }

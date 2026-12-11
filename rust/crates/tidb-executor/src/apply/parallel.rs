@@ -18,14 +18,12 @@
 
 use super::native::{ApplyRuntimeSink, ApplyRuntimeSnapshot, InnerRows};
 use crate::{ExecError, Executor, ExecutorMeta, StatementMemory, StmtContext};
-use tidb_goruntime::goroutine::GiveBack;
 use crossbeam_channel::{bounded, select_biased, Receiver, Sender, TryRecvError};
 use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex, MutexGuard,
 };
-use tidb_goruntime::goroutine::GoHandle;
 use tidb_chunk::{
     chunk::Chunk,
     iterator::{ChunkIterator, Iterator4List, LendingIterator, ListIteratorPosition},
@@ -35,6 +33,8 @@ use tidb_datatype::{Datum, FieldType};
 use tidb_executor_internal_applycache::ApplyCache;
 use tidb_executor_join::joiner::{Joiner, NAAJType};
 use tidb_expr::{column::CorrelatedColumn, expression::Expression, schema::Schema};
+use tidb_goruntime::goroutine::GiveBack;
+use tidb_goruntime::goroutine::GoHandle;
 use tidb_memory::Tracker;
 
 /// Go `outerRow`: the row (`chunk.Row`) and the accounting of its chunk
@@ -69,7 +69,11 @@ impl ApplyOuterChunk {
     /// before it is charged, so a quota failure still releases the charge
     /// when the producer drops its reference.
     fn new(chk: Chunk, mem_tracker: &Arc<Tracker>) -> Result<Arc<Self>, ExecError> {
-        let chunk = Arc::new(Self { mem_usage: chk.memory_usage(), chk, mem_tracker: Arc::clone(mem_tracker) });
+        let chunk = Arc::new(Self {
+            mem_usage: chk.memory_usage(),
+            chk,
+            mem_tracker: Arc::clone(mem_tracker),
+        });
         chunk.mem_tracker.consume(chunk.mem_usage)?;
         Ok(chunk)
     }
@@ -344,11 +348,8 @@ impl ApplyWorker {
             }
         }
         if !self.has_match {
-            self.joiner.on_miss_match(
-                self.has_null,
-                row.row(),
-                &mut chk,
-            );
+            self.joiner
+                .on_miss_match(self.has_null, row.row(), &mut chk);
         }
         if chk.num_rows() > 0 {
             chks.push(chk);
@@ -680,17 +681,25 @@ impl ParallelNestedLoopApplyExec {
         let (outer_back_tx, outer_back_rx) = bounded(1);
         self.outer_back = Some(outer_back_rx);
         let mut outer = GiveBack::new(
-            self.outer_exec.take().expect("the apply owns its outer executor before the workers start"),
+            self.outer_exec
+                .take()
+                .expect("the apply owns its outer executor before the workers start"),
             move |outer| {
                 let _ = outer_back_tx.send(outer);
             },
         );
-        let outer_mem_tracker = Arc::clone(self.outer_mem_tracker.as_ref().expect("Open made the outer tracker"));
+        let outer_mem_tracker = Arc::clone(
+            self.outer_mem_tracker
+                .as_ref()
+                .expect("Open made the outer tracker"),
+        );
         let filter = self.outer_filter.clone();
         let rows = self.outer_row_tx.take().unwrap();
         lock(&self.worker_wg).push(spawn_worker(move || {
             let outer_exec = outer.get_mut();
-            e.handle_worker_panic(|| e.outer_worker(outer_exec.as_mut(), &outer_mem_tracker, &filter, rows))
+            e.handle_worker_panic(|| {
+                e.outer_worker(outer_exec.as_mut(), &outer_mem_tracker, &filter, rows)
+            })
         })?);
         let (ordered_tx, ordered_rx) = bounded(self.workers.len() * 2);
         let (worker_back_tx, worker_back_rx) = bounded(self.workers.len());
@@ -699,7 +708,11 @@ impl ParallelNestedLoopApplyExec {
             let e = self.shared.as_ref().unwrap().clone();
             let worker_back_tx = worker_back_tx.clone();
             let mut worker = GiveBack::new(
-                (index, slot.take().expect("the apply owns its inner workers before they start")),
+                (
+                    index,
+                    slot.take()
+                        .expect("the apply owns its inner workers before they start"),
+                ),
                 move |worker| {
                     let _ = worker_back_tx.send(worker);
                 },
@@ -760,10 +773,9 @@ impl ParallelNestedLoopApplyExec {
 }
 /// Go `ParallelNestedLoopApplyExec.Next`: launch workers with the parent's RU context.
 fn spawn_worker(work: impl FnOnce() + Send + 'static) -> Result<GoHandle<()>, ExecError> {
-    tidb_goruntime::goroutine::go(work)
-        .map_err(|error| {
-            ExecError::internal(format!("cannot start parallel Apply worker: {error}"))
-        })
+    tidb_goruntime::goroutine::go(work).map_err(|error| {
+        ExecError::internal(format!("cannot start parallel Apply worker: {error}"))
+    })
 }
 impl Executor for ParallelNestedLoopApplyExec {
     /// Go `ParallelNestedLoopApplyExec.Open`.
@@ -772,7 +784,10 @@ impl Executor for ParallelNestedLoopApplyExec {
             self.close()?;
         }
         self.memory.renew_coprocessor_worker_scope();
-        self.outer_exec.as_mut().expect("the apply owns its outer executor while closed").open()?;
+        self.outer_exec
+            .as_mut()
+            .expect("the apply owns its outer executor while closed")
+            .open()?;
         self.opened = true;
         self.drained = false;
         let n = self.workers.len();
@@ -780,7 +795,9 @@ impl Executor for ParallelNestedLoopApplyExec {
         outer_mem_tracker.attach_to(&self.tracker);
         self.outer_mem_tracker = Some(outer_mem_tracker);
         for worker in &mut self.workers {
-            let worker = worker.as_mut().expect("the apply owns its inner workers while closed");
+            let worker = worker
+                .as_mut()
+                .expect("the apply owns its inner workers while closed");
             worker.inner_chunk = worker.inner_exec.new_chunk();
             let list = List::new(
                 worker.inner_exec.ret_field_types(),
@@ -877,7 +894,9 @@ impl Executor for ParallelNestedLoopApplyExec {
                 });
             }
             for worker in &mut self.workers {
-                let worker = worker.as_mut().expect("every inner worker has given itself back");
+                let worker = worker
+                    .as_mut()
+                    .expect("every inner worker has given itself back");
                 worker.inner_list = None;
                 worker.inner_chunk = Chunk::default();
                 worker.inner_iter = None;
@@ -894,7 +913,10 @@ impl Executor for ParallelNestedLoopApplyExec {
         }
         if self.opened {
             self.opened = false;
-            self.outer_exec.as_mut().expect("the outer worker has given its executor back").close()
+            self.outer_exec
+                .as_mut()
+                .expect("the outer worker has given its executor back")
+                .close()
         } else {
             Ok(())
         }

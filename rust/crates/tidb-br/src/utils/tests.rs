@@ -35,7 +35,10 @@ fn error(name: &str) -> errors::Error {
         "deadline" => Arc::new(tidb_gocontext::CtxError::DeadlineExceeded),
         "plain" => errors::errorf("foo"),
         "refused" => errors::errorf("dial: connection refused"),
-        "eof" => Arc::new(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "EOF")),
+        "eof" => Arc::new(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "EOF",
+        )),
         "range_empty" => errors::new(&errors::ERR_KV_RANGE_IS_EMPTY),
         "disk_full" => errors::annotate(errors::new(&errors::ERR_KV_DISK_FULL), "y"),
         "pd_invalid" => errors::new(&errors::ERR_PD_INVALID_RESPONSE),
@@ -63,10 +66,15 @@ fn strategy(name: &str) -> Box<dyn BackoffStrategy> {
         "raw" => Box::new(new_raw_client_backoff_strategy()),
         "all" => Box::new(new_backoff_retry_all_error_strategy(3, s, 3 * s)),
         "except_eof" => Box::new(new_backoff_retry_all_except_strategy(3, s, 3 * s, is_eof())),
-        "state" => Box::new(RetryState::new(4, Duration::from_millis(10), Duration::from_millis(50))),
-        "giveup_eof" => {
-            Box::new(give_up_retry_on(new_backoff_retry_all_error_strategy(3, s, 3 * s), vec![Sentinel::IoEof]))
-        }
+        "state" => Box::new(RetryState::new(
+            4,
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+        )),
+        "giveup_eof" => Box::new(give_up_retry_on(
+            new_backoff_retry_all_error_strategy(3, s, 3 * s),
+            vec![Sentinel::IoEof],
+        )),
         other => panic!("{other}"),
     }
 }
@@ -79,14 +87,23 @@ fn backoff_steps_match_go() {
     for r in records {
         let name = r["strategy"].as_str().unwrap();
         let err = error(r["err"].as_str().unwrap());
-        assert_eq!(strategy(name).remaining_attempts(), r["initial"].as_i64().unwrap() as i32, "{r}");
+        assert_eq!(
+            strategy(name).remaining_attempts(),
+            r["initial"].as_i64().unwrap() as i32,
+            "{r}"
+        );
         let mut bo = strategy(name);
         let mut steps = Vec::new();
         while steps.len() < 6 && bo.remaining_attempts() > 0 {
             let d = bo.next_backoff(&err);
             steps.push(format!("{}/{}", d.as_millis(), bo.remaining_attempts()));
         }
-        let want: Vec<String> = r["steps"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_owned()).collect();
+        let want: Vec<String> = r["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_owned())
+            .collect();
         assert_eq!(steps, want, "{r}");
     }
 }
@@ -95,22 +112,45 @@ fn backoff_steps_match_go() {
 #[test]
 fn with_retry_joins_errors() {
     let r = &go_records("with_retry")[0];
-    let mut bo = new_backoff_retry_all_error_strategy(3, Duration::from_millis(1), Duration::from_millis(1));
-    let err = with_retry(&tidb_gocontext::Context::background(), || Err(errors::errorf("boom")), &mut bo).unwrap_err();
+    let mut bo =
+        new_backoff_retry_all_error_strategy(3, Duration::from_millis(1), Duration::from_millis(1));
+    let err = with_retry(
+        &tidb_gocontext::Context::background(),
+        || Err(errors::errorf("boom")),
+        &mut bo,
+    )
+    .unwrap_err();
     assert_eq!(err.to_string(), r["err"].as_str().unwrap());
-    assert_eq!(new_aggressive_pd_backoff_strategy().remaining_attempts(), r["remaining"].as_i64().unwrap() as i32);
+    assert_eq!(
+        new_aggressive_pd_backoff_strategy().remaining_attempts(),
+        r["remaining"].as_i64().unwrap() as i32
+    );
 }
 
 /// Go `HandleBackupError`, one error context through every case.
 #[test]
 fn handle_backup_error_matches_go() {
     let ec = ErrorContext::new("test", 2);
-    let msg = |m: &str| Some(backup::Error { msg: m.into(), detail: None });
+    let msg = |m: &str| {
+        Some(backup::Error {
+            msg: m.into(),
+            detail: None,
+        })
+    };
     let cases = vec![
         None,
-        Some(backup::Error { msg: String::new(), detail: Some(backup::error::Detail::KvError(Default::default())) }),
-        Some(backup::Error { msg: String::new(), detail: Some(backup::error::Detail::RegionError(Default::default())) }),
-        Some(backup::Error { msg: String::new(), detail: Some(backup::error::Detail::ClusterIdError(Default::default())) }),
+        Some(backup::Error {
+            msg: String::new(),
+            detail: Some(backup::error::Detail::KvError(Default::default())),
+        }),
+        Some(backup::Error {
+            msg: String::new(),
+            detail: Some(backup::error::Detail::RegionError(Default::default())),
+        }),
+        Some(backup::Error {
+            msg: String::new(),
+            detail: Some(backup::error::Detail::ClusterIdError(Default::default())),
+        }),
         msg("Io(Os { code: 2, kind: NotFound, message: \"No such file\" })"),
         msg("failed: PermissionDenied"),
         msg("credential info not found"),

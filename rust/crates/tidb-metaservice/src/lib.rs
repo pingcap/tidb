@@ -84,7 +84,9 @@ pub mod etcd;
 /// default global group ID "0" is not validated here; it is used when
 /// [`GROUP_ID_KEY`] is absent.
 fn validate_group_id(group_id: &str) -> Result<(), MetaServiceError> {
-    let allowed = group_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    let allowed = group_id
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
     if allowed && group_id.bytes().any(|byte| byte.is_ascii_alphabetic()) {
         Ok(())
     } else {
@@ -116,7 +118,10 @@ pub struct Group {
 ///
 /// The meta is nil, or names an invalid group, one without addresses, or a
 /// group on a keyspace without keyspace-level GC.
-pub fn get_group(keyspace_meta: Option<&KeyspaceMeta>, pd_addrs: &[String]) -> Result<Group, MetaServiceError> {
+pub fn get_group(
+    keyspace_meta: Option<&KeyspaceMeta>,
+    pd_addrs: &[String],
+) -> Result<Group, MetaServiceError> {
     let keyspace_meta = keyspace_meta.ok_or(MetaServiceError::NilKeyspaceMeta)?;
     if let Some(group_id) = keyspace_meta.config.get(GROUP_ID_KEY) {
         validate_group_id(group_id)?;
@@ -126,19 +131,41 @@ pub fn get_group(keyspace_meta: Option<&KeyspaceMeta>, pd_addrs: &[String]) -> R
                 group_id: group_id.clone(),
             });
         }
-        let addrs_str = keyspace_meta.config.get(GROUP_ADDRS_KEY).ok_or(MetaServiceError::GroupNotMatch)?;
-        let addrs: Vec<String> =
-            addrs_str.trim().split(',').map(str::trim).filter(|addr| !addr.is_empty()).map(str::to_owned).collect();
+        let addrs_str = keyspace_meta
+            .config
+            .get(GROUP_ADDRS_KEY)
+            .ok_or(MetaServiceError::GroupNotMatch)?;
+        let addrs: Vec<String> = addrs_str
+            .trim()
+            .split(',')
+            .map(str::trim)
+            .filter(|addr| !addr.is_empty())
+            .map(str::to_owned)
+            .collect();
         if addrs.is_empty() {
             return Err(MetaServiceError::GroupNotMatch);
         }
-        let group = Group { group_id: group_id.clone(), addrs };
-        log_info("get keyspace meta service group info", "group-info", format!("{group:?}"));
+        let group = Group {
+            group_id: group_id.clone(),
+            addrs,
+        };
+        log_info(
+            "get keyspace meta service group info",
+            "group-info",
+            format!("{group:?}"),
+        );
         return Ok(group);
     }
     // If keyspace doesn't have GroupIDKey, use the global meta service group.
-    let group = Group { group_id: GLOBAL_GROUP_ID.to_owned(), addrs: pd_addrs.to_vec() };
-    log_info("get default keyspace meta service group info ", "group-info", format!("{group:?}"));
+    let group = Group {
+        group_id: GLOBAL_GROUP_ID.to_owned(),
+        addrs: pd_addrs.to_vec(),
+    };
+    log_info(
+        "get default keyspace meta service group info ",
+        "group-info",
+        format!("{group:?}"),
+    );
     Ok(group)
 }
 
@@ -147,19 +174,36 @@ pub fn get_group(keyspace_meta: Option<&KeyspaceMeta>, pd_addrs: &[String]) -> R
 /// # Errors
 ///
 /// [`get_group`]'s.
-pub fn get_info(keyspace_meta: Option<&KeyspaceMeta>, pd_addrs: &[String]) -> Result<Info, MetaServiceError> {
+pub fn get_info(
+    keyspace_meta: Option<&KeyspaceMeta>,
+    pd_addrs: &[String],
+) -> Result<Info, MetaServiceError> {
     // If non-keyspace then return global meta service or not enable meta
     // service group.
     let Some(keyspace_meta) = keyspace_meta else {
         let info = Info {
             pd_addrs: pd_addrs.to_vec(),
-            group: Group { group_id: GLOBAL_GROUP_ID.to_owned(), addrs: pd_addrs.to_vec() },
+            group: Group {
+                group_id: GLOBAL_GROUP_ID.to_owned(),
+                addrs: pd_addrs.to_vec(),
+            },
         };
-        log_info("return meta service group info", "meta-service-info", format!("{info:?}"));
+        log_info(
+            "return meta service group info",
+            "meta-service-info",
+            format!("{info:?}"),
+        );
         return Ok(info);
     };
-    let info = Info { pd_addrs: pd_addrs.to_vec(), group: get_group(Some(keyspace_meta), pd_addrs)? };
-    log_info("return keyspace meta service group info", "meta-service-info", format!("{info:?}"));
+    let info = Info {
+        pd_addrs: pd_addrs.to_vec(),
+        group: get_group(Some(keyspace_meta), pd_addrs)?,
+    };
+    log_info(
+        "return keyspace meta service group info",
+        "meta-service-info",
+        format!("{info:?}"),
+    );
     Ok(info)
 }
 
@@ -180,7 +224,11 @@ pub fn uses_global_meta_service_group(keyspace_meta: Option<&KeyspaceMeta>) -> b
 /// Go `filterEmptyAddrs` (`etcd.go`).
 #[must_use]
 pub fn filter_empty_addrs(addrs: &[String]) -> Vec<String> {
-    addrs.iter().filter(|addr| !addr.is_empty()).cloned().collect()
+    addrs
+        .iter()
+        .filter(|addr| !addr.is_empty())
+        .cloned()
+        .collect()
 }
 
 fn log_info(message: &str, key: &'static str, value: String) {
@@ -196,7 +244,10 @@ mod tests {
     fn meta(name: &str, config: &[(&str, &str)]) -> KeyspaceMeta {
         KeyspaceMeta {
             name: name.to_owned(),
-            config: config.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect(),
+            config: config
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
             ..Default::default()
         }
     }
@@ -210,14 +261,24 @@ mod tests {
     fn test_get_group() {
         let pd_addrs = vec!["127.0.0.1:2379".to_owned()];
         let expected_addrs_str = "127.0.0.1:2388,127.0.0.1:2389";
-        let expected_addrs: Vec<String> = expected_addrs_str.split(',').map(str::to_owned).collect();
+        let expected_addrs: Vec<String> =
+            expected_addrs_str.split(',').map(str::to_owned).collect();
 
         // Test case where keyspaceMeta is nil
-        assert_eq!(get_group(None, &pd_addrs).unwrap_err(), MetaServiceError::NilKeyspaceMeta);
+        assert_eq!(
+            get_group(None, &pd_addrs).unwrap_err(),
+            MetaServiceError::NilKeyspaceMeta
+        );
 
         // Test case with a valid group ID and addresses
-        let keyspace_meta =
-            meta("", &[(GROUP_ID_KEY, "group1"), (GROUP_ADDRS_KEY, expected_addrs_str), (GC_KEY, "keyspace_level")]);
+        let keyspace_meta = meta(
+            "",
+            &[
+                (GROUP_ID_KEY, "group1"),
+                (GROUP_ADDRS_KEY, expected_addrs_str),
+                (GC_KEY, "keyspace_level"),
+            ],
+        );
         let group = get_group(Some(&keyspace_meta), &pd_addrs).unwrap();
         assert_eq!("group1", group.group_id);
         assert_eq!(expected_addrs, sorted(group.addrs));
@@ -225,11 +286,21 @@ mod tests {
         // Test case where the keyspace does not use keyspace-level GC.
         let keyspace_meta = meta(
             "ks-unified-gc",
-            &[(GROUP_ID_KEY, "group1"), (GROUP_ADDRS_KEY, expected_addrs_str), (GC_KEY, "unified")],
+            &[
+                (GROUP_ID_KEY, "group1"),
+                (GROUP_ADDRS_KEY, expected_addrs_str),
+                (GC_KEY, "unified"),
+            ],
         );
         let error = get_group(Some(&keyspace_meta), &pd_addrs).unwrap_err();
-        assert!(matches!(error, MetaServiceError::KeyspaceLevelGcRequired { .. }));
-        assert!(error.to_string().contains("requires keyspace-level GC"), "{error}");
+        assert!(matches!(
+            error,
+            MetaServiceError::KeyspaceLevelGcRequired { .. }
+        ));
+        assert!(
+            error.to_string().contains("requires keyspace-level GC"),
+            "{error}"
+        );
 
         // Test case with blank entries in addresses
         let mut keyspace_meta = meta(
@@ -245,12 +316,20 @@ mod tests {
         assert_eq!(expected_addrs, sorted(group.addrs));
 
         // Test case where all addresses are blank
-        keyspace_meta.config.insert(GROUP_ADDRS_KEY.to_owned(), " , \t,  ".to_owned());
-        assert_eq!(get_group(Some(&keyspace_meta), &pd_addrs).unwrap_err(), MetaServiceError::GroupNotMatch);
+        keyspace_meta
+            .config
+            .insert(GROUP_ADDRS_KEY.to_owned(), " , \t,  ".to_owned());
+        assert_eq!(
+            get_group(Some(&keyspace_meta), &pd_addrs).unwrap_err(),
+            MetaServiceError::GroupNotMatch
+        );
 
         // Test case where the group ID exists but addresses do not
         keyspace_meta.config.remove(GROUP_ADDRS_KEY);
-        assert_eq!(get_group(Some(&keyspace_meta), &pd_addrs).unwrap_err(), MetaServiceError::GroupNotMatch);
+        assert_eq!(
+            get_group(Some(&keyspace_meta), &pd_addrs).unwrap_err(),
+            MetaServiceError::GroupNotMatch
+        );
 
         // Test case where the group ID does not exist
         keyspace_meta.config.remove(GROUP_ID_KEY);
@@ -301,9 +380,15 @@ mod tests {
         let meta_info = get_info(Some(&keyspace_meta), &pd_addrs).unwrap();
         assert_eq!("group2", meta_info.group.group_id);
         assert_eq!(pd_addrs, meta_info.pd_addrs);
-        assert_eq!(meta_info.group_addrs(), ["127.0.0.1:2388".to_owned(), "127.0.0.1:2389".to_owned()]);
+        assert_eq!(
+            meta_info.group_addrs(),
+            ["127.0.0.1:2388".to_owned(), "127.0.0.1:2389".to_owned()]
+        );
         assert!(!uses_global_meta_service_group(Some(&keyspace_meta)));
         assert!(uses_global_meta_service_group(None));
-        assert_eq!(filter_empty_addrs(&[String::new(), "a".to_owned()]), ["a".to_owned()]);
+        assert_eq!(
+            filter_empty_addrs(&[String::new(), "a".to_owned()]),
+            ["a".to_owned()]
+        );
     }
 }

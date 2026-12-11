@@ -104,10 +104,10 @@ impl CorrelatedColumn {
     pub fn memory_usage(&self) -> i64 {
         self.column.memory_usage()
             + SIZE_OF_POINTER
-            + self.data.as_ref().map_or(0, |data| {
-                data.read()
-                    .map_or(0, |value| value.mem_usage())
-            })
+            + self
+                .data
+                .as_ref()
+                .map_or(0, |data| data.read().map_or(0, |value| value.mem_usage()))
     }
 }
 
@@ -188,7 +188,10 @@ mod tests {
             "eq",
             long(),
             vec![Expression::Column(left), Expression::Column(right)],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         let usage = function.memory_usage();
         assert!(
             usage > args_usage + GO_EMPTY_SCALAR_FUNCTION_SIZE + GO_EMPTY_BASE_BUILTIN_FUNC_SIZE

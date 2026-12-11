@@ -71,9 +71,10 @@ impl AnchoredLiterals {
 
     pub(super) fn is_match(&self, text: &str) -> bool {
         text.len() <= self.maximum_bytes
-            && self.alternatives.iter().any(|arm| {
-                match_literal(text, arm, self.left, self.right, self.folded)
-            })
+            && self
+                .alternatives
+                .iter()
+                .any(|arm| match_literal(text, arm, self.left, self.right, self.folded))
     }
 }
 

@@ -31,7 +31,10 @@ fn test_show_columns_with_sub_query_view() {
     tk.must_exec("create view temp_view as (select * from `added` where id > (select max(id) from `incremental`));");
     // Show columns should not send coprocessor request to the storage.
     let _send = tidb_failpoint::enable_for_test("tikvStoreSendReqResult", "return(timeout)");
-    let _build = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/planner/core/BuildDataSourceFailed", "panic");
+    let _build = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/planner/core/BuildDataSourceFailed",
+        "panic",
+    );
 
     // `int`, not Go testkit's `int(11)`: integer types print as tidb-server
     // prints them (`main.go` applies `deprecate-integer-display-length`,
@@ -41,8 +44,10 @@ fn test_show_columns_with_sub_query_view() {
         "name text YES  <nil> ",
         "some_date timestamp YES  <nil> ",
     ]);
-    tk.must_query("select COLUMN_NAME from information_schema.columns where table_name = 'temp_view';")
-        .check(["id", "name", "some_date"]);
+    tk.must_query(
+        "select COLUMN_NAME from information_schema.columns where table_name = 'temp_view';",
+    )
+    .check(["id", "name", "some_date"]);
     tk.must_exec("set @@global.tidb_schema_cache_size = default;");
 }
 
@@ -79,8 +84,12 @@ fn test_table_rows_only_skips_column_length_read() {
 
     // Only TABLE_ROWS is requested: mysql.stats_histograms must not be read.
     let base = reads();
-    tk.must_query("select table_rows from information_schema.tables where table_name='t_rows'").check(["3"]);
-    tk.must_query("select table_rows from information_schema.tables where table_name='t_rows_part'").check(["2"]);
+    tk.must_query("select table_rows from information_schema.tables where table_name='t_rows'")
+        .check(["3"]);
+    tk.must_query(
+        "select table_rows from information_schema.tables where table_name='t_rows_part'",
+    )
+    .check(["2"]);
     tk.must_query("select partition_name, table_rows from information_schema.partitions where table_name='t_rows_part'")
         .check(["p0 1", "p1 1"]);
     assert_eq!(base, reads());

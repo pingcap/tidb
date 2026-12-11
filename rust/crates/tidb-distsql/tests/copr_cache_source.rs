@@ -16,7 +16,6 @@
 
 use prost::Message;
 use tidb_copr::copr_cache::build_copr_cache_key;
-use tidb_copr_metrics::copr_cache_metric_snapshot;
 use tidb_copr::copr_cache::CoprCache;
 use tidb_copr::copr_cache::CoprCacheAdmission;
 use tidb_copr::copr_cache::CoprCacheConfig;
@@ -26,6 +25,7 @@ use tidb_copr::copr_cache::CoprCacheResponseContext;
 use tidb_copr::copr_cache::CoprCacheResponseOutcome;
 use tidb_copr::copr_cache::CoprCacheValue;
 use tidb_copr::coprocessor_request::CoprocessorRequestEnvelope;
+use tidb_copr_metrics::copr_cache_metric_snapshot;
 use tidb_kv::KeyRange;
 use tidb_proto::{CoprocessorKeyRange, CoprocessorResponse};
 
@@ -107,7 +107,8 @@ fn test_build_cache_key() {
                 start_key: vec![0x01, 0x01, 0x02].into(),
                 end_key: vec![0x01, 0x01, 0x03].into(),
             },
-        ].into(),
+        ]
+        .into(),
         ..CoprocessorRequestEnvelope::default()
     };
 
@@ -325,7 +326,8 @@ fn test_get_set_and_live_request_response_lifecycle() {
         ranges: vec![KeyRange {
             start_key: b"a".to_vec().into(),
             end_key: b"z".to_vec().into(),
-        }].into(),
+        }]
+        .into(),
         paging_size_bytes: 1024,
         ..CoprocessorRequestEnvelope::default()
     };
@@ -499,7 +501,8 @@ fn paging_hit_preserves_absent_present_empty_and_nonpaging_range_states() {
         ranges: vec![KeyRange {
             start_key: b"a".to_vec().into(),
             end_key: b"z".to_vec().into(),
-        }].into(),
+        }]
+        .into(),
         paging_size_bytes: 1,
         ..CoprocessorRequestEnvelope::default()
     };
@@ -616,7 +619,8 @@ fn cache_key_rejects_oversized_range_keys_in_source_order() {
         ranges: vec![KeyRange {
             start_key: oversized.clone().into(),
             end_key: b"z".to_vec().into(),
-        }].into(),
+        }]
+        .into(),
         ..CoprocessorRequestEnvelope::default()
     };
     assert_eq!(

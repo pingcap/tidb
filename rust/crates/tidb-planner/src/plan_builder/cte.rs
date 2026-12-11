@@ -123,16 +123,16 @@ use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 
+use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::cte::{CteClass, LogicalCTE, LogicalCTETable};
-use tidb_planner_core_rule::flags;
 use tidb_planner_core_operator_logicalop::sequence::LogicalSequence;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_core_base::PlanError;
+use tidb_planner_core_rule::flags;
 use tidb_planner_property::stats_info::StatsInfo;
 
-use tidb_infoschema::table_source::TableSource;
 use super::PlanBuilder;
 use tidb_hack::go_to_lower;
+use tidb_infoschema::table_source::TableSource;
 
 #[derive(Clone, Copy)]
 enum ConsumerScopePhase {
@@ -340,24 +340,21 @@ fn err_recursive_requires_non_recursive_first(name: &str) -> PlanError {
 /// Go `plannererrors.ErrCTERecursiveRequiresUnion` (MySQL 3573).
 fn err_recursive_requires_union(name: &str) -> PlanError {
     PlanError::from(
-        tidb_plannererrors::ERR_CTERECURSIVE_REQUIRES_UNION
-            .gen_with_stack_by_args(&[name.into()]),
+        tidb_plannererrors::ERR_CTERECURSIVE_REQUIRES_UNION.gen_with_stack_by_args(&[name.into()]),
     )
 }
 
 /// Go `plannererrors.ErrInvalidRequiresSingleReference` (MySQL 3577).
 fn err_invalid_requires_single_reference(name: &str) -> PlanError {
     PlanError::from(
-        tidb_plannererrors::ERR_INVALID_REQUIRES_SINGLE_REFERENCE
-            .fast_gen_by_args(&[name.into()]),
+        tidb_plannererrors::ERR_INVALID_REQUIRES_SINGLE_REFERENCE.fast_gen_by_args(&[name.into()]),
     )
 }
 
 /// Go `plannererrors.ErrNotSupportedYet` (MySQL 1235).
 fn err_not_supported_yet(what: &str) -> PlanError {
     PlanError::from(
-        tidb_plannererrors::ERR_NOT_SUPPORTED_YET
-            .gen_with_stack_by_args(&[what.into()]),
+        tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&[what.into()]),
     )
 }
 
@@ -916,10 +913,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
         }
         self.opt_flag |= flags::ELIMINATE_PROJECTION;
-        let mut projection = tidb_planner_core_operator_logicalop::projection::LogicalProjection::new(
-            self.base(tidb_planner_core_operator_logicalop::projection::LogicalProjection::TYPE),
-            exprs,
-        );
+        let mut projection =
+            tidb_planner_core_operator_logicalop::projection::LogicalProjection::new(
+                self.base(
+                    tidb_planner_core_operator_logicalop::projection::LogicalProjection::TYPE,
+                ),
+                exprs,
+            );
         projection.base.set_children(vec![recur]);
         projection.base.base.set_schema(Some(res_schema));
         Ok(LogicalPlan::Projection(projection))
@@ -1280,7 +1280,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     .expect("filtered above"),
             );
             let seed_schema = class
-                .read().unwrap()
+                .read()
+                .unwrap()
                 .seed_part_logical_plan
                 .as_ref()
                 .and_then(|seed| seed.schema().cloned())

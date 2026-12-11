@@ -20,7 +20,6 @@ use std::sync::{Arc, Mutex};
 
 use tidb_kv::transaction::LockWaitTime;
 
-
 /// Go `LazyTxn.LockKeys`'s `updateState(TxnLockAcquiring)` / back to
 /// `TxnRunning`: told `true` before a lock request and `false` after it, so
 /// `information_schema.TIDB_TRX` shows the transaction waiting on a lock.
@@ -194,7 +193,8 @@ impl SelectedLockKeys {
     /// with the keys the statement wrote, in one `LockKeys`.
     pub fn take_all(&self) -> TakenLocks {
         let state = std::mem::take(&mut *self.state.lock().unwrap_or_else(|p| p.into_inner()));
-        let (shared, exclusive): (Vec<_>, Vec<_>) = state.dml.into_iter().partition(|(_, shared)| *shared);
+        let (shared, exclusive): (Vec<_>, Vec<_>) =
+            state.dml.into_iter().partition(|(_, shared)| *shared);
         TakenLocks {
             reads: state.reads,
             unchanged: exclusive.into_iter().map(|(key, _)| key).collect(),
@@ -212,4 +212,3 @@ impl SelectedLockKeys {
         }
     }
 }
-

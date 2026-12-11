@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `br/pkg/utils/key.go`: the range clamping log backup uses.
 
 use std::cmp::Ordering;
@@ -21,7 +20,12 @@ use crate::spans::sorted::Span;
 
 /// Go `CompareBytesExt`: an empty key may stand for infinity.
 #[must_use]
-pub fn compare_bytes_ext(a: &[u8], a_empty_as_inf: bool, b: &[u8], b_empty_as_inf: bool) -> Ordering {
+pub fn compare_bytes_ext(
+    a: &[u8],
+    a_empty_as_inf: bool,
+    b: &[u8],
+    b_empty_as_inf: bool,
+) -> Ordering {
     crate::spans::compare_bytes_ext(a, a_empty_as_inf, b, b_empty_as_inf)
 }
 
@@ -94,7 +98,10 @@ mod tests {
     use super::*;
 
     fn kr(s: &str, e: &str) -> Span {
-        Span { start_key: s.as_bytes().to_vec(), end_key: e.as_bytes().to_vec() }
+        Span {
+            start_key: s.as_bytes().to_vec(),
+            end_key: e.as_bytes().to_vec(),
+        }
     }
 
     /// Go `TestClampKeyRanges`: both argument orders give the result.
@@ -115,17 +122,32 @@ mod tests {
             (
                 vec![r("0001", "0050"), r("0051", "0095"), r("0098", "0152")],
                 vec![r("0001", "0100"), r("0150", "0200")],
-                vec![r("0001", "0050"), r("0051", "0095"), r("0098", "0100"), r("0150", "0152")],
+                vec![
+                    r("0001", "0050"),
+                    r("0051", "0095"),
+                    r("0098", "0100"),
+                    r("0150", "0152"),
+                ],
             ),
             (
                 vec![r("0001", "0050"), r("0051", "0095"), r("0098", "0152")],
                 vec![r("0001", "0100"), r("0150", "")],
-                vec![r("0001", "0050"), r("0051", "0095"), r("0098", "0100"), r("0150", "0152")],
+                vec![
+                    r("0001", "0050"),
+                    r("0051", "0095"),
+                    r("0098", "0100"),
+                    r("0150", "0152"),
+                ],
             ),
             (
                 vec![r("0001", "0050"), r("0051", "0095"), r("0098", "")],
                 vec![r("0001", "0100"), r("0150", "0200")],
-                vec![r("0001", "0050"), r("0051", "0095"), r("0098", "0100"), r("0150", "0200")],
+                vec![
+                    r("0001", "0050"),
+                    r("0051", "0095"),
+                    r("0098", "0100"),
+                    r("0150", "0200"),
+                ],
             ),
             (vec![r("", "0050")], vec![r("", "")], vec![r("", "0050")]),
         ];
@@ -134,8 +156,16 @@ mod tests {
             v
         };
         for (i, (ranges, clamp_in, result)) in cases.into_iter().enumerate() {
-            assert_eq!(sorted(intersect_all(ranges.clone(), &clamp_in)), result, "#{i}");
-            assert_eq!(sorted(intersect_all(clamp_in, &ranges)), result, "#{i} reversed");
+            assert_eq!(
+                sorted(intersect_all(ranges.clone(), &clamp_in)),
+                result,
+                "#{i}"
+            );
+            assert_eq!(
+                sorted(intersect_all(clamp_in, &ranges)),
+                result,
+                "#{i} reversed"
+            );
         }
     }
 }

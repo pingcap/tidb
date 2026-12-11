@@ -92,7 +92,10 @@ pub fn get_level() -> Level {
         }
         let (fresh_gen, level) = {
             let guard = globals().read().unwrap_or_else(|error| error.into_inner());
-            (GLOBAL_LOGGER_GEN.load(Ordering::Acquire), guard.level_controller())
+            (
+                GLOBAL_LOGGER_GEN.load(Ordering::Acquire),
+                guard.level_controller(),
+            )
         };
         let current = level.get();
         if let Ok(mut borrow) = cell.try_borrow_mut() {

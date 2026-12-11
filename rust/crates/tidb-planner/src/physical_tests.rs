@@ -16,7 +16,9 @@
 //! the note in `tidb_planner_core_operator_logicalop::tests`.
 
 use crate::plan_cache_rebuild::RebuildPlanForCache;
-use crate::post_optimize::{eliminate_physical_projection, eliminate_union_scan_and_lock, remove_union_scans};
+use crate::post_optimize::{
+    eliminate_physical_projection, eliminate_union_scan_and_lock, remove_union_scans,
+};
 use crate::resolve_indices::ResolveIndices;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
@@ -25,9 +27,9 @@ use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
 
-use tidb_planner_core_operator_physicalop::*;
 use tidb_kv::store_type::StoreType;
 use tidb_planner_core_base::{BasePlan, LogicalJoinType, PlanIdAllocator};
+use tidb_planner_core_operator_physicalop::*;
 use tidb_planner_costusage::PlanCostOption;
 use tidb_planner_property::stats_info::StatsInfo;
 use tidb_planner_property::{MppPartitionType, PhysicalProperty, TaskType};
@@ -101,7 +103,8 @@ fn parameter_condition(name: &str, column: Column, order: i64) -> Expression {
         name,
         FieldType::new(FieldTypeCode::Tiny),
         vec![Expression::Column(column), Expression::Constant(parameter)],
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 fn parameter_value(order: i64) -> Expression {
@@ -119,7 +122,8 @@ fn parameter_in_condition(column: Column, orders: &[i64]) -> Expression {
         "in",
         FieldType::new(FieldTypeCode::Tiny),
         arguments,
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 fn point_range(value: i64) -> tidb_ranger::types::Range {
@@ -139,12 +143,15 @@ fn with_int_handle_table(scan: &mut PhysicalTableScan, unique_id: i64) {
     let pk = tidb_model::ColumnInfo {
         id: 1,
         name: tidb_ast::CiString::new("a"),
-        field_type: FieldType::new(FieldTypeCode::LongLong).with_added_flags(tidb_datatype::FieldTypeFlags::PRI_KEY),
+        field_type: FieldType::new(FieldTypeCode::LongLong)
+            .with_added_flags(tidb_datatype::FieldTypeFlags::PRI_KEY),
         ..Default::default()
     };
     scan.table = Some(tidb_model::GoShared::new(tidb_model::TableInfo {
         pk_is_handle: true,
-        columns: tidb_model::GoSharedPointerSlice::from_handles(vec![Some(tidb_model::GoShared::new(pk))]),
+        columns: tidb_model::GoSharedPointerSlice::from_handles(vec![Some(
+            tidb_model::GoShared::new(pk),
+        )]),
         ..Default::default()
     }));
     let mut schema = scan.base.base.schema().cloned().unwrap_or_default();
@@ -158,7 +165,7 @@ fn with_int_handle_table(scan: &mut PhysicalTableScan, unique_id: i64) {
 
 #[test]
 fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template() {
-    use crate::plan_cache_rebuild::{CachedPlanRebuildContext};
+    use crate::plan_cache_rebuild::CachedPlanRebuildContext;
 
     let int_type = FieldType::new(FieldTypeCode::LongLong);
     let handle = Column::new(1, int_type.clone());
@@ -257,7 +264,7 @@ fn cached_plan_rebuilds_normal_and_reader_scan_trees_without_mutating_template()
 
 #[test]
 fn cached_index_lookup_rebuilds_only_gos_index_plan() {
-    use crate::plan_cache_rebuild::{CachedPlanRebuildContext};
+    use crate::plan_cache_rebuild::CachedPlanRebuildContext;
 
     // No `ts.Table`: Go's buildRangeForTableScan would fail on it, so the
     // rebuild must not reach the table side.
@@ -355,7 +362,7 @@ fn physical_plan_cache_reads_noncacheable_reason_and_size() {
 
 #[test]
 fn cached_plan_rebuilds_the_same_tree_for_consecutive_parameter_sets() {
-    use crate::plan_cache_rebuild::{CachedPlanRebuildContext};
+    use crate::plan_cache_rebuild::CachedPlanRebuildContext;
 
     let int_type = FieldType::new(FieldTypeCode::LongLong);
     let handle = Column::new(1, int_type);
@@ -386,8 +393,10 @@ fn cached_plan_rebuilds_the_same_tree_for_consecutive_parameter_sets() {
 
 #[test]
 fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
-    use crate::plan_cache_rebuild::{CachedPlanRebuildContext};
-    use tidb_planner_core_operator_physicalop::range_rebuild::{IndexRangeRebuild, PointRangeRebuild, TableRangeRebuild};
+    use crate::plan_cache_rebuild::CachedPlanRebuildContext;
+    use tidb_planner_core_operator_physicalop::range_rebuild::{
+        IndexRangeRebuild, PointRangeRebuild, TableRangeRebuild,
+    };
 
     let int_type = FieldType::new(FieldTypeCode::LongLong);
     let handle = Column::new(1, int_type.clone());
@@ -427,7 +436,7 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
         desc: false,
         select_lock: None,
         lock: false,
-});
+    });
     let index_merge = PhysicalPlan::IndexMergeReader(PhysicalIndexMergeReader {
         base: BasePhysicalPlan::with_id(13, "IndexMerge", 0),
         partial_plans_raw: vec![point, batch],
@@ -482,8 +491,10 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
 /// common handle and for a unique index alike.
 #[test]
 fn cached_point_plan_rebuilds_composite_equalities_as_one_closed_point() {
-    use crate::plan_cache_rebuild::{CachedPlanRebuildContext};
-    use tidb_planner_core_operator_physicalop::range_rebuild::{IndexRangeRebuild, PointRangeRebuild, TableRangeRebuild};
+    use crate::plan_cache_rebuild::CachedPlanRebuildContext;
+    use tidb_planner_core_operator_physicalop::range_rebuild::{
+        IndexRangeRebuild, PointRangeRebuild, TableRangeRebuild,
+    };
 
     let int_type = FieldType::new(FieldTypeCode::LongLong);
     let first = Column::new(3, int_type.clone());
@@ -563,8 +574,10 @@ fn cached_point_plan_rebuilds_composite_equalities_as_one_closed_point() {
 /// it, as in Go's `buildRangeForIndexInfo`.
 #[test]
 fn cached_point_plan_rebuilds_a_collated_string_key_as_its_sort_key() {
-    use crate::plan_cache_rebuild::{CachedPlanRebuildContext};
-    use tidb_planner_core_operator_physicalop::range_rebuild::{IndexRangeRebuild, PointRangeRebuild};
+    use crate::plan_cache_rebuild::CachedPlanRebuildContext;
+    use tidb_planner_core_operator_physicalop::range_rebuild::{
+        IndexRangeRebuild, PointRangeRebuild,
+    };
 
     let mut string_type = FieldType::new(FieldTypeCode::Varchar);
     string_type.set_flen(32);
@@ -586,7 +599,10 @@ fn cached_point_plan_rebuilds_a_collated_string_key_as_its_sort_key() {
             Expression::Column(column.clone()),
             Expression::Constant(parameter),
         ],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     eq.collation
         .set_charset_and_collation("utf8mb4", "utf8mb4_general_ci");
     let template_range = tidb_ranger::types::Range {
@@ -643,8 +659,10 @@ fn cached_point_plan_rebuilds_a_collated_string_key_as_its_sort_key() {
 /// point per item, unioned in encoded key order like the detacher's DNF path.
 #[test]
 fn cached_batch_point_plan_rebuilds_dnf_equalities_as_unioned_points() {
-    use crate::plan_cache_rebuild::{CachedPlanRebuildContext};
-    use tidb_planner_core_operator_physicalop::range_rebuild::{IndexRangeRebuild, PointRangeRebuild};
+    use crate::plan_cache_rebuild::CachedPlanRebuildContext;
+    use tidb_planner_core_operator_physicalop::range_rebuild::{
+        IndexRangeRebuild, PointRangeRebuild,
+    };
 
     let int_type = FieldType::new(FieldTypeCode::LongLong);
     let first = Column::new(3, int_type.clone());
@@ -658,14 +676,16 @@ fn cached_batch_point_plan_rebuilds_dnf_equalities_as_unioned_points() {
                 parameter_condition("eq", first.clone(), orders[0]),
                 parameter_condition("eq", second.clone(), orders[1]),
             ],
-        ).unwrap()
+        )
+        .unwrap()
     };
     let dnf = tidb_expr::new_function_base(
         &tidb_exprctx::NoColumns,
         "or",
         FieldType::new(FieldTypeCode::Tiny),
         vec![conjunction([0, 1]), conjunction([2, 3])],
-    ).unwrap();
+    )
+    .unwrap();
     let template_range = tidb_ranger::types::Range {
         low_val: vec![Datum::Int(0), Datum::Int(0)].into(),
         high_val: vec![Datum::Int(0), Datum::Int(0)].into(),
@@ -691,7 +711,7 @@ fn cached_batch_point_plan_rebuilds_dnf_equalities_as_unioned_points() {
         desc: false,
         select_lock: None,
         lock: false,
-});
+    });
 
     let rebuilt = batch
         .rebuild_plan_for_cache(&CachedPlanRebuildContext::new(&[
@@ -724,8 +744,10 @@ fn cached_batch_point_plan_rebuilds_dnf_equalities_as_unioned_points() {
 /// over `IdxCols` into a full range -- the join keeps the ranges it reads
 /// (a Go testkit probe shows `[NULL,+inf]` on the inner scan after a hit).
 fn cached_plan_rebuilds_index_join_range_and_updates_inner_reader() {
-    use crate::plan_cache_rebuild::{CachedPlanRebuildContext};
-    use tidb_planner_core_operator_physicalop::range_rebuild::{IndexRangeRebuild, PointRangeRebuild};
+    use crate::plan_cache_rebuild::CachedPlanRebuildContext;
+    use tidb_planner_core_operator_physicalop::range_rebuild::{
+        IndexRangeRebuild, PointRangeRebuild,
+    };
 
     let index_column = Column::new(2, FieldType::new(FieldTypeCode::LongLong));
     let inner_scan = PhysicalPlan::IndexScan(PhysicalIndexScan {
@@ -950,7 +972,9 @@ fn to_pb_refuses_exactly_as_the_go_base_body_does() {
         in_explain_stmt: false,
         use_dynamic_partition_prune: true,
     };
-    let err = tree.to_pb(&ctx, StoreType::TiKv).expect_err("base body errors");
+    let err = tree
+        .to_pb(&ctx, StoreType::TiKv)
+        .expect_err("base body errors");
     assert_eq!(err.message(), "plan TableDual_4 fails converts to PB");
 }
 
@@ -982,10 +1006,7 @@ fn memory_usage_sums_the_whole_subtree() {
             .map(tidb_expr::expression::Expression::memory_usage)
             .sum::<i64>();
     assert!(tree.memory_usage() > own);
-    assert_eq!(
-        tree.memory_usage(),
-        own + tree.children()[0].memory_usage()
-    );
+    assert_eq!(tree.memory_usage(), own + tree.children()[0].memory_usage());
     tree.dismantle();
 }
 
@@ -1226,9 +1247,9 @@ fn max_one_row_enumeration_needs_an_orderless_root_property() {
     // exactly one PhysicalMaxOneRow whose child property caps ExpectedCnt
     // at 2 — one row to keep, one to prove the violation.
     use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalMaxOneRow};
-    use tidb_planner_property::SortItem;
     use tidb_planner_property::stats_info::StatsInfo;
     use tidb_planner_property::task_type::TaskType;
+    use tidb_planner_property::SortItem;
 
     let allocator = PlanIdAllocator::new();
     let mut base = BaseLogicalPlan::new(&allocator, LogicalMaxOneRow::TYPE, 7);
@@ -1268,7 +1289,9 @@ fn max_one_row_enumeration_needs_an_orderless_root_property() {
 
 #[test]
 fn max_one_row_and_hash_agg_preserve_the_no_cop_requirement() {
-    use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalAggregation, LogicalMaxOneRow};
+    use tidb_planner_core_operator_logicalop::{
+        BaseLogicalPlan, LogicalAggregation, LogicalMaxOneRow,
+    };
     use tidb_planner_property::CteProducerStatus;
 
     let allocator = PlanIdAllocator::new();
@@ -1304,12 +1327,14 @@ fn max_one_row_and_hash_agg_preserve_the_no_cop_requirement() {
 
 #[test]
 fn mpp_hash_agg_enumeration_matches_go_run_modes() {
-    use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalAggregation};
-    use tidb_planner_core_operator_physicalop::{get_hash_aggs_with_mpp, AggMppRunMode, PhysicalPlan};
-    use tidb_planner_property::stats_info::StatsInfo;
-    use tidb_expression_aggregation::{names, AggFuncDesc};
-    use tidb_exprctx::ZonedNoColumns;
     use tidb_datatype::SessionTimeZone;
+    use tidb_exprctx::ZonedNoColumns;
+    use tidb_expression_aggregation::{names, AggFuncDesc};
+    use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalAggregation};
+    use tidb_planner_core_operator_physicalop::{
+        get_hash_aggs_with_mpp, AggMppRunMode, PhysicalPlan,
+    };
+    use tidb_planner_property::stats_info::StatsInfo;
 
     let allocator = PlanIdAllocator::new();
     let input = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
@@ -1334,15 +1359,30 @@ fn mpp_hash_agg_enumeration_matches_go_run_modes() {
     let plans = get_hash_aggs_with_mpp(&aggregation, &root, &allocator, 1.0, true, false);
     for (store, admits_mpp) in [("tikv", true), ("tiflash", false)] {
         let blacklist = std::collections::HashMap::from([(
-            "count".into(), tidb_expr::infer_pushdown::blacklist_store_mask(store),
+            "count".into(),
+            tidb_expr::infer_pushdown::blacklist_store_mask(store),
         )]);
         let candidates = tidb_planner_core_operator_physicalop::get_hash_aggs_with_mpp_options(
-            &aggregation, &root, &allocator, 1.0, true, false, true, false,
-            tidb_vardef::defaults::DEF_TIFLASH_PRE_AGG_MODE, &blacklist, true, &|_| {},
+            &aggregation,
+            &root,
+            &allocator,
+            1.0,
+            true,
+            false,
+            true,
+            false,
+            tidb_vardef::defaults::DEF_TIFLASH_PRE_AGG_MODE,
+            &blacklist,
+            true,
+            &|_| {},
         );
-        assert_eq!(candidates.iter().any(|candidate| matches!(candidate,
-            PhysicalPlan::HashAgg(agg) if agg.mpp_run_mode != AggMppRunMode::NoMpp
-        )), admits_mpp, "MPP enumeration must use the {store} blacklist mask");
+        assert_eq!(
+            candidates.iter().any(|candidate| matches!(candidate,
+                PhysicalPlan::HashAgg(agg) if agg.mpp_run_mode != AggMppRunMode::NoMpp
+            )),
+            admits_mpp,
+            "MPP enumeration must use the {store} blacklist mask"
+        );
     }
     let modes: Vec<AggMppRunMode> = plans
         .iter()
@@ -1383,10 +1423,10 @@ fn a_table_dual_is_born_inside_its_own_root_task() {
     // 0/1-row dual satisfies any order vacuously, so only a required order
     // over MORE than one row answers the invalid task; the built plan
     // carries the logical dual's stats, offset, schema, names and RowCount.
-    use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalTableDual};
-    use tidb_planner_property::SortItem;
-    use tidb_planner_property::stats_info::StatsInfo;
     use tidb_datatype::FieldName;
+    use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalTableDual};
+    use tidb_planner_property::stats_info::StatsInfo;
+    use tidb_planner_property::SortItem;
 
     let allocator = PlanIdAllocator::new();
     let mut base = BaseLogicalPlan::new(&allocator, LogicalTableDual::TYPE, 3);
@@ -1429,8 +1469,8 @@ fn a_cte_table_promises_no_order_and_is_born_in_a_root_task() {
     // 1-row escape); the built plan carries stats, schema, IDForStorage and
     // Go's fixed query-block offset 0, and explains as `Scan on CTE_N`.
     use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalCTETable};
-    use tidb_planner_property::SortItem;
     use tidb_planner_property::stats_info::StatsInfo;
+    use tidb_planner_property::SortItem;
 
     let allocator = PlanIdAllocator::new();
     let mut base = BaseLogicalPlan::new(&allocator, LogicalCTETable::TYPE, 5);
@@ -1481,9 +1521,7 @@ fn a_show_and_its_ddl_jobs_twin_are_born_in_root_tasks() {
     let mut base = BaseLogicalPlan::new(&allocator, LogicalShow::TYPE, 0);
     base.base.set_schema(Some(Schema::default()));
     let mut show = LogicalShow::new(base, ShowContents::default());
-    show.extractor = Some(Box::new(
-        ShowStatsMetaPredicateExtractor::default(),
-    ));
+    show.extractor = Some(Box::new(ShowStatsMetaPredicateExtractor::default()));
 
     let sorted = PhysicalProperty {
         sort_items: vec![SortItem::from_unique_id(1, false)],
@@ -1601,7 +1639,9 @@ fn a_selection_enumerates_one_root_candidate_with_scaled_stats() {
 
 #[test]
 fn selection_and_projection_emit_tiflash_candidates_when_mpp_is_allowed() {
-    use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalProjection, LogicalSelection};
+    use tidb_planner_core_operator_logicalop::{
+        BaseLogicalPlan, LogicalProjection, LogicalSelection,
+    };
     use tidb_planner_property::stats_info::StatsInfo;
 
     let allocator = PlanIdAllocator::new();
@@ -1617,7 +1657,10 @@ fn selection_and_projection_emit_tiflash_candidates_when_mpp_is_allowed() {
         &allocator,
         1.0,
         true,
-        &Default::default(), true, &|_| {});
+        &Default::default(),
+        true,
+        &|_| {},
+    );
     assert_eq!(selection_plans.len(), 2);
     assert_eq!(
         selection_plans[1]
@@ -1641,7 +1684,10 @@ fn selection_and_projection_emit_tiflash_candidates_when_mpp_is_allowed() {
         1.0,
         true,
         true,
-        &Default::default(), true, &|_| {});
+        &Default::default(),
+        true,
+        &|_| {},
+    );
     assert_eq!(projection_plans.len(), 2);
     assert_eq!(
         projection_plans[1]
@@ -1655,7 +1701,9 @@ fn selection_and_projection_emit_tiflash_candidates_when_mpp_is_allowed() {
 
 #[test]
 fn published_blacklist_prevents_remote_candidate_enumeration() {
-    use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalProjection, LogicalSelection};
+    use tidb_planner_core_operator_logicalop::{
+        BaseLogicalPlan, LogicalProjection, LogicalSelection,
+    };
     let allocator = PlanIdAllocator::new();
     let col = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
     let expression = tidb_expr::new_function_base(
@@ -1663,7 +1711,8 @@ fn published_blacklist_prevents_remote_candidate_enumeration() {
         "gt",
         FieldType::new(FieldTypeCode::LongLong),
         vec![Expression::Column(col.clone()), Expression::Column(col)],
-    ).unwrap();
+    )
+    .unwrap();
     let mut base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
     base.set_has_tiflash(true);
     let selection = LogicalSelection::new(base, vec![expression.clone()]);
@@ -1677,7 +1726,15 @@ fn published_blacklist_prevents_remote_candidate_enumeration() {
             tidb_expr::infer_pushdown::blacklist_store_mask(store),
         )]);
         let selections = exhaust_physical_plans_4_logical_selection_with_mpp(
-            &selection, &prop, &allocator, 1.0, true, &blacklist, true, &|_| {});
+            &selection,
+            &prop,
+            &allocator,
+            1.0,
+            true,
+            &blacklist,
+            true,
+            &|_| {},
+        );
         let projections = exhaust_physical_plans_4_logical_projection_with_mpp(
             &projection,
             &prop,
@@ -1685,7 +1742,10 @@ fn published_blacklist_prevents_remote_candidate_enumeration() {
             1.0,
             true,
             true,
-            &blacklist, true, &|_| {});
+            &blacklist,
+            true,
+            &|_| {},
+        );
         for candidates in [selections, projections] {
             assert_eq!(
                 candidates
@@ -1705,11 +1765,11 @@ fn a_projection_maps_the_order_or_refuses_and_drops_constant_items() {
     // scalar function refuses the enumeration, and Go's switch silently
     // DROPS an item projected from a Constant — a quirk reproduced, not
     // fixed.
-    use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalProjection};
     use tidb_datatype::Datum;
     use tidb_expr::column::Column;
     use tidb_expr::expression::{Constant, Expression, ScalarFunction};
     use tidb_expr::schema::Schema;
+    use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalProjection};
 
     let allocator = PlanIdAllocator::new();
     let out = |id| {
@@ -1733,7 +1793,13 @@ fn a_projection_maps_the_order_or_refuses_and_drops_constant_items() {
     let projection = LogicalProjection::new(base, exprs);
 
     // Column item 101 maps to child column 1; constant item 102 is DROPPED.
-    let prop = PhysicalProperty::new(TaskType::Root, &tidb_planner_property::columns_with_unique_ids(&[101, 102]), false, f64::MAX, false);
+    let prop = PhysicalProperty::new(
+        TaskType::Root,
+        &tidb_planner_property::columns_with_unique_ids(&[101, 102]),
+        false,
+        f64::MAX,
+        false,
+    );
     let child = projection
         .try_to_get_child_prop(&prop)
         .expect("column+constant order crosses");
@@ -1741,7 +1807,13 @@ fn a_projection_maps_the_order_or_refuses_and_drops_constant_items() {
     assert_eq!(child.sort_items[0].col.unique_id, 1);
 
     // A scalar-function item refuses the enumeration entirely.
-    let prop = PhysicalProperty::new(TaskType::Root, &tidb_planner_property::columns_with_unique_ids(&[103]), false, f64::MAX, false);
+    let prop = PhysicalProperty::new(
+        TaskType::Root,
+        &tidb_planner_property::columns_with_unique_ids(&[103]),
+        false,
+        f64::MAX,
+        false,
+    );
     assert!(
         exhaust_physical_plans_4_logical_projection(&projection, &prop, &allocator, 1.0, true)
             .is_empty()
@@ -1795,8 +1867,8 @@ fn a_physical_sort_retains_scalar_by_items_like_go() {
     // Go `getPhysicalSort` copies `LogicalSort.ByItems` verbatim, and
     // `getNominalSort` keeps them too while asking the child for the column
     // a `+`/`-` chain follows.
-    use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalSort};
     use tidb_expression_aggregation::ByItems;
+    use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalSort};
 
     let allocator = PlanIdAllocator::new();
     let field_type = FieldType::new(FieldTypeCode::LongLong);
@@ -1812,7 +1884,8 @@ fn a_physical_sort_retains_scalar_by_items_like_go() {
                 FieldType::new(FieldTypeCode::LongLong),
             )),
         ],
-    ).unwrap();
+    )
+    .unwrap();
     let base = BaseLogicalPlan::new(&allocator, LogicalSort::TYPE, 0);
     let sort = LogicalSort::new(base, vec![ByItems::new(expression.clone(), true)]);
 
@@ -1832,7 +1905,10 @@ fn a_physical_sort_retains_scalar_by_items_like_go() {
     };
     assert!(!nominal.only_column);
     assert!(nominal.by_items[0].expr.equal(&expression));
-    let child = nominal.base.child_req_prop(0).expect("a required child property");
+    let child = nominal
+        .base
+        .child_req_prop(0)
+        .expect("a required child property");
     assert_eq!(child.sort_items.len(), 1);
     assert!(child.sort_items[0].desc);
 }
@@ -1848,8 +1924,16 @@ fn a_limit_enumerates_the_three_task_types_in_order() {
     let base = BaseLogicalPlan::new(&allocator, LogicalLimit::TYPE, 0);
     let limit = LogicalLimit::new(base, 5, 20);
 
-    let sorted = PhysicalProperty::new(TaskType::Root, &tidb_planner_property::columns_with_unique_ids(&[1]), false, f64::MAX, false);
-    assert!(exhaust_physical_plans_4_logical_limit(&limit, &sorted, &allocator, true, true).is_empty());
+    let sorted = PhysicalProperty::new(
+        TaskType::Root,
+        &tidb_planner_property::columns_with_unique_ids(&[1]),
+        false,
+        f64::MAX,
+        false,
+    );
+    assert!(
+        exhaust_physical_plans_4_logical_limit(&limit, &sorted, &allocator, true, true).is_empty()
+    );
 
     let required = PhysicalProperty {
         cte_producer_status: tidb_planner_property::CteProducerStatus::AllCteCanMpp,
@@ -1894,7 +1978,14 @@ fn a_lock_enumerates_one_candidate_and_explains_go_style() {
     let allocator = PlanIdAllocator::new();
     let mut base = BaseLogicalPlan::new(&allocator, LogicalLock::TYPE, 0);
     base.base.set_stats(Some(StatsInfo::new(50.0, [])));
-    let lock = LogicalLock::new(base, tidb_planner_core_operator_logicalop::lock::SelectLockInfo { lock_type: SelectLockType::ForUpdate, wait_sec: 3, ..Default::default() });
+    let lock = LogicalLock::new(
+        base,
+        tidb_planner_core_operator_logicalop::lock::SelectLockInfo {
+            lock_type: SelectLockType::ForUpdate,
+            wait_sec: 3,
+            ..Default::default()
+        },
+    );
 
     let mut mpp = PhysicalProperty::default();
     mpp.task_tp = TaskType::Mpp;
@@ -1934,9 +2025,16 @@ fn a_union_all_fans_one_child_property_per_child() {
     base.set_children(vec![child(0), child(0)]);
     let union = LogicalUnionAll::new(base);
 
-    let sorted = PhysicalProperty::new(TaskType::Root, &tidb_planner_property::columns_with_unique_ids(&[1]), false, f64::MAX, false);
+    let sorted = PhysicalProperty::new(
+        TaskType::Root,
+        &tidb_planner_property::columns_with_unique_ids(&[1]),
+        false,
+        f64::MAX,
+        false,
+    );
     assert!(
-        exhaust_physical_plans_4_logical_union_all(&union, &sorted, &allocator, 1.0, false).is_empty()
+        exhaust_physical_plans_4_logical_union_all(&union, &sorted, &allocator, 1.0, false)
+            .is_empty()
     );
 
     let prop = PhysicalProperty {
@@ -1963,8 +2061,9 @@ fn a_union_all_fans_one_child_property_per_child() {
     }
 
     let partition = LogicalPartitionUnionAll { union_all: union };
-    let plans =
-        exhaust_physical_plans_4_logical_partition_union_all(&partition, &prop, &allocator, 1.0, false);
+    let plans = exhaust_physical_plans_4_logical_partition_union_all(
+        &partition, &prop, &allocator, 1.0, false,
+    );
     assert_eq!(plans[0].base().base.tp(), "PartitionUnion", "re-stamped");
 }
 
@@ -1975,7 +2074,9 @@ fn a_sequence_plans_producers_at_root_and_stamps_some_cte_failed_mpp() {
     // SomeCTEFailedMpp}`, the LAST child gets the parent's essential
     // property with SomeCTEFailedMpp stamped on, and the sequence's schema
     // is the last child's.
-    use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan, LogicalSequence, LogicalTableDual};
+    use tidb_planner_core_operator_logicalop::{
+        BaseLogicalPlan, LogicalPlan, LogicalSequence, LogicalTableDual,
+    };
     use tidb_planner_property::CteProducerStatus;
 
     let allocator = PlanIdAllocator::new();
@@ -1989,7 +2090,13 @@ fn a_sequence_plans_producers_at_root_and_stamps_some_cte_failed_mpp() {
     base.set_children(vec![child(), child(), child()]);
     let sequence = LogicalSequence::new(base);
 
-    let prop = PhysicalProperty::new(TaskType::Root, &tidb_planner_property::columns_with_unique_ids(&[9]), false, 100.0, false);
+    let prop = PhysicalProperty::new(
+        TaskType::Root,
+        &tidb_planner_property::columns_with_unique_ids(&[9]),
+        false,
+        100.0,
+        false,
+    );
     // MPP is allowed, but the required order keeps the all-MPP choice out
     // (`prop.IsSortItemEmpty()`).
     let plans = exhaust_physical_plans_4_logical_sequence(&sequence, &prop, &allocator, true);
@@ -2388,8 +2495,16 @@ fn a_cte_scan_explains_as_cte_full_scan_like_go_master() {
         BaseLogicalPlan::new(&allocator, LogicalCTE::TYPE, 0),
         Arc::new(RwLock::new(class)),
     );
-    let task = find_best_task_4_logical_cte(&lp, &PhysicalProperty::default(), &allocator, &tidb_ranger::points::evaluate_static, None, &crate::task_attach::CoreTaskAttacher, true)
-        .expect("a root CTE build");
+    let task = find_best_task_4_logical_cte(
+        &lp,
+        &PhysicalProperty::default(),
+        &allocator,
+        &tidb_ranger::points::evaluate_static,
+        None,
+        &crate::task_attach::CoreTaskAttacher,
+        true,
+    )
+    .expect("a root CTE build");
     let Some(PhysicalPlan::CTE(built)) = task.plan() else {
         panic!("a PhysicalCTE, got {:?}", task.plan());
     };
@@ -2480,10 +2595,8 @@ fn apply_window_arguments_and_frame_bounds_rebind_to_worker_owned_cells() {
     });
     assert_eq!(source.extract_correlated_cols().len(), 2);
     let mut worker = clone_for_apply_worker(&source);
-    let bindings = extract_cor_columns_by_schema_4_physical_plan(
-        &mut worker,
-        &Schema::new(vec![column]),
-    );
+    let bindings =
+        extract_cor_columns_by_schema_4_physical_plan(&mut worker, &Schema::new(vec![column]));
     assert_eq!(bindings.len(), 1);
     bindings[0].bind(Datum::Int(99));
     for occurrence in worker.extract_correlated_cols() {
@@ -2509,7 +2622,8 @@ fn cop_read_size_uses_output_columns_scan_histograms_and_output_cardinality() {
                 ndv: 0,
                 lower_bound: tidb_datatype::Datum::Null,
                 upper_bound: tidb_datatype::Datum::Null,
-            }].into(),
+            }]
+            .into(),
             ..tidb_stats::Histogram::default()
         },
         stats_version: 1,
@@ -2521,16 +2635,18 @@ fn cop_read_size_uses_output_columns_scan_histograms_and_output_cardinality() {
     let PhysicalPlan::TableScan(ts) = &mut table else {
         unreachable!();
     };
-    ts.tbl_col_hists = Some(tidb_planner_property::stats_info::loaded_hist_coll_for_test(
-        false,
-        100,
-        0,
-        [
-            (1, column(FieldTypeCode::LongLong, 800, true)),
-            (2, column(FieldTypeCode::VarString, 1600, false)),
-        ],
-        [],
-    ));
+    ts.tbl_col_hists = Some(
+        tidb_planner_property::stats_info::loaded_hist_coll_for_test(
+            false,
+            100,
+            0,
+            [
+                (1, column(FieldTypeCode::LongLong, 800, true)),
+                (2, column(FieldTypeCode::VarString, 1600, false)),
+            ],
+            [],
+        ),
+    );
     table.set_stats(Some(StatsInfo::new(100.0, [])));
     let mut filtered = selection(2, table);
     filtered
@@ -2669,12 +2785,19 @@ fn shallow_clone_keeps_the_lock_a_locking_point_read_takes() {
     assert!(copy.lock && copy.select_lock == lock);
 }
 
-fn lock_over(id: i32, child: PhysicalPlan, lock_type: tidb_planner_core_operator_logicalop::SelectLockType) -> PhysicalPlan {
+fn lock_over(
+    id: i32,
+    child: PhysicalPlan,
+    lock_type: tidb_planner_core_operator_logicalop::SelectLockType,
+) -> PhysicalPlan {
     let mut base = BasePhysicalPlan::with_id(id, "SelectLock", 0);
     base.set_children(vec![child]);
     PhysicalPlan::Lock(PhysicalLock {
         base,
-        lock: tidb_planner_core_operator_logicalop::lock::SelectLockInfo { lock_type, ..Default::default() },
+        lock: tidb_planner_core_operator_logicalop::lock::SelectLockInfo {
+            lock_type,
+            ..Default::default()
+        },
         tbl_id2_handle: Default::default(),
         tbl_id2_phys_tbl_id_col: Default::default(),
     })
@@ -2686,14 +2809,21 @@ fn a_select_lock_over_a_point_get_becomes_the_point_gets_lock() {
     // Go `eliminateUnionScanAndLock`: inside a transaction the point get
     // takes the lock and both the lock and the union scan above it vanish.
     let plan = eliminate_union_scan_and_lock(
-        lock_over(3, union_scan(2, point_get(1)), SelectLockType::ForUpdateNoWait),
+        lock_over(
+            3,
+            union_scan(2, point_get(1)),
+            SelectLockType::ForUpdateNoWait,
+        ),
         true,
     );
     let PhysicalPlan::PointGet(point) = &plan else {
         panic!("the point get is the root: {:?}", plan.tp());
     };
     assert!(point.lock);
-    assert_eq!(point.select_lock, Some((SelectLockType::ForUpdateNoWait, 0)));
+    assert_eq!(
+        point.select_lock,
+        Some((SelectLockType::ForUpdateNoWait, 0))
+    );
     plan.dismantle();
     // Outside one the lock is dropped and the point get does not lock.
     let plan =
@@ -2704,10 +2834,8 @@ fn a_select_lock_over_a_point_get_becomes_the_point_gets_lock() {
     assert!(!point.lock && point.select_lock.is_none());
     plan.dismantle();
     // A lock over anything but a point get stays.
-    let plan = eliminate_union_scan_and_lock(
-        lock_over(3, scan(1, &[1]), SelectLockType::ForUpdate),
-        true,
-    );
+    let plan =
+        eliminate_union_scan_and_lock(lock_over(3, scan(1, &[1]), SelectLockType::ForUpdate), true);
     assert!(matches!(&plan, PhysicalPlan::Lock(_)));
     plan.dismantle();
 }
@@ -2771,8 +2899,10 @@ fn test_physical_cte_class_sharing() {
     assert_eq!(cloned.operator_info(), "data:CTE_9");
     assert_eq!(
         task.plan().unwrap().memory_usage(),
-        original.base.go_schema_producer_memory_usage() + 32
-            + original.seed_plan.memory_usage() + class.read().unwrap().memory_usage(),
+        original.base.go_schema_producer_memory_usage()
+            + 32
+            + original.seed_plan.memory_usage()
+            + class.read().unwrap().memory_usage(),
     );
     let retained = cloned.cte.read().unwrap();
     assert_eq!((retained.limit_beg, retained.limit_end), (2, 5));
@@ -2804,7 +2934,8 @@ fn test_physical_cte_class_sharing() {
         None,
         &crate::task_attach::CoreTaskAttacher,
         true,
-    ).unwrap();
+    )
+    .unwrap();
     let recursive = recursive_task.plan().unwrap();
     let cloned = recursive.deep_clone();
     let (PhysicalPlan::CTE(recursive), PhysicalPlan::CTE(cloned)) = (recursive, cloned) else {

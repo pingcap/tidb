@@ -172,10 +172,12 @@ impl PoolColumnAllocator {
 impl ColumnAllocator for PoolColumnAllocator {
     fn new_column(&mut self, field_type: &FieldType, count: usize) -> Column {
         let type_size = get_fixed_len(field_type);
-        self.pool[column_bucket(type_size)].take_recycled(count).map_or_else(
-            || Column::new_column_with_type_size(type_size, count),
-            |(cached, _)| *cached.column,
-        )
+        self.pool[column_bucket(type_size)]
+            .take_recycled(count)
+            .map_or_else(
+                || Column::new_column_with_type_size(type_size, count),
+                |(cached, _)| *cached.column,
+            )
     }
 }
 
@@ -303,13 +305,11 @@ impl AllocatorState {
                 if let Some(sequence) =
                     list.reserve_registration(data_cap, column_limit, max_cached_len)
                 {
-                    let registration = ColumnRecycleRegistration::new(
-                        bucket,
-                        sequence,
-                        self.generation,
-                        recycler,
-                    );
-                    chunk.columns.push(ColumnSlot::with_registration(column, registration));
+                    let registration =
+                        ColumnRecycleRegistration::new(bucket, sequence, self.generation, recycler);
+                    chunk
+                        .columns
+                        .push(ColumnSlot::with_registration(column, registration));
                 } else {
                     chunk.columns.push(ColumnSlot::new(*column));
                 }
@@ -324,9 +324,10 @@ impl AllocatorState {
                         self.generation,
                         Arc::downgrade(recycler),
                     );
-                    chunk
-                        .columns
-                        .push(ColumnSlot::with_registration(Box::new(column), registration));
+                    chunk.columns.push(ColumnSlot::with_registration(
+                        Box::new(column),
+                        registration,
+                    ));
                 } else {
                     chunk.columns.push(ColumnSlot::new(column));
                 }
@@ -722,7 +723,10 @@ mod tests {
         let c = alloc.alloc(&fields, 0, 1024).into_pooled_chunk();
         let d = alloc.alloc(&fields, 0, 1024).into_pooled_chunk();
         let e = alloc.alloc(&fields, 0, 1024).into_pooled_chunk();
-        assert_eq!((c.memory_usage(), d.memory_usage(), e.memory_usage()), (137, 1032, 120));
+        assert_eq!(
+            (c.memory_usage(), d.memory_usage(), e.memory_usage()),
+            (137, 1032, 120)
+        );
     }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;

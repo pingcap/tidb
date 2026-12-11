@@ -41,7 +41,10 @@ fn register<C: prometheus::core::Collector + Clone + 'static>(
 /// loops, by error text.
 pub static RETRYABLE_ERROR_COUNT: LazyLock<CounterVec> = LazyLock::new(|| {
     register(CounterVec::new(
-        Opts::new("tidb_ddl_retryable_error_total", "Retryable error count during ddl."),
+        Opts::new(
+            "tidb_ddl_retryable_error_total",
+            "Retryable error count during ddl.",
+        ),
         &["type"],
     ))
 });

@@ -42,9 +42,15 @@ pub(crate) fn get_partition_ids_after_pruning(
     ctx: &crate::StmtContext,
 ) -> Result<Vec<i64>, ExecError> {
     let info = info.ok_or_else(|| {
-        ExecError::Internal("physPlanPartInfo in getPartitionIDsAfterPruning must not be nil".into())
+        ExecError::Internal(
+            "physPlanPartInfo in getPartitionIDsAfterPruning must not be nil".into(),
+        )
     })?;
-    let partition_names: Vec<String> = info.partition_names.iter().map(|name| name.original.clone()).collect();
+    let partition_names: Vec<String> = info
+        .partition_names
+        .iter()
+        .map(|name| name.original.clone())
+        .collect();
     let idx_arr = crate::driver::planner_bridge::partition_pruning(
         is,
         table_info.id,
@@ -62,7 +68,9 @@ pub(crate) fn get_partition_ids_after_pruning(
 }
 
 /// Go `adaptiveLimitSingleReadTable`: an unpartitioned table's metadata.
-pub(crate) fn adaptive_limit_single_read_table(table: Option<&tidb_model::GoShared<tidb_model::TableInfo>>) -> bool {
+pub(crate) fn adaptive_limit_single_read_table(
+    table: Option<&tidb_model::GoShared<tidb_model::TableInfo>>,
+) -> bool {
     table.is_some_and(|table| table.read().partition.is_none())
 }
 
@@ -131,16 +139,21 @@ impl IndexReaderExecutor {
             || !self.grouped_ranges.is_empty()
             || !self.by_items.is_empty()
             || self.table_ids.len() != 1
-            || self.part_range_map.as_ref().is_some_and(|map| !map.is_empty())
+            || self
+                .part_range_map
+                .as_ref()
+                .is_some_and(|map| !map.is_empty())
             || !self.partition_id_map.is_empty()
         {
             return false;
         }
         // Go `e.plans[0]`: the index scan under the pushed-down operators.
-        let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);
+        let plans =
+            tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);
         match plans.first().copied() {
             Some(PhysicalPlan::IndexScan(scan)) => {
-                adaptive_limit_single_read_table(scan.table.as_ref()) && scan.group_by_col_idxs.is_empty()
+                adaptive_limit_single_read_table(scan.table.as_ref())
+                    && scan.group_by_col_idxs.is_empty()
             }
             _ => false,
         }
@@ -182,7 +195,9 @@ impl IndexReaderExecutor {
             .ok_or_else(|| ExecError::Internal("the index reader has no plan".into()))?;
         let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(index_plan);
         let PhysicalPlan::IndexScan(scan) = plans[0] else {
-            return Err(ExecError::Internal("the index reader's plans start with no index scan".into()));
+            return Err(ExecError::Internal(
+                "the index reader's plans start with no index scan".into(),
+            ));
         };
         let store = ctx
             .txn_store()
@@ -192,7 +207,9 @@ impl IndexReaderExecutor {
             .ok_or_else(|| ExecError::Internal("the store has no coprocessor client".into()))?;
         let table = is
             .physical_kv_table_by_id(scan.physical_table_id)
-            .ok_or_else(|| ExecError::Internal("the index reader's table is absent from the catalog".into()))?;
+            .ok_or_else(|| {
+                ExecError::Internal("the index reader's table is absent from the catalog".into())
+            })?;
         let table_info = table.meta().read().clone();
         let global = table_info
             .indices
@@ -204,8 +221,12 @@ impl IndexReaderExecutor {
         // Go `buildIndexReader`: a dynamically pruned partitioned table reads
         // its pruned partitions; a global index reads the table itself and
         // keeps its entries of the pruned partitions (`partitionIDMap`).
-        if !ctx.static_partition_prune() && scan.physical_table_id == table_info.id && table_info.get_partition_info().is_some() {
-            let pids = get_partition_ids_after_pruning(is, &table_info, v.plan_part_info.as_deref(), ctx)?;
+        if !ctx.static_partition_prune()
+            && scan.physical_table_id == table_info.id
+            && table_info.get_partition_info().is_some()
+        {
+            let pids =
+                get_partition_ids_after_pruning(is, &table_info, v.plan_part_info.as_deref(), ctx)?;
             if global {
                 partition_id_map = pids.into_iter().collect();
             } else if pids.is_empty() {
@@ -222,8 +243,11 @@ impl IndexReaderExecutor {
             .output_columns
             .iter()
             .map(|output| {
-                u32::try_from(output.index)
-                    .map_err(|_| ExecError::Internal("an index reader output column is absent from its plans".into()))
+                u32::try_from(output.index).map_err(|_| {
+                    ExecError::Internal(
+                        "an index reader output column is absent from its plans".into(),
+                    )
+                })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let by_items = scan
@@ -231,13 +255,18 @@ impl IndexReaderExecutor {
             .iter()
             .map(|item| {
                 let tidb_expr::expression::Expression::Column(column) = &item.expr else {
-                    return Err(ExecError::Internal("an index reader orders by a non-column".into()));
+                    return Err(ExecError::Internal(
+                        "an index reader orders by a non-column".into(),
+                    ));
                 };
                 // Go `buildKeyColumns`: `schema.ColumnIndex(col)` of the
                 // reader's output.
                 let output = meta.schema();
-                let position = usize::try_from(output.column_index(column))
-                    .map_err(|_| ExecError::Internal("an index reader's order key is absent from its output".into()))?;
+                let position = usize::try_from(output.column_index(column)).map_err(|_| {
+                    ExecError::Internal(
+                        "an index reader's order key is absent from its output".into(),
+                    )
+                })?;
                 let mut column = output.columns[position].clone();
                 column.index = i64::try_from(position).unwrap_or(i64::MAX);
                 Ok(tidb_expression_aggregation::ByItems {
@@ -257,17 +286,17 @@ impl IndexReaderExecutor {
             ranges: scan.ranges.clone(),
             group_by_col_idxs: scan.group_by_col_idxs.clone(),
             grouped_ranges: scan.grouped_ranges.clone(),
-            range_rebuild: crate::driver::physical_builder::correlated_index_range_rebuilder(scan, ctx),
+            range_rebuild: crate::driver::physical_builder::correlated_index_range_rebuilder(
+                scan, ctx,
+            ),
             fixed_kv_ranges: None,
             keep_order: scan.keep_order,
             desc: scan.desc,
             by_items,
             start_ts: store.start_ts(),
             output_offsets,
-            net_data_size: index_plan.cop_net_data_size(
-                true,
-                crate::builder_utils::enable_chunk_rpc(ctx),
-            ),
+            net_data_size: index_plan
+                .cop_net_data_size(true, crate::builder_utils::enable_chunk_rpc(ctx)),
             result: None,
             mem_tracker: None,
             partition_id_map,
@@ -284,7 +313,10 @@ impl IndexReaderExecutor {
     ///
     /// # Errors
     /// As [`Executor::open`].
-    pub(crate) fn open_with_kv_ranges(&mut self, kv_ranges: Vec<tidb_kv::KeyRange>) -> Result<(), ExecError> {
+    pub(crate) fn open_with_kv_ranges(
+        &mut self,
+        kv_ranges: Vec<tidb_kv::KeyRange>,
+    ) -> Result<(), ExecError> {
         self.fixed_kv_ranges = Some(kv_ranges);
         self.open()
     }
@@ -314,7 +346,13 @@ impl IndexReaderExecutor {
     /// the key ranges an index join's caller built.
     fn build_kv_ranges(
         &self,
-    ) -> Result<(Vec<tidb_kv::KeyRange>, Option<Vec<tidb_ranger::types::Range>>), ExecError> {
+    ) -> Result<
+        (
+            Vec<tidb_kv::KeyRange>,
+            Option<Vec<tidb_ranger::types::Range>>,
+        ),
+        ExecError,
+    > {
         if let Some(fixed) = &self.fixed_kv_ranges {
             return Ok((fixed.clone(), None));
         }
@@ -322,12 +360,16 @@ impl IndexReaderExecutor {
         // `groupedRanges` with them when the scan groups them.
         let (ranges, grouped_ranges) = match &self.range_rebuild {
             Some(rebuild) => {
-                let ranges = rebuild().map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
+                let ranges =
+                    rebuild().map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
                 let grouped_ranges = if self.group_by_col_idxs.is_empty() {
                     Vec::new()
                 } else {
-                    tidb_planner::find_best_task::dispatch::group_ranges_by_cols(&ranges, &self.group_by_col_idxs)
-                        .map_err(|error| ExecError::Internal(error.into()))?
+                    tidb_planner::find_best_task::dispatch::group_ranges_by_cols(
+                        &ranges,
+                        &self.group_by_col_idxs,
+                    )
+                    .map_err(|error| ExecError::Internal(error.into()))?
                 };
                 (ranges, grouped_ranges)
             }
@@ -335,16 +377,29 @@ impl IndexReaderExecutor {
         };
         let open_ranges = ranges.clone();
         // Go `groupedRanges`, or the ranges as one group.
-        let grouped_ranges = if grouped_ranges.is_empty() { vec![ranges] } else { grouped_ranges };
+        let grouped_ranges = if grouped_ranges.is_empty() {
+            vec![ranges]
+        } else {
+            grouped_ranges
+        };
         let zone = tidb_exprctx::Columns::time_zone(&self.ctx);
         let mut results = Vec::new();
         for ranges in &grouped_ranges {
             // Go `buildKeyRanges`: a partition's override ranges
             // (`partRangeMap`) in place of the reader's.
             for &physical_id in &self.table_ids {
-                let ranges = self.part_range_map.as_ref().and_then(|map| map.get(&physical_id)).unwrap_or(ranges);
-                let kv_ranges = tidb_distsql::index_ranges_to_kv_ranges(Some(&zone), &[physical_id], self.index_id, ranges)
-                    .map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
+                let ranges = self
+                    .part_range_map
+                    .as_ref()
+                    .and_then(|map| map.get(&physical_id))
+                    .unwrap_or(ranges);
+                let kv_ranges = tidb_distsql::index_ranges_to_kv_ranges(
+                    Some(&zone),
+                    &[physical_id],
+                    self.index_id,
+                    ranges,
+                )
+                .map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
                 results.extend(kv_ranges.into_iter().flatten());
             }
         }
@@ -362,10 +417,16 @@ impl IndexReaderExecutor {
     ) -> Option<u64> {
         let ranges = ranges?;
         let limit = tidb_distsql::scan_limit_with_minimal_concurrency(dag)?;
-        if ranges.len() as u64 > limit || self.part_range_map.as_ref().is_some_and(|map| !map.is_empty()) {
+        if ranges.len() as u64 > limit
+            || self
+                .part_range_map
+                .as_ref()
+                .is_some_and(|map| !map.is_empty())
+        {
             return None;
         }
-        let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);
+        let plans =
+            tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);
         let Some(PhysicalPlan::IndexScan(scan)) = plans.first().copied() else {
             return None;
         };
@@ -442,15 +503,23 @@ impl IndexReaderExecutor {
 impl tidb_executor_internal_exec::table_access::TableAccess for IndexReaderExecutor {
     fn cop_count_and_rows(&self) -> Option<(u64, u64)> {
         let scan_id = *self.plan_ids.first()?;
-        Some(self.result.iter().flat_map(ReaderResult::select_results).fold((0, 0), |(requests, rows), result| {
-            let (more_requests, more_rows) = result.runtime_stats().get_cop_count_and_rows(scan_id);
-            (requests + more_requests, rows + more_rows)
-        }))
+        Some(
+            self.result
+                .iter()
+                .flat_map(ReaderResult::select_results)
+                .fold((0, 0), |(requests, rows), result| {
+                    let (more_requests, more_rows) =
+                        result.runtime_stats().get_cop_count_and_rows(scan_id);
+                    (requests + more_requests, rows + more_rows)
+                }),
+        )
     }
 }
 
 impl Executor for IndexReaderExecutor {
-    fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
+    fn table_access(
+        &mut self,
+    ) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
         Some(self)
     }
 
@@ -474,14 +543,15 @@ impl Executor for IndexReaderExecutor {
         let (mut kv_ranges, open_ranges) = self.build_kv_ranges()?;
         // Go `ConstructDAGReq(b.sctx, v.IndexPlans, kv.TiKV)`, rebuilt here,
         // so a correlated filter reads the outer row as `corColInFilter` does.
-        let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);
+        let plans =
+            tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.index_plan);
         let mut dag = crate::builder_utils::construct_dag_req(
             &self.ctx,
             &statement,
             &plans,
             tidb_kv::store_type::StoreType::TiKv,
         )
-            .map_err(crate::builder_utils::plan_exec_error)?;
+        .map_err(crate::builder_utils::plan_exec_error)?;
         dag.output_offsets.clone_from(&self.output_offsets);
         let row_count_upper_bound = self.row_count_upper_bound(&dag, open_ranges.as_deref());
         // Go `buildKVReq`: `SetDAGRequestWithRowCountUpperBound` when the
@@ -515,7 +585,8 @@ impl Executor for IndexReaderExecutor {
                 .map(|kv_range| {
                     self.select_result(
                         &statement,
-                        crate::cop_reader::TableReadDag::Prepared(&dag).with_row_count_upper_bound(row_count_upper_bound),
+                        crate::cop_reader::TableReadDag::Prepared(&dag)
+                            .with_row_count_upper_bound(row_count_upper_bound),
                         vec![kv_range],
                     )
                 })
@@ -530,7 +601,14 @@ impl Executor for IndexReaderExecutor {
             self.result = Some(ReaderResult::Sorted(merged));
             return Ok(());
         }
-        self.result = Some(ReaderResult::One(self.select_result(&statement, crate::cop_reader::TableReadDag::from(dag).with_row_count_upper_bound(row_count_upper_bound), kv_ranges)?));
+        self.result = Some(ReaderResult::One(
+            self.select_result(
+                &statement,
+                crate::cop_reader::TableReadDag::from(dag)
+                    .with_row_count_upper_bound(row_count_upper_bound),
+                kv_ranges,
+            )?,
+        ));
         Ok(())
     }
 

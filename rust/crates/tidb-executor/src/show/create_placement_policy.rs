@@ -16,7 +16,6 @@
 
 use tidb_datatype::Datum;
 
-
 /// Go `ShowExec.fetchShowCreatePlacementPolicy` (`executor/show.go:1774`):
 /// one row of the policy's ORIGINAL-cased name and its `CREATE` text.
 ///

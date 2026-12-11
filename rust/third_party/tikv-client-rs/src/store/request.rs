@@ -1058,7 +1058,8 @@ macro_rules! impl_request {
             }
 
             fn dispatch_context_matches(&self, trace_id: Option<&[u8]>, trace_flags: u64) -> bool {
-                $accepts_context && dispatch_context_matches(self.context.as_ref(), trace_id, trace_flags)
+                $accepts_context
+                    && dispatch_context_matches(self.context.as_ref(), trace_id, trace_flags)
             }
 
             fn attach_context(&mut self, mut context: kvrpcpb::Context) -> bool {

@@ -109,15 +109,18 @@ impl PacketCompressor {
     fn compress(&mut self, data: &[u8], output: &mut Vec<u8>) -> Result<usize, PacketError> {
         match self {
             Self::Zlib { encoder } => {
-                let encoder = encoder
-                    .get_or_insert_with(|| zlib_rs::Deflate::new(ZLIB_COMPRESS_DEFAULT_LEVEL, true, 15));
+                let encoder = encoder.get_or_insert_with(|| {
+                    zlib_rs::Deflate::new(ZLIB_COMPRESS_DEFAULT_LEVEL, true, 15)
+                });
                 encoder.reset();
                 output.resize(output.len().max(zlib_rs::compress_bound(data.len())), 0);
                 let status = encoder
                     .compress(data, output, zlib_rs::DeflateFlush::Finish)
                     .map_err(zlib_error)?;
                 if status != zlib_rs::Status::StreamEnd {
-                    return Err(std::io::Error::other("incomplete zlib envelope compression").into());
+                    return Err(
+                        std::io::Error::other("incomplete zlib envelope compression").into(),
+                    );
                 }
                 Ok(encoder.total_out() as usize)
             }
@@ -140,7 +143,12 @@ fn compress_zstd(
         Some(encoder) => encoder,
         slot => slot.insert(zstd::bulk::Compressor::new(level)?),
     };
-    output.resize(output.len().max(zstd::zstd_safe::compress_bound(data.len())), 0);
+    output.resize(
+        output
+            .len()
+            .max(zstd::zstd_safe::compress_bound(data.len())),
+        0,
+    );
     Ok(encoder.compress_to_buffer(data, output.as_mut_slice())?)
 }
 
@@ -149,7 +157,10 @@ impl<W: Write> CompressedWriter<W> {
     pub fn new(inner: W, algorithm: CompressionAlgorithm) -> Result<Self, PacketError> {
         let compressor = match algorithm {
             CompressionAlgorithm::Zlib => PacketCompressor::Zlib { encoder: None },
-            CompressionAlgorithm::Zstd => PacketCompressor::Zstd { level: 3, encoder: None },
+            CompressionAlgorithm::Zstd => PacketCompressor::Zstd {
+                level: 3,
+                encoder: None,
+            },
             CompressionAlgorithm::None => return Err(PacketError::CompressionAlgorithmRequired),
         };
         Ok(Self {
@@ -174,7 +185,11 @@ impl<W: Write> CompressedWriter<W> {
 
     /// Sets the zstd encoder level used by subsequent envelopes.
     pub fn set_zstd_level(&mut self, level: i32) {
-        if let PacketCompressor::Zstd { level: current, encoder } = &mut self.compressor {
+        if let PacketCompressor::Zstd {
+            level: current,
+            encoder,
+        } = &mut self.compressor
+        {
             if *current != level {
                 *current = level;
                 *encoder = None;
@@ -356,7 +371,9 @@ fn decompress(
 fn read_zlib_payload(payload: &[u8], uncompressed_len: usize) -> Result<Vec<u8>, PacketError> {
     let mut decoder = ZlibDecoder::new(Cursor::new(payload));
     let mut decoded = Vec::with_capacity(uncompressed_len);
-    (&mut decoder).take(uncompressed_len as u64 + 1).read_to_end(&mut decoded)?;
+    (&mut decoder)
+        .take(uncompressed_len as u64 + 1)
+        .read_to_end(&mut decoded)?;
     if decoded.len() > uncompressed_len {
         return Err(std::io::Error::other(format!(
             "zlib payload is larger than the header says {uncompressed_len}"

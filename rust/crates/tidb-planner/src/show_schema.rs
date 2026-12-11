@@ -18,8 +18,8 @@
 
 use tidb_ast::{Expr, ShowStmt, ShowStmtType};
 use tidb_charset::Collation;
-use tidb_datatype::{FieldNameMetadata, IdentifierMetadata};
 use tidb_datatype::{FieldName, FieldType, FieldTypeCode, FieldTypeFlags};
+use tidb_datatype::{FieldNameMetadata, IdentifierMetadata};
 use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
 
@@ -92,7 +92,10 @@ fn build_column_with_name(
     (Column::new(0, field_type), name)
 }
 
-fn fixed_schema(table_name: &str, columns: &[(&str, FieldTypeCode, i64)]) -> (Schema, Vec<FieldName>) {
+fn fixed_schema(
+    table_name: &str,
+    columns: &[(&str, FieldTypeCode, i64)],
+) -> (Schema, Vec<FieldName>) {
     let mut schema = ColumnsWithNames::default();
     for &(name, tp, size) in columns {
         schema.append(build_column_with_name(table_name, name, tp, size));
@@ -172,7 +175,11 @@ fn build_show_warnings_schema() -> (Schema, Vec<FieldName>) {
     use FieldTypeCode::{Long, Varchar};
     fixed_schema(
         "WARNINGS",
-        &[("Level", Varchar, 64), ("Code", Long, 19), ("Message", Varchar, 64)],
+        &[
+            ("Level", Varchar, 64),
+            ("Code", Long, 19),
+            ("Message", Varchar, 64),
+        ],
     )
 }
 
@@ -180,13 +187,27 @@ fn build_show_warnings_schema() -> (Schema, Vec<FieldName>) {
 /// Go master `buildCompareMaterializedView`'s schema when the result is not
 /// written to an OUTPUT table: one `compare result` string.
 pub fn build_compare_materialized_view_schema() -> (Schema, Vec<FieldName>) {
-    fixed_schema("", &[("compare result", FieldTypeCode::String, tidb_mysql::consts::MaxBlobWidth as i64)])
+    fixed_schema(
+        "",
+        &[(
+            "compare result",
+            FieldTypeCode::String,
+            tidb_mysql::consts::MaxBlobWidth as i64,
+        )],
+    )
 }
 
 /// Go master `refreshObserveSchema`: REFRESH ... DRY RUN / WITH PROFILE's
 /// one `refresh steps` string.
 pub fn build_refresh_observe_schema() -> (Schema, Vec<FieldName>) {
-    fixed_schema("", &[("refresh steps", FieldTypeCode::String, tidb_mysql::consts::MaxBlobWidth as i64)])
+    fixed_schema(
+        "",
+        &[(
+            "refresh steps",
+            FieldTypeCode::String,
+            tidb_mysql::consts::MaxBlobWidth as i64,
+        )],
+    )
 }
 
 pub fn build_table_regions_schema() -> (Schema, Vec<FieldName>) {
@@ -339,7 +360,17 @@ const DISTRIBUTION_JOBS_SCHEMA: &[(&str, FieldTypeCode)] = {
 #[must_use]
 pub fn col_desc_field_names(full: bool) -> &'static [&'static str] {
     if full {
-        &["Field", "Type", "Collation", "Null", "Key", "Default", "Extra", "Privileges", "Comment"]
+        &[
+            "Field",
+            "Type",
+            "Collation",
+            "Null",
+            "Key",
+            "Default",
+            "Extra",
+            "Privileges",
+            "Comment",
+        ]
     } else {
         &["Field", "Type", "Null", "Key", "Default", "Extra"]
     }
@@ -405,10 +436,12 @@ pub fn build_import_into_schema() -> (Schema, Vec<FieldName>) {
 
 /// Go `buildShowSchema(s, isView, isSequence)`.
 #[must_use]
-pub fn build_show_schema(s: &ShowStmt, is_view: bool, is_sequence: bool) -> (Schema, Vec<FieldName>) {
-    use FieldTypeCode::{
-        Datetime, Double, Json, Long, LongLong, String as Str, Tiny, Varchar,
-    };
+pub fn build_show_schema(
+    s: &ShowStmt,
+    is_view: bool,
+    is_sequence: bool,
+) -> (Schema, Vec<FieldName>) {
+    use FieldTypeCode::{Datetime, Double, Json, Long, LongLong, String as Str, Tiny, Varchar};
     use ShowStmtType as T;
     let typed = |columns: &[(&str, FieldTypeCode)]| typed_schema(columns);
     let untyped = |names: &[&str]| convert2_output_schemas_and_names(names, &[], &[]);
@@ -427,7 +460,14 @@ pub fn build_show_schema(s: &ShowStmt, is_view: bool, is_sequence: bool) -> (Sch
         T::Warnings | T::Errors => build_show_warnings_schema(),
         T::Regions => build_table_regions_schema(),
         T::Distributions => build_table_distribution_schema(),
-        T::Engines => untyped(&["Engine", "Support", "Comment", "Transactions", "XA", "Savepoints"]),
+        T::Engines => untyped(&[
+            "Engine",
+            "Support",
+            "Comment",
+            "Transactions",
+            "XA",
+            "Savepoints",
+        ]),
         T::Config => untyped(&["Type", "Instance", "Name", "Value"]),
         T::Databases => {
             let pattern = extract_pattern_like_or_ilike_name(s.pattern.as_ref());
@@ -506,15 +546,38 @@ pub fn build_show_schema(s: &ShowStmt, is_view: bool, is_sequence: bool) -> (Sch
         ]),
         T::Variables | T::Status => untyped(&["Variable_name", "Value"]),
         T::Collation => convert2_output_schemas_and_names(
-            &["Collation", "Charset", "Id", "Default", "Compiled", "Sortlen", "Pad_attribute"],
-            &[Varchar, Varchar, LongLong, Varchar, Varchar, LongLong, Varchar],
-            &[0, 0, FieldTypeFlags::UNSIGNED | FieldTypeFlags::NOT_NULL, 0, 0, 0, 0],
+            &[
+                "Collation",
+                "Charset",
+                "Id",
+                "Default",
+                "Compiled",
+                "Sortlen",
+                "Pad_attribute",
+            ],
+            &[
+                Varchar, Varchar, LongLong, Varchar, Varchar, LongLong, Varchar,
+            ],
+            &[
+                0,
+                0,
+                FieldTypeFlags::UNSIGNED | FieldTypeFlags::NOT_NULL,
+                0,
+                0,
+                0,
+                0,
+            ],
         ),
         T::CreateTable | T::CreateSequence => {
             if is_sequence {
                 untyped(&["Sequence", "Create Sequence"])
             } else if is_view {
-                untyped(&["View", "Create View", "character_set_client", "collation_connection"])
+                untyped(&[
+                    "View",
+                    "Create View",
+                    "character_set_client",
+                    "collation_connection",
+                ])
             } else {
                 untyped(&["Table", "Create Table"])
             }
@@ -525,16 +588,21 @@ pub fn build_show_schema(s: &ShowStmt, is_view: bool, is_sequence: bool) -> (Sch
             Some(user) => untyped(&[&format!("CREATE USER for {}", user_identity_string(user))]),
             None => untyped(&[]),
         },
-        T::CreateView => {
-            untyped(&["View", "Create View", "character_set_client", "collation_connection"])
-        }
+        T::CreateView => untyped(&[
+            "View",
+            "Create View",
+            "character_set_client",
+            "collation_connection",
+        ]),
         T::CreateMaterializedView => untyped(&[
             "Materialized View",
             "Create Materialized View",
             "character_set_client",
             "collation_connection",
         ]),
-        T::CreateMaterializedViewLog => untyped(&["Materialized View Log", "Create Materialized View Log"]),
+        T::CreateMaterializedViewLog => {
+            untyped(&["Materialized View Log", "Create Materialized View Log"])
+        }
         T::CreateDatabase => untyped(&["Database", "Create Database"]),
         T::Grants => match &s.user {
             Some(user) => untyped(&[&format!("Grants for {}", user_identity_string(user))]),
@@ -657,7 +725,11 @@ pub fn build_show_schema(s: &ShowStmt, is_view: bool, is_sequence: bool) -> (Sch
             ("Status", Varchar),
         ]),
         T::Profiles => typed(&[("Query_ID", Long), ("Duration", Double), ("Query", Varchar)]),
-        T::Privileges => typed(&[("Privilege", Varchar), ("Context", Varchar), ("Comment", Varchar)]),
+        T::Privileges => typed(&[
+            ("Privilege", Varchar),
+            ("Context", Varchar),
+            ("Comment", Varchar),
+        ]),
         T::Bindings => typed(&[
             ("Original_sql", Varchar),
             ("Bind_sql", Varchar),
@@ -746,7 +818,10 @@ mod tests {
     use super::*;
 
     fn column_names(names: &[FieldName]) -> Vec<String> {
-        names.iter().map(|name| name.names.column.original.clone()).collect()
+        names
+            .iter()
+            .map(|name| name.names.column.original.clone())
+            .collect()
     }
 
     /// Go `buildShowSchema`'s ShowTables arm: the database and a literal
@@ -766,12 +841,16 @@ mod tests {
     /// BIGINT(20) UNSIGNED NOT NULL, the rest VARCHAR with Go's defaults.
     #[test]
     fn show_collation_types_follow_go_defaults_and_flags() {
-        let (schema, names) = build_show_schema(&ShowStmt::new(ShowStmtType::Collation), false, false);
+        let (schema, names) =
+            build_show_schema(&ShowStmt::new(ShowStmtType::Collation), false, false);
         assert_eq!(names.len(), 7);
         let id = schema.columns[2].ret_type.as_ref().unwrap();
         assert_eq!(id.code(), FieldTypeCode::LongLong);
         assert_eq!(id.flen(), 20);
-        assert_eq!(id.flags(), FieldTypeFlags::UNSIGNED | FieldTypeFlags::NOT_NULL);
+        assert_eq!(
+            id.flags(),
+            FieldTypeFlags::UNSIGNED | FieldTypeFlags::NOT_NULL
+        );
         let name = schema.columns[0].ret_type.as_ref().unwrap();
         assert_eq!(name.code(), FieldTypeCode::Varchar);
         assert_eq!(name.collation(), Collation::Utf8Mb4Bin);
@@ -784,7 +863,10 @@ mod tests {
         let (schema, names) = build_show_schema(&show, false, false);
         assert_eq!(column_names(&names), ["Level", "Code", "Message"]);
         let code = schema.columns[1].ret_type.as_ref().unwrap();
-        assert_eq!((code.code(), code.flen(), code.flags()), (FieldTypeCode::Long, 19, FieldTypeFlags::UNSIGNED));
+        assert_eq!(
+            (code.code(), code.flen(), code.flags()),
+            (FieldTypeCode::Long, 19, FieldTypeFlags::UNSIGNED)
+        );
         assert_eq!(names[0].names.table.original, "WARNINGS");
         show.count_warnings_or_errors = true;
         let (_, names) = build_show_schema(&show, false, false);
@@ -797,7 +879,15 @@ mod tests {
         let show = ShowStmt::new(ShowStmtType::CreateTable);
         let names = |view, sequence| column_names(&build_show_schema(&show, view, sequence).1);
         assert_eq!(names(false, false), ["Table", "Create Table"]);
-        assert_eq!(names(true, false), ["View", "Create View", "character_set_client", "collation_connection"]);
+        assert_eq!(
+            names(true, false),
+            [
+                "View",
+                "Create View",
+                "character_set_client",
+                "collation_connection"
+            ]
+        );
         assert_eq!(names(false, true), ["Sequence", "Create Sequence"]);
     }
 
@@ -808,7 +898,10 @@ mod tests {
     fn resolve_show_stmt_fills_database_and_current_user() {
         let mut tables = ShowStmt::new(ShowStmtType::Tables);
         crate::preprocess::resolve_show_stmt(&mut tables, "test", None).unwrap();
-        assert_eq!(column_names(&build_show_schema(&tables, false, false).1), ["Tables_in_test"]);
+        assert_eq!(
+            column_names(&build_show_schema(&tables, false, false).1),
+            ["Tables_in_test"]
+        );
 
         let mut index = ShowStmt::new(ShowStmtType::Index);
         index.table = Some(vec!["d1".to_owned(), "t".to_owned()]);
@@ -828,6 +921,9 @@ mod tests {
             host: String::new(),
         });
         crate::preprocess::resolve_show_stmt(&mut grants, "", Some(("u1", "%"))).unwrap();
-        assert_eq!(column_names(&build_show_schema(&grants, false, false).1), ["Grants for u1@%"]);
+        assert_eq!(
+            column_names(&build_show_schema(&grants, false, false).1),
+            ["Grants for u1@%"]
+        );
     }
 }

@@ -25,7 +25,10 @@ use tidb_datatype::{Datum, MyDecimal, MAX_DECIMAL_SCALE, MYDECIMAL_STRUCT_SIZE};
 use tidb_driver_error::ExecError;
 use tidb_serialization as util;
 
-use crate::agg_func::{append_rounded_decimal, deserialize_partial_result_common, deserialize_typed_partial_results, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, PartialResultString};
+use crate::agg_func::{
+    append_rounded_decimal, deserialize_partial_result_common, deserialize_typed_partial_results,
+    partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, PartialResultString,
+};
 use crate::func_sum::eval_my_decimal;
 use crate::spill_serialize_helper::SerializeHelper;
 
@@ -112,7 +115,9 @@ impl FirstRowKind {
         };
         match (self, value) {
             (Self::JSON, Datum::Json(json)) => json.value().len() as i64,
-            (Self::VectorFloat32, Datum::VectorFloat32(vector)) => vector.estimated_mem_usage() as i64,
+            (Self::VectorFloat32, Datum::VectorFloat32(vector)) => {
+                vector.estimated_mem_usage() as i64
+            }
             (Self::Enum, Datum::Enum(value, _)) => value.name().len() as i64,
             (Self::Set, Datum::Set(value, _)) => value.name().len() as i64,
             _ => 0,
@@ -123,7 +128,9 @@ impl FirstRowKind {
     /// `float32`.
     fn store(self, value: Datum) -> Datum {
         match (self, value) {
-            (Self::Float32, Datum::Real(value) | Datum::Float32(value)) => Datum::Float32(value as f32 as f64),
+            (Self::Float32, Datum::Real(value) | Datum::Float32(value)) => {
+                Datum::Float32(value as f32 as f64)
+            }
             (_, value) => value,
         }
     }
@@ -148,9 +155,13 @@ impl FirstRow {
             (FirstRowKind::Int | FirstRowKind::Decimal, _) => {
                 unreachable!("integer and decimal first rows store their values directly")
             }
-            (FirstRowKind::Float32, Some(Datum::Float32(value) | Datum::Real(value))) => util::serialize_f32(*value as f32, buf),
+            (FirstRowKind::Float32, Some(Datum::Float32(value) | Datum::Real(value))) => {
+                util::serialize_f32(*value as f32, buf)
+            }
             (FirstRowKind::Float32, _) => util::serialize_f32(0.0, buf),
-            (FirstRowKind::Float64, Some(Datum::Real(value) | Datum::Float32(value))) => util::serialize_f64(*value, buf),
+            (FirstRowKind::Float64, Some(Datum::Real(value) | Datum::Float32(value))) => {
+                util::serialize_f64(*value, buf)
+            }
             (FirstRowKind::Float64, _) => util::serialize_f64(0.0, buf),
             (FirstRowKind::String | FirstRowKind::JSON, _) => {
                 unreachable!("string and JSON first rows write the payload directly")
@@ -158,7 +169,9 @@ impl FirstRow {
             (FirstRowKind::Time, Some(Datum::Time(value))) => util::serialize_time(*value, buf),
             // Go's zero `types.Time` is the zero packed word.
             (FirstRowKind::Time, _) => util::serialize_u64(0, buf),
-            (FirstRowKind::Duration, Some(Datum::Duration(value))) => util::serialize_duration(*value, buf),
+            (FirstRowKind::Duration, Some(Datum::Duration(value))) => {
+                util::serialize_duration(*value, buf)
+            }
             (FirstRowKind::Duration, _) => util::serialize_duration(Default::default(), buf),
             (FirstRowKind::Enum, Some(Datum::Enum(value, _))) => util::serialize_enum(value, buf),
             (FirstRowKind::Enum, _) => util::serialize_enum(&Default::default(), buf),
@@ -166,7 +179,9 @@ impl FirstRow {
             (FirstRowKind::Set, _) => util::serialize_set(&Default::default(), buf),
             // Go `serializePartialResult4FirstRowVectorFloat32`: the vector's
             // own encoding, only when a non-NULL row was kept.
-            (FirstRowKind::VectorFloat32, Some(Datum::VectorFloat32(value))) => value.serialize_to(buf),
+            (FirstRowKind::VectorFloat32, Some(Datum::VectorFloat32(value))) => {
+                value.serialize_to(buf)
+            }
             (FirstRowKind::VectorFloat32, _) => {}
         }
     }
@@ -189,8 +204,9 @@ impl FirstRow {
             FirstRowKind::Set => Datum::Set(pab.read_set(), collation),
             // Go `deserializeVectorFloat32`.
             FirstRowKind::VectorFloat32 if got_first_row && !is_null => {
-                let (vector, remaining) = tidb_datatype::deserialize_vector_float32(pab.remaining())
-                    .unwrap_or_else(|error| panic!("{error}"));
+                let (vector, remaining) =
+                    tidb_datatype::deserialize_vector_float32(pab.remaining())
+                        .unwrap_or_else(|error| panic!("{error}"));
                 let vector = vector.clone();
                 pab.set_remaining(remaining);
                 Datum::VectorFloat32(vector)
@@ -233,17 +249,27 @@ impl AggFunc for FirstRow {
         }
     }
 
-    fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_partial_result(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         if self.kind == FirstRowKind::Int {
             let p = partial::<FirstRowScalar<i64>>(pr);
             if !p.got_first_row {
                 if let Some(&row) = rows_in_group.first() {
-                    let (value, is_null) = match self.base.args[0].eval(sctx, row).map_err(ExecError::Eval)? {
-                        Datum::Int(value) => (value, false),
-                        Datum::UInt(value) => (value as i64, false),
-                        Datum::Null => (0, true),
-                        _ => return Err(ExecError::internal("FIRST_ROW read a non-integer argument")),
-                    };
+                    let (value, is_null) =
+                        match self.base.args[0].eval(sctx, row).map_err(ExecError::Eval)? {
+                            Datum::Int(value) => (value, false),
+                            Datum::UInt(value) => (value as i64, false),
+                            Datum::Null => (0, true),
+                            _ => {
+                                return Err(ExecError::internal(
+                                    "FIRST_ROW read a non-integer argument",
+                                ))
+                            }
+                        };
                     *p = FirstRowScalar {
                         is_null,
                         got_first_row: true,
@@ -276,7 +302,11 @@ impl AggFunc for FirstRow {
             let Some(&row) = rows_in_group.first() else {
                 return Ok(0);
             };
-            if let Some(col_idx) = self.base.string_column_index().filter(|&idx| idx < row.len()) {
+            if let Some(col_idx) = self
+                .base
+                .string_column_index()
+                .filter(|&idx| idx < row.len())
+            {
                 if row.is_null(col_idx) {
                     p.val = PartialResultString::default();
                     p.is_null = true;
@@ -301,14 +331,21 @@ impl AggFunc for FirstRow {
         let Some(row) = rows_in_group.first() else {
             return Ok(0);
         };
-        let input = self.base.args[0].eval(sctx, *row).map_err(ExecError::Eval)?;
+        let input = self.base.args[0]
+            .eval(sctx, *row)
+            .map_err(ExecError::Eval)?;
         p.got_first_row = true;
         p.is_null = input.is_null();
         p.val = (!p.is_null).then(|| self.kind.store(input));
         Ok(self.kind.mem_delta(p.val.as_ref()))
     }
 
-    fn merge_partial_result(&self, _sctx: &AggFuncUpdateContext, src: &mut PartialResult, dst: &mut PartialResult) -> Result<i64, ExecError> {
+    fn merge_partial_result(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        src: &mut PartialResult,
+        dst: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         if self.kind == FirstRowKind::Int {
             let destination = partial::<FirstRowScalar<i64>>(dst);
             if !destination.got_first_row {
@@ -338,7 +375,12 @@ impl AggFunc for FirstRow {
         Ok(0)
     }
 
-    fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+    fn append_final_result_2_chunk(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        pr: &mut PartialResult,
+        chk: &mut Chunk,
+    ) -> Result<(), ExecError> {
         if self.kind == FirstRowKind::Int {
             let p = partial::<FirstRowScalar<i64>>(pr);
             if p.is_null || !p.got_first_row {
@@ -435,8 +477,9 @@ impl AggFunc for FirstRow {
         if self.kind == FirstRowKind::Int {
             return deserialize_partial_result_common(src, self.base.ordinal, |helper| {
                 let state = helper.read_row_bytes(|bytes| {
-                    let &[is_null, got_first_row, value @ ..] =
-                        bytes.first_chunk::<10>().expect("integer first-row spill cell");
+                    let &[is_null, got_first_row, value @ ..] = bytes
+                        .first_chunk::<10>()
+                        .expect("integer first-row spill cell");
                     FirstRowScalar {
                         is_null: is_null & 1 != 0,
                         got_first_row: got_first_row & 1 != 0,
@@ -473,7 +516,9 @@ impl AggFunc for FirstRow {
             // Go `deserializePartialResult4FirstRowVectorFloat32` charges the
             // kept vector.
             let data_mem_delta = match (&self.kind, &state.val) {
-                (FirstRowKind::VectorFloat32, Some(Datum::VectorFloat32(vector))) => vector.estimated_mem_usage() as i64,
+                (FirstRowKind::VectorFloat32, Some(Datum::VectorFloat32(vector))) => {
+                    vector.estimated_mem_usage() as i64
+                }
                 _ => 0,
             };
             Some((Box::new(state), self.kind.size() + data_mem_delta))

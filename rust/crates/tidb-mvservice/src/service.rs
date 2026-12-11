@@ -27,7 +27,9 @@ use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
 
 use crate::backpressure::TaskBackpressureController;
 use crate::executor::TaskExecutor;
-use crate::server_maintainer::{int64_key_to_binary_bytes, ServerConsistentHash, ServerDiscovery, ServerInfo};
+use crate::server_maintainer::{
+    int64_key_to_binary_bytes, ServerConsistentHash, ServerDiscovery, ServerInfo,
+};
 use crate::task_handler::{is_mv_task_canceled_manually, MVTaskHandler, MvsError, SessionPool};
 use crate::time_proxy::{mvs_now, mvs_since, mvs_unix_milli, mvs_until, unix_milli, MvsTimer};
 use crate::utils::{Item, Lessable, Notifier, PriorityQueue};
@@ -164,7 +166,12 @@ impl MViewTask {
     /// A task as Go's loader builds one.
     #[must_use]
     pub fn new(id: i64, state: MViewTaskState, order_ts: i64) -> Arc<Self> {
-        Arc::new(Self { id, state: Mutex::new(state), order_ts: AtomicI64::new(order_ts), retry_count: AtomicI64::new(0) })
+        Arc::new(Self {
+            id,
+            state: Mutex::new(state),
+            order_ts: AtomicI64::new(order_ts),
+            retry_count: AtomicI64::new(0),
+        })
     }
 
     /// A copy of the task's fields.
@@ -207,7 +214,12 @@ impl MlogPurgeTask {
     /// A task as Go's loader builds one.
     #[must_use]
     pub fn new(id: i64, next_purge: GoTime, order_ts: i64) -> Arc<Self> {
-        Arc::new(Self { id, next_purge: Mutex::new(next_purge), order_ts: AtomicI64::new(order_ts), retry_count: AtomicI64::new(0) })
+        Arc::new(Self {
+            id,
+            next_purge: Mutex::new(next_purge),
+            order_ts: AtomicI64::new(order_ts),
+            retry_count: AtomicI64::new(0),
+        })
     }
 
     /// Go `nextPurge`.
@@ -341,7 +353,10 @@ pub(crate) struct TaskQueue<T> {
 
 impl<T> Default for TaskQueue<T> {
     fn default() -> Self {
-        Self { pending: HashMap::new(), prio: PriorityQueue::default() }
+        Self {
+            pending: HashMap::new(),
+            prio: PriorityQueue::default(),
+        }
     }
 }
 
@@ -352,7 +367,10 @@ where
     /// Go `pending[id]` and `it.Value == task`: the handle of exactly this task.
     fn item_of(&self, id: i64, task: &Arc<T>) -> Option<Item> {
         let item = *self.pending.get(&id)?;
-        self.prio.get(item).filter(|value| Arc::ptr_eq(value, task)).map(|_| item)
+        self.prio
+            .get(item)
+            .filter(|value| Arc::ptr_eq(value, task))
+            .map(|_| item)
     }
 }
 
@@ -452,7 +470,11 @@ impl MVService {
         Self {
             sys_session_pool: se,
             last_meta_fetch_millis: AtomicI64::new(0),
-            sch: ServerConsistentHash::new(ctx.clone(), replicas, Arc::new(HelperDiscovery(Arc::clone(&helper)))),
+            sch: ServerConsistentHash::new(
+                ctx.clone(),
+                replicas,
+                Arc::new(HelperDiscovery(Arc::clone(&helper))),
+            ),
             ctx,
             next_refresh_alert_scan_millis: AtomicI64::new(0),
             next_mv_log_accumulation_scan_millis: AtomicI64::new(0),
@@ -528,7 +550,10 @@ impl MVService {
     }
 
     /// Go `fetchExecTasks`: the due tasks of both queues, marked running.
-    pub(crate) fn fetch_exec_tasks(&self, now: &GoTime) -> (Vec<Arc<MlogPurgeTask>>, Vec<Arc<MViewTask>>) {
+    pub(crate) fn fetch_exec_tasks(
+        &self,
+        now: &GoTime,
+    ) -> (Vec<Arc<MlogPurgeTask>>, Vec<Arc<MViewTask>>) {
         let now_ts = unix_milli(now);
         let mut mlogs_to_purge = Vec::new();
         {
@@ -566,8 +591,10 @@ impl MVService {
         for task in mviews_to_refresh {
             let service = Arc::clone(self);
             let id = task.id;
-            self.refresh_executor
-                .submit(format!("mv-refresh/{id}"), Box::new(move || service.execute_refresh_task(&task)));
+            self.refresh_executor.submit(
+                format!("mv-refresh/{id}"),
+                Box::new(move || service.execute_refresh_task(&task)),
+            );
         }
     }
 
@@ -579,8 +606,10 @@ impl MVService {
         if self.next_refresh_alert_scan_millis.load(Ordering::SeqCst) > now_millis {
             return;
         }
-        self.next_refresh_alert_scan_millis
-            .store(unix_milli(&now.add(MV_REFRESH_ALERT_SCAN_INTERVAL)), Ordering::SeqCst);
+        self.next_refresh_alert_scan_millis.store(
+            unix_milli(&now.add(MV_REFRESH_ALERT_SCAN_INTERVAL)),
+            Ordering::SeqCst,
+        );
 
         if !self.is_refresh_alert_checker_owner() {
             self.clear_refresh_alert_tasks();
@@ -611,7 +640,10 @@ impl MVService {
     }
 
     fn refresh_all_mv_refresh_alert_tasks(&self) -> Result<(), MvsError> {
-        match self.mh.load_all_tidb_mv_refresh(&self.ctx, self.sys_session_pool.as_ref()) {
+        match self
+            .mh
+            .load_all_tidb_mv_refresh(&self.ctx, self.sys_session_pool.as_ref())
+        {
             Ok(new_pending) => {
                 self.build_mview_refresh_alert_tasks(new_pending);
                 Ok(())
@@ -619,7 +651,10 @@ impl MVService {
             Err(err) => {
                 let mut fields = self.runtime_log_fields();
                 fields.push(Field::new("error", Value::Str(err.to_string())));
-                bg_logger().warn("fetch all materialized view refresh alert tasks failed", &fields);
+                bg_logger().warn(
+                    "fetch all materialized view refresh alert tasks failed",
+                    &fields,
+                );
                 Err(err)
             }
         }
@@ -645,7 +680,11 @@ impl MVService {
 
     /// Go `maybeScanMVLogAccumulationAlerts`.
     pub(crate) fn maybe_scan_mv_log_accumulation_alerts(self: &Arc<Self>, now: &GoTime) {
-        if self.next_mv_log_accumulation_scan_millis.load(Ordering::SeqCst) > unix_milli(now) {
+        if self
+            .next_mv_log_accumulation_scan_millis
+            .load(Ordering::SeqCst)
+            > unix_milli(now)
+        {
             return;
         }
         if self
@@ -660,17 +699,24 @@ impl MVService {
     }
 
     fn run_mv_log_accumulation_alert_scan(&self) {
-        let result = catch_unwind(AssertUnwindSafe(|| self.fetch_all_mv_log_accumulation_alerts()));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            self.fetch_all_mv_log_accumulation_alerts()
+        }));
         match result {
             Ok(Ok(alerted_count)) => {
-                self.metrics.mv_log_accumulation_count.store(alerted_count as i64, Ordering::SeqCst);
+                self.metrics
+                    .mv_log_accumulation_count
+                    .store(alerted_count as i64, Ordering::SeqCst);
             }
             Ok(Err(_)) => {}
             Err(panic) => self.log_panic("MVService mvlog accumulation scan panicked", &panic),
         }
-        self.next_mv_log_accumulation_scan_millis
-            .store(unix_milli(&mvs_now().add(MV_LOG_ACCUMULATION_ALERT_SCAN_INTERVAL)), Ordering::SeqCst);
-        self.mv_log_accumulation_scan_running.store(false, Ordering::SeqCst);
+        self.next_mv_log_accumulation_scan_millis.store(
+            unix_milli(&mvs_now().add(MV_LOG_ACCUMULATION_ALERT_SCAN_INTERVAL)),
+            Ordering::SeqCst,
+        );
+        self.mv_log_accumulation_scan_running
+            .store(false, Ordering::SeqCst);
     }
 
     /// Go `maybeScanMLogAnalyze`.
@@ -678,11 +724,17 @@ impl MVService {
         if self.next_mlog_analyze_scan_millis.load(Ordering::SeqCst) > unix_milli(now) {
             return;
         }
-        if self.mlog_analyze_scan_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        if self
+            .mlog_analyze_scan_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return;
         }
-        self.next_mlog_analyze_scan_millis
-            .store(unix_milli(&now.add(MLOG_ANALYZE_SCAN_INTERVAL)), Ordering::SeqCst);
+        self.next_mlog_analyze_scan_millis.store(
+            unix_milli(&now.add(MLOG_ANALYZE_SCAN_INTERVAL)),
+            Ordering::SeqCst,
+        );
         let service = Arc::clone(self);
         std::thread::spawn(move || service.run_mlog_analyze_scan());
     }
@@ -697,7 +749,8 @@ impl MVService {
         if let Err(panic) = result {
             self.log_panic("MVService mlog analyze scan panicked", &panic);
         }
-        self.mlog_analyze_scan_running.store(false, Ordering::SeqCst);
+        self.mlog_analyze_scan_running
+            .store(false, Ordering::SeqCst);
     }
 
     fn log_panic(&self, message: &str, panic: &Box<dyn std::any::Any + Send>) {
@@ -721,8 +774,12 @@ impl MVService {
             if task.next_refresh.is_zero() || task.metadata_unresolved {
                 continue;
             }
-            let alert_level =
-                classify_refresh_alert_level(now, &task.last_success_time, task.alert_warning_sec, task.alert_overdue_sec);
+            let alert_level = classify_refresh_alert_level(
+                now,
+                &task.last_success_time,
+                task.alert_warning_sec,
+                task.alert_overdue_sec,
+            );
             match alert_level {
                 MV_REFRESH_ALERT_LEVEL_OVERDUE => overdue_count += 1,
                 MV_REFRESH_ALERT_LEVEL_WARNING => warning_count += 1,
@@ -734,7 +791,8 @@ impl MVService {
             {
                 continue;
             }
-            let (task_state, retry_count) = get_refresh_alert_execution_state(&exec_states, mview_id);
+            let (task_state, retry_count) =
+                get_refresh_alert_execution_state(&exec_states, mview_id);
             alert_states.push(RefreshAlertTask {
                 mview_id,
                 schema_name: task.schema_name.clone(),
@@ -770,7 +828,10 @@ impl MVService {
         }
     }
 
-    pub(crate) fn collect_refresh_alert_tasks(&self, now: &GoTime) -> (Vec<RefreshAlertTask>, i64, i64) {
+    pub(crate) fn collect_refresh_alert_tasks(
+        &self,
+        now: &GoTime,
+    ) -> (Vec<RefreshAlertTask>, i64, i64) {
         let exec_states = self.snapshot_mv_refresh_execution_states();
         let pending = self.mview_refresh_alert_mu.lock().unwrap();
         let mut alert_tasks = Vec::new();
@@ -781,8 +842,12 @@ impl MVService {
                 continue;
             }
             let last_success_time = task.last_success_time.clone();
-            let alert_level =
-                classify_refresh_alert_level(now, &last_success_time, task.alert_warning_sec, task.alert_overdue_sec);
+            let alert_level = classify_refresh_alert_level(
+                now,
+                &last_success_time,
+                task.alert_warning_sec,
+                task.alert_overdue_sec,
+            );
             if alert_level.is_empty() {
                 continue;
             }
@@ -807,7 +872,8 @@ impl MVService {
                     task.last_logged_warning_tso = tso;
                 }
             }
-            let (task_state, retry_count) = get_refresh_alert_execution_state(&exec_states, mview_id);
+            let (task_state, retry_count) =
+                get_refresh_alert_execution_state(&exec_states, mview_id);
             alert_tasks.push(RefreshAlertTask {
                 mview_id,
                 schema_name: task.schema_name.clone(),
@@ -831,13 +897,24 @@ impl MVService {
         if states.is_empty() {
             return true;
         }
-        match self.mh.sync_mv_refresh_alert_states(&self.ctx, self.sys_session_pool.as_ref(), updated_at, states) {
+        match self.mh.sync_mv_refresh_alert_states(
+            &self.ctx,
+            self.sys_session_pool.as_ref(),
+            updated_at,
+            states,
+        ) {
             Ok(()) => true,
             Err(MvsError::Canceled | MvsError::DeadlineExceeded) => false,
             Err(err) => {
                 let mut fields = self.runtime_log_fields();
-                fields.push(Field::new("alert_state_count", Value::I64(states.len() as i64)));
-                fields.push(Field::new("updated_at", Value::Str(updated_at.format_date_time())));
+                fields.push(Field::new(
+                    "alert_state_count",
+                    Value::I64(states.len() as i64),
+                ));
+                fields.push(Field::new(
+                    "updated_at",
+                    Value::Str(updated_at.format_date_time()),
+                ));
                 fields.push(Field::new("error", Value::Str(err.to_string())));
                 bg_logger().warn("sync mv refresh alert states failed", &fields);
                 false
@@ -850,8 +927,12 @@ impl MVService {
             self.clear_refresh_alert_metrics();
             return;
         }
-        self.metrics.alert_warning_count.store(warning_count, Ordering::SeqCst);
-        self.metrics.alert_overdue_count.store(overdue_count, Ordering::SeqCst);
+        self.metrics
+            .alert_warning_count
+            .store(warning_count, Ordering::SeqCst);
+        self.metrics
+            .alert_overdue_count
+            .store(overdue_count, Ordering::SeqCst);
     }
 
     /// Go `refreshAlertMetricCounts`.
@@ -875,7 +956,10 @@ impl MVService {
         if !self.is_refresh_alert_cleanup_owner() {
             return;
         }
-        match self.mh.cleanup_stale_mv_refresh_alerts(&self.ctx, self.sys_session_pool.as_ref()) {
+        match self
+            .mh
+            .cleanup_stale_mv_refresh_alerts(&self.ctx, self.sys_session_pool.as_ref())
+        {
             Ok(()) | Err(MvsError::Canceled | MvsError::DeadlineExceeded) => {}
             Err(err) => {
                 let mut fields = self.runtime_log_fields();
@@ -901,7 +985,10 @@ impl MVService {
         if state.id.is_empty() || state.servers.is_empty() {
             return false;
         }
-        state.chash.get_node(MV_REFRESH_ALERT_CLEANUP_OWNER_KEY.as_bytes()) == state.id
+        state
+            .chash
+            .get_node(MV_REFRESH_ALERT_CLEANUP_OWNER_KEY.as_bytes())
+            == state.id
     }
 
     /// Go `logMVRefreshAlerts`.
@@ -912,8 +999,14 @@ impl MVService {
                 Field::new("mview_id", Value::I64(task.mview_id)),
                 Field::new("schema", Value::Str(task.schema_name.clone())),
                 Field::new("mview", Value::Str(task.mview_name.clone())),
-                Field::new("next_refresh", Value::Str(task.next_refresh.format_date_time())),
-                Field::new("last_success_time", Value::Str(task.last_success_time.format_date_time())),
+                Field::new(
+                    "next_refresh",
+                    Value::Str(task.next_refresh.format_date_time()),
+                ),
+                Field::new(
+                    "last_success_time",
+                    Value::Str(task.last_success_time.format_date_time()),
+                ),
                 Field::new("alert_warning_sec", Value::I64(task.alert_warning_sec)),
                 Field::new("alert_overdue_sec", Value::I64(task.alert_overdue_sec)),
                 Field::new("failed_retry_count", Value::I64(task.retry_count)),
@@ -932,7 +1025,10 @@ impl MVService {
         for l in mlogs_to_purge {
             let service = Arc::clone(self);
             let id = l.id;
-            self.purge_executor.submit(format!("mvlog-purge/{id}"), Box::new(move || service.execute_purge_task(&l)));
+            self.purge_executor.submit(
+                format!("mvlog-purge/{id}"),
+                Box::new(move || service.execute_purge_task(&l)),
+            );
         }
     }
 
@@ -940,22 +1036,33 @@ impl MVService {
         if !self.has_pending_mview_task(m) {
             return Ok(());
         }
-        self.metrics.running_mv_refresh_count.fetch_add(1, Ordering::SeqCst);
+        self.metrics
+            .running_mv_refresh_count
+            .fetch_add(1, Ordering::SeqCst);
         let task_start = mvs_now();
         let result = catch_unwind(AssertUnwindSafe(|| {
-            self.mh.refresh_mv(&self.ctx, self.sys_session_pool.as_ref(), m.id)
+            self.mh
+                .refresh_mv(&self.ctx, self.sys_session_pool.as_ref(), m.id)
         }));
         let (next_refresh, err) = match result {
             Ok(Ok(next)) => (next, None),
             Ok(Err(err)) => (GoTime::zero(), Some(err)),
             Err(panic) => {
                 self.log_panic("refresh MV task panicked", &panic);
-                (GoTime::zero(), Some(MvsError::Other(format!("refresh MV task panicked: {}", panic_text(&panic)))))
+                (
+                    GoTime::zero(),
+                    Some(MvsError::Other(format!(
+                        "refresh MV task panicked: {}",
+                        panic_text(&panic)
+                    ))),
+                )
             }
         };
         self.observe_task_duration(MV_TASK_DURATION_TYPE_REFRESH, &task_start, err.as_ref());
         self.handle_refresh_task_result(m, &next_refresh, err.clone());
-        self.metrics.running_mv_refresh_count.fetch_sub(1, Ordering::SeqCst);
+        self.metrics
+            .running_mv_refresh_count
+            .fetch_sub(1, Ordering::SeqCst);
         err.map_or(Ok(()), |err| Err(err.to_string()))
     }
 
@@ -963,22 +1070,33 @@ impl MVService {
         if !self.has_pending_mlog_purge_task(l) {
             return Ok(());
         }
-        self.metrics.running_mv_log_purge_count.fetch_add(1, Ordering::SeqCst);
+        self.metrics
+            .running_mv_log_purge_count
+            .fetch_add(1, Ordering::SeqCst);
         let task_start = mvs_now();
         let result = catch_unwind(AssertUnwindSafe(|| {
-            self.mh.purge_mv_log(&self.ctx, self.sys_session_pool.as_ref(), l.id)
+            self.mh
+                .purge_mv_log(&self.ctx, self.sys_session_pool.as_ref(), l.id)
         }));
         let (next_purge, err) = match result {
             Ok(Ok(next)) => (next, None),
             Ok(Err(err)) => (GoTime::zero(), Some(err)),
             Err(panic) => {
                 self.log_panic("purge MV log task panicked", &panic);
-                (GoTime::zero(), Some(MvsError::Other(format!("purge MV log task panicked: {}", panic_text(&panic)))))
+                (
+                    GoTime::zero(),
+                    Some(MvsError::Other(format!(
+                        "purge MV log task panicked: {}",
+                        panic_text(&panic)
+                    ))),
+                )
             }
         };
         self.observe_task_duration(MV_TASK_DURATION_TYPE_PURGE, &task_start, err.as_ref());
         self.handle_purge_task_result(l, &next_purge, err.clone());
-        self.metrics.running_mv_log_purge_count.fetch_sub(1, Ordering::SeqCst);
+        self.metrics
+            .running_mv_log_purge_count
+            .fetch_sub(1, Ordering::SeqCst);
         err.map_or(Ok(()), |err| Err(err.to_string()))
     }
 
@@ -1000,10 +1118,13 @@ impl MVService {
     }
 
     fn execute_mlog_analyze_task(&self, mlog_id: i64) -> Result<(), String> {
-        self.metrics.running_mv_log_analyze_count.fetch_add(1, Ordering::SeqCst);
+        self.metrics
+            .running_mv_log_analyze_count
+            .fetch_add(1, Ordering::SeqCst);
         let task_start = mvs_now();
         let result = catch_unwind(AssertUnwindSafe(|| {
-            self.mh.analyze_mv_log(&self.ctx, self.sys_session_pool.as_ref(), mlog_id)
+            self.mh
+                .analyze_mv_log(&self.ctx, self.sys_session_pool.as_ref(), mlog_id)
         }));
         let err = match result {
             Ok(Ok(())) => None,
@@ -1016,23 +1137,40 @@ impl MVService {
             }
             Err(panic) => {
                 self.log_panic("analyze MV log task panicked", &panic);
-                Some(MvsError::Other(format!("analyze MV log task panicked: {}", panic_text(&panic))))
+                Some(MvsError::Other(format!(
+                    "analyze MV log task panicked: {}",
+                    panic_text(&panic)
+                )))
             }
         };
-        self.observe_task_duration(MV_TASK_DURATION_TYPE_MLOG_ANALYZE, &task_start, err.as_ref());
+        self.observe_task_duration(
+            MV_TASK_DURATION_TYPE_MLOG_ANALYZE,
+            &task_start,
+            err.as_ref(),
+        );
         self.unmark_mlog_analyze_task_submitted(mlog_id);
-        self.metrics.running_mv_log_analyze_count.fetch_sub(1, Ordering::SeqCst);
+        self.metrics
+            .running_mv_log_analyze_count
+            .fetch_sub(1, Ordering::SeqCst);
         err.map_or(Ok(()), |err| Err(err.to_string()))
     }
 
     /// Go `hasPendingMViewTask`: whether this exact refresh task is tracked.
     fn has_pending_mview_task(&self, m: &Arc<MViewTask>) -> bool {
-        self.mview_refresh_mu.lock().unwrap().item_of(m.id, m).is_some()
+        self.mview_refresh_mu
+            .lock()
+            .unwrap()
+            .item_of(m.id, m)
+            .is_some()
     }
 
     /// Go `hasPendingMLogPurgeTask`: whether this exact purge task is tracked.
     fn has_pending_mlog_purge_task(&self, l: &Arc<MlogPurgeTask>) -> bool {
-        self.mlog_purge_mu.lock().unwrap().item_of(l.id, l).is_some()
+        self.mlog_purge_mu
+            .lock()
+            .unwrap()
+            .item_of(l.id, l)
+            .is_some()
     }
 
     fn mark_mlog_analyze_task_submitted(&self, mlog_id: i64) -> bool {
@@ -1040,19 +1178,28 @@ impl MVService {
         if !running.insert(mlog_id) {
             return false;
         }
-        self.metrics.mv_log_analyze_task_count.store(running.len() as i64, Ordering::SeqCst);
+        self.metrics
+            .mv_log_analyze_task_count
+            .store(running.len() as i64, Ordering::SeqCst);
         true
     }
 
     fn unmark_mlog_analyze_task_submitted(&self, mlog_id: i64) {
         let mut running = self.mlog_analyze_tasks.lock().unwrap();
         running.remove(&mlog_id);
-        self.metrics.mv_log_analyze_task_count.store(running.len() as i64, Ordering::SeqCst);
+        self.metrics
+            .mv_log_analyze_task_count
+            .store(running.len() as i64, Ordering::SeqCst);
     }
 
     fn observe_task_duration(&self, task_type: &str, task_start: &GoTime, err: Option<&MvsError>) {
-        let result = if err.is_some() { MV_DURATION_RESULT_FAILED } else { MV_DURATION_RESULT_SUCCESS };
-        self.mh.observe_task_duration(task_type, result, mvs_since(task_start));
+        let result = if err.is_some() {
+            MV_DURATION_RESULT_FAILED
+        } else {
+            MV_DURATION_RESULT_SUCCESS
+        };
+        self.mh
+            .observe_task_duration(task_type, result, mvs_since(task_start));
     }
 
     /// Go `runtimeLogFields`.
@@ -1063,35 +1210,64 @@ impl MVService {
             Field::new("server_id", Value::Str(self.sch.id())),
             Field::new("mv_count", Value::I64(load(&self.metrics.mv_count))),
             Field::new("mvlog_count", Value::I64(load(&self.metrics.mv_log_count))),
-            Field::new("running_refresh_count", Value::I64(load(&self.metrics.running_mv_refresh_count))),
-            Field::new("running_purge_count", Value::I64(load(&self.metrics.running_mv_log_purge_count))),
-            Field::new("running_mlog_analyze_count", Value::I64(load(&self.metrics.running_mv_log_analyze_count))),
+            Field::new(
+                "running_refresh_count",
+                Value::I64(load(&self.metrics.running_mv_refresh_count)),
+            ),
+            Field::new(
+                "running_purge_count",
+                Value::I64(load(&self.metrics.running_mv_log_purge_count)),
+            ),
+            Field::new(
+                "running_mlog_analyze_count",
+                Value::I64(load(&self.metrics.running_mv_log_analyze_count)),
+            ),
             Field::new(
                 "waiting_count",
                 Value::I64(
-                    waiting(&self.refresh_executor) + waiting(&self.purge_executor) + waiting(&self.mlog_analyze_executor),
+                    waiting(&self.refresh_executor)
+                        + waiting(&self.purge_executor)
+                        + waiting(&self.mlog_analyze_executor),
                 ),
             ),
         ]
     }
 
     /// Go `handleRefreshTaskResult`.
-    fn handle_refresh_task_result(&self, m: &Arc<MViewTask>, next_refresh: &GoTime, err: Option<MvsError>) {
+    fn handle_refresh_task_result(
+        &self,
+        m: &Arc<MViewTask>,
+        next_refresh: &GoTime,
+        err: Option<MvsError>,
+    ) {
         self.handle_refresh_task_result_inner(m, next_refresh, err);
         self.notifier.wake();
     }
 
-    fn handle_refresh_task_result_inner(&self, m: &Arc<MViewTask>, next_refresh: &GoTime, err: Option<MvsError>) {
+    fn handle_refresh_task_result_inner(
+        &self,
+        m: &Arc<MViewTask>,
+        next_refresh: &GoTime,
+        err: Option<MvsError>,
+    ) {
         if let Some(err) = err {
             if is_mv_task_canceled_manually(&err) {
                 m.retry_count.store(0, Ordering::SeqCst);
                 let next_retry_at = mvs_now().add(MANUAL_CANCEL_BACKOFF_DELAY);
                 let (applied, applied_next, backoff_err) =
-                    self.mh.try_backoff_refresh_manual_cancel(&self.ctx, self.sys_session_pool.as_ref(), m.id, &next_retry_at);
+                    self.mh.try_backoff_refresh_manual_cancel(
+                        &self.ctx,
+                        self.sys_session_pool.as_ref(),
+                        m.id,
+                        &next_retry_at,
+                    );
                 if let Some(backoff_err) = backoff_err {
                     let mut fields = self.runtime_log_fields();
                     fields.push(Field::new("mview_id", Value::I64(m.id)));
-                    fields.push(Field::new("manual_cancel_backoff_at", Value::Str(next_retry_at.format_date_time())));
+                    fields.push(Field::new(
+                        "manual_cancel_backoff_at",
+                        Value::Str(next_retry_at.format_date_time()),
+                    ));
                     fields.push(Field::new("error", Value::Str(backoff_err.to_string())));
                     bg_logger().warn("refresh MV manual cancel backoff persist failed", &fields);
                 }
@@ -1115,7 +1291,10 @@ impl MVService {
                 Field::new("mview_id", Value::I64(m.id)),
                 Field::new("failed_retry_count", Value::I64(retry_count)),
                 Field::new("retry_delay", Value::Duration(retry_delay)),
-                Field::new("next_retry_at", Value::Str(next_retry_at.format_date_time())),
+                Field::new(
+                    "next_retry_at",
+                    Value::Str(next_retry_at.format_date_time()),
+                ),
                 Field::new("error", Value::Str(err.to_string())),
             ]);
             bg_logger().warn("refresh MV task failed, rescheduled for retry", &fields);
@@ -1130,22 +1309,39 @@ impl MVService {
     }
 
     /// Go `handlePurgeTaskResult`.
-    fn handle_purge_task_result(&self, l: &Arc<MlogPurgeTask>, next_purge: &GoTime, err: Option<MvsError>) {
+    fn handle_purge_task_result(
+        &self,
+        l: &Arc<MlogPurgeTask>,
+        next_purge: &GoTime,
+        err: Option<MvsError>,
+    ) {
         self.handle_purge_task_result_inner(l, next_purge, err);
         self.notifier.wake();
     }
 
-    fn handle_purge_task_result_inner(&self, l: &Arc<MlogPurgeTask>, next_purge: &GoTime, err: Option<MvsError>) {
+    fn handle_purge_task_result_inner(
+        &self,
+        l: &Arc<MlogPurgeTask>,
+        next_purge: &GoTime,
+        err: Option<MvsError>,
+    ) {
         if let Some(err) = err {
             if is_mv_task_canceled_manually(&err) {
                 l.retry_count.store(0, Ordering::SeqCst);
                 let next_retry_at = mvs_now().add(MANUAL_CANCEL_BACKOFF_DELAY);
-                let (applied, applied_next, backoff_err) =
-                    self.mh.try_backoff_purge_manual_cancel(&self.ctx, self.sys_session_pool.as_ref(), l.id, &next_retry_at);
+                let (applied, applied_next, backoff_err) = self.mh.try_backoff_purge_manual_cancel(
+                    &self.ctx,
+                    self.sys_session_pool.as_ref(),
+                    l.id,
+                    &next_retry_at,
+                );
                 if let Some(backoff_err) = backoff_err {
                     let mut fields = self.runtime_log_fields();
                     fields.push(Field::new("mvlog_id", Value::I64(l.id)));
-                    fields.push(Field::new("manual_cancel_backoff_at", Value::Str(next_retry_at.format_date_time())));
+                    fields.push(Field::new(
+                        "manual_cancel_backoff_at",
+                        Value::Str(next_retry_at.format_date_time()),
+                    ));
                     fields.push(Field::new("error", Value::Str(backoff_err.to_string())));
                     bg_logger().warn("purge MV log manual cancel backoff persist failed", &fields);
                 }
@@ -1169,7 +1365,10 @@ impl MVService {
                 Field::new("mvlog_id", Value::I64(l.id)),
                 Field::new("failed_retry_count", Value::I64(retry_count)),
                 Field::new("retry_delay", Value::Duration(retry_delay)),
-                Field::new("next_retry_at", Value::Str(next_retry_at.format_date_time())),
+                Field::new(
+                    "next_retry_at",
+                    Value::Str(next_retry_at.format_date_time()),
+                ),
                 Field::new("error", Value::Str(err.to_string())),
             ]);
             bg_logger().warn("purge MV log task failed, rescheduled for retry", &fields);
@@ -1190,7 +1389,9 @@ impl MVService {
             queue.pending.remove(&l.id);
             queue.prio.remove(item);
         }
-        self.metrics.mv_log_count.store(queue.pending.len() as i64, Ordering::SeqCst);
+        self.metrics
+            .mv_log_count
+            .store(queue.pending.len() as i64, Ordering::SeqCst);
     }
 
     /// Go `removeMViewTask`.
@@ -1200,7 +1401,9 @@ impl MVService {
             queue.pending.remove(&m.id);
             queue.prio.remove(item);
         }
-        self.metrics.mv_count.store(queue.pending.len() as i64, Ordering::SeqCst);
+        self.metrics
+            .mv_count
+            .store(queue.pending.len() as i64, Ordering::SeqCst);
     }
 
     /// Go `rescheduleMView`: reschedules at a unix millisecond.
@@ -1251,7 +1454,12 @@ impl MVService {
         let mut queue = self.mlog_purge_mu.lock().unwrap();
         for (&id, nl) in &new_pending {
             if let Some(&item) = queue.pending.get(&id) {
-                let ol = Arc::clone(queue.prio.get(item).expect("a pending purge task is queued"));
+                let ol = Arc::clone(
+                    queue
+                        .prio
+                        .get(item)
+                        .expect("a pending purge task is queued"),
+                );
                 let new_next = nl.next_purge();
                 let changed = ol.next_purge() != new_next;
                 *ol.next_purge.lock().unwrap() = new_next.clone();
@@ -1265,13 +1473,19 @@ impl MVService {
             let item = queue.prio.push(Arc::clone(nl));
             queue.pending.insert(id, item);
         }
-        let stale: Vec<(i64, Item)> =
-            queue.pending.iter().filter(|(id, _)| !new_pending.contains_key(id)).map(|(id, item)| (*id, *item)).collect();
+        let stale: Vec<(i64, Item)> = queue
+            .pending
+            .iter()
+            .filter(|(id, _)| !new_pending.contains_key(id))
+            .map(|(id, item)| (*id, *item))
+            .collect();
         for (id, item) in stale {
             queue.pending.remove(&id);
             queue.prio.remove(item);
         }
-        self.metrics.mv_log_count.store(queue.pending.len() as i64, Ordering::SeqCst);
+        self.metrics
+            .mv_log_count
+            .store(queue.pending.len() as i64, Ordering::SeqCst);
     }
 
     /// Go `buildMViewRefreshTasks`: rebuilds refresh task states.
@@ -1279,7 +1493,12 @@ impl MVService {
         let mut queue = self.mview_refresh_mu.lock().unwrap();
         for (&id, nm) in &new_pending {
             if let Some(&item) = queue.pending.get(&id) {
-                let om = Arc::clone(queue.prio.get(item).expect("a pending refresh task is queued"));
+                let om = Arc::clone(
+                    queue
+                        .prio
+                        .get(item)
+                        .expect("a pending refresh task is queued"),
+                );
                 let nm = nm.snapshot();
                 let changed;
                 {
@@ -1298,7 +1517,8 @@ impl MVService {
                 }
                 // not running
                 if om.order_ts() != MAX_NEXT_SCHEDULE_TS && changed {
-                    om.order_ts.store(unix_milli(&nm.next_refresh), Ordering::SeqCst);
+                    om.order_ts
+                        .store(unix_milli(&nm.next_refresh), Ordering::SeqCst);
                     queue.prio.fix_item(item);
                 }
             } else {
@@ -1306,23 +1526,33 @@ impl MVService {
                 queue.pending.insert(id, item);
             }
         }
-        let stale: Vec<(i64, Item)> =
-            queue.pending.iter().filter(|(id, _)| !new_pending.contains_key(id)).map(|(id, item)| (*id, *item)).collect();
+        let stale: Vec<(i64, Item)> = queue
+            .pending
+            .iter()
+            .filter(|(id, _)| !new_pending.contains_key(id))
+            .map(|(id, item)| (*id, *item))
+            .collect();
         for (id, item) in stale {
             queue.pending.remove(&id);
             queue.prio.remove(item);
         }
-        self.metrics.mv_count.store(queue.pending.len() as i64, Ordering::SeqCst);
+        self.metrics
+            .mv_count
+            .store(queue.pending.len() as i64, Ordering::SeqCst);
     }
 
     /// Go `buildMViewRefreshAlertTasks`: rebuilds the global refresh alert
     /// state from fetched metadata.
-    pub(crate) fn build_mview_refresh_alert_tasks(&self, new_pending: HashMap<i64, Arc<MViewTask>>) {
+    pub(crate) fn build_mview_refresh_alert_tasks(
+        &self,
+        new_pending: HashMap<i64, Arc<MViewTask>>,
+    ) {
         let mut pending = self.mview_refresh_alert_mu.lock().unwrap();
         for (&id, nm) in &new_pending {
             let nm_state = nm.snapshot();
             if nm.order_ts() == 0 && !nm_state.next_refresh.is_zero() {
-                nm.order_ts.store(unix_milli(&nm_state.next_refresh), Ordering::SeqCst);
+                nm.order_ts
+                    .store(unix_milli(&nm_state.next_refresh), Ordering::SeqCst);
             }
             if let Some(om) = pending.get(&id) {
                 {
@@ -1353,7 +1583,9 @@ impl MVService {
     /// Go `fetchAllTiDBMVLogPurge`: purge metadata this node owns.
     fn fetch_all_tidb_mv_log_purge(&self) -> Result<HashMap<i64, Arc<MlogPurgeTask>>, MvsError> {
         let start = mvs_now();
-        let result = self.mh.load_all_tidb_mv_log_purge(&self.ctx, self.sys_session_pool.as_ref());
+        let result = self
+            .mh
+            .load_all_tidb_mv_log_purge(&self.ctx, self.sys_session_pool.as_ref());
         let outcome = match result {
             Ok(mut new_pending) => {
                 filter_unowned_tasks(&self.sch, &mut new_pending);
@@ -1371,8 +1603,13 @@ impl MVService {
     }
 
     fn observe_fetch(&self, fetch_type: &str, start: &GoTime, ok: bool) {
-        let result = if ok { MV_DURATION_RESULT_SUCCESS } else { MV_DURATION_RESULT_FAILED };
-        self.mh.observe_task_duration(fetch_type, result, mvs_since(start));
+        let result = if ok {
+            MV_DURATION_RESULT_SUCCESS
+        } else {
+            MV_DURATION_RESULT_FAILED
+        };
+        self.mh
+            .observe_task_duration(fetch_type, result, mvs_since(start));
     }
 
     /// Go `fetchAllMVLogAccumulationAlerts`: how many MV logs this node owns
@@ -1383,7 +1620,11 @@ impl MVService {
             let candidates = self.fetch_all_tidb_mv_log_accumulation_tasks()?;
             let row_counts = self
                 .mh
-                .load_tidb_mv_log_accumulation_row_counts(&self.ctx, self.sys_session_pool.as_ref(), &candidates)
+                .load_tidb_mv_log_accumulation_row_counts(
+                    &self.ctx,
+                    self.sys_session_pool.as_ref(),
+                    &candidates,
+                )
                 .map_err(|err| {
                     let mut fields = self.runtime_log_fields();
                     fields.push(Field::new("error", Value::Str(err.to_string())));
@@ -1392,7 +1633,11 @@ impl MVService {
                 })?;
             Ok(row_counts
                 .iter()
-                .filter(|(mlog_id, row_count)| candidates.get(mlog_id).is_some_and(|task| **row_count > task.alert_rows))
+                .filter(|(mlog_id, row_count)| {
+                    candidates
+                        .get(mlog_id)
+                        .is_some_and(|task| **row_count > task.alert_rows)
+                })
                 .count())
         })();
         self.observe_fetch(MV_FETCH_TYPE_MLOG_ACCUMULATION, &start, outcome.is_ok());
@@ -1403,7 +1648,10 @@ impl MVService {
     fn fetch_all_tidb_mv_log_accumulation_tasks(
         &self,
     ) -> Result<HashMap<i64, crate::task_handler::MlogAccumulationTask>, MvsError> {
-        match self.mh.load_all_tidb_mv_log_accumulation_tasks(&self.ctx, self.sys_session_pool.as_ref()) {
+        match self
+            .mh
+            .load_all_tidb_mv_log_accumulation_tasks(&self.ctx, self.sys_session_pool.as_ref())
+        {
             Ok(mut new_pending) => {
                 filter_unowned_tasks(&self.sch, &mut new_pending);
                 Ok(new_pending)
@@ -1421,7 +1669,10 @@ impl MVService {
     /// analyzing.
     pub(crate) fn fetch_mlog_analyze_tasks(&self) -> Result<Vec<i64>, MvsError> {
         let start = mvs_now();
-        let outcome = match self.mh.load_all_tidb_mv_log_analyze_tasks(&self.ctx, self.sys_session_pool.as_ref()) {
+        let outcome = match self
+            .mh
+            .load_all_tidb_mv_log_analyze_tasks(&self.ctx, self.sys_session_pool.as_ref())
+        {
             Ok(mut candidates) => {
                 filter_unowned_tasks(&self.sch, &mut candidates);
                 let mut mlog_ids = Vec::with_capacity(candidates.len());
@@ -1454,7 +1705,10 @@ impl MVService {
     /// Go `fetchAllTiDBMVRefresh`: refresh metadata this node owns.
     fn fetch_all_tidb_mv_refresh(&self) -> Result<HashMap<i64, Arc<MViewTask>>, MvsError> {
         let start = mvs_now();
-        let outcome = match self.mh.load_all_tidb_mv_refresh(&self.ctx, self.sys_session_pool.as_ref()) {
+        let outcome = match self
+            .mh
+            .load_all_tidb_mv_refresh(&self.ctx, self.sys_session_pool.as_ref())
+        {
             Ok(mut new_pending) => {
                 filter_unowned_tasks(&self.sch, &mut new_pending);
                 Ok(new_pending)
@@ -1476,12 +1730,13 @@ impl MVService {
         let new_mlog_pending = self
             .fetch_all_tidb_mv_log_purge()
             .map_err(|err| MvsError::Other(format!("fetch mvlog purge metadata failed: {err}")))?;
-        let new_mview_pending = self
-            .fetch_all_tidb_mv_refresh()
-            .map_err(|err| MvsError::Other(format!("fetch mview refresh metadata failed: {err}")))?;
+        let new_mview_pending = self.fetch_all_tidb_mv_refresh().map_err(|err| {
+            MvsError::Other(format!("fetch mview refresh metadata failed: {err}"))
+        })?;
         self.build_mlog_purge_tasks(new_mlog_pending);
         self.build_mview_refresh_tasks(new_mview_pending);
-        self.last_meta_fetch_millis.store(unix_milli(&mvs_now()), Ordering::SeqCst);
+        self.last_meta_fetch_millis
+            .store(unix_milli(&mvs_now()), Ordering::SeqCst);
         Ok(())
     }
 
@@ -1491,7 +1746,11 @@ impl MVService {
         if self.next_history_gc_at_millis.load(Ordering::SeqCst) > unix_milli(now) {
             return;
         }
-        if self.history_gc_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        if self
+            .history_gc_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return;
         }
         if !self.sch.available_string(MV_HISTORY_GC_OWNER_KEY) {
@@ -1509,14 +1768,20 @@ impl MVService {
         let (mview_refresh_retention, mlog_purge_retention) = self.history_gc_retention_config();
         let start_at = mvs_now();
         let outcome = catch_unwind(AssertUnwindSafe(|| -> bool {
-            let current_tso = match self.mh.get_current_tso(&self.ctx, self.sys_session_pool.as_ref()) {
+            let current_tso = match self
+                .mh
+                .get_current_tso(&self.ctx, self.sys_session_pool.as_ref())
+            {
                 Ok(tso) => tso,
                 Err(err) => {
                     self.schedule_history_gc_failure(now, history_gc_interval);
                     self.mh.observe_run_event(MV_RUN_EVENT_GET_TSO_ERR);
                     let mut fields = self.runtime_log_fields();
                     fields.push(Field::new("error", Value::Str(err.to_string())));
-                    bg_logger().warn("get current tso failed when GC MV/MVLOG operation history", &fields);
+                    bg_logger().warn(
+                        "get current tso failed when GC MV/MVLOG operation history",
+                        &fields,
+                    );
                     return false;
                 }
             };
@@ -1531,10 +1796,22 @@ impl MVService {
                 let mut fields = self.runtime_log_fields();
                 fields.extend([
                     Field::new("current_tso", Value::U64(current_tso)),
-                    Field::new("mview_refresh_hist_retention", Value::Duration(mview_refresh_retention)),
-                    Field::new("mlog_purge_hist_retention", Value::Duration(mlog_purge_retention)),
-                    Field::new("mview_refresh_hist_max_records", Value::U64(DEFAULT_MV_HISTORY_GC_MAX_RECORDS)),
-                    Field::new("mlog_purge_hist_max_records", Value::U64(DEFAULT_MV_HISTORY_GC_MAX_RECORDS)),
+                    Field::new(
+                        "mview_refresh_hist_retention",
+                        Value::Duration(mview_refresh_retention),
+                    ),
+                    Field::new(
+                        "mlog_purge_hist_retention",
+                        Value::Duration(mlog_purge_retention),
+                    ),
+                    Field::new(
+                        "mview_refresh_hist_max_records",
+                        Value::U64(DEFAULT_MV_HISTORY_GC_MAX_RECORDS),
+                    ),
+                    Field::new(
+                        "mlog_purge_hist_max_records",
+                        Value::U64(DEFAULT_MV_HISTORY_GC_MAX_RECORDS),
+                    ),
                     Field::new("error", Value::Str(err.to_string())),
                 ]);
                 bg_logger().warn("GC MV/MVLOG operation history failed", &fields);
@@ -1551,14 +1828,27 @@ impl MVService {
                 false
             }
         };
-        let result = if ok { MV_DURATION_RESULT_SUCCESS } else { MV_DURATION_RESULT_FAILED };
-        self.mh.observe_task_duration(MV_TASK_DURATION_TYPE_HISTORY_GC, result, mvs_since(&start_at));
+        let result = if ok {
+            MV_DURATION_RESULT_SUCCESS
+        } else {
+            MV_DURATION_RESULT_FAILED
+        };
+        self.mh.observe_task_duration(
+            MV_TASK_DURATION_TYPE_HISTORY_GC,
+            result,
+            mvs_since(&start_at),
+        );
         self.history_gc_running.store(false, Ordering::SeqCst);
     }
 
     fn schedule_next_history_gc(&self, now: &GoTime, delay: i64) {
-        let delay = if delay <= 0 { DEFAULT_MV_BASIC_INTERVAL } else { delay };
-        self.next_history_gc_at_millis.store(unix_milli(&now.add(delay)), Ordering::SeqCst);
+        let delay = if delay <= 0 {
+            DEFAULT_MV_BASIC_INTERVAL
+        } else {
+            delay
+        };
+        self.next_history_gc_at_millis
+            .store(unix_milli(&now.add(delay)), Ordering::SeqCst);
     }
 
     fn schedule_history_gc_success(&self, now: &GoTime, history_gc_interval: i64) {
@@ -1578,14 +1868,25 @@ impl MVService {
             self.schedule_next_history_gc(now, history_gc_interval);
             return;
         }
-        let base_delay = if self.basic_interval <= 0 { DEFAULT_MV_BASIC_INTERVAL } else { self.basic_interval };
+        let base_delay = if self.basic_interval <= 0 {
+            DEFAULT_MV_BASIC_INTERVAL
+        } else {
+            self.basic_interval
+        };
         let max_delay = MINUTE.min(history_gc_interval).max(base_delay);
-        self.schedule_next_history_gc(now, crate::service_settings::calc_retry_delay(retry_count, base_delay, max_delay));
+        self.schedule_next_history_gc(
+            now,
+            crate::service_settings::calc_retry_delay(retry_count, base_delay, max_delay),
+        );
     }
 
     /// Go `rescheduleHistoryGCEarlier`.
     pub(crate) fn reschedule_history_gc_earlier(&self, now: &GoTime, interval: i64) {
-        let interval = if interval <= 0 { DEFAULT_MV_HISTORY_GC_INTERVAL } else { interval };
+        let interval = if interval <= 0 {
+            DEFAULT_MV_HISTORY_GC_INTERVAL
+        } else {
+            interval
+        };
         let desired = unix_milli(&now.add(interval));
         loop {
             let current = self.next_history_gc_at_millis.load(Ordering::SeqCst);
@@ -1646,7 +1947,10 @@ impl MVService {
             }
 
             let mut server_changed = false;
-            if last_srv_refresh.as_ref().is_none_or(|last| now.sub(last) >= self.server_refresh_interval) {
+            if last_srv_refresh
+                .as_ref()
+                .is_none_or(|last| now.sub(last) >= self.server_refresh_interval)
+            {
                 match self.sch.refresh() {
                     Err(err) => {
                         self.mh.observe_run_event(MV_RUN_EVENT_SERVER_REFRESH_ERROR);
@@ -1708,13 +2012,21 @@ impl MVService {
     pub(crate) fn mark_fetch_failure(&self, now: &GoTime, urgent: bool) {
         let fetch_interval = self.fetch_interval();
         if !urgent {
-            self.last_meta_fetch_millis.store(unix_milli(now), Ordering::SeqCst);
+            self.last_meta_fetch_millis
+                .store(unix_milli(now), Ordering::SeqCst);
             return;
         }
-        let retry_delay = if self.basic_interval <= 0 { DEFAULT_MV_BASIC_INTERVAL } else { self.basic_interval };
+        let retry_delay = if self.basic_interval <= 0 {
+            DEFAULT_MV_BASIC_INTERVAL
+        } else {
+            self.basic_interval
+        };
         let retry_delay = retry_delay.min(fetch_interval);
         // next fetch time = lastMetaFetchMillis + fetchInterval = now + retryDelay
-        self.last_meta_fetch_millis.store(unix_milli(&now.add(retry_delay - fetch_interval)), Ordering::SeqCst);
+        self.last_meta_fetch_millis.store(
+            unix_milli(&now.add(retry_delay - fetch_interval)),
+            Ordering::SeqCst,
+        );
     }
 
     /// Go `shouldFetchMVMeta`.
@@ -1769,10 +2081,16 @@ impl MVService {
     }
 
     /// Go `SetTaskBackpressureController`.
-    pub fn set_task_backpressure_controller(&self, controller: Option<Arc<dyn TaskBackpressureController>>) {
-        self.refresh_executor.set_backpressure_controller(controller.clone());
-        self.purge_executor.set_backpressure_controller(controller.clone());
-        self.mlog_analyze_executor.set_backpressure_controller(controller);
+    pub fn set_task_backpressure_controller(
+        &self,
+        controller: Option<Arc<dyn TaskBackpressureController>>,
+    ) {
+        self.refresh_executor
+            .set_backpressure_controller(controller.clone());
+        self.purge_executor
+            .set_backpressure_controller(controller.clone());
+        self.mlog_analyze_executor
+            .set_backpressure_controller(controller);
     }
 }
 

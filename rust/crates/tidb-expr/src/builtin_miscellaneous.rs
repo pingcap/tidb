@@ -15,9 +15,7 @@
 //! `pkg/expression/builtin_miscellaneous.go`: the miscellaneous function
 //! classes.
 
-use crate::builtin::{
-    new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass,
-};
+use crate::builtin::{new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass};
 use crate::expression::Expression;
 use crate::wrap_cast::{set_bin_chs_cln_flag, type_of};
 use crate::EvalError;
@@ -151,7 +149,9 @@ fn value_typed_function(
     };
     // Go `nameConstFunctionClass`: none of its signatures sets a pb code.
     if bf.pb_code == ScalarFuncSig::Unspecified {
-        bf.kernel = Some(crate::scalar_function::Kernel::Values(crate::scalar_function::class_kernels::name_const));
+        bf.kernel = Some(crate::scalar_function::Kernel::Values(
+            crate::scalar_function::class_kernels::name_const,
+        ));
     }
     Ok(bf)
 }
@@ -170,8 +170,14 @@ impl FunctionClass for AnyValueFunctionClass {
             StringAnyValue, TimeAnyValue, VectorFloat32AnyValue,
         };
         let sigs = [
-            DecimalAnyValue, DurationAnyValue, IntAnyValue, JsonAnyValue, VectorFloat32AnyValue,
-            RealAnyValue, StringAnyValue, TimeAnyValue,
+            DecimalAnyValue,
+            DurationAnyValue,
+            IntAnyValue,
+            JsonAnyValue,
+            VectorFloat32AnyValue,
+            RealAnyValue,
+            StringAnyValue,
+            TimeAnyValue,
         ];
         value_typed_function(ctx, "any_value", args, 0, sigs)
     }
@@ -358,12 +364,19 @@ impl FunctionClass for UuidToBinFunctionClass {
     ) -> Result<BaseBuiltinFunc, EvalError> {
         let arg_tps = [EvalType::String, EvalType::Int];
         let args_len = args.len();
-        let mut bf =
-            new_base_builtin_func_with_tp(ctx, "uuid_to_bin", args, EvalType::String, &arg_tps[..args_len])?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            "uuid_to_bin",
+            args,
+            EvalType::String,
+            &arg_tps[..args_len],
+        )?;
         bf.tp.set_flen(16);
         set_bin_chs_cln_flag(&mut bf.tp);
         bf.tp.set_decimal(0);
-        Ok(bf.evaluated_by(crate::scalar_function::Kernel::Values(crate::scalar_function::class_kernels::uuid_to_bin)))
+        Ok(bf.evaluated_by(crate::scalar_function::Kernel::Values(
+            crate::scalar_function::class_kernels::uuid_to_bin,
+        )))
     }
 }
 
@@ -378,12 +391,19 @@ impl FunctionClass for BinToUuidFunctionClass {
     ) -> Result<BaseBuiltinFunc, EvalError> {
         let arg_tps = [EvalType::String, EvalType::Int];
         let args_len = args.len();
-        let mut bf =
-            new_base_builtin_func_with_tp(ctx, "bin_to_uuid", args, EvalType::String, &arg_tps[..args_len])?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            "bin_to_uuid",
+            args,
+            EvalType::String,
+            &arg_tps[..args_len],
+        )?;
         set_connection_charset(&mut bf, ctx);
         bf.tp.set_flen(32);
         bf.tp.set_decimal(0);
-        Ok(bf.evaluated_by(crate::scalar_function::Kernel::Values(crate::scalar_function::class_kernels::bin_to_uuid)))
+        Ok(bf.evaluated_by(crate::scalar_function::Kernel::Values(
+            crate::scalar_function::class_kernels::bin_to_uuid,
+        )))
     }
 }
 

@@ -47,6 +47,9 @@ fn generated_column_over_json_extraction() {
     assert_eq!(rows(&mut session, "select k from t"), "s:hello");
 
     // The generated column filters like a real column.
-    assert_eq!(rows(&mut session, "select id from t where k = 'hello'"), "i:1");
+    assert_eq!(
+        rows(&mut session, "select id from t where k = 'hello'"),
+        "i:1"
+    );
     assert_eq!(rows(&mut session, "select id from t where k = 'bye'"), "");
 }

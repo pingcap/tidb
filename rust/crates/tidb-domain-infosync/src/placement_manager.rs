@@ -39,7 +39,9 @@ pub struct PdPlacementManager {
 
 impl std::fmt::Debug for PdPlacementManager {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("PdPlacementManager").finish_non_exhaustive()
+        formatter
+            .debug_struct("PdPlacementManager")
+            .finish_non_exhaustive()
     }
 }
 
@@ -77,7 +79,8 @@ impl PlacementManager for PdPlacementManager {
             .collect::<Result<Vec<pd_http::GroupBundle>, _>>()
             .map_err(|error| error.to_string())?;
         tidb_store_driver_txn::cluster_http::block_on_pd_http(
-            self.pd_http_client.set_placement_rule_bundles(&rule_bundles, true),
+            self.pd_http_client
+                .set_placement_rule_bundles(&rule_bundles, true),
         )
     }
 }
@@ -156,7 +159,9 @@ static PLACEMENT_MANAGER: Mutex<Option<Arc<dyn PlacementManager>>> = Mutex::new(
 /// Go `InfoSyncer.initPlacementManager`: PD's manager, or a fresh mock when
 /// the node has no PD.
 pub fn init_placement_manager(manager: Option<Arc<dyn PlacementManager>>) {
-    *PLACEMENT_MANAGER.lock().unwrap_or_else(PoisonError::into_inner) =
+    *PLACEMENT_MANAGER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) =
         Some(manager.unwrap_or_else(|| Arc::new(MockPlacementManager::default())));
 }
 
@@ -188,9 +193,13 @@ const REQUEST_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 /// # Errors
 /// The placement manager's.
 pub fn put_rule_bundles(bundles: &[Bundle]) -> Result<(), String> {
-    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/infosync/putRuleBundlesError") {
+    if let Some(value) =
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/infosync/putRuleBundlesError")
+    {
         return Err(if value.bool() {
-            crate::infosync_errors::ERR_HTTP_SERVICE_ERROR.fast_gen("mock service error", &[]).to_string()
+            crate::infosync_errors::ERR_HTTP_SERVICE_ERROR
+                .fast_gen("mock service error", &[])
+                .to_string()
         } else {
             "mock other error".to_owned()
         });

@@ -108,12 +108,20 @@ fn rename_multiple_tables_keeps_their_columns() {
 }
 
 /// `(table id, revision, foreign-key referred tables)` of `db.name`.
-fn rename_revision_info(tk: &crate::support::testkit::TestKit, db: &str, name: &str) -> (i64, u64, Vec<String>) {
+fn rename_revision_info(
+    tk: &crate::support::testkit::TestKit,
+    db: &str,
+    name: &str,
+) -> (i64, u64, Vec<String>) {
     match tk.get_table_by_name(db, name) {
         tidb_infoschema::TableEntry::Kv(table) => {
             let meta = table.meta();
             let meta = meta.read();
-            let refs = meta.foreign_keys.iter_deref().map(|fk| fk.read().ref_table.lowercase().to_owned()).collect();
+            let refs = meta
+                .foreign_keys
+                .iter_deref()
+                .map(|fk| fk.read().ref_table.lowercase().to_owned())
+                .collect();
             (meta.id, meta.revision, refs)
         }
         _ => panic!("{db}.{name} is a stored table"),
@@ -130,7 +138,10 @@ fn rename_table_revision() {
         tk.must_exec(&format!("set global tidb_enable_foreign_key = {enable_fk}"));
         tk.must_exec("create database rename_revision");
         tk.must_exec("use test");
-        let check_rename = |tk: &mut crate::support::testkit::TestKit, sql: &str, old: (&str, &str), new: (&str, &str)| {
+        let check_rename = |tk: &mut crate::support::testkit::TestKit,
+                            sql: &str,
+                            old: (&str, &str),
+                            new: (&str, &str)| {
             let before = rename_revision_info(tk, old.0, old.1);
             tk.must_exec(sql);
             let after = rename_revision_info(tk, new.0, new.1);
@@ -141,33 +152,85 @@ fn rename_table_revision() {
         tk.must_exec("create table t2(a int primary key)");
         tk.must_exec("insert into t1 values(1)");
         tk.must_exec("insert into t2 values(2)");
-        check_rename(&mut tk, "rename table t1 to tmp", ("test", "t1"), ("test", "tmp"));
-        check_rename(&mut tk, "rename table t2 to t1", ("test", "t2"), ("test", "t1"));
-        check_rename(&mut tk, "rename table tmp to t2", ("test", "tmp"), ("test", "t2"));
-        tk.must_query("select t1.a,t2.a from t1 join t2").check(["2 1"]);
-        check_rename(&mut tk, "alter table t1 rename to tmp", ("test", "t1"), ("test", "tmp"));
-        check_rename(&mut tk, "rename table tmp to rename_revision.tmp", ("test", "tmp"), ("rename_revision", "tmp"));
-        check_rename(&mut tk, "rename table rename_revision.tmp to test.t1", ("rename_revision", "tmp"), ("test", "t1"));
-        let (before1, before2) = (rename_revision_info(&tk, "test", "t1"), rename_revision_info(&tk, "test", "t2"));
+        check_rename(
+            &mut tk,
+            "rename table t1 to tmp",
+            ("test", "t1"),
+            ("test", "tmp"),
+        );
+        check_rename(
+            &mut tk,
+            "rename table t2 to t1",
+            ("test", "t2"),
+            ("test", "t1"),
+        );
+        check_rename(
+            &mut tk,
+            "rename table tmp to t2",
+            ("test", "tmp"),
+            ("test", "t2"),
+        );
+        tk.must_query("select t1.a,t2.a from t1 join t2")
+            .check(["2 1"]);
+        check_rename(
+            &mut tk,
+            "alter table t1 rename to tmp",
+            ("test", "t1"),
+            ("test", "tmp"),
+        );
+        check_rename(
+            &mut tk,
+            "rename table tmp to rename_revision.tmp",
+            ("test", "tmp"),
+            ("rename_revision", "tmp"),
+        );
+        check_rename(
+            &mut tk,
+            "rename table rename_revision.tmp to test.t1",
+            ("rename_revision", "tmp"),
+            ("test", "t1"),
+        );
+        let (before1, before2) = (
+            rename_revision_info(&tk, "test", "t1"),
+            rename_revision_info(&tk, "test", "t2"),
+        );
         tk.must_exec("rename table t1 to tmp, t2 to t1, tmp to t2");
-        let (after1, after2) = (rename_revision_info(&tk, "test", "t2"), rename_revision_info(&tk, "test", "t1"));
+        let (after1, after2) = (
+            rename_revision_info(&tk, "test", "t2"),
+            rename_revision_info(&tk, "test", "t1"),
+        );
         assert_eq!((before1.0, before2.0), (after1.0, after2.0));
         assert!(after1.1 > before1.1 && after2.1 > before2.1);
-        tk.must_query("select t1.a,t2.a from t1 join t2").check(["1 2"]);
+        tk.must_query("select t1.a,t2.a from t1 join t2")
+            .check(["1 2"]);
 
         // The first rename has already written an increased revision when the
         // second rename fails. Neither change may survive the failed job.
-        let (before1, before2) = (rename_revision_info(&tk, "test", "t1"), rename_revision_info(&tk, "test", "t2"));
+        let (before1, before2) = (
+            rename_revision_info(&tk, "test", "t1"),
+            rename_revision_info(&tk, "test", "t2"),
+        );
         {
-            let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/renameTableErr", r#"return("fail_name")"#);
-            let err = tk.must_exec_to_err("rename table t1 to tmp, t2 to fail_name").to_string();
+            let _fp = tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/ddl/renameTableErr",
+                r#"return("fail_name")"#,
+            );
+            let err = tk
+                .must_exec_to_err("rename table t1 to tmp, t2 to fail_name")
+                .to_string();
             assert!(err.contains("occur an error after renaming table"), "{err}");
         }
         assert_eq!(before1, rename_revision_info(&tk, "test", "t1"));
         assert_eq!(before2, rename_revision_info(&tk, "test", "t2"));
-        tk.must_query("select t1.a,t2.a from t1 join t2").check(["1 2"]);
+        tk.must_query("select t1.a,t2.a from t1 join t2")
+            .check(["1 2"]);
         // A successful retry must read the original durable revision.
-        check_rename(&mut tk, "rename table t1 to tmp", ("test", "t1"), ("test", "tmp"));
+        check_rename(
+            &mut tk,
+            "rename table t1 to tmp",
+            ("test", "t1"),
+            ("test", "tmp"),
+        );
         assert_eq!(before1.1 + 1, rename_revision_info(&tk, "test", "tmp").1);
         tk.must_exec("set global tidb_enable_foreign_key = on");
     }
@@ -179,18 +242,31 @@ fn rename_table_revision() {
 fn rename_table_revision_with_foreign_keys() {
     let mut tk = crate::support::testkit::TestKit::new();
     tk.must_exec("use test");
-    tk.must_exec("create table parent(a int primary key, b int, foreign key(b) references parent(a))");
-    tk.must_exec("create table child(a int primary key, b int, foreign key(b) references parent(a))");
-    let (parent, child) = (rename_revision_info(&tk, "test", "parent"), rename_revision_info(&tk, "test", "child"));
+    tk.must_exec(
+        "create table parent(a int primary key, b int, foreign key(b) references parent(a))",
+    );
+    tk.must_exec(
+        "create table child(a int primary key, b int, foreign key(b) references parent(a))",
+    );
+    let (parent, child) = (
+        rename_revision_info(&tk, "test", "parent"),
+        rename_revision_info(&tk, "test", "child"),
+    );
     tk.must_exec("rename table parent to renamed_parent");
-    let (new_parent, new_child) = (rename_revision_info(&tk, "test", "renamed_parent"), rename_revision_info(&tk, "test", "child"));
+    let (new_parent, new_child) = (
+        rename_revision_info(&tk, "test", "renamed_parent"),
+        rename_revision_info(&tk, "test", "child"),
+    );
     assert_eq!(parent.0, new_parent.0);
     assert!(new_parent.1 > parent.1 && new_child.1 > child.1);
     assert_eq!(new_parent.2, ["renamed_parent"]);
     assert_eq!(new_child.2, ["renamed_parent"]);
     let (parent, child) = (new_parent, new_child);
     tk.must_exec("rename table child to renamed_child, renamed_parent to parent");
-    let (new_parent, new_child) = (rename_revision_info(&tk, "test", "parent"), rename_revision_info(&tk, "test", "renamed_child"));
+    let (new_parent, new_child) = (
+        rename_revision_info(&tk, "test", "parent"),
+        rename_revision_info(&tk, "test", "renamed_child"),
+    );
     assert_eq!((parent.0, child.0), (new_parent.0, new_child.0));
     assert!(new_parent.1 > parent.1 && new_child.1 > child.1);
     assert_eq!(new_parent.2, ["parent"]);

@@ -373,7 +373,10 @@ pub trait RetryClientTrait {
     }
 
     /// pd-client `ScatterRegion(regionID)`.
-    async fn scatter_region(self: Arc<Self>, _region_id: u64) -> Result<pdpb::ScatterRegionResponse> {
+    async fn scatter_region(
+        self: Arc<Self>,
+        _region_id: u64,
+    ) -> Result<pdpb::ScatterRegionResponse> {
         Err(Error::Unimplemented)
     }
 
@@ -1601,7 +1604,10 @@ impl RetryClientTrait for RetryClient<Cluster> {
             match first {
                 Err(error) if super::tso_retry::is_tso_leader_or_stream_error(&error) => {
                     super::tso_retry::retry_async_tso(&self.cancellation, error, |on_dispatch| {
-                        super::tso::redispatch_tso_request(|| slot.read().unwrap().clone(), on_dispatch)
+                        super::tso::redispatch_tso_request(
+                            || slot.read().unwrap().clone(),
+                            on_dispatch,
+                        )
                     })
                     .await
                 }
@@ -1888,7 +1894,13 @@ impl RetryClientTrait for RetryClient<Cluster> {
         ttl_seconds: i64,
     ) -> Result<pdpb::SetGcBarrierResponse> {
         retry!(self, "set_gc_barrier", |cluster| {
-            cluster.set_gc_barrier(keyspace_id, barrier_id.clone(), barrier_ts, ttl_seconds, self.timeout)
+            cluster.set_gc_barrier(
+                keyspace_id,
+                barrier_id.clone(),
+                barrier_ts,
+                ttl_seconds,
+                self.timeout,
+            )
         })
     }
 
@@ -1921,7 +1933,10 @@ impl RetryClientTrait for RetryClient<Cluster> {
         })
     }
 
-    async fn scatter_region(self: Arc<Self>, region_id: u64) -> Result<pdpb::ScatterRegionResponse> {
+    async fn scatter_region(
+        self: Arc<Self>,
+        region_id: u64,
+    ) -> Result<pdpb::ScatterRegionResponse> {
         retry!(self, "scatter_region", |cluster| {
             cluster.scatter_region(region_id, self.timeout)
         })

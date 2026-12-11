@@ -28,10 +28,10 @@
 
 use std::sync::Arc;
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType};
+use tidb_driver_error::ExecError;
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::evaluator::{vectorizable, vectorized_filter_consider_null_in_place};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
@@ -267,7 +267,8 @@ impl<C: Columns + Send> SelectionExec<C> {
     pub(crate) fn open_self(&mut self) -> Result<(), ExecError> {
         self.release_child_chunk();
         let child_chunk = self.child.new_chunk();
-        self.tracker.replace_bytes_used(child_chunk.memory_usage())?;
+        self.tracker
+            .replace_bytes_used(child_chunk.memory_usage())?;
         self.child_chunk = Some(child_chunk);
         self.input_row = 0;
         self.selected.clear();
@@ -301,7 +302,8 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
         );
         injected?;
         let child_chunk = self.child.new_chunk();
-        self.tracker.replace_bytes_used(child_chunk.memory_usage())?;
+        self.tracker
+            .replace_bytes_used(child_chunk.memory_usage())?;
         self.child_chunk = Some(child_chunk);
         self.input_row = 0;
         self.selected.clear();
@@ -418,7 +420,9 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
     }
 
     /// Negotiate through this filter, not through its unfiltered child.
-    fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
+    fn table_access(
+        &mut self,
+    ) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
         Some(self)
     }
 
@@ -480,7 +484,6 @@ mod tests {
         FieldType::new(FieldTypeCode::VarString)
     }
 
-
     /// Go `SessionVars.SetUserVarVal` over a test's variable map.
     #[derive(Clone, Default)]
     struct VarMap(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Datum>>>);
@@ -503,10 +506,14 @@ mod tests {
         }
 
         /// Go `sessionexpr`'s session-vars provider over the map.
-        fn provider(&self, key: tidb_exprctx::OptionalEvalPropKey) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
+        fn provider(
+            &self,
+            key: tidb_exprctx::OptionalEvalPropKey,
+        ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
             (key == tidb_exprctx::OptionalEvalPropKey::SessionVars).then(|| {
-                std::sync::Arc::new(tidb_expropt::new_session_vars_provider(std::sync::Arc::new(self.clone())))
-                    as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
+                std::sync::Arc::new(tidb_expropt::new_session_vars_provider(
+                    std::sync::Arc::new(self.clone()),
+                )) as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
             })
         }
     }
@@ -617,11 +624,15 @@ mod tests {
             &tidb_exprctx::NoColumns,
             "not",
             long(),
-            vec![tidb_expr::new_function_base(&tidb_exprctx::NoColumns, "isnull",
+            vec![tidb_expr::new_function_base(
+                &tidb_exprctx::NoColumns,
+                "isnull",
                 long(),
                 vec![Expression::Column(one_long_col_schema().columns[0].clone())],
-            ).unwrap()],
-        ).unwrap();
+            )
+            .unwrap()],
+        )
+        .unwrap();
         let mut data = Chunk::new_chunk_with_capacity(&[long()], 1);
         data.append_int64(0, 1);
         let nexts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -665,24 +676,23 @@ mod tests {
                         Expression::Constant(Constant::new(Datum::Bytes(b"v".to_vec()), string())),
                         Expression::Constant(Constant::new(Datum::Int(1), long())),
                     ],
-                ).unwrap();
+                )
+                .unwrap();
                 let null_test = tidb_expr::new_function_base(
                     &tidb_exprctx::NoColumns,
                     "isnull",
                     long(),
                     vec![column],
-                ).unwrap();
+                )
+                .unwrap();
                 let args = if fast_first {
                     vec![null_test, assignment]
                 } else {
                     vec![assignment, null_test]
                 };
-                let filter = tidb_expr::new_function_base(
-                    &tidb_exprctx::NoColumns,
-                    "and",
-                    long(),
-                    args,
-                ).unwrap();
+                let filter =
+                    tidb_expr::new_function_base(&tidb_exprctx::NoColumns, "and", long(), args)
+                        .unwrap();
                 let mut data = Chunk::new_chunk_with_capacity(&[long()], 1);
                 if is_null {
                     data.append_null(0);
@@ -724,24 +734,23 @@ mod tests {
                     name,
                     long(),
                     vec![integer(left), integer(right)],
-                ).unwrap();
+                )
+                .unwrap();
                 let null_test = tidb_expr::new_function_base(
                     &tidb_exprctx::NoColumns,
                     "isnull",
                     long(),
                     vec![Expression::Column(one_long_col_schema().columns[0].clone())],
-                ).unwrap();
+                )
+                .unwrap();
                 let args = if fast_first {
                     vec![null_test, diagnostic]
                 } else {
                     vec![diagnostic, null_test]
                 };
-                let filter = tidb_expr::new_function_base(
-                    &tidb_exprctx::NoColumns,
-                    "and",
-                    long(),
-                    args,
-                ).unwrap();
+                let filter =
+                    tidb_expr::new_function_base(&tidb_exprctx::NoColumns, "and", long(), args)
+                        .unwrap();
                 let mut data = Chunk::new_chunk_with_capacity(&[long()], 1);
                 data.append_int64(0, 1);
                 let source = OneChunkSource {
@@ -804,7 +813,8 @@ mod tests {
                 Expression::Column(col),
                 Expression::Constant(Constant::new(Datum::Int(1), long())),
             ],
-        ).unwrap();
+        )
+        .unwrap();
 
         let mut sel = SelectionExec::new(
             ExecutorMeta::new(one_long_col_schema(), 1, 3, 1024),
@@ -847,7 +857,8 @@ mod tests {
                 Expression::Column(col),
                 Expression::Constant(Constant::new(Datum::Int(10), long())),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let mut sel = SelectionExec::new(
             ExecutorMeta::new(one_long_col_schema(), 1, 2, 1024),
             vec![filter],
@@ -881,7 +892,8 @@ mod tests {
                 Expression::Column(column),
                 Expression::Constant(Constant::new(Datum::Int(0), long())),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let mut selection = SelectionExec::new(
             ExecutorMeta::new(one_long_col_schema(), 1, 3, 3),
             vec![filter],
@@ -932,7 +944,8 @@ mod tests {
                 Expression::Column(column),
                 Expression::Constant(Constant::new(Datum::Int(-1), long())),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let memory = StatementMemory::new(200, OomAction::Cancel, 71);
         let mut selection = SelectionExec::new(
             ExecutorMeta::new(one_long_col_schema(), 1, 0, 64),
@@ -971,7 +984,8 @@ mod tests {
             "setvar",
             long(),
             vec![variable_name, Expression::Column(column)],
-        ).unwrap();
+        )
+        .unwrap();
         let mut selection = SelectionExec::new(
             ExecutorMeta::new(one_long_col_schema(), 1, 3, 3),
             vec![filter],

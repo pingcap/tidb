@@ -40,16 +40,20 @@ pub(crate) fn plain(message: impl Into<String>) -> Error {
 pub(crate) fn driver(error: tidb_driver_error::DriverError) -> Error {
     let m = error.to_mysql_error();
     match m.identity {
-        Some(identity) => {
-            Arc::new(tidb_terror::TerrorError::normalize(m.message.as_str(), &identity.rfc_code(), identity.code()))
-        }
+        Some(identity) => Arc::new(tidb_terror::TerrorError::normalize(
+            m.message.as_str(),
+            &identity.rfc_code(),
+            identity.code(),
+        )),
         None => Arc::new(m),
     }
 }
 
 /// A failed `VerifyChecksum`: a mismatch stays Go's normalized
 /// `ErrChecksumMismatch`, which `common.IsRetryableError` does not retry.
-pub(crate) fn verify_checksum_error(error: tidb_executor_importer::table_import::VerifyChecksumError) -> Error {
+pub(crate) fn verify_checksum_error(
+    error: tidb_executor_importer::table_import::VerifyChecksumError,
+) -> Error {
     use tidb_executor_importer::table_import::VerifyChecksumError;
     match error {
         VerifyChecksumError::Remote(error) => driver(error),
@@ -64,7 +68,9 @@ pub trait ImportStore: Send + Sync {
     ///
     /// # Errors
     /// The store has no TiKV to import into.
-    fn import_client(&self) -> Result<Arc<dyn tidb_ingestor_ingestctrl::region_job::ImportClient>, String>;
+    fn import_client(
+        &self,
+    ) -> Result<Arc<dyn tidb_ingestor_ingestctrl::region_job::ImportClient>, String>;
     /// Go `GetCodec().GetKeyspace()`: the keyspace prefix of encoded keys.
     fn keyspace(&self) -> Vec<u8>;
     /// Go `autoid.NewAllocator(...).Rebase(ctx, base, false)` of the
@@ -114,7 +120,9 @@ static STORE: RwLock<Option<Arc<dyn ImportStore>>> = RwLock::new(None);
 
 /// Sets the store the IMPORT INTO tasks of this instance import into.
 pub fn set_import_store(store: Option<Arc<dyn ImportStore>>) {
-    *STORE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = store;
+    *STORE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = store;
 }
 
 /// The store set by [`set_import_store`].
@@ -149,7 +157,9 @@ static IMPORT_QUERY_RUNNER: RwLock<Option<ImportQueryRunner>> = RwLock::new(None
 
 /// Sets the runner of import queries ([`ImportQueryRunner`]).
 pub fn set_import_query_runner(runner: ImportQueryRunner) {
-    *IMPORT_QUERY_RUNNER.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runner);
+    *IMPORT_QUERY_RUNNER
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(runner);
 }
 
 /// Go `executor.RunImportQuery`, through the runner the session tier set.
@@ -181,8 +191,8 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
-    use tidb_executor_importer::{Plan, PostOpLevel};
     use tidb_executor_importer::table_import::verify_checksum;
+    use tidb_executor_importer::{Plan, PostOpLevel};
     use tidb_ingestor_ingestctrl::checksum::RemoteChecksum;
 
     /// Go `common.IsRetryableError` does not retry `ErrChecksumMismatch`
@@ -197,15 +207,28 @@ mod tests {
             "when encoding 1-th data row in this chunk: [Lightning:Restore:ErrEncodeKV]encode kv error in file t1.csv:0 at offset 0",
         );
         assert!(!tidb_lightning_common::is_retryable_error(error.as_ref()));
-        assert!(tidb_lightning_common::is_retryable_error(super::plain("rate: wait").as_ref()));
+        assert!(tidb_lightning_common::is_retryable_error(
+            super::plain("rate: wait").as_ref()
+        ));
     }
 
     #[test]
     fn checksum_mismatch_is_not_retryable() {
         let local = tidb_lightning_verification::KvChecksum::make(1, 1, 1);
-        let plan = Plan { checksum: PostOpLevel::Required, ..Plan::default() };
-        let unequal = || Ok(RemoteChecksum { checksum: 2, total_kvs: 2, total_bytes: 2, ..Default::default() });
-        let error = super::verify_checksum_error(verify_checksum(&plan, &local, unequal).unwrap_err());
+        let plan = Plan {
+            checksum: PostOpLevel::Required,
+            ..Plan::default()
+        };
+        let unequal = || {
+            Ok(RemoteChecksum {
+                checksum: 2,
+                total_kvs: 2,
+                total_bytes: 2,
+                ..Default::default()
+            })
+        };
+        let error =
+            super::verify_checksum_error(verify_checksum(&plan, &local, unequal).unwrap_err());
         assert!(!tidb_lightning_common::is_retryable_error(error.as_ref()));
         assert_eq!(
             error.to_string(),

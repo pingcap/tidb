@@ -16,9 +16,9 @@
 
 use tidb_codec::{
     decode_value, encode_bytes, encode_compact_bytes, encode_float, encode_int, encode_uint,
-    encode_value, encode_varint, CodecError, RawValue, VALUE_BYTES_FLAG,
-    VALUE_COMPACT_BYTES_FLAG, VALUE_DECIMAL_FLAG, VALUE_FLOAT_FLAG, VALUE_INT_FLAG,
-    VALUE_MAX_FLAG, VALUE_NIL_FLAG, VALUE_UINT_FLAG, VALUE_UVARINT_FLAG, VALUE_VARINT_FLAG,
+    encode_value, encode_varint, CodecError, RawValue, VALUE_BYTES_FLAG, VALUE_COMPACT_BYTES_FLAG,
+    VALUE_DECIMAL_FLAG, VALUE_FLOAT_FLAG, VALUE_INT_FLAG, VALUE_MAX_FLAG, VALUE_NIL_FLAG,
+    VALUE_UINT_FLAG, VALUE_UVARINT_FLAG, VALUE_VARINT_FLAG,
 };
 use tidb_datatype::{BinaryJSON, Datum, Decimal, MySqlDuration, VectorFloat32};
 
@@ -67,7 +67,10 @@ fn decode_one_source_scalar_rows_materialize_losslessly() {
 
     let mut encoded = vec![VALUE_COMPACT_BYTES_FLAG];
     encode_compact_bytes(&mut encoded, b"compact");
-    assert_eq!(decode(&encoded).unwrap(), Datum::new_bytes_datum(b"compact"));
+    assert_eq!(
+        decode(&encoded).unwrap(),
+        Datum::new_bytes_datum(b"compact")
+    );
 
     let decimal = Decimal::from_literal("12.340");
     let mut encoded = vec![VALUE_DECIMAL_FLAG];

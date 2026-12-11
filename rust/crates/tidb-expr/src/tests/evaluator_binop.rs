@@ -34,8 +34,8 @@
 use super::e;
 use crate::{apply_binary, Datum, Decimal, EvalError};
 use tidb_ast::BinaryOp;
-use tidb_datatype::{BinaryLiteral, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType};
 use tidb_charset::Collation;
+use tidb_datatype::{BinaryLiteral, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType};
 
 fn apply(op: BinaryOp, l: Datum, r: Datum) -> Datum {
     apply_binary(op, l.clone(), r.clone())
@@ -604,15 +604,27 @@ fn temporal_operand_takes_gos_numeric_context() {
     // select t = 'xyz'     from tt         NULL  and only there does 1292 fire
     // ```
     assert_eq!(
-        apply(BinaryOp::Eq, time.clone(), Datum::new_string_datum("1:00:00")),
+        apply(
+            BinaryOp::Eq,
+            time.clone(),
+            Datum::new_string_datum("1:00:00")
+        ),
         Datum::Int(0)
     );
     assert_eq!(
-        apply(BinaryOp::Eq, time.clone(), Datum::new_string_datum("01:00:00")),
+        apply(
+            BinaryOp::Eq,
+            time.clone(),
+            Datum::new_string_datum("01:00:00")
+        ),
         Datum::Int(1)
     );
     assert_eq!(
-        apply(BinaryOp::Gt, time.clone(), Datum::new_string_datum("00:30:00")),
+        apply(
+            BinaryOp::Gt,
+            time.clone(),
+            Datum::new_string_datum("00:30:00")
+        ),
         Datum::Int(1)
     );
     assert_eq!(
@@ -622,7 +634,11 @@ fn temporal_operand_takes_gos_numeric_context() {
     // An unparseable literal is FALSE here, not NULL: the 1292-and-NULL path
     // belongs to the duration domain, which a column-less pair never enters.
     assert_eq!(
-        apply(BinaryOp::NullEq, time.clone(), Datum::new_string_datum("xyz")),
+        apply(
+            BinaryOp::NullEq,
+            time.clone(),
+            Datum::new_string_datum("xyz")
+        ),
         Datum::Int(0)
     );
     assert_eq!(

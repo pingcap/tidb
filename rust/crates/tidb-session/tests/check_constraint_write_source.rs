@@ -10,7 +10,7 @@
 //! turn it both ON and OFF, so they run in the `serial` binary holding the
 //! serial lock.
 
-use crate::support::testkit::{TestKit, serial};
+use crate::support::testkit::{serial, TestKit};
 
 fn setup(checks_on: bool) -> TestKit {
     let mut tk = TestKit::new();

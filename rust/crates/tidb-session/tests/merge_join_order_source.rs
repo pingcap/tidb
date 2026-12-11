@@ -44,5 +44,6 @@ fn a_merge_join_over_a_partitioned_keep_order_lookup_like_go() {
         "    │ └─IndexRangeScan cop[tikv] table:trange, index:a(a) range:[50,50], [300,300], [550,550], keep order:true, stats:pseudo",
         "    └─TableRowIDScan(Probe) cop[tikv] table:trange keep order:false, stats:pseudo",
     ]);
-    tk.must_query(sql).check(["50 1 50 1", "300 2 300 2", "550 3 550 3"]);
+    tk.must_query(sql)
+        .check(["50 1 50 1", "300 2 300 2", "550 3 550 3"]);
 }

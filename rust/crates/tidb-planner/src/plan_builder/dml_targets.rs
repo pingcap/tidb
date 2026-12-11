@@ -20,9 +20,9 @@ use std::collections::BTreeMap;
 use tidb_ast::{DeleteKind, DeleteStmt, Join, JoinNode, TableRef};
 use tidb_hack::go_to_lower;
 
-use tidb_infoschema::table_source::TableSource;
 use super::delete_pruning::DeleteTarget;
 use super::PlanBuilder;
+use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::PlanError;
 
 /// What Go's `collectTableName` records for the sources of a `FROM`.
@@ -121,9 +121,10 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
                 [schema, name] => (go_to_lower(schema), name.as_str()),
                 _ => {
                     return Err(PlanError::from(
-                        tidb_plannererrors::ERR_UNKNOWN_TABLE.gen_with_stack_by_args(
-                            &[(target.join(".")).into(), "MULTI DELETE".into()],
-                        ),
+                        tidb_plannererrors::ERR_UNKNOWN_TABLE.gen_with_stack_by_args(&[
+                            (target.join(".")).into(),
+                            "MULTI DELETE".into(),
+                        ]),
                     ))
                 }
             };
@@ -172,15 +173,23 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
                     "delete sequence {written} is not supported now"
                 )));
             }
-            let meta = self.source.try_find_table(database, table)?.ok_or_else(|| {
-                PlanError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .fast_gen_by_args(&[database.into(), table.into()]),
-                )
-            })?;
+            let meta = self
+                .source
+                .try_find_table(database, table)?
+                .ok_or_else(|| {
+                    PlanError::from(
+                        tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                            .fast_gen_by_args(&[database.into(), table.into()]),
+                    )
+                })?;
             // Go master `buildDelete`: the target by the name it is written.
             if let Some(info) = &meta.table_info {
-                crate::util::check_mview_updatable(&crate::util::MViewSessionVars::of(self.ctx), &info.read(), written, "DELETE")?;
+                crate::util::check_mview_updatable(
+                    &crate::util::MViewSessionVars::of(self.ctx),
+                    &info.read(),
+                    written,
+                    "DELETE",
+                )?;
             }
             let target = DeleteTarget {
                 database: meta.db_name.clone(),

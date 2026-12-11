@@ -3,14 +3,19 @@
 //! Go `builtin_json_vec.go`: typed document, path, and value columns.
 
 use super::{vec_eval, ScalarFunction};
-use crate::builtin_ext::json::{binary_json_error, contains_path_mode, json_unquote_quoted_content, literal_root_path, literal_string, parse_json_path};
+use crate::builtin_ext::json::{
+    binary_json_error, contains_path_mode, json_unquote_quoted_content, literal_root_path,
+    literal_string, parse_json_path,
+};
 use crate::{Columns, EvalError, JsonError};
 use std::collections::{hash_map::Entry, HashMap};
 use tidb_chunk::{
     chunk::Chunk,
     column::{ByteRow, Column},
 };
-use tidb_datatype::{BinaryJSON, EncodedJSONLayout, EncodedJSONSelection, EvalType, JSONKeyArray, JSONPathExpression};
+use tidb_datatype::{
+    BinaryJSON, EncodedJSONLayout, EncodedJSONSelection, EvalType, JSONKeyArray, JSONPathExpression,
+};
 use tidb_proto::tipb::ScalarFuncSig;
 
 /// Go JSON signature `vectorized` methods (JSON_VALID/SCHEMA_VALID are scalar).
@@ -192,7 +197,9 @@ fn storage(
                 result.with_fixed_cells_mut(|values, bitmap| {
                     if let Some(selection) = selection {
                         let bytes_at = cells.variable_cells();
-                        for (row, (value, &physical)) in values.iter_mut().zip(selection).enumerate() {
+                        for (row, (value, &physical)) in
+                            values.iter_mut().zip(selection).enumerate()
+                        {
                             if bitmap[row >> 3] & (1 << (row & 7)) != 0 {
                                 *value = (bytes_at(physical).len() as i64).to_ne_bytes();
                             }
@@ -312,7 +319,10 @@ fn cached_previous_path<'state, 'input>(
     bytes: &'input [u8],
     exact: bool,
 ) -> Result<&'state JSONPathExpression, EvalError> {
-    if !previous.as_ref().is_some_and(|(previous, _)| *previous == bytes) {
+    if !previous
+        .as_ref()
+        .is_some_and(|(previous, _)| *previous == bytes)
+    {
         let path = cached_path(parsed, bytes)?;
         if exact {
             check_exact_path(path)?;
@@ -360,8 +370,8 @@ fn query(
         };
         if keys {
             let path = cached_previous_path(&mut parsed, &mut previous_path, bytes, true)?;
-            let Some(array) = BinaryJSON::get_encoded_key_array(cell, Some(path))
-                .map_err(binary_json_error)?
+            let Some(array) =
+                BinaryJSON::get_encoded_key_array(cell, Some(path)).map_err(binary_json_error)?
             else {
                 return Ok(false);
             };
@@ -383,11 +393,15 @@ fn query(
             }
             row_paths.as_slice()
         };
-        let Some(selected) = BinaryJSON::extract_encoded_for_sql(cell, row_paths).map_err(binary_json_error)? else {
+        let Some(selected) =
+            BinaryJSON::extract_encoded_for_sql(cell, row_paths).map_err(binary_json_error)?
+        else {
             return Ok(false);
         };
         let (tag, bytes) = match &selected {
-            EncodedJSONSelection::Borrowed { type_code, value, .. } => (*type_code, *value),
+            EncodedJSONSelection::Borrowed {
+                type_code, value, ..
+            } => (*type_code, *value),
             EncodedJSONSelection::Owned(value) => (value.type_code(), value.value()),
         };
         if bytes.len() >= Column::MIN_RETAINED_CELL_BYTES - 1 {
@@ -517,7 +531,8 @@ fn contains_path(
                 let path = match arg {
                     PredicateStringCells::Literal(_) => {
                         if constant_path.is_none() {
-                            *constant_path = Some(parse_json_path(&String::from_utf8_lossy(bytes))?);
+                            *constant_path =
+                                Some(parse_json_path(&String::from_utf8_lossy(bytes))?);
                         }
                         constant_path.as_ref().expect("parsed literal path")
                     }
@@ -561,7 +576,8 @@ fn metadata(
                         if cells.is_null(row) {
                             bitmap[i / 8] &= !(1 << (i % 8));
                         } else {
-                            *cell = (cells.json_depth_for_sql(row).map_err(binary_json_error)? as i64)
+                            *cell = (cells.json_depth_for_sql(row).map_err(binary_json_error)?
+                                as i64)
                                 .to_ne_bytes();
                         }
                     }

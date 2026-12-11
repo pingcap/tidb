@@ -23,13 +23,13 @@
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use tidb_context::WarningLevel;
 use tidb_datatype::{ConversionFlags, DateModes, Datum, SessionTimeZone};
 use tidb_exprctx::Columns;
 use tidb_exprctx::ErrorLevel;
 use tidb_kv::keys_read::KeysReadBudget;
-use tidb_variable::mem_quota::StatementMemory;
 use tidb_kv::staged_writes::StagedWrites;
-use tidb_context::WarningLevel;
+use tidb_variable::mem_quota::StatementMemory;
 
 use super::MutateContext;
 
@@ -130,7 +130,13 @@ impl StaticMutateContext {
     pub fn for_import_into(sql_mode: i64, vars: &ImportSessionVars, timestamp: i64) -> Self {
         let mode = tidb_mysql::SqlMode(sql_mode);
         let strict = mode.has_strict_mode();
-        let level = |is_warn: bool| if is_warn { ErrorLevel::Warn } else { ErrorLevel::Error };
+        let level = |is_warn: bool| {
+            if is_warn {
+                ErrorLevel::Warn
+            } else {
+                ErrorLevel::Error
+            }
+        };
         let clock = Arc::new(OnceLock::new());
         if timestamp > 0 {
             #[expect(clippy::cast_precision_loss, reason = "Go time.Unix(timestamp, 0)")]
@@ -378,15 +384,21 @@ impl Columns for StaticMutateContext {
     }
 
     fn bad_null_level(&self) -> ErrorLevel {
-        self.import.as_ref().map_or(ErrorLevel::Error, |import| import.bad_null)
+        self.import
+            .as_ref()
+            .map_or(ErrorLevel::Error, |import| import.bad_null)
     }
 
     fn div_precision_increment(&self) -> u32 {
-        self.import.as_ref().map_or(4, |import| import.div_precision_increment)
+        self.import
+            .as_ref()
+            .map_or(4, |import| import.div_precision_increment)
     }
 
     fn default_week_format(&self) -> i64 {
-        self.import.as_ref().map_or(0, |import| import.default_week_format)
+        self.import
+            .as_ref()
+            .map_or(0, |import| import.default_week_format)
     }
 
     fn get_uservar(&self, name: &str) -> Option<Datum> {
@@ -405,7 +417,9 @@ impl MutateContext for StaticMutateContext {
         self
     }
 
-    fn allocator_runtime_stats(&self) -> Option<std::sync::Arc<tidb_autoid::AllocatorRuntimeStats>> {
+    fn allocator_runtime_stats(
+        &self,
+    ) -> Option<std::sync::Arc<tidb_autoid::AllocatorRuntimeStats>> {
         None
     }
 
@@ -474,7 +488,9 @@ impl MutateContext for StaticMutateContext {
             .get_or_init(|| u64::from(tidb_fastrand::uint32()))
     }
 
-    fn get_reserved_row_id_alloc(&self) -> Option<&std::sync::Mutex<tidb_stmtctx::ReservedRowIdAlloc>> {
+    fn get_reserved_row_id_alloc(
+        &self,
+    ) -> Option<&std::sync::Mutex<tidb_stmtctx::ReservedRowIdAlloc>> {
         Some(&self.shared.reserved_row_id_alloc)
     }
 
@@ -486,7 +502,9 @@ impl MutateContext for StaticMutateContext {
     fn row_encoding_config(&self) -> crate::RowEncodingConfig {
         self.import
             .as_ref()
-            .map_or_else(crate::RowEncodingConfig::default, |import| import.row_encoding)
+            .map_or_else(crate::RowEncodingConfig::default, |import| {
+                import.row_encoding
+            })
     }
 
     fn statement_memory(&self) -> StatementMemory {
@@ -519,7 +537,6 @@ impl MutateContext for StaticMutateContext {
     fn append_leveled(&self, level: WarningLevel, code: u16, message: &str) {
         self.append_sql_warn(tidb_context::SqlWarn::with_code(level, code, message));
     }
-
 
     fn query_default_conversion_flags(&self) -> ConversionFlags {
         tidb_datatype::DEFAULT_STATEMENT_FLAGS

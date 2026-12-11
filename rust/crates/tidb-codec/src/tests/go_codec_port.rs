@@ -18,8 +18,11 @@
 use crate::*;
 use chrono::Utc;
 use std::cmp::Ordering;
-use tidb_datatype::{BinaryJSON, BinaryLiteral, Datum, Decimal, FieldType, FieldTypeCode, FieldTypeFlags, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType};
 use tidb_charset::Collation;
+use tidb_datatype::{
+    BinaryJSON, BinaryLiteral, Datum, Decimal, FieldType, FieldTypeCode, FieldTypeFlags,
+    MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType,
+};
 
 fn parse_datetime_str(s: &str) -> Time {
     tidb_datatype::parse_datetime(s, &Utc, false, false)
@@ -226,7 +229,11 @@ fn test_codec_key_compare() {
             Ordering::Greater,
         ),
         (
-            &[Datum::new_int(1), Datum::new_bytes_datum(Vec::new()), Datum::Null],
+            &[
+                Datum::new_int(1),
+                Datum::new_bytes_datum(Vec::new()),
+                Datum::Null,
+            ],
             &[Datum::new_int(1), Datum::Null, Datum::new_int(123)],
             Ordering::Greater,
         ),
@@ -929,7 +936,10 @@ fn test_decode_one_typed_columns_survive_round_trip() {
         (Datum::new_string_datum("abc"), ft(FieldTypeCode::String)),
         (Datum::new_string_datum("def"), ft(FieldTypeCode::Varchar)),
         (Datum::new_string_datum("ghi"), ft(FieldTypeCode::VarString)),
-        (Datum::new_bytes_datum(b"abc".to_vec()), ft(FieldTypeCode::Blob)),
+        (
+            Datum::new_bytes_datum(b"abc".to_vec()),
+            ft(FieldTypeCode::Blob),
+        ),
         (
             Datum::new_bytes_datum(b"abc".to_vec()),
             ft(FieldTypeCode::TinyBlob),
@@ -1117,7 +1127,8 @@ fn test_hash_chunk_row_equal_matrix() {
     let sum2 = hash_row(&rows[0], &types, &indices).expect("hash row");
     assert_eq!(sum1, sum2);
     assert!(
-        equal_chunk_row(&rows[0], &types, &indices, &rows[0], &types, &indices).expect("equal rows")
+        equal_chunk_row(&rows[0], &types, &indices, &rows[0], &types, &indices)
+            .expect("equal rows")
     );
 
     let mut unsigned_longlong = FieldType::new(FieldTypeCode::LongLong);
@@ -1486,7 +1497,11 @@ fn test_datum_hash_equals_pairs() {
         (&Datum::new_int(1), &Datum::new_int(1), true),
         (&Datum::new_uint(1), &Datum::new_uint(1), true),
         (&Datum::new_real(1.1), &Datum::new_real(1.1), true),
-        (&Datum::new_string_datum("abc"), &Datum::new_string_datum("abc"), true),
+        (
+            &Datum::new_string_datum("abc"),
+            &Datum::new_string_datum("abc"),
+            true,
+        ),
         (
             &Datum::new_bytes_datum(b"abc".to_vec()),
             &Datum::new_bytes_datum(b"abc".to_vec()),

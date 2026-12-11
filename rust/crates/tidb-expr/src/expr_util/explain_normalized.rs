@@ -126,9 +126,7 @@ pub fn explain_normalized_info_4_in_list(expr: &Expression) -> String {
         // Go `ScalarSubQueryExpr` does not override this one: the embedded
         // `Constant`'s `?` answers.
         Expression::Constant(_) | Expression::ScalarSubQuery(_) => "?".to_owned(),
-        Expression::ScalarFunction(function) => {
-            explain_normalized_info4_in_list(function)
-        }
+        Expression::ScalarFunction(function) => explain_normalized_info4_in_list(function),
     }
 }
 

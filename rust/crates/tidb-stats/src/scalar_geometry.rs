@@ -21,7 +21,7 @@
 
 use std::borrow::Cow;
 
-use tidb_datatype::{CoreTime, Datum, Time, TimeType, calc_daynr};
+use tidb_datatype::{calc_daynr, CoreTime, Datum, Time, TimeType};
 
 /// Calculates the fraction of `[lower, upper]` covered through `value`.
 ///
@@ -280,7 +280,7 @@ pub fn calc_fraction_from_datums(lower: &Datum, upper: &Datum, value: &Datum) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{CoreTime, timestamp_nanoseconds};
+    use super::{timestamp_nanoseconds, CoreTime};
 
     fn timestamp(core: CoreTime) -> tidb_datatype::Datum {
         tidb_datatype::Datum::Time(
@@ -299,13 +299,21 @@ mod tests {
         assert_eq!(super::convert_datum_to_scalar(&min, 0), 0.0);
         let max = timestamp(CoreTime::from_date(2038, 1, 19, 3, 14, 7, 999_999));
         let after_max = timestamp(CoreTime::from_date(9999, 12, 31, 23, 59, 59, 0));
-        assert!(super::convert_datum_to_scalar(&after_max, 0) > super::convert_datum_to_scalar(&max, 0));
+        assert!(
+            super::convert_datum_to_scalar(&after_max, 0) > super::convert_datum_to_scalar(&max, 0)
+        );
         // Every above-max value sits one ULP after the legal maximum, so a
         // [MaxTimestamp, after-max] bucket keeps a non-zero width.
         let just_after_max = timestamp(CoreTime::from_date(2038, 1, 19, 3, 14, 8, 0));
         let max_scalar = super::convert_datum_to_scalar(&max, 0);
-        assert_eq!(super::convert_datum_to_scalar(&just_after_max, 0), max_scalar.next_up());
-        assert_eq!(super::convert_datum_to_scalar(&after_max, 0), max_scalar.next_up());
+        assert_eq!(
+            super::convert_datum_to_scalar(&just_after_max, 0),
+            max_scalar.next_up()
+        );
+        assert_eq!(
+            super::convert_datum_to_scalar(&after_max, 0),
+            max_scalar.next_up()
+        );
     }
 
     /// Go `TestCalcFraction`'s TIMESTAMP rows from 8c6cb106410.
@@ -317,7 +325,9 @@ mod tests {
         assert!((super::calc_fraction_from_datums(&zero, &upper, &lower_value) - 0.5).abs() < 1e-9);
         let max = timestamp(CoreTime::from_date(2038, 1, 19, 3, 14, 7, 999_999));
         let after_max = timestamp(CoreTime::from_date(9999, 12, 31, 23, 59, 59, 0));
-        assert!((super::calc_fraction_from_datums(&max, &after_max, &after_max) - 1.0).abs() < 1e-9);
+        assert!(
+            (super::calc_fraction_from_datums(&max, &after_max, &after_max) - 1.0).abs() < 1e-9
+        );
     }
 
     #[test]

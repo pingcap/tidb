@@ -75,7 +75,10 @@ fn a_start_ts_below_the_clusters_txn_safe_point_is_classified_not_hung() {
         panic!("client-go's ErrTxnAbortedByGC: {error:?}");
     };
     assert_eq!(
-        (aborted.transaction_start_timestamp, aborted.transaction_safe_point),
+        (
+            aborted.transaction_start_timestamp,
+            aborted.transaction_safe_point
+        ),
         (overtaken, live.txn_safe_point)
     );
 }

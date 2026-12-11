@@ -54,7 +54,13 @@ pub struct BaseLeadLag {
 }
 
 impl BaseLeadLag {
-    fn evaluate_and_append(&self, sctx: &AggFuncUpdateContext, expr: &Expression, row: &OwnedRow, chk: &mut Chunk) -> Result<(), ExecError> {
+    fn evaluate_and_append(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        expr: &Expression,
+        row: &OwnedRow,
+        chk: &mut Chunk,
+    ) -> Result<(), ExecError> {
         let (mut evaluator, _) = build_value_evaluator(&self.ret_tp);
         evaluator.evaluate_row(sctx, expr, row.as_row())?;
         evaluator.append_result(chk, self.base.ordinal)
@@ -69,7 +75,10 @@ macro_rules! lead_lag {
 
         impl AggFunc for $name {
             fn alloc_partial_result(&self) -> (PartialResult, i64) {
-                (Box::new(PartialResult4LeadLag::default()), DEF_PARTIAL_RESULT_4_LEAD_LAG_SIZE)
+                (
+                    Box::new(PartialResult4LeadLag::default()),
+                    DEF_PARTIAL_RESULT_4_LEAD_LAG_SIZE,
+                )
             }
 
             fn reset_partial_result(&self, pr: &mut PartialResult) {
@@ -78,11 +87,24 @@ macro_rules! lead_lag {
                 p.cur_idx = 0;
             }
 
-            fn update_partial_result(&self, _sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
-                Ok(keep_rows(&mut partial::<PartialResult4LeadLag>(pr).rows, rows_in_group))
+            fn update_partial_result(
+                &self,
+                _sctx: &AggFuncUpdateContext,
+                rows_in_group: &[Row<'_>],
+                pr: &mut PartialResult,
+            ) -> Result<i64, ExecError> {
+                Ok(keep_rows(
+                    &mut partial::<PartialResult4LeadLag>(pr).rows,
+                    rows_in_group,
+                ))
             }
 
-            fn append_final_result_2_chunk(&self, sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+            fn append_final_result_2_chunk(
+                &self,
+                sctx: &AggFuncUpdateContext,
+                pr: &mut PartialResult,
+                chk: &mut Chunk,
+            ) -> Result<(), ExecError> {
                 let $p = partial::<PartialResult4LeadLag>(pr);
                 let $e = &self.0;
                 let (expr, row): (&Expression, &OwnedRow) = $pick;
@@ -95,11 +117,17 @@ macro_rules! lead_lag {
 }
 
 // Go adds the `uint64` offset to `curIdx`, wrapping.
-lead_lag!(Lead, |e, p| if p.cur_idx.wrapping_add(e.offset) < p.rows.len() as u64 {
-    (&e.base.args[0], &p.rows[p.cur_idx.wrapping_add(e.offset) as usize])
-} else {
-    (&e.default_expr, &p.rows[p.cur_idx as usize])
-});
+lead_lag!(
+    Lead,
+    |e, p| if p.cur_idx.wrapping_add(e.offset) < p.rows.len() as u64 {
+        (
+            &e.base.args[0],
+            &p.rows[p.cur_idx.wrapping_add(e.offset) as usize],
+        )
+    } else {
+        (&e.default_expr, &p.rows[p.cur_idx as usize])
+    }
+);
 
 lead_lag!(Lag, |e, p| if p.cur_idx >= e.offset {
     (&e.base.args[0], &p.rows[(p.cur_idx - e.offset) as usize])

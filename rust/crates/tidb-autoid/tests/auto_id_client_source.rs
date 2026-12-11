@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tidb_autoid::auto_id_client::{AutoIdClient, AutoIdLeader};
-use tidb_autoid::cluster_auto_id::SinglePointAlloc;
 use tidb_autoid::cluster_auto_id::AutoIdServiceRpcError as Error;
+use tidb_autoid::cluster_auto_id::SinglePointAlloc;
 use tidb_autoid::AutoIdCall;
 use tidb_pd_client::ClusterSecurity;
 use tikv_client::proto::autoid;
@@ -68,11 +68,7 @@ impl AutoIdAlloc for Service {
         let mut values = self.0.values.lock().unwrap();
         let value = values.entry((request.db_id, request.tbl_id)).or_default();
         if request.force
-            || tidb_autoid::exceeds(
-                request.base as u64,
-                *value as u64,
-                request.is_unsigned,
-            )
+            || tidb_autoid::exceeds(request.base as u64, *value as u64, request.is_unsigned)
         {
             *value = request.base;
         }

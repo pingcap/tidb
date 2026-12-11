@@ -82,8 +82,7 @@ fn go_quoted_string(value: &str) -> Option<String> {
     String::from_utf8(tidb_go_strconv::unquote(value.as_bytes()).ok()?).ok()
 }
 
-static ACTIVE_FAILPOINTS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_FAILPOINTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Serializes every configuration change with its count refresh: two
 /// threads each reading `fail::list()` and storing its length would let the
@@ -92,7 +91,9 @@ static CONFIGURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Applies one configuration change and republishes the active count.
 fn configure<R>(change: impl FnOnce() -> R) -> R {
-    let _serialized = CONFIGURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serialized = CONFIGURE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let result = change();
     ACTIVE_FAILPOINTS.store(fail::list().len(), std::sync::atomic::Ordering::Release);
     result
@@ -154,7 +155,10 @@ fn go_panic_terms(terms: &str) -> String {
             if action == "panic" {
                 return format!("{prefix}panic(failpoint panic)");
             }
-            match action.strip_prefix("panic(").and_then(|rest| rest.strip_suffix(')')) {
+            match action
+                .strip_prefix("panic(")
+                .and_then(|rest| rest.strip_suffix(')'))
+            {
                 Some(value) => {
                     let value = go_quoted_string(value).unwrap_or_else(|| value.to_owned());
                     format!("{prefix}panic(failpoint panic: {value})")
@@ -208,7 +212,10 @@ pub fn enable_call(
 /// Go `testfailpoint.EnableCall(t, name, fn)`: the failpoint is disabled
 /// when the guard drops.
 #[must_use]
-pub fn enable_call_for_test(name: &str, f: impl Fn(&mut dyn std::any::Any) + Send + Sync + 'static) -> Guard {
+pub fn enable_call_for_test(
+    name: &str,
+    f: impl Fn(&mut dyn std::any::Any) + Send + Sync + 'static,
+) -> Guard {
     assert!(
         cfg!(feature = "failpoints"),
         "failpoint {name} is enabled in a build without tidb-failpoint/failpoints"
@@ -234,7 +241,10 @@ pub fn inject_call_ref<F: ?Sized + 'static>(name: &str, call: impl FnOnce(&F)) {
 ///
 /// # Errors
 /// The failpoint cannot be configured.
-pub fn enable_call_ref<F: ?Sized + Send + Sync + 'static>(name: &str, f: std::sync::Arc<F>) -> Result<(), String> {
+pub fn enable_call_ref<F: ?Sized + Send + Sync + 'static>(
+    name: &str,
+    f: std::sync::Arc<F>,
+) -> Result<(), String> {
     let site = name.to_owned();
     enable_call(name, move |slot| {
         let slot = slot
@@ -247,7 +257,10 @@ pub fn enable_call_ref<F: ?Sized + Send + Sync + 'static>(name: &str, f: std::sy
 /// Go `testfailpoint.EnableCall(t, name, fn)` for an `inject_call_ref` site:
 /// the failpoint is disabled when the guard drops.
 #[must_use]
-pub fn enable_call_ref_for_test<F: ?Sized + Send + Sync + 'static>(name: &str, f: std::sync::Arc<F>) -> Guard {
+pub fn enable_call_ref_for_test<F: ?Sized + Send + Sync + 'static>(
+    name: &str,
+    f: std::sync::Arc<F>,
+) -> Guard {
     assert!(
         cfg!(feature = "failpoints"),
         "failpoint {name} is enabled in a build without tidb-failpoint/failpoints"
@@ -264,7 +277,10 @@ pub fn list() -> Vec<(String, String)> {
 
 /// Go `failpoint.Disable(name)`.
 pub fn disable(name: &str) {
-    CALLS.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(name);
+    CALLS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(name);
     configure(|| fail::remove(name));
 }
 
@@ -322,13 +338,23 @@ mod tests {
         let name = "github.com/pingcap/tidb/pkg/failpoint/panic";
         let message = |terms: &str| {
             let _guard = enable_for_test(name, terms);
-            let payload = std::panic::catch_unwind(|| eval(name)).expect_err("the failpoint panics");
-            payload.downcast_ref::<String>().cloned().or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            let payload =
+                std::panic::catch_unwind(|| eval(name)).expect_err("the failpoint panics");
+            payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
         };
-        assert_eq!(message("panic(\"x y\")").as_deref(), Some("failpoint panic: x y"));
+        assert_eq!(
+            message("panic(\"x y\")").as_deref(),
+            Some("failpoint panic: x y")
+        );
         assert_eq!(message("panic").as_deref(), Some("failpoint panic"));
         assert_eq!(message("1*panic(3)").as_deref(), Some("failpoint panic: 3"));
-        assert_eq!(go_panic_terms("2*return(1)->panic"), "2*return(1)->panic(failpoint panic)");
+        assert_eq!(
+            go_panic_terms("2*return(1)->panic"),
+            "2*return(1)->panic(failpoint panic)"
+        );
     }
 
     type Borrowing = dyn Fn(&str, &mut Option<String>) + Send + Sync;

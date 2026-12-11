@@ -38,15 +38,21 @@ fn get_ttl_info_in_options_starter_default() {
     }
     tidb_config_deploymode::set(tidb_config_deploymode::Mode::Starter).unwrap();
     let ttl = "create table t (test_column datetime) TTL = test_column + interval 5 year";
-    let info = ttl_info_from_options(&options(ttl)).unwrap().expect("a TTL table");
-    assert_eq!(info.job_interval, tidb_model::STARTER_DEFAULT_TTL_JOB_INTERVAL);
+    let info = ttl_info_from_options(&options(ttl))
+        .unwrap()
+        .expect("a TTL table");
+    assert_eq!(
+        info.job_interval,
+        tidb_model::STARTER_DEFAULT_TTL_JOB_INTERVAL
+    );
 
     let info = ttl_info_from_options(&options(&format!("{ttl} TTL_JOB_INTERVAL = '15m'")))
         .unwrap()
         .expect("a TTL table");
     assert_eq!(info.job_interval, "15m");
 
-    let error = ttl_info_from_options(&options(&format!("{ttl} TTL_JOB_INTERVAL = '1h'"))).unwrap_err();
+    let error =
+        ttl_info_from_options(&options(&format!("{ttl} TTL_JOB_INTERVAL = '1h'"))).unwrap_err();
     assert!(error.to_string().contains("TTL_JOB_INTERVAL"), "{error}");
     tidb_config_deploymode::set(tidb_config_deploymode::Mode::Premium).unwrap();
 }
@@ -60,6 +66,11 @@ fn check_ttl_job_interval_in_starter() {
     tidb_config_deploymode::set(tidb_config_deploymode::Mode::Starter).unwrap();
     check_ttl_job_interval("15m").unwrap();
     let error = check_ttl_job_interval("1h").unwrap_err();
-    assert!(error.to_string().contains("TTL_JOB_INTERVAL other than '15m'"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("TTL_JOB_INTERVAL other than '15m'"),
+        "{error}"
+    );
     tidb_config_deploymode::set(tidb_config_deploymode::Mode::Premium).unwrap();
 }

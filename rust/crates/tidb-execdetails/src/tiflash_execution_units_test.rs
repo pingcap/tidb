@@ -24,11 +24,17 @@ use tidb_proto::ExecutorExecutionSummary;
 use super::*;
 
 fn summary(id: &str) -> ExecutorExecutionSummary {
-    ExecutorExecutionSummary { executor_id: Some(id.to_owned()), ..Default::default() }
+    ExecutorExecutionSummary {
+        executor_id: Some(id.to_owned()),
+        ..Default::default()
+    }
 }
 
 fn rows(id: &str, rows: u64) -> ExecutorExecutionSummary {
-    ExecutorExecutionSummary { num_produced_rows: Some(rows), ..summary(id) }
+    ExecutorExecutionSummary {
+        num_produced_rows: Some(rows),
+        ..summary(id)
+    }
 }
 
 #[test]
@@ -36,8 +42,13 @@ fn test_tiflash_execution_units() {
     let id = "HashJoin_1";
     let (size, bytes, joined) = (1_u64, 20_u64, 12_u64);
     let mut s = ExecutorExecutionSummary {
-        tiflash_hash_table_stats: Some(TiFlashHashTableStats { size: Some(size), ..Default::default() }),
-        tiflash_join_stats: Some(TiFlashJoinStats { joined_rows: Some(joined) }),
+        tiflash_hash_table_stats: Some(TiFlashHashTableStats {
+            size: Some(size),
+            ..Default::default()
+        }),
+        tiflash_join_stats: Some(TiFlashJoinStats {
+            joined_rows: Some(joined),
+        }),
         detail_info: Some(DetailInfo::TiflashScanContext(TiFlashScanContext {
             user_read_bytes: Some(bytes),
             ..Default::default()
@@ -54,7 +65,10 @@ fn test_tiflash_execution_units() {
     stats.record_tiflash_execution_summaries(&[1], std::slice::from_ref(&s));
     // Go's `size = 8` rewrites the one variable both `Size_` and
     // `InterZoneSendBytes` point to.
-    s.tiflash_network_summary.as_mut().unwrap().inter_zone_send_bytes = Some(8);
+    s.tiflash_network_summary
+        .as_mut()
+        .unwrap()
+        .inter_zone_send_bytes = Some(8);
     let hash = s.tiflash_hash_table_stats.as_mut().unwrap();
     hash.size = Some(8);
     hash.size_kind = Some(TiFlashHashTableSizeKind::TiflashHashTableSizeKindBuildRowCount as i32);
@@ -173,12 +187,29 @@ fn test_tiflash_execution_units_join() {
     for (name, join, want, observed) in [
         ("missing message", None, 0, false),
         ("missing count", Some(TiFlashJoinStats::default()), 0, false),
-        ("zero", Some(TiFlashJoinStats { joined_rows: Some(0) }), 0, true),
-        ("pairs", Some(TiFlashJoinStats { joined_rows: Some(12) }), 24, true),
+        (
+            "zero",
+            Some(TiFlashJoinStats {
+                joined_rows: Some(0),
+            }),
+            0,
+            true,
+        ),
+        (
+            "pairs",
+            Some(TiFlashJoinStats {
+                joined_rows: Some(12),
+            }),
+            24,
+            true,
+        ),
     ] {
         let stats = RuntimeStatsColl::new(None);
         // Join evidence does not depend on output rows or hash-table stats.
-        let s = ExecutorExecutionSummary { tiflash_join_stats: join, ..summary(id) };
+        let s = ExecutorExecutionSummary {
+            tiflash_join_stats: join,
+            ..summary(id)
+        };
         stats.record_tiflash_execution_summaries(&[1], std::slice::from_ref(&s));
         stats.record_tiflash_execution_summaries(&[1], std::slice::from_ref(&s));
         let units = stats.get_tiflash_execution_units(1).expect(name);

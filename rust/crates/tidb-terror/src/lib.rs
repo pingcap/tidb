@@ -34,15 +34,15 @@ use std::fmt;
 use std::process;
 use std::sync::{Arc, LazyLock};
 
-use tidb_mysql::errors::{errcode, format_template, mysql_state, FormatArg, SqlError};
+use serde::de::{Error as SerdeError, Unexpected};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tidb_mysql::errors::ErrMessage;
+use tidb_mysql::errors::{errcode, format_template, mysql_state, FormatArg, SqlError};
 pub use tidb_terror_identity::{
     class_for_rfc_code, register_error_class, registration_frozen, TerrorClass, TerrorCode,
     TerrorIdentity,
 };
 use tidb_terror_identity::{is_registered_code, register_error_code};
-use serde::de::{Error as SerdeError, Unexpected};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Source `RegisterFinish`: forces the package-level errors, then freezes
 /// registration.
@@ -141,18 +141,26 @@ impl TerrorError {
         Self::registered_standard(class, code, message)
     }
 
-
     /// Source `Synthesize`: creates an identity without registering its code
     /// for protocol conversion.
     pub fn synthesize(class: TerrorClass, code: TerrorCode, message: impl Into<String>) -> Self {
         let identity = TerrorIdentity::new(class, code);
-        Self::prototype(identity, identity.rfc_code(), Cow::Owned(message.into()), &[])
+        Self::prototype(
+            identity,
+            identity.rfc_code(),
+            Cow::Owned(message.into()),
+            &[],
+        )
     }
 
     /// Source `errors.Normalize(message, errors.RFCCodeText(rfc_code),
     /// errors.MySQLErrorCode(code))`: an unregistered error with the given
     /// identity text and code.
-    pub fn normalize(message: impl Into<String>, rfc_code: impl Into<String>, code: TerrorCode) -> Self {
+    pub fn normalize(
+        message: impl Into<String>,
+        rfc_code: impl Into<String>,
+        code: TerrorCode,
+    ) -> Self {
         let rfc_code = rfc_code.into();
         let class = class_for_rfc_code(&rfc_code).unwrap_or_else(|| TerrorClass::from_value(0));
         Self::prototype(
@@ -252,7 +260,9 @@ impl TerrorError {
 
     /// Returns the generated message without the RFC prefix.
     pub fn message(&self) -> &str {
-        self.rendered.as_deref().map_or(&self.text.template, String::as_str)
+        self.rendered
+            .as_deref()
+            .map_or(&self.text.template, String::as_str)
     }
 
     /// Returns the source RFC identity text.
@@ -327,7 +337,8 @@ impl PartialEq for TerrorError {
     fn eq(&self, other: &Self) -> bool {
         match (self.rfc_code().is_empty(), other.rfc_code().is_empty()) {
             (false, false) => {
-                std::ptr::eq(self.rfc_code(), other.rfc_code()) || self.rfc_code() == other.rfc_code()
+                std::ptr::eq(self.rfc_code(), other.rfc_code())
+                    || self.rfc_code() == other.rfc_code()
             }
             (true, true) => self.code() == other.code(),
             (true, false) => itoa::Buffer::new().format(self.code().value()) == other.rfc_code(),
@@ -367,7 +378,9 @@ impl fmt::Display for TerrorError {
 
 impl Error for TerrorError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.cause.as_deref().map(|cause| cause as &(dyn Error + 'static))
+        self.cause
+            .as_deref()
+            .map(|cause| cause as &(dyn Error + 'static))
     }
 }
 
@@ -612,7 +625,6 @@ mod registered_std_tests {
     use super::TerrorClass;
     use super::TerrorError;
 
-
     #[test]
     fn compatible_json_accepts_defaults_and_unknown_fields() {
         let decoded: TerrorError = serde_json::from_str(
@@ -643,7 +655,10 @@ mod registered_std_tests {
 
 /// Source `ErrorEqual`: the two errors' causes are the same error, two
 /// terrors with one RFC code, or other errors with one message.
-pub fn error_equal(err1: Option<&(dyn Error + 'static)>, err2: Option<&(dyn Error + 'static)>) -> bool {
+pub fn error_equal(
+    err1: Option<&(dyn Error + 'static)>,
+    err2: Option<&(dyn Error + 'static)>,
+) -> bool {
     let (Some(left), Some(right)) = (err1, err2) else {
         return err1.is_none() && err2.is_none();
     };
@@ -652,7 +667,10 @@ pub fn error_equal(err1: Option<&(dyn Error + 'static)>, err2: Option<&(dyn Erro
     if std::ptr::eq(left, right) {
         return true;
     }
-    match (left.downcast_ref::<TerrorError>(), right.downcast_ref::<TerrorError>()) {
+    match (
+        left.downcast_ref::<TerrorError>(),
+        right.downcast_ref::<TerrorError>(),
+    ) {
         (Some(left), Some(right)) => left == right,
         _ => equal_messages(left, right),
     }
@@ -660,7 +678,10 @@ pub fn error_equal(err1: Option<&(dyn Error + 'static)>, err2: Option<&(dyn Erro
 
 // MysqlError displays its stored wire message verbatim.
 fn equal_messages(left: &(dyn Error + 'static), right: &(dyn Error + 'static)) -> bool {
-    match (left.downcast_ref::<MysqlError>(), right.downcast_ref::<MysqlError>()) {
+    match (
+        left.downcast_ref::<MysqlError>(),
+        right.downcast_ref::<MysqlError>(),
+    ) {
         (Some(left), Some(right)) => left.message == right.message,
         (Some(left), None) => displays_message(right, left.message.as_bytes()),
         (None, Some(right)) => displays_message(left, right.message.as_bytes()),
@@ -693,7 +714,10 @@ fn displays_message(error: &dyn Error, message: &[u8]) -> bool {
 }
 
 /// Source `ErrorNotEqual`.
-pub fn error_not_equal(err1: Option<&(dyn Error + 'static)>, err2: Option<&(dyn Error + 'static)>) -> bool {
+pub fn error_not_equal(
+    err1: Option<&(dyn Error + 'static)>,
+    err2: Option<&(dyn Error + 'static)>,
+) -> bool {
     !error_equal(err1, err2)
 }
 

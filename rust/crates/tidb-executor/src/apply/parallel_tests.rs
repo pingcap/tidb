@@ -444,7 +444,10 @@ fn serial_apply_fallback_keeps_the_live_parent_context() {
         let request = fallback.coprocessor_request_cancellation();
         assert!(!request.is_cancelled());
         parent.cancel_coprocessor_workers();
-        assert!(request.is_cancelled(), "serial fallback retains the current parent");
+        assert!(
+            request.is_cancelled(),
+            "serial fallback retains the current parent"
+        );
         assert!(parent.check().is_ok());
     }
 }
@@ -464,7 +467,10 @@ fn native_parallel_apply_releases_outer_input_at_eof() {
         executor.next(&mut output).unwrap();
         assert_eq!(output.num_rows(), 1);
         if !ordered {
-            assert!(outer.bytes_consumed() > 0, "unfinished outer row must remain accounted");
+            assert!(
+                outer.bytes_consumed() > 0,
+                "unfinished outer row must remain accounted"
+            );
         }
         let rest = drain(&mut executor).unwrap();
         assert_eq!(rest.len(), 7);

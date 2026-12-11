@@ -25,13 +25,13 @@
 
 use tidb_ast::TableLockType;
 use tidb_config::config_tree::config::table_lock_enabled;
-use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_driver_error::DriverError;
+use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_model::TableLockTpInfo;
 
-use tidb_mysql::PrivilegeType;
-use tidb_executor::table_privilege::TablePrivilegeRequest;
 use crate::Session;
+use tidb_executor::table_privilege::TablePrivilegeRequest;
+use tidb_mysql::PrivilegeType;
 
 impl Session {
     /// An adapter over `locked_tables.add_table_lock` (Go `session.AddTableLock`'s state).
@@ -41,7 +41,8 @@ impl Session {
 
     /// An adapter over `locked_tables.release_table_lock_by_table_ids` (Go `session.ReleaseTableLockByTableIDs`'s state).
     pub(crate) fn release_table_lock_by_table_ids(&mut self, table_ids: &[i64]) {
-        self.locked_tables.release_table_lock_by_table_ids(table_ids);
+        self.locked_tables
+            .release_table_lock_by_table_ids(table_ids);
     }
 
     /// An adapter over `locked_tables.check_table_locked` (Go `session.CheckTableLocked`'s state).
@@ -137,34 +138,57 @@ impl Session {
         Ok(())
     }
 
-
-
-
-
-
     /// Go `dropTableObject`, `DropSchema`, and `HandleLockTablesOnFinish`:
     /// capture the affected locks before the executor publishes new metadata.
-    pub(crate) fn cluster_executor_lock_effect(&self, statement: &tidb_ast::Stmt) -> ClusterDdlLockEffect {
-        if !table_lock_enabled() || !self.has_locked_tables() { return ClusterDdlLockEffect::None; }
-        let tidb_ast::Stmt::Ddl(ddl) = statement else { return ClusterDdlLockEffect::None; };
-        let Ok(catalog) = self.lock_catalog() else { return ClusterDdlLockEffect::None; };
-        let held = |schema: &str, table: &str| catalog.stored_table_id(schema, table)
-            .filter(|id| self.check_table_locked(*id).0);
+    pub(crate) fn cluster_executor_lock_effect(
+        &self,
+        statement: &tidb_ast::Stmt,
+    ) -> ClusterDdlLockEffect {
+        if !table_lock_enabled() || !self.has_locked_tables() {
+            return ClusterDdlLockEffect::None;
+        }
+        let tidb_ast::Stmt::Ddl(ddl) = statement else {
+            return ClusterDdlLockEffect::None;
+        };
+        let Ok(catalog) = self.lock_catalog() else {
+            return ClusterDdlLockEffect::None;
+        };
+        let held = |schema: &str, table: &str| {
+            catalog
+                .stored_table_id(schema, table)
+                .filter(|id| self.check_table_locked(*id).0)
+        };
         match &**ddl {
             tidb_ast::DdlStmt::TruncateTable(path) => {
-                let Ok((schema, table)) = tidb_infoschema::split_table_path_pub(path, &self.vars.current_db) else {
+                let Ok((schema, table)) =
+                    tidb_infoschema::split_table_path_pub(path, &self.vars.current_db)
+                else {
                     return ClusterDdlLockEffect::None;
                 };
                 match (held(schema, table), catalog.database_id(schema)) {
-                    (Some(old_id), Some(schema_id)) => ClusterDdlLockEffect::Move { schema_id, old_id },
+                    (Some(old_id), Some(schema_id)) => {
+                        ClusterDdlLockEffect::Move { schema_id, old_id }
+                    }
                     _ => ClusterDdlLockEffect::None,
                 }
             }
-            tidb_ast::DdlStmt::DropTable(drop) => ClusterDdlLockEffect::Release(drop.names.iter()
-                .filter_map(|path| tidb_infoschema::split_table_path_pub(path, &self.vars.current_db).ok())
-                .filter_map(|(schema, table)| held(schema, table)).collect()),
+            tidb_ast::DdlStmt::DropTable(drop) => ClusterDdlLockEffect::Release(
+                drop.names
+                    .iter()
+                    .filter_map(|path| {
+                        tidb_infoschema::split_table_path_pub(path, &self.vars.current_db).ok()
+                    })
+                    .filter_map(|(schema, table)| held(schema, table))
+                    .collect(),
+            ),
             tidb_ast::DdlStmt::DropDatabase { name, .. } => ClusterDdlLockEffect::Release(
-                catalog.table_names(name).unwrap_or_default().iter().filter_map(|table| held(name, table)).collect()),
+                catalog
+                    .table_names(name)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|table| held(name, table))
+                    .collect(),
+            ),
             _ => ClusterDdlLockEffect::None,
         }
     }
@@ -188,9 +212,6 @@ impl Session {
             }
         }
     }
-
-
-
 
     /// Go `HandleLockTablesOnSuccessSubmit`/`HandleLockTablesOnFinish` for a
     /// successful `TRUNCATE TABLE`: the session's lock moves to the new

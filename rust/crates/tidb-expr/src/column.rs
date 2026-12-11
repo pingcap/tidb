@@ -23,10 +23,9 @@
 //! Correlated columns share an execution-owned datum cell, matching Go's
 //! pointer-sharing Clone contract.
 
-use tidb_datatype::RuntimeCollator;
 use std::hash::{Hash, Hasher};
+use tidb_datatype::RuntimeCollator;
 
-use tidb_exprctx::context::EvalError;
 use crate::expr_collation::CollationInfo;
 use crate::expression::{ConstLevel, Expression, COLUMN_FLAG};
 use crate::schema::Schema;
@@ -34,6 +33,7 @@ use std::sync::{Arc, RwLock};
 use tidb_chunk::row::Row;
 use tidb_codec::encode_int;
 use tidb_datatype::{Datum, FieldType};
+use tidb_exprctx::context::EvalError;
 
 /// Go `Column`: a reference to a column, by unique id, within a plan.
 #[derive(Clone, Debug, Default)]
@@ -686,7 +686,8 @@ mod tests {
             "lower",
             string_type.clone(),
             vec![Expression::Column(base.clone())],
-        ).unwrap();
+        )
+        .unwrap();
 
         let expr_only = Column {
             unique_id: 12,
@@ -795,7 +796,8 @@ mod tests {
             "eq",
             field_type.clone(),
             vec![column.clone(), column.clone()],
-        ).unwrap();
+        )
+        .unwrap();
         assert!(!gc_column_expr_is_tidb_shard(Some(&eq)));
 
         let shard = crate::new_function::new_function_base(
@@ -803,7 +805,8 @@ mod tests {
             "tidb_shard",
             field_type,
             vec![column],
-        ).unwrap();
+        )
+        .unwrap();
         assert!(gc_column_expr_is_tidb_shard(Some(&shard)));
     }
 

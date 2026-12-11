@@ -19,7 +19,10 @@ fn qualifier_bounds_reads_and_writes() {
 
     // Insert naming the WRONG partition.
     let error = try_sql(&mut session, "insert into t partition (p0) values (3)");
-    assert!(error.contains("not matching the given partition set"), "{error}");
+    assert!(
+        error.contains("not matching the given partition set"),
+        "{error}"
+    );
 
     // Delete scoped to the WRONG partition: invisible, nothing removed.
     assert_eq!(

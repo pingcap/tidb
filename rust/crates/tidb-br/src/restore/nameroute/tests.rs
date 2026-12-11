@@ -96,7 +96,11 @@ fn test_parse_rejects_invalid_rules() {
         ("unterminated quote", "`a:b", "unterminated"),
         ("empty quoted identifier", "``:b", "must not be empty"),
         ("unquoted punctuation", "a-b:c", "inside backticks"),
-        ("quoted trailing space", "`a`.`t1 `:b.t2", "end with whitespace"),
+        (
+            "quoted trailing space",
+            "`a`.`t1 `:b.t2",
+            "end with whitespace",
+        ),
         ("schema too long", &long_schema, "maximum length"),
         ("table too long", &long_table, "maximum length"),
     ];
@@ -176,7 +180,12 @@ fn canonical_fingerprint_and_errors_match_go() {
     let router = parse(&["c:y", "a.b:c.d", "a:x", "`Ü`.`t``1`:`v`.`w`"]).unwrap();
     assert_eq!(
         router.canonical_rules(),
-        ["`a`.`b`:`c`.`d`", "`a`:`x`", "`c`:`y`", "`Ü`.`t``1`:`v`.`w`"]
+        [
+            "`a`.`b`:`c`.`d`",
+            "`a`:`x`",
+            "`c`:`y`",
+            "`Ü`.`t``1`:`v`.`w`"
+        ]
     );
     assert_eq!(
         hex::encode(router.fingerprint()),

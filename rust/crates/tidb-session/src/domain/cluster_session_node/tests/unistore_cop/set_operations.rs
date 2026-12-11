@@ -20,13 +20,19 @@ use super::sql_kit::{exec_all, explain_brief};
 use super::*;
 
 fn session(stack: &UnistoreClusterStack, connection: u64) -> Session {
-    let mut session = stack.factory.open_session(session_context(connection)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(connection))
+        .expect("session opens");
     rows(&mut session, "use test");
     session
 }
 
 fn ints(tk: &mut Session, sql: &str) -> Vec<i64> {
-    displayed(rows(tk, sql)).into_iter().map(|row| row[0].parse().unwrap()).collect()
+    displayed(rows(tk, sql))
+        .into_iter()
+        .map(|row| row[0].parse().unwrap())
+        .collect()
 }
 
 fn sorted(tk: &mut Session, sql: &str) -> Vec<i64> {
@@ -48,20 +54,50 @@ fn common_table_expressions() {
     let mut tk = session(&stack, 492);
     rows(&mut tk, "CREATE TABLE c1 (a BIGINT, b BIGINT)");
     rows(&mut tk, "INSERT INTO c1 VALUES (1, 10), (2, 20), (3, 30)");
-    assert_eq!(sorted(&mut tk, "WITH c AS (SELECT a FROM c1 WHERE a > 1) SELECT a FROM c"), [2, 3]);
-    assert_eq!(displayed(rows(&mut tk, "WITH c AS (SELECT a, b FROM c1) SELECT SUM(b) FROM c WHERE a >= 2")), [["50"]]);
-    assert_eq!(ints(&mut tk, "WITH c (x) AS (SELECT a FROM c1 WHERE a = 3) SELECT x FROM c"), [3]);
+    assert_eq!(
+        sorted(
+            &mut tk,
+            "WITH c AS (SELECT a FROM c1 WHERE a > 1) SELECT a FROM c"
+        ),
+        [2, 3]
+    );
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "WITH c AS (SELECT a, b FROM c1) SELECT SUM(b) FROM c WHERE a >= 2"
+        )),
+        [["50"]]
+    );
+    assert_eq!(
+        ints(
+            &mut tk,
+            "WITH c (x) AS (SELECT a FROM c1 WHERE a = 3) SELECT x FROM c"
+        ),
+        [3]
+    );
     assert_eq!(
         ints(&mut tk, "WITH c AS (SELECT a FROM c1 WHERE a > 1), d AS (SELECT a FROM c WHERE a > 2) SELECT a FROM d"),
         [3]
     );
-    assert_eq!(ints(&mut tk, "WITH c AS (SELECT a FROM c1 WHERE a = 2) SELECT c1.b FROM c JOIN c1 ON c.a = c1.a"), [20]);
-    assert_eq!(ints(&mut tk, "WITH c1 AS (SELECT 9 AS a) SELECT a FROM c1"), [9]);
+    assert_eq!(
+        ints(
+            &mut tk,
+            "WITH c AS (SELECT a FROM c1 WHERE a = 2) SELECT c1.b FROM c JOIN c1 ON c.a = c1.a"
+        ),
+        [20]
+    );
+    assert_eq!(
+        ints(&mut tk, "WITH c1 AS (SELECT 9 AS a) SELECT a FROM c1"),
+        [9]
+    );
     assert_eq!(
         ints(&mut tk, "WITH RECURSIVE c (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c"),
         [1, 2, 3]
     );
-    assert!(tk.node_conn().execute("WITH c (x, y) AS (SELECT a FROM c1) SELECT x FROM c").is_err());
+    assert!(tk
+        .node_conn()
+        .execute("WITH c (x, y) AS (SELECT a FROM c1) SELECT x FROM c")
+        .is_err());
 }
 
 /// UNION dedups and UNION ALL keeps duplicates, EXCEPT and INTERSECT are
@@ -76,25 +112,68 @@ fn set_operations() {
     rows(&mut tk, "CREATE TABLE u2 (a BIGINT)");
     rows(&mut tk, "INSERT INTO u1 VALUES (1), (2), (2), (3)");
     rows(&mut tk, "INSERT INTO u2 VALUES (2), (3), (4)");
-    assert_eq!(sorted(&mut tk, "SELECT a FROM u1 UNION SELECT a FROM u2"), [1, 2, 3, 4]);
-    assert_eq!(sorted(&mut tk, "SELECT a FROM u1 UNION ALL SELECT a FROM u2"), [1, 2, 2, 2, 3, 3, 4]);
-    assert_eq!(ints(&mut tk, "SELECT a FROM u1 EXCEPT SELECT a FROM u2"), [1]);
-    assert_eq!(sorted(&mut tk, "SELECT a FROM u1 INTERSECT SELECT a FROM u2"), [2, 3]);
+    assert_eq!(
+        sorted(&mut tk, "SELECT a FROM u1 UNION SELECT a FROM u2"),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(
+        sorted(&mut tk, "SELECT a FROM u1 UNION ALL SELECT a FROM u2"),
+        [1, 2, 2, 2, 3, 3, 4]
+    );
+    assert_eq!(
+        ints(&mut tk, "SELECT a FROM u1 EXCEPT SELECT a FROM u2"),
+        [1]
+    );
+    assert_eq!(
+        sorted(&mut tk, "SELECT a FROM u1 INTERSECT SELECT a FROM u2"),
+        [2, 3]
+    );
     for (sql, message) in [
-        ("SELECT a FROM u1 INTERSECT ALL SELECT a FROM u2", "TiDB do not support intersect all"),
-        ("SELECT a FROM u1 EXCEPT ALL SELECT a FROM u2", "TiDB do not support except all"),
+        (
+            "SELECT a FROM u1 INTERSECT ALL SELECT a FROM u2",
+            "TiDB do not support intersect all",
+        ),
+        (
+            "SELECT a FROM u1 EXCEPT ALL SELECT a FROM u2",
+            "TiDB do not support except all",
+        ),
     ] {
         let error = tk.node_conn().execute(sql).map(|_| ()).expect_err(sql);
         assert!(error.message.contains(message), "{sql}: {}", error.message);
     }
-    assert_eq!(ints(&mut tk, "SELECT a FROM u1 UNION SELECT a FROM u2 ORDER BY a DESC"), [4, 3, 2, 1]);
-    assert_eq!(ints(&mut tk, "SELECT a FROM u1 UNION SELECT a FROM u2 ORDER BY a LIMIT 2"), [1, 2]);
-    assert_eq!(sorted(&mut tk, "SELECT a FROM u1 UNION SELECT a FROM u2 UNION SELECT 9"), [1, 2, 3, 4, 9]);
     assert_eq!(
-        sorted(&mut tk, "WITH c AS (SELECT a FROM u1 WHERE a = 3) SELECT a FROM c UNION SELECT a FROM u2"),
+        ints(
+            &mut tk,
+            "SELECT a FROM u1 UNION SELECT a FROM u2 ORDER BY a DESC"
+        ),
+        [4, 3, 2, 1]
+    );
+    assert_eq!(
+        ints(
+            &mut tk,
+            "SELECT a FROM u1 UNION SELECT a FROM u2 ORDER BY a LIMIT 2"
+        ),
+        [1, 2]
+    );
+    assert_eq!(
+        sorted(
+            &mut tk,
+            "SELECT a FROM u1 UNION SELECT a FROM u2 UNION SELECT 9"
+        ),
+        [1, 2, 3, 4, 9]
+    );
+    assert_eq!(
+        sorted(
+            &mut tk,
+            "WITH c AS (SELECT a FROM u1 WHERE a = 3) SELECT a FROM c UNION SELECT a FROM u2"
+        ),
         [2, 3, 4]
     );
-    let error = tk.node_conn().execute("SELECT a FROM u1 UNION SELECT a, a FROM u2").map(|_| ()).unwrap_err();
+    let error = tk
+        .node_conn()
+        .execute("SELECT a FROM u1 UNION SELECT a, a FROM u2")
+        .map(|_| ())
+        .unwrap_err();
     assert_eq!(error.code, 1222, "{}", error.message);
 }
 
@@ -113,18 +192,48 @@ fn intersect_and_except_explain_as_go_semi_join_chains() {
     rows(&mut tk, "INSERT INTO sx3 VALUES (3),(4),(5)");
     let intersect = "SELECT a FROM sx1 INTERSECT SELECT a FROM sx2 INTERSECT SELECT a FROM sx3";
     let plan = explain(&mut tk, intersect);
-    let joins: Vec<_> = plan.iter().filter(|row| row[0].contains("HashJoin")).collect();
+    let joins: Vec<_> = plan
+        .iter()
+        .filter(|row| row[0].contains("HashJoin"))
+        .collect();
     assert_eq!(joins.len(), 2, "{plan:#?}");
-    assert!(joins[0][4].starts_with("semi join, left side:HashJoin"), "{plan:#?}");
-    assert!(joins[1][4].starts_with("semi join, left side:HashAgg"), "{plan:#?}");
-    assert!(joins.iter().all(|row| row[4].contains("equal:[nulleq(")), "{plan:#?}");
-    let analyzed = displayed(rows(&mut tk, &format!("explain analyze format = 'brief' {intersect}")));
-    let act_rows: Vec<&str> = analyzed.iter().filter(|row| row[0].contains("HashJoin")).map(|row| row[2].as_str()).collect();
+    assert!(
+        joins[0][4].starts_with("semi join, left side:HashJoin"),
+        "{plan:#?}"
+    );
+    assert!(
+        joins[1][4].starts_with("semi join, left side:HashAgg"),
+        "{plan:#?}"
+    );
+    assert!(
+        joins.iter().all(|row| row[4].contains("equal:[nulleq(")),
+        "{plan:#?}"
+    );
+    let analyzed = displayed(rows(
+        &mut tk,
+        &format!("explain analyze format = 'brief' {intersect}"),
+    ));
+    let act_rows: Vec<&str> = analyzed
+        .iter()
+        .filter(|row| row[0].contains("HashJoin"))
+        .map(|row| row[2].as_str())
+        .collect();
     assert_eq!(act_rows, ["1", "2"], "{analyzed:#?}");
-    let plan = explain(&mut tk, "SELECT a FROM sx1 EXCEPT SELECT a FROM sx2 EXCEPT SELECT a FROM sx3");
-    let joins: Vec<_> = plan.iter().filter(|row| row[0].contains("HashJoin")).collect();
+    let plan = explain(
+        &mut tk,
+        "SELECT a FROM sx1 EXCEPT SELECT a FROM sx2 EXCEPT SELECT a FROM sx3",
+    );
+    let joins: Vec<_> = plan
+        .iter()
+        .filter(|row| row[0].contains("HashJoin"))
+        .collect();
     assert_eq!(joins.len(), 2, "{plan:#?}");
-    assert!(joins.iter().all(|row| row[4].starts_with("anti semi join, left side:")), "{plan:#?}");
+    assert!(
+        joins
+            .iter()
+            .all(|row| row[4].starts_with("anti semi join, left side:")),
+        "{plan:#?}"
+    );
 }
 
 /// Go's outer-join eliminator gets the duplicate-agnostic columns of a
@@ -139,10 +248,19 @@ fn union_distinct_propagates_duplicate_agnostic_outer_join_elimination() {
     rows(&mut tk, "INSERT INTO ul VALUES (1),(2)");
     rows(&mut tk, "INSERT INTO ur VALUES (1),(1)");
     let mentions_inner = |tk: &mut Session, sql: &str| {
-        displayed(rows(tk, &format!("explain format = 'row' {sql}"))).iter().flatten().any(|cell| cell.contains("table:ur"))
+        displayed(rows(tk, &format!("explain format = 'row' {sql}")))
+            .iter()
+            .flatten()
+            .any(|cell| cell.contains("table:ur"))
     };
-    assert!(!mentions_inner(&mut tk, "SELECT id FROM ul UNION SELECT ul.id FROM ul LEFT JOIN ur ON ul.id = ur.k"));
-    assert!(mentions_inner(&mut tk, "SELECT id FROM ul UNION ALL SELECT ul.id FROM ul LEFT JOIN ur ON ul.id = ur.k"));
+    assert!(!mentions_inner(
+        &mut tk,
+        "SELECT id FROM ul UNION SELECT ul.id FROM ul LEFT JOIN ur ON ul.id = ur.k"
+    ));
+    assert!(mentions_inner(
+        &mut tk,
+        "SELECT id FROM ul UNION ALL SELECT ul.id FROM ul LEFT JOIN ur ON ul.id = ur.k"
+    ));
 }
 
 /// A UNION DISTINCT fixpoint deduplicates against one accumulating hash
@@ -205,14 +323,27 @@ fn a_recursive_block_is_cast_into_the_seed_schema() {
 fn single_use_cte_explain_keeps_base_statistics_and_multiple_uses_materialize() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 622);
-    exec_all(&mut tk, &[
-        "CREATE TABLE warehouse (w_id BIGINT, w_name VARCHAR(16))",
-        "INSERT INTO warehouse VALUES (1, 'one'), (2, 'two'), (3, 'three')",
-        "ANALYZE TABLE warehouse",
-    ]);
-    let plan = explain_brief(&mut tk, "WITH w AS (SELECT w_id, w_name FROM warehouse) SELECT w_id FROM w");
-    let scan = plan.iter().find(|row| row[0].contains("TableFullScan")).expect("a table scan");
-    assert_eq!((scan[1].as_str(), scan[3].as_str()), ("3.00", "table:warehouse"), "{plan:?}");
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE warehouse (w_id BIGINT, w_name VARCHAR(16))",
+            "INSERT INTO warehouse VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+            "ANALYZE TABLE warehouse",
+        ],
+    );
+    let plan = explain_brief(
+        &mut tk,
+        "WITH w AS (SELECT w_id, w_name FROM warehouse) SELECT w_id FROM w",
+    );
+    let scan = plan
+        .iter()
+        .find(|row| row[0].contains("TableFullScan"))
+        .expect("a table scan");
+    assert_eq!(
+        (scan[1].as_str(), scan[3].as_str()),
+        ("3.00", "table:warehouse"),
+        "{plan:?}"
+    );
     assert!(!scan[4].contains("stats:pseudo"), "{plan:?}");
     assert_eq!(
         displayed(rows(&mut tk, "WITH w AS (SELECT w_id FROM warehouse) SELECT x.w_id FROM w AS x JOIN w AS y ON x.w_id = y.w_id ORDER BY x.w_id")),

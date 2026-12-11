@@ -26,8 +26,8 @@
 //! source-text metadata `CleanNodeText` clears.
 
 use tidb_ast::{DdlStmt, RestoreContext, Stmt};
-use tidb_parser_format::RestoreFlags;
 use tidb_parser::parse;
+use tidb_parser_format::RestoreFlags;
 
 /// One `{sourceSQL, expectSQL}` row of Go's `NodeRestoreTestCase`.
 #[derive(Clone, Copy)]

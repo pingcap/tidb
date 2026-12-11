@@ -24,7 +24,10 @@ use tidb_objstore::LocalStorage;
 use super::*;
 
 fn go_lines() -> Vec<Value> {
-    include_str!("../testdata/globalsort_go.jsonl").lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    include_str!("../testdata/globalsort_go.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
 }
 
 fn go_slice(v: Vec<Value>) -> Value {
@@ -36,7 +39,11 @@ fn go_slice(v: Vec<Value>) -> Value {
 }
 
 fn strs(v: &[Vec<u8>]) -> Value {
-    go_slice(v.iter().map(|k| Value::String(String::from_utf8_lossy(k).into_owned())).collect())
+    go_slice(
+        v.iter()
+            .map(|k| Value::String(String::from_utf8_lossy(k).into_owned()))
+            .collect(),
+    )
 }
 
 #[test]
@@ -44,13 +51,23 @@ fn pure_functions_match_go() {
     let lines = go_lines();
     for line in &lines {
         if let Some(d) = line.get("divide") {
-            let (n, nodes, conc) = (d["Files"].as_u64().unwrap() as usize, d["Nodes"].as_u64().unwrap() as usize, d["Conc"].as_u64().unwrap() as usize);
+            let (n, nodes, conc) = (
+                d["Files"].as_u64().unwrap() as usize,
+                d["Nodes"].as_u64().unwrap() as usize,
+                d["Conc"].as_u64().unwrap() as usize,
+            );
             let files: Vec<String> = (0..n).map(|i| format!("f{i}")).collect();
             let (groups, err) = match divide_merge_sort_data_files(&files, nodes, conc) {
-                Ok(g) => (go_slice(g.iter().map(|g| json!(g.len())).collect()), String::new()),
+                Ok(g) => (
+                    go_slice(g.iter().map(|g| json!(g.len())).collect()),
+                    String::new(),
+                ),
                 Err(e) => (Value::Null, e.to_string()),
             };
-            assert_eq!(json!({"Files": n, "Nodes": nodes, "Conc": conc, "Groups": groups, "Err": err}), *d);
+            assert_eq!(
+                json!({"Files": n, "Nodes": nodes, "Conc": conc, "Groups": groups, "Err": err}),
+                *d
+            );
         }
         if let Some(c) = line.get("cal_range_size") {
             let c: Vec<i64> = serde_json::from_value(c.clone()).unwrap();
@@ -69,11 +86,19 @@ fn write_group(ctx: &Context, store: &Arc<dyn Storage>) -> SortedKVMeta {
             .set_memory_size_limit(512)
             .set_block_size(256)
             .set_on_dup(OnDuplicateKey::Ignore)
-            .set_on_close_func(Arc::new(move |s: &WriterSummary| sink.lock().unwrap().merge_summary(s)))
+            .set_on_close_func(Arc::new(move |s: &WriterSummary| {
+                sink.lock().unwrap().merge_summary(s)
+            }))
             .build(Arc::clone(store), "7/30", &format!("w{w}"));
         for i in 0..90 {
             let k = (i * 11 + w * 5) % 120;
-            writer.write_row(ctx, format!("key-{k:05}").as_bytes(), format!("v-{w}-{i}").as_bytes()).unwrap();
+            writer
+                .write_row(
+                    ctx,
+                    format!("key-{k:05}").as_bytes(),
+                    format!("v-{w}-{i}").as_bytes(),
+                )
+                .unwrap();
         }
         writer.close(ctx).unwrap();
     }
@@ -95,8 +120,24 @@ fn kvs_json(kvs: &[(String, String)]) -> Value {
     go_slice(kvs.iter().map(|(k, v)| json!({"K": k, "V": v})).collect())
 }
 
-fn split_all(ctx: &Context, store: &Arc<dyn Storage>, meta: &SortedKVMeta, a: [i64; 6]) -> Vec<SplitGroup> {
-    let mut s = RangeSplitter::new(ctx, meta.stats().to_vec(), Arc::clone(store), a[0], a[1], a[2], a[3], a[4], a[5]).unwrap();
+fn split_all(
+    ctx: &Context,
+    store: &Arc<dyn Storage>,
+    meta: &SortedKVMeta,
+    a: [i64; 6],
+) -> Vec<SplitGroup> {
+    let mut s = RangeSplitter::new(
+        ctx,
+        meta.stats().to_vec(),
+        Arc::clone(store),
+        a[0],
+        a[1],
+        a[2],
+        a[3],
+        a[4],
+        a[5],
+    )
+    .unwrap();
     let mut out = Vec::new();
     loop {
         let g = s.split_one_ranges_group().unwrap();
@@ -138,7 +179,9 @@ fn normalize_dup_err(err: &str, dup_keys: &BTreeSet<String>) -> String {
         assert!(dup_keys.contains(&hex_of(rest)), "{err}");
         return "duplicate key found: *".to_owned();
     }
-    if let Some(rest) = err.strip_prefix("[Lightning:Restore:ErrFoundDuplicateKey]found duplicate key '") {
+    if let Some(rest) =
+        err.strip_prefix("[Lightning:Restore:ErrFoundDuplicateKey]found duplicate key '")
+    {
         let key = &rest[..rest.find('\'').unwrap()];
         assert!(dup_keys.contains(&hex_of(key)), "{err}");
         return "[Lightning:Restore:ErrFoundDuplicateKey]found duplicate key *".to_owned();
@@ -153,7 +196,12 @@ fn normalize(v: &mut Value, dup_keys: &BTreeSet<String>) {
             load["err"] = json!(normalize_dup_err(e, dup_keys));
         }
         if let Some(Value::Array(kvs)) = load.get_mut("dup_kvs") {
-            kvs.sort_by_key(|kv| (kv["K"].as_str().unwrap().to_owned(), kv["V"].as_str().unwrap().to_owned()));
+            kvs.sort_by_key(|kv| {
+                (
+                    kv["K"].as_str().unwrap().to_owned(),
+                    kv["V"].as_str().unwrap().to_owned(),
+                )
+            });
         }
     }
 }
@@ -161,7 +209,8 @@ fn normalize(v: &mut Value, dup_keys: &BTreeSet<String>) {
 fn run_sort_case(on_dup: OnDuplicateKey) -> Value {
     let ctx = Context::background();
     let dir = tempfile::tempdir().unwrap();
-    let store: Arc<dyn Storage> = Arc::new(LocalStorage::new(dir.path().to_str().unwrap()).unwrap());
+    let store: Arc<dyn Storage> =
+        Arc::new(LocalStorage::new(dir.path().to_str().unwrap()).unwrap());
     let meta = write_group(&ctx, &store);
     let mut out = serde_json::Map::new();
     out.insert("on_dup".into(), json!(on_dup.to_string()));
@@ -176,8 +225,17 @@ fn run_sort_case(on_dup: OnDuplicateKey) -> Value {
     .into_iter()
     .map(|a| split_all(&ctx, &store, &meta, a))
     .collect();
-    out.insert("splits".into(), json!(splits.iter().map(|s| s.iter().map(group_json).collect::<Vec<_>>()).collect::<Vec<_>>()));
-    out.insert("max_overlap".into(), json!(get_max_overlapping_total(meta.stats())));
+    out.insert(
+        "splits".into(),
+        json!(splits
+            .iter()
+            .map(|s| s.iter().map(group_json).collect::<Vec<_>>())
+            .collect::<Vec<_>>()),
+    );
+    out.insert(
+        "max_overlap".into(),
+        json!(get_max_overlapping_total(meta.stats())),
+    );
 
     let merged = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&merged);
@@ -232,8 +290,16 @@ fn run_sort_case(on_dup: OnDuplicateKey) -> Value {
     let groups = &splits[3];
     let mut loads = Vec::new();
     for (gi, g) in groups.iter().enumerate() {
-        let start = if gi == 0 { meta.start_key.clone() } else { groups[gi - 1].end_key_of_group.clone() };
-        let end = if g.end_key_of_group.is_empty() { meta.end_key.clone() } else { g.end_key_of_group.clone() };
+        let start = if gi == 0 {
+            meta.start_key.clone()
+        } else {
+            groups[gi - 1].end_key_of_group.clone()
+        };
+        let end = if g.end_key_of_group.is_empty() {
+            meta.end_key.clone()
+        } else {
+            g.end_key_of_group.clone()
+        };
         let mut job_keys = vec![start.clone()];
         job_keys.extend(g.interior_range_job_keys.iter().cloned());
         job_keys.push(end.clone());
@@ -261,7 +327,13 @@ fn run_sort_case(on_dup: OnDuplicateKey) -> Value {
             let ranges = go_slice(
                 d.sorted_ranges
                     .iter()
-                    .map(|r| json!(format!("{}..{}", String::from_utf8_lossy(&r.start), String::from_utf8_lossy(&r.end))))
+                    .map(|r| {
+                        json!(format!(
+                            "{}..{}",
+                            String::from_utf8_lossy(&r.start),
+                            String::from_utf8_lossy(&r.end)
+                        ))
+                    })
                     .collect(),
             );
             let mut it = d.data.new_iter(&[], &[])?;
@@ -270,7 +342,10 @@ fn run_sort_case(on_dup: OnDuplicateKey) -> Value {
                 kvs.push((String::from_utf8(k).unwrap(), String::from_utf8(v).unwrap()));
             }
             drop(it);
-            let (f, l) = d.data.get_first_and_last_key(b"key-00030", b"key-00060")?.unwrap_or_default();
+            let (f, l) = d
+                .data
+                .get_first_and_last_key(b"key-00030", b"key-00060")?
+                .unwrap_or_default();
             batches.push(json!({
                 "ranges": ranges,
                 "kvs": kvs_json(&kvs),
@@ -297,36 +372,52 @@ fn run_sort_case(on_dup: OnDuplicateKey) -> Value {
     }
     out.insert("loads".into(), json!(loads));
     let mut count = 0;
-    store.walk_dir(&ctx, None, &mut |_, _| {
-        count += 1;
-        Ok(())
-    })
-    .unwrap();
+    store
+        .walk_dir(&ctx, None, &mut |_, _| {
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
     out.insert("file_count".into(), json!(count));
     clean_up_files(&ctx, store.as_ref(), &["7"]).unwrap();
     let mut left = Vec::new();
-    store.walk_dir(&ctx, None, &mut |p, _| {
-        left.push(json!(p));
-        Ok(())
-    })
-    .unwrap();
+    store
+        .walk_dir(&ctx, None, &mut |p, _| {
+            left.push(json!(p));
+            Ok(())
+        })
+        .unwrap();
     out.insert("left_after_cleanup".into(), go_slice(left));
     Value::Object(out)
 }
 
 #[test]
 fn sort_merge_split_and_engine_match_go() {
-    let want: Vec<Value> = go_lines().into_iter().filter(|l| l.get("on_dup").is_some()).collect();
+    let want: Vec<Value> = go_lines()
+        .into_iter()
+        .filter(|l| l.get("on_dup").is_some())
+        .collect();
     // Every key written more than once: keys `k` with 2 or 3 of the 270
     // `(i * 11 + w * 5) % 120` values.
     let mut seen = std::collections::BTreeMap::<String, usize>::new();
     for w in 0..3 {
         for i in 0..90 {
-            *seen.entry(format!("key-{:05}", (i * 11 + w * 5) % 120)).or_default() += 1;
+            *seen
+                .entry(format!("key-{:05}", (i * 11 + w * 5) % 120))
+                .or_default() += 1;
         }
     }
-    let dup_keys: BTreeSet<String> = seen.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k).collect();
-    let on_dups = [OnDuplicateKey::Ignore, OnDuplicateKey::Record, OnDuplicateKey::Remove, OnDuplicateKey::Error];
+    let dup_keys: BTreeSet<String> = seen
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(k, _)| k)
+        .collect();
+    let on_dups = [
+        OnDuplicateKey::Ignore,
+        OnDuplicateKey::Record,
+        OnDuplicateKey::Remove,
+        OnDuplicateKey::Error,
+    ];
     assert_eq!(want.len(), on_dups.len());
     for (on_dup, want) in on_dups.into_iter().zip(want) {
         let (mut got, mut want) = (run_sort_case(on_dup), want);
@@ -350,15 +441,22 @@ fn sorted_kv_meta_merge_keeps_go_nil_slices() {
     m.merge(&empty);
     assert_eq!(m, empty);
     assert_eq!(subtask_meta_path(3, 9), "3/9/meta.json");
-    assert_eq!(plan_meta_path(3, "merge-sort", 1), "3/plan/merge-sort/1/meta.json");
+    assert_eq!(
+        plan_meta_path(3, "merge-sort", 1),
+        "3/plan/merge-sort/1/meta.json"
+    );
     assert_eq!(kv_group_2_index_id("12").unwrap(), 12);
     assert!(kv_group_2_index_id("data").is_err());
 }
 
-type WalkFn = dyn Fn(&Context, &mut dyn FnMut(&str, i64) -> std::result::Result<(), tidb_objstore::Error>) -> std::result::Result<(), tidb_objstore::Error>
+type WalkFn = dyn Fn(
+        &Context,
+        &mut dyn FnMut(&str, i64) -> std::result::Result<(), tidb_objstore::Error>,
+    ) -> std::result::Result<(), tidb_objstore::Error>
     + Send
     + Sync;
-type DeleteFn = dyn Fn(&Context, &[String]) -> std::result::Result<(), tidb_objstore::Error> + Send + Sync;
+type DeleteFn =
+    dyn Fn(&Context, &[String]) -> std::result::Result<(), tidb_objstore::Error> + Send + Sync;
 
 /// Go `cleanupTestStorage`: only `WalkDir` and `DeleteFiles` are answered.
 struct CleanupTestStorage {
@@ -367,10 +465,19 @@ struct CleanupTestStorage {
 }
 
 impl Storage for CleanupTestStorage {
-    fn write_file(&self, _: &Context, _: &str, _: &[u8]) -> std::result::Result<(), tidb_objstore::Error> {
+    fn write_file(
+        &self,
+        _: &Context,
+        _: &str,
+        _: &[u8],
+    ) -> std::result::Result<(), tidb_objstore::Error> {
         unimplemented!()
     }
-    fn read_file(&self, _: &Context, _: &str) -> std::result::Result<Vec<u8>, tidb_objstore::Error> {
+    fn read_file(
+        &self,
+        _: &Context,
+        _: &str,
+    ) -> std::result::Result<Vec<u8>, tidb_objstore::Error> {
         unimplemented!()
     }
     fn file_exists(&self, _: &Context, _: &str) -> std::result::Result<bool, tidb_objstore::Error> {
@@ -387,7 +494,11 @@ impl Storage for CleanupTestStorage {
     ) -> std::result::Result<Box<dyn tidb_objstore::objectio::Reader>, tidb_objstore::Error> {
         unimplemented!()
     }
-    fn delete_files(&self, ctx: &Context, names: &[String]) -> std::result::Result<(), tidb_objstore::Error> {
+    fn delete_files(
+        &self,
+        ctx: &Context,
+        names: &[String],
+    ) -> std::result::Result<(), tidb_objstore::Error> {
         (self.delete_files)(ctx, names)
     }
     fn walk_dir(
@@ -398,7 +509,10 @@ impl Storage for CleanupTestStorage {
     ) -> std::result::Result<(), tidb_objstore::Error> {
         assert_eq!(
             opt.map(|o| format!("{o:?}")),
-            Some(format!("{:?}", tidb_objstore::storeapi::WalkOption::default()))
+            Some(format!(
+                "{:?}",
+                tidb_objstore::storeapi::WalkOption::default()
+            ))
         );
         (self.walk_dir)(ctx, f)
     }
@@ -413,16 +527,27 @@ impl Storage for CleanupTestStorage {
     ) -> std::result::Result<Box<dyn tidb_objstore::objectio::Writer>, tidb_objstore::Error> {
         unimplemented!()
     }
-    fn rename(&self, _: &Context, _: &str, _: &str) -> std::result::Result<(), tidb_objstore::Error> {
+    fn rename(
+        &self,
+        _: &Context,
+        _: &str,
+        _: &str,
+    ) -> std::result::Result<(), tidb_objstore::Error> {
         unimplemented!()
     }
-    fn presign_file(&self, _: &Context, _: &str, _: std::time::Duration) -> std::result::Result<String, tidb_objstore::Error> {
+    fn presign_file(
+        &self,
+        _: &Context,
+        _: &str,
+        _: std::time::Duration,
+    ) -> std::result::Result<String, tidb_objstore::Error> {
         unimplemented!()
     }
 }
 
 fn ctx_error(ctx: &Context) -> std::result::Result<(), tidb_objstore::Error> {
-    ctx.err().map_or(Ok(()), |e| Err(tidb_objstore::Error::other(e.to_string())))
+    ctx.err()
+        .map_or(Ok(()), |e| Err(tidb_objstore::Error::other(e.to_string())))
 }
 
 /// Go `TestCleanUpFilesBatched` (e722f8f1541).
@@ -437,7 +562,14 @@ fn test_clean_up_files_batched() {
             format!("p00000000/subtask2/{i}/0_stat/0")
         }
     };
-    for file_count in [0, 1, BATCH_SIZE, BATCH_SIZE + 1, 2 * BATCH_SIZE, 2 * BATCH_SIZE + 1] {
+    for file_count in [
+        0,
+        1,
+        BATCH_SIZE,
+        BATCH_SIZE + 1,
+        2 * BATCH_SIZE,
+        2 * BATCH_SIZE + 1,
+    ] {
         let batches = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
         let walks = Arc::new(Mutex::new(0));
         let store = CleanupTestStorage {
@@ -468,7 +600,11 @@ fn test_clean_up_files_batched() {
         clean_up_files(&ctx, &store, &["subtask", "subtask2", "subtask"]).unwrap();
         assert_eq!(*walks.lock().unwrap(), 1);
         let batches = batches.lock().unwrap();
-        assert_eq!(batches.len(), file_count.div_ceil(BATCH_SIZE), "files={file_count}");
+        assert_eq!(
+            batches.len(),
+            file_count.div_ceil(BATCH_SIZE),
+            "files={file_count}"
+        );
         let deleted: Vec<String> = batches.iter().flatten().cloned().collect();
         assert_eq!(deleted, (0..file_count).map(file_name).collect::<Vec<_>>());
     }
@@ -482,9 +618,19 @@ fn test_clean_up_files_batched() {
 
     // matching directories
     let store = tidb_objstore::MemStorage::new();
-    let matched =
-        ["subtask/0/meta.json", "subtask2/plan/ingest/1/meta.json", "p00000000/subtask/0/0", "p11111111/subtask2/0_stat/0"];
-    let kept = ["subtask", "subtask-other/meta.json", "p00000000", "p00000002/subtask/0/0", "other/subtask/0/0"];
+    let matched = [
+        "subtask/0/meta.json",
+        "subtask2/plan/ingest/1/meta.json",
+        "p00000000/subtask/0/0",
+        "p11111111/subtask2/0_stat/0",
+    ];
+    let kept = [
+        "subtask",
+        "subtask-other/meta.json",
+        "p00000000",
+        "p00000002/subtask/0/0",
+        "other/subtask/0/0",
+    ];
     for name in matched.iter().chain(&kept) {
         store.write_file(&ctx, name, b"data").unwrap();
     }
@@ -510,10 +656,42 @@ fn test_clean_up_files_errors() {
         want_err: &'static str,
     }
     let cases = [
-        Case { name: "walk", walk_err: true, delete_err_call: 0, cancel: false, want_walked: 1001, want_calls: 1, want_err: "cleanup failed" },
-        Case { name: "full batch", walk_err: false, delete_err_call: 1, cancel: false, want_walked: 1000, want_calls: 1, want_err: "cleanup failed" },
-        Case { name: "final batch", walk_err: false, delete_err_call: 2, cancel: false, want_walked: 1001, want_calls: 2, want_err: "cleanup failed" },
-        Case { name: "canceled", walk_err: false, delete_err_call: 0, cancel: true, want_walked: 1000, want_calls: 1, want_err: "context canceled" },
+        Case {
+            name: "walk",
+            walk_err: true,
+            delete_err_call: 0,
+            cancel: false,
+            want_walked: 1001,
+            want_calls: 1,
+            want_err: "cleanup failed",
+        },
+        Case {
+            name: "full batch",
+            walk_err: false,
+            delete_err_call: 1,
+            cancel: false,
+            want_walked: 1000,
+            want_calls: 1,
+            want_err: "cleanup failed",
+        },
+        Case {
+            name: "final batch",
+            walk_err: false,
+            delete_err_call: 2,
+            cancel: false,
+            want_walked: 1001,
+            want_calls: 2,
+            want_err: "cleanup failed",
+        },
+        Case {
+            name: "canceled",
+            walk_err: false,
+            delete_err_call: 0,
+            cancel: true,
+            want_walked: 1000,
+            want_calls: 1,
+            want_err: "context canceled",
+        },
     ];
     for tc in cases {
         let (ctx, cancel) = Context::with_cancel(&Context::background());
@@ -530,7 +708,11 @@ fn test_clean_up_files_errors() {
                         *walked.lock().unwrap() += 1;
                         f(&format!("subtask/{i}/meta.json"), 1)?;
                     }
-                    if walk_err { Err(tidb_objstore::Error::other("cleanup failed")) } else { Ok(()) }
+                    if walk_err {
+                        Err(tidb_objstore::Error::other("cleanup failed"))
+                    } else {
+                        Ok(())
+                    }
                 })
             },
             delete_files: {

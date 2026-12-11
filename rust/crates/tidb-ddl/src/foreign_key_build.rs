@@ -11,12 +11,12 @@
 //!   `checkTableForeignKeyValidInOwner` (`foreign_key.go:214`) followed by
 //!   `allocateFKIndexID` (`create_table.go:95`).
 
-#[allow(unused_imports)]
-use tidb_ddl_build::foreign_key::*;
-use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_ast::CiString;
 use tidb_datatype::FieldTypeFlags;
+#[allow(unused_imports)]
+use tidb_ddl_build::foreign_key::*;
 use tidb_hack::GoToLower;
+use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_model::column::find_column_info;
 use tidb_model::index::{is_index_prefix_covered_for_foreign_key, IndexInfo};
 use tidb_model::schema_state::SchemaState;
@@ -71,9 +71,7 @@ pub(crate) fn check_table_foreign_key_valid(
             None => {
                 return Err(refusal(tidb_terror::MysqlError::from_terror(
                     &tidb_infoschema::infoschema_errors::ERR_FOREIGN_KEY_CANNOT_OPEN_PARENT
-                        .gen_with_stack_by_args(&[(fk.ref_table.original())
-                            .to_string()
-                            .into()]),
+                        .gen_with_stack_by_args(&[(fk.ref_table.original()).to_string().into()]),
                 )))
             }
         };
@@ -83,7 +81,11 @@ pub(crate) fn check_table_foreign_key_valid(
     check_table_foreign_key(refer, table, fk)
 }
 
-fn lookup(catalog: &SessionExtendedInfoSchema, schema: &str, table: &str) -> Option<tidb_model::GoShared<TableInfo>> {
+fn lookup(
+    catalog: &SessionExtendedInfoSchema,
+    schema: &str,
+    table: &str,
+) -> Option<tidb_model::GoShared<TableInfo>> {
     catalog
         .table_info_by_name(schema, table)
         .map(|(_, table)| table)
@@ -177,17 +179,33 @@ pub(crate) fn check_recover_table_foreign_keys(
     catalog: &SessionExtendedInfoSchema,
     schema: &str,
     recover_info: &tidb_model::RecoverTableInfo,
-    get_table: &dyn Fn(i64, i64) -> Result<Option<tidb_model::TableInfo>, tidb_ddl_build::plan_error::DdlPlanError>,
+    get_table: &dyn Fn(
+        i64,
+        i64,
+    ) -> Result<
+        Option<tidb_model::TableInfo>,
+        tidb_ddl_build::plan_error::DdlPlanError,
+    >,
 ) -> Result<(), tidb_ddl_build::plan_error::DdlPlanError> {
     use tidb_ddl_build::plan_error::DdlPlanError;
     let unsupported = |reason: &str| {
-        DdlPlanError::from(tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[reason.into()]))
+        DdlPlanError::from(
+            tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[reason.into()]),
+        )
     };
-    let Some(tb_info) = recover_info.table_info.as_ref().map(|table| table.read().clone_like_go()) else {
+    let Some(tb_info) = recover_info
+        .table_info
+        .as_ref()
+        .map(|table| table.read().clone_like_go())
+    else {
         return Ok(());
     };
     let name = tb_info.name.lowercase().to_owned();
-    if tb_info.foreign_keys.iter_deref().any(|fk| fk.read().version >= FK_VERSION1) {
+    if tb_info
+        .foreign_keys
+        .iter_deref()
+        .any(|fk| fk.read().version >= FK_VERSION1)
+    {
         // A legacy submitter may already have renamed the table in the job.
         // Only the original metadata can tell a rewritten self-reference
         // from an external reference to the new name.
@@ -195,17 +213,24 @@ pub(crate) fn check_recover_table_foreign_keys(
             || recover_info.old_table_name.is_empty()
             || recover_info.snapshot_ts == 0
         {
-            return Err(unsupported("recover/flashback table without original table metadata"));
+            return Err(unsupported(
+                "recover/flashback table without original table metadata",
+            ));
         }
         if recover_info.old_table_name != name {
             let original = get_table(recover_info.schema_id, tb_info.id)?.ok_or_else(|| {
-                DdlPlanError::from(tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
-                    recover_info.old_schema_name.clone().into(),
-                    recover_info.old_table_name.clone().into(),
-                ]))
+                DdlPlanError::from(
+                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                        .gen_with_stack_by_args(&[
+                            recover_info.old_schema_name.clone().into(),
+                            recover_info.old_table_name.clone().into(),
+                        ]),
+                )
             })?;
             if original.name.lowercase() != recover_info.old_table_name {
-                return Err(unsupported("recover/flashback table with mismatched original table metadata"));
+                return Err(unsupported(
+                    "recover/flashback table with mismatched original table metadata",
+                ));
             }
             for fk in original.foreign_keys.iter_deref() {
                 let fk = fk.read();
@@ -220,18 +245,24 @@ pub(crate) fn check_recover_table_foreign_keys(
     }
     for fk in tb_info.foreign_keys.iter_deref() {
         let fk = fk.read();
-        if fk.version >= FK_VERSION1 && (fk.ref_schema.lowercase() != schema || fk.ref_table.lowercase() != name) {
+        if fk.version >= FK_VERSION1
+            && (fk.ref_schema.lowercase() != schema || fk.ref_table.lowercase() != name)
+        {
             return Err(unsupported("recover/flashback table with foreign keys"));
         }
     }
     if !get_table_referred_foreign_keys(catalog, schema, &name).is_empty() {
-        return Err(unsupported("recover/flashback table referenced by foreign keys"));
+        return Err(unsupported(
+            "recover/flashback table referenced by foreign keys",
+        ));
     }
     Ok(())
 }
 
 /// Go `isPermanentRecoverTableForeignKeyError`.
-pub(crate) fn is_permanent_recover_table_foreign_key_error(error: &tidb_ddl_build::plan_error::DdlPlanError) -> bool {
+pub(crate) fn is_permanent_recover_table_foreign_key_error(
+    error: &tidb_ddl_build::plan_error::DdlPlanError,
+) -> bool {
     [
         &*tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL,
         &*tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS,
@@ -478,22 +509,19 @@ pub(crate) fn check_modify_column_with_foreign_key_constraint(
             let refer_col = refer_col.read();
             if new.code() != refer_col.field_type.code() {
                 return Err(refusal(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_FK_INCOMPATIBLE_COLUMNS.gen_with_stack_by_args(
-                        &[
-                            (new_col.name.original()).to_string().into(),
-                            (ref_cols[i].original()).to_string().into(),
-                            (fk.name.original()).to_string().into(),
-                        ],
-                    ),
+                    &tidb_dbterror::ERR_FK_INCOMPATIBLE_COLUMNS.gen_with_stack_by_args(&[
+                        (new_col.name.original()).to_string().into(),
+                        (ref_cols[i].original()).to_string().into(),
+                        (fk.name.original()).to_string().into(),
+                    ]),
                 )));
             }
             if !is_acceptable_foreign_key_column_change(new_col, original_col, &refer_col) {
                 return Err(refusal(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_FOREIGN_KEY_COLUMN_CANNOT_CHANGE
-                        .gen_with_stack_by_args(&[
-                            (original_col.name.original()).to_string().into(),
-                            (fk.name.original()).to_string().into(),
-                        ]),
+                    &tidb_dbterror::ERR_FOREIGN_KEY_COLUMN_CANNOT_CHANGE.gen_with_stack_by_args(&[
+                        (original_col.name.original()).to_string().into(),
+                        (fk.name.original()).to_string().into(),
+                    ]),
                 )));
             }
         }
@@ -511,9 +539,11 @@ pub(crate) fn check_modify_column_with_foreign_key_constraint(
             };
             let child_tbl_info = child_tbl_info.read();
             // Go `model.FindFKInfoByName`.
-            let Some(fk) = child_tbl_info.foreign_keys.iter_deref().find(|fk| {
-                fk.read().name.lowercase() == referred_fk.child_fk_name.lowercase()
-            }) else {
+            let Some(fk) = child_tbl_info
+                .foreign_keys
+                .iter_deref()
+                .find(|fk| fk.read().name.lowercase() == referred_fk.child_fk_name.lowercase())
+            else {
                 continue;
             };
             let fk_cols = fk.read().cols.snapshot();
@@ -526,13 +556,11 @@ pub(crate) fn check_modify_column_with_foreign_key_constraint(
             let child_col = child_col.read();
             if new.code() != child_col.field_type.code() {
                 return Err(refusal(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_FK_INCOMPATIBLE_COLUMNS.gen_with_stack_by_args(
-                        &[
-                            (child_col.name.original()).to_string().into(),
-                            (original_col.name.original()).to_string().into(),
-                            (referred_fk.child_fk_name.original()).to_string().into(),
-                        ],
-                    ),
+                    &tidb_dbterror::ERR_FK_INCOMPATIBLE_COLUMNS.gen_with_stack_by_args(&[
+                        (child_col.name.original()).to_string().into(),
+                        (original_col.name.original()).to_string().into(),
+                        (referred_fk.child_fk_name.original()).to_string().into(),
+                    ]),
                 )));
             }
             if !is_acceptable_foreign_key_column_change(new_col, original_col, &child_col) {

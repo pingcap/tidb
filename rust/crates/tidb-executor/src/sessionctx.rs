@@ -64,14 +64,10 @@ pub trait SessionContext {
     fn set_system_var(&mut self, name: &str, value: String) -> Result<(), crate::DriverError>;
     /// Go `GlobalVarsAccessor.SetGlobalSysVar`: validate and store a GLOBAL
     /// value, running the variable's hooks and notifying the domain.
-    fn set_global_sys_var(&mut self, name: &str, value: String)
-        -> Result<(), crate::DriverError>;
+    fn set_global_sys_var(&mut self, name: &str, value: String) -> Result<(), crate::DriverError>;
     /// Go `GlobalVarsAccessor.SetInstanceSysVar`.
-    fn set_instance_sys_var(
-        &mut self,
-        name: &str,
-        value: String,
-    ) -> Result<(), crate::DriverError>;
+    fn set_instance_sys_var(&mut self, name: &str, value: String)
+        -> Result<(), crate::DriverError>;
     /// Go `SetExecutor.setSysVariable`'s `tidb_service_scope` tail: the
     /// node's DXF meta (`dist_framework_meta`) takes the new scope as its
     /// role, through the task manager's `InitMetaSession`.

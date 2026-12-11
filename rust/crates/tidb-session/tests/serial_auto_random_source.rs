@@ -150,11 +150,7 @@ fn auto_random_is_incompatible_with_auto_increment_and_default() {
         "create table t (a bigint auto_random(2) primary key default 5)",
         "create table t (a bigint auto_random(2) default 5, b int, primary key (a, b) clustered)",
     ] {
-        assert_invalid_auto_random(
-            &mut tk,
-            sql,
-            "auto_random is incompatible with default",
-        );
+        assert_invalid_auto_random(&mut tk, sql, "auto_random is incompatible with default");
     }
 }
 
@@ -185,18 +181,17 @@ fn auto_random_shard_bit_bounds_are_enforced_at_create() {
         "create table t (a bigint auto_random(0) primary key)",
         "create table t (a bigint auto_random(0), b int, primary key (a, b) clustered)",
     ] {
-        assert_invalid_auto_random(
-            &mut tk,
-            sql,
-            "the value of auto_random should be positive",
-        );
+        assert_invalid_auto_random(&mut tk, sql, "the value of auto_random should be positive");
     }
 
     // Go `serial_test.go:1151`: a negative shard count is a parser:1064
     // before DDL validation. This tier also refuses at parse (1064); the
     // near-text in the message is this tier's own shape, so only the code
     // is pinned.
-    tk.must_get_err_code("create table t (a bigint auto_random(-1) primary key)", 1064);
+    tk.must_get_err_code(
+        "create table t (a bigint auto_random(-1) primary key)",
+        1064,
+    );
 }
 
 /// Go `serial_test.go:1176-1200`: the accepted spellings — basic single and
@@ -238,13 +233,19 @@ fn auto_random_modify_column_transitions_follow_check_autorandom() {
     // Increasing shard bits is allowed, on a single-column ...
     tk.must_exec("create table t (a bigint auto_random(5) primary key)");
     for bits in [8, 10, 12] {
-        tk.must_exec(&format!("alter table t modify a bigint auto_random({bits})"));
+        tk.must_exec(&format!(
+            "alter table t modify a bigint auto_random({bits})"
+        ));
     }
     drop_table(&mut tk);
     // ... and on a composite clustered key.
-    tk.must_exec("create table t (a bigint auto_random(5), b char(255), primary key (a, b) clustered)");
+    tk.must_exec(
+        "create table t (a bigint auto_random(5), b char(255), primary key (a, b) clustered)",
+    );
     for bits in [8, 10, 12] {
-        tk.must_exec(&format!("alter table t modify a bigint auto_random({bits})"));
+        tk.must_exec(&format!(
+            "alter table t modify a bigint auto_random({bits})"
+        ));
     }
     drop_table(&mut tk);
 
@@ -296,7 +297,9 @@ fn auto_random_modify_column_transitions_follow_check_autorandom() {
         "adding/dropping/modifying auto_random is not supported",
     );
     drop_table(&mut tk);
-    tk.must_exec("create table t (a bigint, b char, c bigint auto_random(3), primary key(c, a) clustered)");
+    tk.must_exec(
+        "create table t (a bigint, b char, c bigint auto_random(3), primary key(c, a) clustered)",
+    );
     assert_invalid_auto_random(
         &mut tk,
         "alter table t modify column c bigint",

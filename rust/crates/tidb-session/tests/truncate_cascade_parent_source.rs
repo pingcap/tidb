@@ -5,7 +5,9 @@
 use tidb_session::Session;
 
 fn setup(session: &mut Session) {
-    session.run("set global tidb_enable_check_constraint = off").unwrap();
+    session
+        .run("set global tidb_enable_check_constraint = off")
+        .unwrap();
     session.run("create table p (a int primary key)").unwrap();
     session
         .run("create table c (x int primary key, pa int, foreign key (pa) references p(a) on delete cascade)")

@@ -19,9 +19,9 @@ use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::binding_cache::SharedBindingCache;
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
-use crate::binding_cache::SharedBindingCache;
 
 /// Go pkg/bindinfo.Lease, independent of the schema lease.
 const BINDING_LEASE: Duration = crate::binding_operator::LEASE;
@@ -99,7 +99,9 @@ impl ClusterBindings for StoredBindings {
             .ok()
             .and_then(|value| value.parse().ok())
             .unwrap_or_else(|| self.cache.load().mem_capacity());
-        self.cache.load().update_storage_rows(rows, quota, full_load);
+        self.cache
+            .load()
+            .update_storage_rows(rows, quota, full_load);
         *self
             .record_range
             .write()
@@ -122,7 +124,8 @@ impl ClusterBindings for StoredBindings {
         {
             return Ok(());
         }
-        self.sessions.write_usage(&self.cache.load().get_all_bindings())
+        self.sessions
+            .write_usage(&self.cache.load().get_all_bindings())
     }
     fn close(&self) {
         self.cache.load().close();
@@ -264,7 +267,10 @@ impl BindingReloader {
                 }));
                 target.close();
                 if let Err(payload) = result {
-                    tidb_logutil::log_recovered_panic("globalBindHandleWorkerLoop", payload.as_ref());
+                    tidb_logutil::log_recovered_panic(
+                        "globalBindHandleWorkerLoop",
+                        payload.as_ref(),
+                    );
                 }
             })
             .map_err(|error| {

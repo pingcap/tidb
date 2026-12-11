@@ -22,8 +22,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
-use tidb_datatype::{Datum, StringDatum, Time, TimeType, MAX_FSP};
 use tidb_charset::Collation;
+use tidb_datatype::{Datum, StringDatum, Time, TimeType, MAX_FSP};
 use tidb_goruntime::go_hex;
 use tidb_resourcegrouptag::decode_resource_group_tag;
 use tikv_client::DeadlockError;
@@ -248,11 +248,11 @@ pub static GLOBAL_DEADLOCK_HISTORY: LazyLock<DeadlockHistory> =
 mod tests {
     use std::sync::Arc;
 
+    use tidb_charset::Collation;
     use tidb_datatype::{CoreTime, Datum, StringDatum, Time, TimeType};
-use tidb_charset::Collation;
+    use tidb_kv::ResourceGroupTagBuilder;
     use tikv_client::proto::{deadlock::WaitForEntry, kvrpcpb};
     use tikv_client::DeadlockError;
-    use tidb_kv::ResourceGroupTagBuilder;
 
     use super::{err_deadlock_to_deadlock_record, DeadlockHistory, DeadlockRecord, WaitChainItem};
 
@@ -548,12 +548,10 @@ use tidb_charset::Collation;
             });
             for _ in 0..120 {
                 history.push(record(time));
-                assert!(
-                    history
-                        .get_all()
-                        .windows(2)
-                        .all(|pair| pair[0].id + 1 == pair[1].id)
-                );
+                assert!(history
+                    .get_all()
+                    .windows(2)
+                    .all(|pair| pair[0].id + 1 == pair[1].id));
             }
         });
         assert_eq!(held[0].id, 1);

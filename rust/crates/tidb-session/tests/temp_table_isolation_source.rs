@@ -11,7 +11,9 @@ fn temporary_tables_are_session_local() {
     let mut first = Session::new();
     let mut second = Session::new();
 
-    first.run("create temporary table tmp_t (a int primary key)").unwrap();
+    first
+        .run("create temporary table tmp_t (a int primary key)")
+        .unwrap();
     first.run("insert into tmp_t values (100)").unwrap();
     assert_eq!(rows(&mut first, "select a from tmp_t"), "100");
 
@@ -23,7 +25,9 @@ fn temporary_tables_are_session_local() {
 
     // The second session's own `tmp_t` is independent data under the same
     // name; the first session's is untouched.
-    second.run("create temporary table tmp_t (a int primary key)").unwrap();
+    second
+        .run("create temporary table tmp_t (a int primary key)")
+        .unwrap();
     second.run("insert into tmp_t values (200)").unwrap();
     assert_eq!(rows(&mut second, "select a from tmp_t"), "200");
     assert_eq!(rows(&mut first, "select a from tmp_t"), "100");

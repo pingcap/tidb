@@ -57,7 +57,8 @@ impl DatumCell<'_> {
             | FieldTypeCode::TinyBlob
             | FieldTypeCode::MediumBlob
             | FieldTypeCode::LongBlob => {
-                self.column.write_string_datum(self.row, field_type.collation(), datum);
+                self.column
+                    .write_string_datum(self.row, field_type.collation(), datum);
             }
             code => self.datum_with_type(code, field_type, datum),
         }
@@ -148,9 +149,12 @@ impl DatumCell<'_> {
             | FieldTypeCode::LongBlob
             | FieldTypeCode::Bit => {}
             FieldTypeCode::Json => {
-                let value = self.column.json_cell(self.row, true)
+                let value = self
+                    .column
+                    .json_cell(self.row, true)
                     .ok_or_else(|| self.invalid_cell(col_idx, field_type, "empty JSON cell"))?;
-                let value = value.validate_layout()
+                let value = value
+                    .validate_layout()
                     .map_err(|error| self.invalid_cell(col_idx, field_type, error))?;
                 *datum = Datum::Json(value);
                 return Ok(());
@@ -183,7 +187,9 @@ impl DatumCell<'_> {
                     .map_err(|error| self.invalid_cell(col_idx, field_type, error))?;
             }
             FieldTypeCode::VectorFloat32 => {
-                let value = self.column.try_vector_cell(self.row)
+                let value = self
+                    .column
+                    .try_vector_cell(self.row)
                     .map_err(|error| self.invalid_cell(col_idx, field_type, error))?;
                 *datum = Datum::VectorFloat32(value);
                 return Ok(());
@@ -524,7 +530,9 @@ impl<'a> Row<'a> {
     ) -> Option<CellBytes<'static>> {
         let column = self.chunk?.column_slots().get(col_idx)?.read();
         match range {
-            Some(range) => column.retain_cell_bytes(self.idx, Some(range)).map(CellBytes::retained),
+            Some(range) => column
+                .retain_cell_bytes(self.idx, Some(range))
+                .map(CellBytes::retained),
             None => column.try_snapshot_var_cell(self.idx),
         }
     }
@@ -575,7 +583,11 @@ impl<'a> Row<'a> {
         col_idx: usize,
         range: std::ops::Range<usize>,
     ) -> Option<(bytes::Bytes, Option<tidb_datatype::EncodedJSONLayout>)> {
-        self.chunk?.column_slots().get(col_idx)?.owned_column()?.retain_json_slice(self.idx, range)
+        self.chunk?
+            .column_slots()
+            .get(col_idx)?
+            .owned_column()?
+            .retain_json_slice(self.idx, range)
     }
 
     /// Go `GetVectorFloat32`.
@@ -673,7 +685,11 @@ impl<'a> Row<'a> {
     pub fn datum_with_buffer(&self, col_idx: usize, field_type: &FieldType, datum: &mut Datum) {
         let slot = &self.expect_chunk().column_slots()[col_idx];
         let mut write = |column: &crate::column::Column| {
-            DatumCell { column, row: self.idx }.datum_with_buffer(field_type, datum);
+            DatumCell {
+                column,
+                row: self.idx,
+            }
+            .datum_with_buffer(field_type, datum);
         };
         if let Some(column) = slot.owned_column() {
             write(column);
@@ -740,8 +756,9 @@ impl<'a> Row<'a> {
                 match field_type.eval_type() {
                     EvalType::Int => {
                         let mut digits = itoa::Buffer::new();
-                        output
-                            .extend_from_slice(digits.format(column.get_int64(self.idx)).as_bytes());
+                        output.extend_from_slice(
+                            digits.format(column.get_int64(self.idx)).as_bytes(),
+                        );
                     }
                     EvalType::String => {
                         let cell = column.get_bytes(self.idx);
@@ -759,11 +776,13 @@ impl<'a> Row<'a> {
                         output.extend_from_slice(column.get_time(self.idx).to_string().as_bytes());
                     }
                     EvalType::Decimal => {
-                        output.extend_from_slice(&column.get_my_decimal(self.idx).to_string_bytes());
+                        output
+                            .extend_from_slice(&column.get_my_decimal(self.idx).to_string_bytes());
                     }
                     EvalType::Duration => {
                         output.extend_from_slice(
-                            column.get_duration(self.idx, field_type.decimal())
+                            column
+                                .get_duration(self.idx, field_type.decimal())
                                 .to_string()
                                 .as_bytes(),
                         );
@@ -773,9 +792,7 @@ impl<'a> Row<'a> {
                     }
                     EvalType::Real => {
                         let (value, bits) = match field_type.code() {
-                            FieldTypeCode::Float => {
-                                (f64::from(column.get_float32(self.idx)), 32)
-                            }
+                            FieldTypeCode::Float => (f64::from(column.get_float32(self.idx)), 32),
                             FieldTypeCode::Double => (column.get_float64(self.idx), 64),
                             _ => unreachable!("only FLOAT and DOUBLE have real eval type"),
                         };

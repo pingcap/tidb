@@ -43,9 +43,7 @@ impl ReorgSessionVars {
                         Ok(tidb_timeutil::TimeZone::Named(zone)) => {
                             tidb_datatype::SessionTimeZone::Named(zone)
                         }
-                        Ok(tidb_timeutil::TimeZone::Local) => {
-                            tidb_datatype::SessionTimeZone::Local
-                        }
+                        Ok(tidb_timeutil::TimeZone::Local) => tidb_datatype::SessionTimeZone::Local,
                         Ok(tidb_timeutil::TimeZone::Fixed { name, offset_secs }) => {
                             tidb_datatype::SessionTimeZone::Fixed { name, offset_secs }
                         }
@@ -186,11 +184,17 @@ pub trait DdlSessionPool: Send + Sync {
     /// # Errors
     ///
     /// The statement's error.
-    fn load_global_vars(&self, names: &[&str]) -> Result<Vec<(String, String)>, tidb_terror::MysqlError> {
+    fn load_global_vars(
+        &self,
+        names: &[&str],
+    ) -> Result<Vec<(String, String)>, tidb_terror::MysqlError> {
         let mut sql = "SELECT HIGH_PRIORITY variable_name, variable_value from mysql.global_variables where variable_name in (".to_owned();
         sql.push_str(&vec!["%?"; names.len()].join(", "));
         sql.push(')');
-        let args = names.iter().map(|name| tidb_sqlescape::SqlArg::String(name.as_bytes())).collect::<Vec<_>>();
+        let args = names
+            .iter()
+            .map(|name| tidb_sqlescape::SqlArg::String(name.as_bytes()))
+            .collect::<Vec<_>>();
         Ok(self
             .exec_restricted_sql_with(&sql, &args)?
             .into_iter()
@@ -213,7 +217,9 @@ pub trait DdlSessionPool: Send + Sync {
     ///
     /// The pool has no session to hand out.
     fn get(&self) -> Result<Box<dyn DdlSysSession>, tidb_terror::MysqlError> {
-        Err(tidb_terror::MysqlError::unknown("not restricted SQL executor"))
+        Err(tidb_terror::MysqlError::unknown(
+            "not restricted SQL executor",
+        ))
     }
 
     /// Go `sctx.GetStore().CurrentVersion(kv.GlobalTxnScope)` on one of the

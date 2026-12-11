@@ -41,7 +41,8 @@ fn truncate_table_empties_the_rows_and_the_table_stays_live() {
 
     tk.must_exec("insert truncate_table values (3, 3), (4, 4)");
     // Go :493: only the post-truncate rows are there.
-    tk.must_query("select * from truncate_table").check(["3 3", "4 4"]);
+    tk.must_query("select * from truncate_table")
+        .check(["3 3", "4 4"]);
 }
 
 /// Go `tiflash_replica_test.go:440-474::TestCreateTableWithLike2`, the TiFlash
@@ -55,7 +56,10 @@ fn truncate_table_empties_the_rows_and_the_table_stays_live() {
 #[test]
 fn create_table_like_copies_tiflash_replica_settings_clearing_availability() {
     // Test for table has tiflash  replica.
-    let _store_count = enable_failpoint("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount", "return(true)");
+    let _store_count = enable_failpoint(
+        "github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount",
+        "return(true)",
+    );
     let mut tk = TestKit::new();
     tk.must_exec("drop table if exists t1,t2;");
     tk.must_exec("create table t1 (a int) partition by hash(a) partitions 2;");
@@ -63,9 +67,13 @@ fn create_table_like_copies_tiflash_replica_settings_clearing_availability() {
     let t1 = kv_table(&tk, "t1");
     // Mock for all partitions replica was available.
     let partition_ids = t1
-        .meta().read().get_partition_info()
+        .meta()
+        .read()
+        .get_partition_info()
         .expect("source table is partitioned")
-        .read().definitions.snapshot()
+        .read()
+        .definitions
+        .snapshot()
         .iter()
         .map(|definition| definition.id)
         .collect::<Vec<_>>();
@@ -102,7 +110,10 @@ fn create_table_like_copies_tiflash_replica_settings_clearing_availability() {
 /// to read from TiKV (`buildDataSource`).
 #[test]
 fn enforced_mpp_says_why_tiflash_is_not_read_like_go() {
-    let _store_count = enable_failpoint("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount", "return(true)");
+    let _store_count = enable_failpoint(
+        "github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount",
+        "return(true)",
+    );
     let mut tk = TestKit::new();
     tk.must_exec("drop table if exists t");
     tk.must_exec("create table t(a int, b int as (a+1), c enum('xx', 'yy'), d bit(1))");
@@ -152,8 +163,13 @@ fn table_id(tk: &mut TestKit, table: &str) -> String {
 /// as the job runs; a zero count is the rule's delete.
 #[test]
 fn tiflash_replica_jobs_set_pd_rules_through_infosync() {
-    use tidb_domain_infosync::tiflash_manager::{init_tiflash_replica_manager, MockTiFlashReplicaManagerCtx};
-    let _store_count = enable_failpoint("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount", "return(true)");
+    use tidb_domain_infosync::tiflash_manager::{
+        init_tiflash_replica_manager, MockTiFlashReplicaManagerCtx,
+    };
+    let _store_count = enable_failpoint(
+        "github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount",
+        "return(true)",
+    );
     let mut tk = TestKit::new();
     let manager = std::sync::Arc::new(MockTiFlashReplicaManagerCtx::default());
     init_tiflash_replica_manager(Some(manager.clone()));
@@ -215,7 +231,11 @@ fn enforce_mpp_warning4() {
     ];
     for (sql, want) in cases {
         if sql.starts_with("set") {
-            for statement in sql.split(';').map(str::trim).filter(|statement| !statement.is_empty()) {
+            for statement in sql
+                .split(';')
+                .map(str::trim)
+                .filter(|statement| !statement.is_empty())
+            {
                 tk.must_exec(statement);
             }
             continue;
@@ -249,14 +269,22 @@ fn mpp_full_outer_join_kit() -> TestKit {
 /// Go master `findMPPFullOuterHashJoin`: the plan's TiFlash full outer hash
 /// join, which must be an MPP shuffle join.
 fn mpp_full_outer_hash_join(tk: &mut TestKit, sql: &str) -> Vec<String> {
-    let plan: Vec<Vec<String>> = tk.must_query(&format!("explain format='brief' {sql}")).rows().to_vec();
+    let plan: Vec<Vec<String>> = tk
+        .must_query(&format!("explain format='brief' {sql}"))
+        .rows()
+        .to_vec();
     let join = plan
         .iter()
-        .find(|row| row[0].contains("HashJoin") && row[2] == "mpp[tiflash]" && row[4].starts_with("full outer join"))
+        .find(|row| {
+            row[0].contains("HashJoin")
+                && row[2] == "mpp[tiflash]"
+                && row[4].starts_with("full outer join")
+        })
         .unwrap_or_else(|| panic!("expected MPP TiFlash full outer hash join: {plan:?}"));
     // A shuffle join hashes both inputs: no broadcast exchange below it.
     assert!(
-        plan.iter().all(|row| !row[4].contains("ExchangeType: Broadcast")),
+        plan.iter()
+            .all(|row| !row[4].contains("ExchangeType: Broadcast")),
         "{plan:?}"
     );
     join.clone()
@@ -303,12 +331,20 @@ fn mpp_full_outer_join_output_is_not_hash_partitioned() {
         .must_query("explain format='brief' select /*+ shuffle_join(t1, t2), read_from_storage(tiflash[t1, t2]) */ t1.a, count(*) from t1 full outer join t2 on t1.a = t2.a group by t1.a")
         .rows()
         .to_vec();
-    let agg = plan.iter().position(|row| row[0].contains("HashAgg")).expect("aggregation");
-    let join = plan.iter().position(|row| row[0].contains("HashJoin")).expect("join");
+    let agg = plan
+        .iter()
+        .position(|row| row[0].contains("HashAgg"))
+        .expect("aggregation");
+    let join = plan
+        .iter()
+        .position(|row| row[0].contains("HashJoin"))
+        .expect("join");
     assert!(
-        plan[agg..join].iter().any(|row| row[0].contains("ExchangeSender")
-            && row[4].contains("ExchangeType: HashPartition")
-            && row[4].contains("Hash Cols: [name: test.t1.a")),
+        plan[agg..join]
+            .iter()
+            .any(|row| row[0].contains("ExchangeSender")
+                && row[4].contains("ExchangeType: HashPartition")
+                && row[4].contains("Hash Cols: [name: test.t1.a")),
         "{plan:#?}"
     );
 }

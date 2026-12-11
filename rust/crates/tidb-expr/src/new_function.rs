@@ -444,13 +444,13 @@ mod tests {
     };
     use crate::column::Column;
     use crate::constant::{Constant, ParamMarker};
-    use tidb_exprctx::context::NoColumns;
     use crate::expr_util::{FunctionBuilder, RealFunctionBuilder};
     use crate::expression::Expression;
     use crate::scalar_function::ScalarFunction;
     use crate::{Columns, EvalError};
     use tidb_ast::CiString;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
+    use tidb_exprctx::context::NoColumns;
 
     /// Go's `types.NewFieldType(mysql.TypeNull)` NULL literal: the untyped
     /// NULL that `typeInferForNull` rewrites.
@@ -543,7 +543,10 @@ mod tests {
                 "lt",
                 FieldType::new(FieldTypeCode::LongLong),
                 vec![not_null_double_column(), int_constant(value)],
-            ).unwrap().into_scalar_function().unwrap()
+            )
+            .unwrap()
+            .into_scalar_function()
+            .unwrap()
         };
         let funcs = vec![make(0), make(1)];
         let expected = funcs.clone();
@@ -908,13 +911,12 @@ mod tests {
             panic!("a cast node, got {built:?}");
         };
         assert_eq!(function.func_name.lowercase(), "cast");
-        let direct =
-            crate::builtin_cast::build_cast_function(
-                &crate::builtin::UnfoldedBuildContext,
-                not_null_double_column(),
-                target,
-            )
-            .unwrap();
+        let direct = crate::builtin_cast::build_cast_function(
+            &crate::builtin::UnfoldedBuildContext,
+            not_null_double_column(),
+            target,
+        )
+        .unwrap();
         assert_eq!(format!("{built:?}"), format!("{direct:?}"));
     }
 
@@ -1052,7 +1054,10 @@ mod tests {
                 "minus",
                 FieldType::new(FieldTypeCode::LongLong),
                 func.args,
-            ).unwrap().into_scalar_function().unwrap())
+            )
+            .unwrap()
+            .into_scalar_function()
+            .unwrap())
         };
         let replaced = new_function_with_init(
             &NoColumns,

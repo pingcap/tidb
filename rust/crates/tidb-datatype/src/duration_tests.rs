@@ -15,10 +15,10 @@
 use super::{truncate_overflow_mysql_time, DurationOverflow, MAX_TIME_NANOS, MIN_TIME_NANOS};
 
 use super::{
-    can_fallback_to_datetime, can_fallback_to_date_time, parse_duration,
-    parse_mysql_duration, round_duration_fsp, DurationDateTimeFallbackKind, DurationParseError,
-    DurationParseEvent, DurationRoundError, FieldTypeCode, MySqlDuration, ScalarConversionError,
-    ScalarConversionEvent, TimeType,
+    can_fallback_to_date_time, can_fallback_to_datetime, parse_duration, parse_mysql_duration,
+    round_duration_fsp, DurationDateTimeFallbackKind, DurationParseError, DurationParseEvent,
+    DurationRoundError, FieldTypeCode, MySqlDuration, ScalarConversionError, ScalarConversionEvent,
+    TimeType,
 };
 
 #[test]

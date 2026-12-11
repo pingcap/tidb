@@ -13,7 +13,10 @@ fn update_moves_a_hash_bucket() {
         .run("create table t (a int primary key) partition by hash(a) partitions 3")
         .unwrap();
     session.run("insert into t values (1), (4)").unwrap();
-    assert_eq!(rows(&mut session, "select a from t partition (p1) order by a"), "1;4");
+    assert_eq!(
+        rows(&mut session, "select a from t partition (p1) order by a"),
+        "1;4"
+    );
 
     session.run("update t set a = 5 where a = 4").unwrap();
     assert_eq!(rows(&mut session, "select a from t partition (p1)"), "1");

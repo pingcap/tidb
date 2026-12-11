@@ -19,8 +19,8 @@
 use std::sync::Arc;
 
 use tidb_session::domain::real_tikv_node::{node_accounts, RunConfiguredNodeError};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_session::domain::unistore_node::*;
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 use crate::sql_node::ConcurrentSqlNode;
 
@@ -157,7 +157,9 @@ pub fn run_unistore_cluster_session(
                 auto_id: None,
                 mvcc: factory.region_store.clone(),
                 cluster_upgrade: crate::node_status::cluster_upgrade(&factory),
-                flash_replica_deprecated: Some(crate::node_status::flash_replica_deprecated(&factory)),
+                flash_replica_deprecated: Some(crate::node_status::flash_replica_deprecated(
+                    &factory,
+                )),
                 extract_handle: factory.get_extract_handle(),
                 metrics_profile: Some(crate::node_status::metrics_profile_session(&factory)),
                 gc_resolve_locks: Some({
@@ -169,8 +171,13 @@ pub fn run_unistore_cluster_session(
                         Arc::new(opener.clone()),
                     );
                     Arc::new(move |safe_point| {
-                        tidb_gcworker::run_resolve_locks(gc_deps.clone(), safe_point, "testGCWorker", 3)
-                            .map_err(|error| error.to_string())
+                        tidb_gcworker::run_resolve_locks(
+                            gc_deps.clone(),
+                            safe_point,
+                            "testGCWorker",
+                            3,
+                        )
+                        .map_err(|error| error.to_string())
                     })
                 }),
                 schema_reload: {
@@ -180,7 +187,10 @@ pub fn run_unistore_cluster_session(
             },
         ) {
             Ok(server) => {
-                crate::http_status::init_mpp_coordinator_server_addr(&config.status_host, config.status_port);
+                crate::http_status::init_mpp_coordinator_server_addr(
+                    &config.status_host,
+                    config.status_port,
+                );
                 Some(server)
             }
             Err(error) => {
@@ -200,13 +210,17 @@ pub fn run_unistore_cluster_session(
         .map(|syncer| syncer.get_local_server_info().static_info.id.clone())
         .unwrap_or_default();
     let _endpoint_check = crate::advertised_status::start(&crate::advertised_status::Options {
-        status_port: _status_server.as_ref().map(|server| server.local_addr().port()),
+        status_port: _status_server
+            .as_ref()
+            .map(|server| server.local_addr().port()),
         advertise_address: &config.advertise_address,
         local_id: &local_id,
         report_status: config.report_status,
         security: &config.cluster_security,
     });
-    let address = node.local_addr().map_err(|error| RunConfiguredNodeError::Node(Box::new(error)))?;
+    let address = node
+        .local_addr()
+        .map_err(|error| RunConfiguredNodeError::Node(Box::new(error)))?;
     let shutdown = node.shutdown_handle();
     let last_signal =
         crate::shutdown_signal::install(move || shutdown.shutdown()).map_err(|error| {
@@ -222,7 +236,9 @@ pub fn run_unistore_cluster_session(
         stats_receipt.loaded,
         stats_receipt.pseudo,
     );
-    let result = node.run().map_err(|error| RunConfiguredNodeError::Node(Box::new(error)));
+    let result = node
+        .run()
+        .map_err(|error| RunConfiguredNodeError::Node(Box::new(error)));
     // Go `Domain.Close` stops the TTL job manager first.
     drop(ttl_job_manager);
     drop(mv_service);

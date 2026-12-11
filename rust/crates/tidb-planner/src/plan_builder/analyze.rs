@@ -237,7 +237,8 @@ impl Default for AnalyzePlanVars {
             enable_ddl_analyze_exec_opt: false,
             analyze_skip_column_types: BTreeSet::new(),
             persist_analyze_options: true,
-            analyze_column_options: tidb_vardef::tidb_vars::DEF_TIDB_ANALYZE_COLUMN_OPTIONS.to_owned(),
+            analyze_column_options: tidb_vardef::tidb_vars::DEF_TIDB_ANALYZE_COLUMN_OPTIONS
+                .to_owned(),
         }
     }
 }
@@ -311,7 +312,10 @@ fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<AnalyzeOpt
                 opt_map.insert(opt_type, v);
             }
             AnalyzeOptionType::SampleRate | AnalyzeOptionType::NdvRate => {
-                let f_val = opt.value.parse::<f64>().map_err(|error| errorf(error.to_string()))?;
+                let f_val = opt
+                    .value
+                    .parse::<f64>()
+                    .map_err(|error| errorf(error.to_string()))?;
                 let limit = f64::from_bits(analyze_option_limit(opt_type));
                 if f_val <= 0.0 || f_val > limit {
                     return Err(errorf(format!(
@@ -417,7 +421,10 @@ pub fn get_physical_ids_and_partition_names(
     if partition_names.is_empty() {
         return Ok((
             definitions.iter().map(|def| def.id).collect(),
-            definitions.iter().map(|def| def.name.original().to_owned()).collect(),
+            definitions
+                .iter()
+                .map(|def| def.name.original().to_owned())
+                .collect(),
         ));
     }
     let mut ids = Vec::with_capacity(partition_names.len());
@@ -456,23 +463,29 @@ struct TableNameW {
 
 /// Go `tblInfo.Columns[offset]`.
 fn column_at(table: &TableInfo, offset: i64) -> Option<GoShared<ColumnInfo>> {
-    usize::try_from(offset).ok().and_then(|offset| table.columns.get(offset))
+    usize::try_from(offset)
+        .ok()
+        .and_then(|offset| table.columns.get(offset))
 }
 
 /// Go `addColumnsWithVirtualExprs`: adds the columns of `virtual_columns`'
 /// virtual expressions to `cols`, following virtual columns among them. A
 /// virtual generated column's expression reads the columns it depends on.
-fn add_columns_with_virtual_exprs(table: &TableInfo, cols: &mut CalcOnceMap, virtual_columns: Vec<GoShared<ColumnInfo>>) {
+fn add_columns_with_virtual_exprs(
+    table: &TableInfo,
+    cols: &mut CalcOnceMap,
+    virtual_columns: Vec<GoShared<ColumnInfo>>,
+) {
     let mut pending = virtual_columns;
     while let Some(column) = pending.pop() {
         let column = column.read();
         for dependency in column.dependences.snapshot() {
-            let Ok(dependency) = dependency.as_utf8() else { continue };
-            let Some(base) = table
-                .columns
-                .iter_deref()
-                .find(|candidate| candidate.read().name.lowercase() == tidb_hack::go_to_lower(dependency))
-            else {
+            let Ok(dependency) = dependency.as_utf8() else {
+                continue;
+            };
+            let Some(base) = table.columns.iter_deref().find(|candidate| {
+                candidate.read().name.lowercase() == tidb_hack::go_to_lower(dependency)
+            }) else {
                 continue;
             };
             let (id, is_virtual) = {
@@ -495,7 +508,10 @@ fn get_col_offset_for_analyze(cols_info: &[GoShared<ColumnInfo>], col_id: i64) -
 }
 
 /// Go `getColumnListFromSet`.
-fn get_column_list_from_set(table: &TableInfo, col_set: &BTreeSet<i64>) -> Vec<GoShared<ColumnInfo>> {
+fn get_column_list_from_set(
+    table: &TableInfo,
+    col_set: &BTreeSet<i64>,
+) -> Vec<GoShared<ColumnInfo>> {
     table
         .columns
         .iter_deref()
@@ -510,7 +526,9 @@ fn is_special_global_index(index: &IndexInfo, table: &TableInfo) -> bool {
 
 impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     fn analyze_plan_vars(&self) -> AnalyzePlanVars {
-        self.session_ctx.map(|session| session.analyze_plan_vars()).unwrap_or_default()
+        self.session_ctx
+            .map(|session| session.analyze_plan_vars())
+            .unwrap_or_default()
     }
 
     fn append_analyze_warning(&self, message: String) {
@@ -518,10 +536,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 
     /// Go `buildAnalyze`.
-    pub(crate) fn build_analyze(&mut self, analyze: &tidb_ast::AnalyzeTableStmt) -> Result<Analyze, PlanError> {
+    pub(crate) fn build_analyze(
+        &mut self,
+        analyze: &tidb_ast::AnalyzeTableStmt,
+    ) -> Result<Analyze, PlanError> {
         if analyze.no_write_to_binlog {
             return Err(PlanError::from(
-                tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&["[NO_WRITE_TO_BINLOG | LOCAL]".into()]),
+                tidb_plannererrors::ERR_NOT_SUPPORTED_YET
+                    .gen_with_stack_by_args(&["[NO_WRITE_TO_BINLOG | LOCAL]".into()]),
             ));
         }
         let vars = self.analyze_plan_vars();
@@ -531,7 +553,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let opts = handle_analyze_options(&analyze.options)?;
         if let Some(bits) = opts.get(&AnalyzeOptionType::NdvRate) {
             if f64::from_bits(*bits) < 1.0
-                && tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD.load(std::sync::atomic::Ordering::SeqCst) == 0
+                && tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == 0
             {
                 return Err(errorf(format!(
                     "sampled NDV is disabled because {} is 0",
@@ -547,8 +571,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if let tidb_ast::AnalyzeTarget::Index(_) = &analyze.target {
             // Go `buildAnalyzeIndex` / `buildAnalyzeAllIndex`.
             let tbl_info = tables[0].table_info.read().clone();
-            let (physical_ids, _) = get_physical_ids_and_partition_names(&tbl_info, &analyze.partitions)?;
-            if !self.analyze_version_matches_for_physical_ids(&tbl_info, &physical_ids, stats_version) {
+            let (physical_ids, _) =
+                get_physical_ids_and_partition_names(&tbl_info, &analyze.partitions)?;
+            if !self.analyze_version_matches_for_physical_ids(
+                &tbl_info,
+                &physical_ids,
+                stats_version,
+            ) {
                 self.append_analyze_version_overwrite_warning();
             }
         }
@@ -560,22 +589,37 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let (schema, name) = match path {
             [name] => (self.source.current_database().to_owned(), name.clone()),
             [schema, name] => (schema.clone(), name.clone()),
-            _ => return Err(errorf(format!("`{}` does not name a table", path.join(".")))),
+            _ => {
+                return Err(errorf(format!(
+                    "`{}` does not name a table",
+                    path.join(".")
+                )))
+            }
         };
         if schema.is_empty() {
-            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+            return Err(PlanError::from(
+                tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
+            ));
         }
         let table = self
             .source
-            .try_find_table(&tidb_hack::go_to_lower(&schema), &tidb_hack::go_to_lower(&name))
+            .try_find_table(
+                &tidb_hack::go_to_lower(&schema),
+                &tidb_hack::go_to_lower(&name),
+            )
             .map_err(PlanError::from)?
             .and_then(|table| table.table_info.clone());
         let Some(table_info) = table else {
             return Err(PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[schema.as_str().into(), name.as_str().into()]),
+                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                    .gen_with_stack_by_args(&[schema.as_str().into(), name.as_str().into()]),
             ));
         };
-        Ok(TableNameW { schema, name, table_info })
+        Ok(TableNameW {
+            schema,
+            name,
+            table_info,
+        })
     }
 
     /// Go `buildAnalyzeTable`.
@@ -588,7 +632,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         vars: &AnalyzePlanVars,
     ) -> Result<Analyze, PlanError> {
         // Go `Analyze{Opts: opts}.Init(b.ctx, b.getSelectOffset())`.
-        let mut p = Analyze { id: self.plan_ids.alloc(), opts, ..Analyze::default() };
+        let mut p = Analyze {
+            id: self.plan_ids.alloc(),
+            opts,
+            ..Analyze::default()
+        };
         let use_persisted_options = vars.persist_analyze_options;
         // Construct tasks for each table.
         for tbl in tables {
@@ -597,10 +645,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 (info.is_view(), info.is_sequence())
             };
             if is_view {
-                return Err(errorf(format!("analyze view {} is not supported now", tbl.name)));
+                return Err(errorf(format!(
+                    "analyze view {} is not supported now",
+                    tbl.name
+                )));
             }
             if is_sequence {
-                return Err(errorf(format!("analyze sequence {} is not supported now", tbl.name)));
+                return Err(errorf(format!(
+                    "analyze sequence {} is not supported now",
+                    tbl.name
+                )));
             }
             // Go master `CheckMViewReadable`.
             crate::util::check_mview_readable(
@@ -626,7 +680,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 
     /// Go `analyzeVersionMatchesForPhysicalIDs`.
-    fn analyze_version_matches_for_physical_ids(&self, tbl_info: &TableInfo, physical_ids: &[i64], version: i64) -> bool {
+    fn analyze_version_matches_for_physical_ids(
+        &self,
+        tbl_info: &TableInfo,
+        physical_ids: &[i64],
+        version: i64,
+    ) -> bool {
         let Some(session) = self.session_ctx else {
             return true;
         };
@@ -670,7 +729,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             tidb_ast::AnalyzeTarget::Columns(names) => (ColumnChoice::List, names.as_slice()),
             // Go `buildAnalyze` never reads `HistogramOperation`: the
             // statement keeps the default choice and only its names count.
-            tidb_ast::AnalyzeTarget::Histogram { columns, .. } => (ColumnChoice::Default, columns.as_slice()),
+            tidb_ast::AnalyzeTarget::Histogram { columns, .. } => {
+                (ColumnChoice::Default, columns.as_slice())
+            }
             _ => (ColumnChoice::Default, &[][..]),
         };
         let ast_col_list = get_analyze_column_list(column_names, tbl)?;
@@ -678,17 +739,21 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut predicate_cols = CalcOnceMap::default();
         let mut must_analyzed_cols = CalcOnceMap::default();
         let is_partitioned = tbl.table_info.read().get_partition_info().is_some();
-        let mut target_physical_ids_version_match =
-            self.analyze_version_matches_for_physical_ids(&tbl.table_info.read(), &physical_ids, version);
+        let mut target_physical_ids_version_match = self.analyze_version_matches_for_physical_ids(
+            &tbl.table_info.read(),
+            &physical_ids,
+            version,
+        );
         if !is_analyze_table && vars.dynamic_prune && is_partitioned {
             // Dynamic partition analyze later merges all partitions into
             // table-level stats, so the rewrite decision follows the
             // table-level stats.
-            let table_version_matches = self
-                .session_ctx
-                .is_none_or(|session| session.analyze_version_matches_for_table(&tbl.table_info.read(), version));
+            let table_version_matches = self.session_ctx.is_none_or(|session| {
+                session.analyze_version_matches_for_table(&tbl.table_info.read(), version)
+            });
             if !table_version_matches {
-                (physical_ids, partition_names) = get_physical_ids_and_partition_names(&tbl.table_info.read(), &[])?;
+                (physical_ids, partition_names) =
+                    get_physical_ids_and_partition_names(&tbl.table_info.read(), &[])?;
                 self.append_analyze_warning(
                     "The analyze version from the session is not compatible with the existing statistics of the table. TiDB will analyze all partitions to rewrite the table statistics with the session-selected version".to_owned(),
                 );
@@ -729,25 +794,47 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let tbl_info = tbl.table_info.read().clone();
         if need_analyze_cols {
             if index_flag {
-                self.append_analyze_warning("The version 2 would collect all statistics not only the selected indexes".to_owned());
+                self.append_analyze_warning(
+                    "The version 2 would collect all statistics not only the selected indexes"
+                        .to_owned(),
+                );
             }
             // Build tasks for each partition.
             for (i, physical_id) in physical_ids.iter().copied().enumerate() {
-                let id = if physical_id == tbl_info.id { NON_PARTITION_TABLE_ID } else { physical_id };
+                let id = if physical_id == tbl_info.id {
+                    NON_PARTITION_TABLE_ID
+                } else {
+                    physical_id
+                };
                 let info = AnalyzeInfo {
                     db_name: tbl.schema.clone(),
                     table_name: tbl.name.clone(),
                     partition_name: partition_names[i].clone(),
-                    table_id: AnalyzeTableID { table_id: tbl_info.id, partition_id: id },
+                    table_id: AnalyzeTableID {
+                        table_id: tbl_info.id,
+                        partition_id: id,
+                    },
                     stats_version: version,
                     v2_options: options_map.get(&physical_id).cloned(),
                 };
-                let exec_cols_info = cols_info_map.get(&physical_id).cloned().unwrap_or_else(|| ast_cols_info.clone());
-                let (exec_cols_info, skip_cols_info) =
-                    self.filter_skip_column_types(exec_cols_info, tbl, &mut must_analyzed_cols, vars);
+                let exec_cols_info = cols_info_map
+                    .get(&physical_id)
+                    .cloned()
+                    .unwrap_or_else(|| ast_cols_info.clone());
+                let (exec_cols_info, skip_cols_info) = self.filter_skip_column_types(
+                    exec_cols_info,
+                    tbl,
+                    &mut must_analyzed_cols,
+                    vars,
+                );
                 let all_columns = tbl_info.columns.len() == exec_cols_info.len();
-                let (indexes, independent_indexes, special) =
-                    self.get_modified_indexes_info_for_analyze(&tbl_info, all_columns, &exec_cols_info, vars);
+                let (indexes, independent_indexes, special) = self
+                    .get_modified_indexes_info_for_analyze(
+                        &tbl_info,
+                        all_columns,
+                        &exec_cols_info,
+                        vars,
+                    );
                 special_global_indexes = special;
                 analyze_plan.col_tasks.push(AnalyzeColumnsTask {
                     cols_info: exec_cols_info,
@@ -771,18 +858,29 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // Non-global indexes are covered by the loop; the global ones
                 // are handled here.
                 for index_info in special_global_indexes {
-                    analyze_plan.idx_tasks.extend(generate_index_tasks(&index_info, tbl, first_table_name, version));
+                    analyze_plan.idx_tasks.extend(generate_index_tasks(
+                        &index_info,
+                        tbl,
+                        first_table_name,
+                        version,
+                    ));
                 }
             } else {
                 // `analyze table t index idx1[, idx2]` over global indexes.
                 for idx_name in index_names {
-                    let Some(idx) = tbl_info.find_index_by_name(&tidb_hack::go_to_lower(idx_name)) else {
+                    let Some(idx) = tbl_info.find_index_by_name(&tidb_hack::go_to_lower(idx_name))
+                    else {
                         continue;
                     };
                     if !is_special_global_index(&idx.read(), &tbl_info) {
                         continue;
                     }
-                    analyze_plan.idx_tasks.extend(generate_index_tasks(&idx, tbl, first_table_name, version));
+                    analyze_plan.idx_tasks.extend(generate_index_tasks(
+                        &idx,
+                        tbl,
+                        first_table_name,
+                        version,
+                    ));
                 }
             }
         }
@@ -790,7 +888,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 
     /// Go `checkIsAllSpecialGlobalIndex`.
-    fn check_is_all_special_global_index(&self, analyze: &tidb_ast::AnalyzeTableStmt, tbl: &TableNameW) -> Result<bool, PlanError> {
+    fn check_is_all_special_global_index(
+        &self,
+        analyze: &tidb_ast::AnalyzeTableStmt,
+        tbl: &TableNameW,
+    ) -> Result<bool, PlanError> {
         let tidb_ast::AnalyzeTarget::Index(index_names) = &analyze.target else {
             // Go's `else` branch over an empty `IndexNames`.
             return Ok(true);
@@ -818,8 +920,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let idx = table.find_index_by_name(&tidb_hack::go_to_lower(idx_name));
                 let Some(idx) = idx.filter(|idx| idx.read().state == SchemaState::PUBLIC) else {
                     return Err(PlanError::from(
-                        tidb_plannererrors::ERR_ANALYZE_MISS_INDEX
-                            .gen_with_stack_by_args(&[idx_name.as_str().into(), tbl.name.as_str().into()]),
+                        tidb_plannererrors::ERR_ANALYZE_MISS_INDEX.gen_with_stack_by_args(&[
+                            idx_name.as_str().into(),
+                            tbl.name.as_str().into(),
+                        ]),
                     ));
                 };
                 let idx = idx.read();
@@ -853,7 +957,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<(Vec<GoShared<ColumnInfo>>, Vec<GoShared<ColumnInfo>>), PlanError> {
         let table = tbl.table_info.read().clone();
         let all = || table.columns.iter_deref().collect::<Vec<_>>();
-        if must_all_columns && warning && matches!(column_choice, ColumnChoice::Predicate | ColumnChoice::List) {
+        if must_all_columns
+            && warning
+            && matches!(column_choice, ColumnChoice::Predicate | ColumnChoice::List)
+        {
             self.append_analyze_warning(format!(
                 "Table {}.{} has version 1 statistics so all the columns must be analyzed to overwrite the current statistics",
                 tidb_hack::go_to_lower(&tbl.schema),
@@ -861,31 +968,53 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             ));
         }
         match column_choice {
-            ColumnChoice::Default => match vars.analyze_column_options.to_ascii_uppercase().as_str() {
-                "ALL" => Ok((all(), Vec::new())),
-                "PREDICATE" => Ok((
-                    self.get_columns_based_on_predicate_columns(tbl, predicate_cols, must_analyzed_cols, must_all_columns)?,
-                    Vec::new(),
-                )),
-                _ => Ok((all(), Vec::new())),
-            },
+            ColumnChoice::Default => {
+                match vars.analyze_column_options.to_ascii_uppercase().as_str() {
+                    "ALL" => Ok((all(), Vec::new())),
+                    "PREDICATE" => Ok((
+                        self.get_columns_based_on_predicate_columns(
+                            tbl,
+                            predicate_cols,
+                            must_analyzed_cols,
+                            must_all_columns,
+                        )?,
+                        Vec::new(),
+                    )),
+                    _ => Ok((all(), Vec::new())),
+                }
+            }
             ColumnChoice::All => Ok((all(), Vec::new())),
             ColumnChoice::Predicate => Ok((
-                self.get_columns_based_on_predicate_columns(tbl, predicate_cols, must_analyzed_cols, must_all_columns)?,
+                self.get_columns_based_on_predicate_columns(
+                    tbl,
+                    predicate_cols,
+                    must_analyzed_cols,
+                    must_all_columns,
+                )?,
                 Vec::new(),
             )),
             ColumnChoice::List => {
-                let mut col_set = specified_cols.iter().map(|col| col.read().id).collect::<BTreeSet<_>>();
-                let must_analyzed = self.get_must_analyzed_columns(tbl, must_analyzed_cols, vars).clone();
+                let mut col_set = specified_cols
+                    .iter()
+                    .map(|col| col.read().id)
+                    .collect::<BTreeSet<_>>();
+                let must_analyzed = self
+                    .get_must_analyzed_columns(tbl, must_analyzed_cols, vars)
+                    .clone();
                 if warning {
-                    let missing = must_analyzed.difference(&col_set).copied().collect::<BTreeSet<_>>();
+                    let missing = must_analyzed
+                        .difference(&col_set)
+                        .copied()
+                        .collect::<BTreeSet<_>>();
                     if !missing.is_empty() {
                         let missing_names = table
                             .columns
                             .iter_deref()
                             .filter_map(|col| {
                                 let col = col.read();
-                                missing.contains(&col.id).then(|| col.name.original().to_owned())
+                                missing
+                                    .contains(&col.id)
+                                    .then(|| col.name.original().to_owned())
                             })
                             .collect::<Vec<_>>();
                         self.append_analyze_warning(format!(
@@ -918,7 +1047,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
         let mut col_set = self.get_predicate_columns(tbl, predicate_cols)?.clone();
         let vars = self.analyze_plan_vars();
-        col_set.extend(self.get_must_analyzed_columns(tbl, must_analyzed_cols, &vars).iter().copied());
+        col_set.extend(
+            self.get_must_analyzed_columns(tbl, must_analyzed_cols, &vars)
+                .iter()
+                .copied(),
+        );
         Ok(get_column_list_from_set(&table, &col_set))
     }
 
@@ -942,12 +1075,15 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // A public index can always be analyzed; a write-reorg one
                 // only under `EnableDDLAnalyzeExecOpt`.
                 let index_state_analyzable = idx.state == SchemaState::PUBLIC
-                    || (idx.state == SchemaState::WRITE_REORGANIZATION && vars.enable_ddl_analyze_exec_opt);
+                    || (idx.state == SchemaState::WRITE_REORGANIZATION
+                        && vars.enable_ddl_analyze_exec_opt);
                 if idx.mv_index || idx.is_columnar_index() || !index_state_analyzable {
                     continue;
                 }
                 for idx_col in idx.columns.iter_deref() {
-                    let Some(col_info) = column_at(&table, idx_col.read().offset) else { continue };
+                    let Some(col_info) = column_at(&table, idx_col.read().offset) else {
+                        continue;
+                    };
                     cols.data.insert(col_info.read().id);
                     if col_info.read().is_virtual_generated() {
                         virtual_columns.push(col_info);
@@ -966,7 +1102,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     }
 
     /// Go `getPredicateColumns`.
-    fn get_predicate_columns<'m>(&self, tbl: &TableNameW, cols: &'m mut CalcOnceMap) -> Result<&'m BTreeSet<i64>, PlanError> {
+    fn get_predicate_columns<'m>(
+        &self,
+        tbl: &TableNameW,
+        cols: &'m mut CalcOnceMap,
+    ) -> Result<&'m BTreeSet<i64>, PlanError> {
         if cols.calculated {
             return Ok(&cols.data);
         }
@@ -985,7 +1125,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         } else {
             let mut virtual_columns = Vec::new();
             for id in col_list {
-                let Some(column_info) = table.columns.iter_deref().find(|col| col.read().id == id) else {
+                let Some(column_info) = table.columns.iter_deref().find(|col| col.read().id == id)
+                else {
                     continue;
                 };
                 cols.data.insert(id);
@@ -1009,14 +1150,19 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         all_columns: bool,
         cols_info: &[GoShared<ColumnInfo>],
         vars: &AnalyzePlanVars,
-    ) -> (Vec<GoShared<IndexInfo>>, Vec<GoShared<IndexInfo>>, Vec<GoShared<IndexInfo>>) {
+    ) -> (
+        Vec<GoShared<IndexInfo>>,
+        Vec<GoShared<IndexInfo>>,
+        Vec<GoShared<IndexInfo>>,
+    ) {
         let mut idxs_info = Vec::new();
         let mut independent_idxs_info = Vec::new();
         let mut special_global_idxs_info = Vec::new();
         for origin_idx in tbl_info.indices.iter_deref() {
             let origin = origin_idx.read();
             let index_state_analyzable = origin.state == SchemaState::PUBLIC
-                || (origin.state == SchemaState::WRITE_REORGANIZATION && vars.enable_ddl_analyze_exec_opt);
+                || (origin.state == SchemaState::WRITE_REORGANIZATION
+                    && vars.enable_ddl_analyze_exec_opt);
             if !index_state_analyzable {
                 continue;
             }
@@ -1043,7 +1189,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // Go's `idx.Clone()` copies the columns, leaving the table's.
             let idx = origin.clone_like_go();
             for idx_col in idx.columns.iter_deref() {
-                let col_id = column_at(tbl_info, idx_col.read().offset).map_or(-1, |col| col.read().id);
+                let col_id =
+                    column_at(tbl_info, idx_col.read().offset).map_or(-1, |col| col.read().id);
                 idx_col.write().offset = get_col_offset_for_analyze(cols_info, col_id);
             }
             idxs_info.push(GoShared::new(idx));
@@ -1062,7 +1209,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         vars: &AnalyzePlanVars,
     ) -> (Vec<GoShared<ColumnInfo>>, Vec<GoShared<ColumnInfo>>) {
         let skip_types = &vars.analyze_skip_column_types;
-        let must_analyze = self.get_must_analyzed_columns(tbl, must_analyzed_cols, vars).clone();
+        let must_analyze = self
+            .get_must_analyzed_columns(tbl, must_analyzed_cols, vars)
+            .clone();
         let mut result = Vec::new();
         let mut skip_col = Vec::new();
         for col_info in origin {
@@ -1070,7 +1219,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let col = col_info.read();
                 (
                     col.field_type.code() == tidb_datatype::FieldTypeCode::VectorFloat32,
-                    skip_types.contains(tidb_datatype::type_to_str(col.field_type.code(), col.field_type.charset_name())),
+                    skip_types.contains(tidb_datatype::type_to_str(
+                        col.field_type.code(),
+                        col.field_type.charset_name(),
+                    )),
                     must_analyze.contains(&col.id),
                 )
             };
@@ -1101,7 +1253,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let decodable_from_storage = col.generated_stored && keep;
                     !decodable_from_storage
                         && col.dependences.snapshot().iter().any(|dep| {
-                            dep.as_utf8().is_ok_and(|dep| skip_col_names.contains(&tidb_hack::go_to_lower(dep)))
+                            dep.as_utf8().is_ok_and(|dep| {
+                                skip_col_names.contains(&tidb_hack::go_to_lower(dep))
+                            })
                         })
                 } else {
                     false
@@ -1132,29 +1286,46 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         must_analyzed_cols: &mut CalcOnceMap,
         must_all_columns: bool,
         vars: &AnalyzePlanVars,
-    ) -> Result<(BTreeMap<i64, V2AnalyzeOptions>, BTreeMap<i64, Vec<GoShared<ColumnInfo>>>), PlanError> {
+    ) -> Result<
+        (
+            BTreeMap<i64, V2AnalyzeOptions>,
+            BTreeMap<i64, Vec<GoShared<ColumnInfo>>>,
+        ),
+        PlanError,
+    > {
         let mut options_map = BTreeMap::new();
         let mut cols_info_map = BTreeMap::new();
         if !persist {
             return Ok((options_map, cols_info_map));
         }
-        let (mut ast_opts, mut ast_col_choice, mut ast_col_list) = (ast_opts.clone(), ast_col_choice, ast_col_list.to_vec());
-        if !is_analyze_table && vars.dynamic_prune && (!ast_opts.is_empty() || ast_col_choice != ColumnChoice::Default) {
+        let (mut ast_opts, mut ast_col_choice, mut ast_col_list) =
+            (ast_opts.clone(), ast_col_choice, ast_col_list.to_vec());
+        if !is_analyze_table
+            && vars.dynamic_prune
+            && (!ast_opts.is_empty() || ast_col_choice != ColumnChoice::Default)
+        {
             ast_opts = AnalyzeOpts::new();
             ast_col_choice = ColumnChoice::Default;
             ast_col_list = Vec::new();
-            self.append_analyze_warning("Ignore columns and options when analyze partition in dynamic mode".to_owned());
+            self.append_analyze_warning(
+                "Ignore columns and options when analyze partition in dynamic mode".to_owned(),
+            );
         }
         let table_id = tbl.table_info.read().id;
         // Get the analyze options which are saved in mysql.analyze_options.
-        let (tbl_saved_opts, tbl_saved_col_choice, tbl_saved_col_list) = self.get_saved_analyze_opts(table_id, tbl)?;
+        let (tbl_saved_opts, tbl_saved_col_choice, tbl_saved_col_list) =
+            self.get_saved_analyze_opts(table_id, tbl)?;
         let mut tbl_opts = tbl_saved_opts.clone();
         let mut tbl_col_choice = tbl_saved_col_choice;
         let mut tbl_col_list = tbl_saved_col_list.clone();
         if is_analyze_table {
             tbl_opts = merge_analyze_options(&ast_opts, &tbl_saved_opts);
-            (tbl_col_choice, tbl_col_list) =
-                pick_column_list(ast_col_choice, &ast_col_list, tbl_saved_col_choice, &tbl_saved_col_list);
+            (tbl_col_choice, tbl_col_list) = pick_column_list(
+                ast_col_choice,
+                &ast_col_list,
+                tbl_saved_col_choice,
+                &tbl_saved_col_list,
+            );
         }
         let tbl_filled_opts = fill_analyze_options(&tbl_opts);
         let (tbl_cols_info, tbl_col_list) = self.get_full_analyze_columns_info(
@@ -1199,16 +1370,25 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 cols_info_map.insert(physical_id, tbl_cols_info.clone());
                 continue;
             }
-            let (par_saved_opts, par_saved_col_choice, par_saved_col_list) = self.get_saved_analyze_opts(physical_id, tbl)?;
+            let (par_saved_opts, par_saved_col_choice, par_saved_col_list) =
+                self.get_saved_analyze_opts(physical_id, tbl)?;
             // Merge partition level options with table level options first.
             let saved_opts = merge_analyze_options(&par_saved_opts, &tbl_saved_opts);
-            let (saved_col_choice, saved_col_list) =
-                pick_column_list(par_saved_col_choice, &par_saved_col_list, tbl_saved_col_choice, &tbl_saved_col_list);
+            let (saved_col_choice, saved_col_list) = pick_column_list(
+                par_saved_col_choice,
+                &par_saved_col_list,
+                tbl_saved_col_choice,
+                &tbl_saved_col_list,
+            );
             // Then merge statement level options.
             let merged_opts = merge_analyze_options(&ast_opts, &saved_opts);
             let filled_merged_opts = fill_analyze_options(&merged_opts);
-            let (final_col_choice, merged_col_list) =
-                pick_column_list(ast_col_choice, &ast_col_list, saved_col_choice, &saved_col_list);
+            let (final_col_choice, merged_col_list) = pick_column_list(
+                ast_col_choice,
+                &ast_col_list,
+                saved_col_choice,
+                &saved_col_list,
+            );
             let (final_cols_info, final_col_list) = self.get_full_analyze_columns_info(
                 tbl,
                 final_col_choice,
@@ -1283,15 +1463,25 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             _ => b"",
         };
         match col_type {
-            b"ALL" => Ok((analyze_options, ColumnChoice::All, tbl.table_info.read().columns.iter_deref().collect())),
+            b"ALL" => Ok((
+                analyze_options,
+                ColumnChoice::All,
+                tbl.table_info.read().columns.iter_deref().collect(),
+            )),
             b"LIST" => {
-                let col_id_strs = row.get(5).and_then(tidb_datatype::Datum::as_raw_bytes).unwrap_or_default();
+                let col_id_strs = row
+                    .get(5)
+                    .and_then(tidb_datatype::Datum::as_raw_bytes)
+                    .unwrap_or_default();
                 let table = tbl.table_info.read();
                 let col_list = String::from_utf8_lossy(col_id_strs)
                     .split(',')
                     .filter_map(|col_id_str| {
                         let col_id = col_id_str.parse::<i64>().unwrap_or(0);
-                        table.columns.iter_deref().find(|col| col.read().id == col_id)
+                        table
+                            .columns
+                            .iter_deref()
+                            .find(|col| col.read().id == col_id)
                     })
                     .collect();
                 Ok((analyze_options, ColumnChoice::List, col_list))
@@ -1303,7 +1493,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 }
 
 /// Go `getAnalyzeColumnList`.
-fn get_analyze_column_list(specified_columns: &[String], tbl: &TableNameW) -> Result<Vec<GoShared<ColumnInfo>>, PlanError> {
+fn get_analyze_column_list(
+    specified_columns: &[String],
+    tbl: &TableNameW,
+) -> Result<Vec<GoShared<ColumnInfo>>, PlanError> {
     let table = tbl.table_info.read();
     specified_columns
         .iter()
@@ -1314,8 +1507,10 @@ fn get_analyze_column_list(specified_columns: &[String], tbl: &TableNameW) -> Re
                 .find(|col| col.read().name.lowercase() == tidb_hack::go_to_lower(col_name))
                 .ok_or_else(|| {
                     PlanError::from(
-                        tidb_plannererrors::ERR_ANALYZE_MISS_COLUMN
-                            .gen_with_stack_by_args(&[col_name.as_str().into(), table.name.original().into()]),
+                        tidb_plannererrors::ERR_ANALYZE_MISS_COLUMN.gen_with_stack_by_args(&[
+                            col_name.as_str().into(),
+                            table.name.original().into(),
+                        ]),
                     )
                 })
         })
@@ -1339,7 +1534,10 @@ fn generate_index_tasks(
             db_name: first_table_name.schema.clone(),
             table_name: first_table_name.name.clone(),
             partition_name: String::new(),
-            table_id: AnalyzeTableID { table_id, partition_id: NON_PARTITION_TABLE_ID },
+            table_id: AnalyzeTableID {
+                table_id,
+                partition_id: NON_PARTITION_TABLE_ID,
+            },
             stats_version: version,
             v2_options: None,
         },
@@ -1353,12 +1551,15 @@ mod tests {
     use tidb_model::{GoShared, TableInfo};
 
     use super::{
-        fill_analyze_options, get_physical_ids_and_partition_names, handle_analyze_options, merge_analyze_options,
-        AnalyzeOptionType, AnalyzeOpts, CMSKETCH_SIZE_LIMIT,
+        fill_analyze_options, get_physical_ids_and_partition_names, handle_analyze_options,
+        merge_analyze_options, AnalyzeOptionType, AnalyzeOpts, CMSKETCH_SIZE_LIMIT,
     };
 
     fn option(value: &str, kind: tidb_ast::AnalyzeOptionKind) -> tidb_ast::AnalyzeOption {
-        tidb_ast::AnalyzeOption { value: value.to_owned(), kind }
+        tidb_ast::AnalyzeOption {
+            value: value.to_owned(),
+            kind,
+        }
     }
 
     /// Go `mergeAnalyzeOptions` then `fillAnalyzeOptions`: a statement option
@@ -1370,15 +1571,24 @@ mod tests {
             (AnalyzeOptionType::NumTopN, 0),
             (AnalyzeOptionType::SampleRate, 0.25f64.to_bits()),
         ]);
-        let statement = AnalyzeOpts::from([(AnalyzeOptionType::NumBuckets, 11), (AnalyzeOptionType::NumSamples, 9)]);
+        let statement = AnalyzeOpts::from([
+            (AnalyzeOptionType::NumBuckets, 11),
+            (AnalyzeOptionType::NumSamples, 9),
+        ]);
         let merged = merge_analyze_options(&statement, &saved);
         assert_eq!(merged.get(&AnalyzeOptionType::NumBuckets), Some(&11));
         assert_eq!(merged.get(&AnalyzeOptionType::NumTopN), Some(&0));
         assert_eq!(merged.get(&AnalyzeOptionType::NumSamples), Some(&9));
-        assert_eq!(merged.get(&AnalyzeOptionType::SampleRate), Some(&0.25f64.to_bits()));
+        assert_eq!(
+            merged.get(&AnalyzeOptionType::SampleRate),
+            Some(&0.25f64.to_bits())
+        );
         let filled = fill_analyze_options(&AnalyzeOpts::new());
         assert_eq!(filled.get(&AnalyzeOptionType::CmSketchWidth), Some(&2048));
-        assert_eq!(filled.get(&AnalyzeOptionType::SampleRate), Some(&(-1f64).to_bits()));
+        assert_eq!(
+            filled.get(&AnalyzeOptionType::SampleRate),
+            Some(&(-1f64).to_bits())
+        );
     }
 
     /// Go `analyzeOptionLimit`'s CMSketch bound, `kv.TxnEntrySizeLimit /
@@ -1386,10 +1596,15 @@ mod tests {
     #[test]
     fn legacy_cms_options_keep_go_size_limit() {
         assert_eq!(CMSKETCH_SIZE_LIMIT, 6 * 1024 * 1024 / 5);
-        for kind in [tidb_ast::AnalyzeOptionKind::CmSketchWidth, tidb_ast::AnalyzeOptionKind::CmSketchDepth] {
-            handle_analyze_options(&[option(&CMSKETCH_SIZE_LIMIT.to_string(), kind)]).expect("the boundary is accepted");
-            let error = handle_analyze_options(&[option(&(CMSKETCH_SIZE_LIMIT + 1).to_string(), kind)])
-                .expect_err("one above the boundary is refused");
+        for kind in [
+            tidb_ast::AnalyzeOptionKind::CmSketchWidth,
+            tidb_ast::AnalyzeOptionKind::CmSketchDepth,
+        ] {
+            handle_analyze_options(&[option(&CMSKETCH_SIZE_LIMIT.to_string(), kind)])
+                .expect("the boundary is accepted");
+            let error =
+                handle_analyze_options(&[option(&(CMSKETCH_SIZE_LIMIT + 1).to_string(), kind)])
+                    .expect_err("one above the boundary is refused");
             assert!(error.message().contains(&CMSKETCH_SIZE_LIMIT.to_string()));
         }
         assert_eq!(
@@ -1413,8 +1628,16 @@ mod tests {
             partition: Some(GoShared::new(PartitionInfo {
                 enable: true,
                 definitions: vec![
-                    PartitionDefinition { id: 11, name: CiString::new("p0"), ..PartitionDefinition::default() },
-                    PartitionDefinition { id: 12, name: CiString::new("p1"), ..PartitionDefinition::default() },
+                    PartitionDefinition {
+                        id: 11,
+                        name: CiString::new("p0"),
+                        ..PartitionDefinition::default()
+                    },
+                    PartitionDefinition {
+                        id: 12,
+                        name: CiString::new("p1"),
+                        ..PartitionDefinition::default()
+                    },
                 ]
                 .into(),
                 ..PartitionInfo::default()
@@ -1426,17 +1649,30 @@ mod tests {
             (vec![11, 12], vec!["p0".to_owned(), "p1".to_owned()])
         );
         assert_eq!(
-            get_physical_ids_and_partition_names(&table, &["P1".to_owned(), "p0".to_owned()]).unwrap().0,
+            get_physical_ids_and_partition_names(&table, &["P1".to_owned(), "p0".to_owned()])
+                .unwrap()
+                .0,
             vec![12, 11]
         );
         assert_eq!(
-            get_physical_ids_and_partition_names(&table, &["missing".to_owned()]).unwrap_err().message(),
+            get_physical_ids_and_partition_names(&table, &["missing".to_owned()])
+                .unwrap_err()
+                .message(),
             "can not found the specified partition name missing in the table definition"
         );
-        let plain = TableInfo { id: 20, name: CiString::new("plain"), ..TableInfo::default() };
-        assert_eq!(get_physical_ids_and_partition_names(&plain, &[]).unwrap(), (vec![20], vec![String::new()]));
+        let plain = TableInfo {
+            id: 20,
+            name: CiString::new("plain"),
+            ..TableInfo::default()
+        };
         assert_eq!(
-            get_physical_ids_and_partition_names(&plain, &["p0".to_owned()]).unwrap_err().message(),
+            get_physical_ids_and_partition_names(&plain, &[]).unwrap(),
+            (vec![20], vec![String::new()])
+        );
+        assert_eq!(
+            get_physical_ids_and_partition_names(&plain, &["p0".to_owned()])
+                .unwrap_err()
+                .message(),
             "Partition management on a not partitioned table is not possible"
         );
     }

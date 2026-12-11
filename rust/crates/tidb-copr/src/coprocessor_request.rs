@@ -25,8 +25,8 @@ use tidb_proto::{CoprocessorKeyRange, CoprocessorRequest, KvrpcContext, StoreBat
 use tikv_client::request::{ApiV2Codec, KeyMode, Keyspace};
 
 use crate::key_ranges::KeyRanges;
-use tidb_kv::KvRequestMetadata;
 use tidb_kv::KeyRange;
+use tidb_kv::KvRequestMetadata;
 
 /// A dependency-closed coprocessor request envelope.
 ///
@@ -408,7 +408,8 @@ mod tests {
             ranges: vec![
                 KeyRange::new(b"".as_slice().into(), b"a\0".as_slice().into()),
                 KeyRange::new(b"b\xff".as_slice().into(), b"".as_slice().into()),
-            ].into(),
+            ]
+            .into(),
             ..Default::default()
         };
         let native = request.to_proto();
@@ -423,6 +424,9 @@ mod tests {
         );
         let cloned = native.clone();
         assert_eq!(cloned.ranges[0].end.as_ptr(), native.ranges[0].end.as_ptr());
-        assert_eq!(cloned.ranges[1].start.as_ptr(), native.ranges[1].start.as_ptr());
+        assert_eq!(
+            cloned.ranges[1].start.as_ptr(),
+            native.ranges[1].start.as_ptr()
+        );
     }
 }

@@ -1286,9 +1286,11 @@ mod tests {
             store_global_config(updated);
         });
         handle.join().unwrap();
-        assert_eq!(with_global_config(|c| c.tikv_client.max_batch_size), expected);
+        assert_eq!(
+            with_global_config(|c| c.tikv_client.max_batch_size),
+            expected
+        );
         assert_eq!(get_global_config().tikv_client.max_batch_size, expected);
         store_global_config(orig);
     }
-
 }

@@ -36,13 +36,18 @@ fn test_modify_column_with_index() {
     tk.must_exec("set global tidb_ddl_reorg_worker_cnt = 1");
 
     let cnt = Arc::new(AtomicUsize::new(0));
-    let _fp = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/addIndexTxnWorkerBackfillData", {
-        let cnt = cnt.clone();
-        move |arg| {
-            let idx_record_num = arg.downcast_mut::<usize>().expect("addIndexTxnWorkerBackfillData passes the record count");
-            cnt.fetch_add(*idx_record_num, Ordering::SeqCst);
-        }
-    });
+    let _fp = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/addIndexTxnWorkerBackfillData",
+        {
+            let cnt = cnt.clone();
+            move |arg| {
+                let idx_record_num = arg
+                    .downcast_mut::<usize>()
+                    .expect("addIndexTxnWorkerBackfillData passes the record count");
+                cnt.fetch_add(*idx_record_num, Ordering::SeqCst);
+            }
+        },
+    );
     tk.must_exec("alter table t modify column a char(4)");
     assert_eq!(cnt.load(Ordering::SeqCst), 6);
 

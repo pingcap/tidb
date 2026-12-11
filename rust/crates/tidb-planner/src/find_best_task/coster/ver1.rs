@@ -57,7 +57,10 @@ fn estimate_net_seek_cost(plan: &PhysicalPlan, f: &Ver1Factors) -> f64 {
             x.ranges.len() as f64 * f.seek(x.is_temporary)
         }
         PhysicalPlan::IndexScan(x) => x.ranges.len() as f64 * f.seek(x.is_temporary),
-        _ => plan.children().first().map_or(0.0, |child| estimate_net_seek_cost(child, f)),
+        _ => plan
+            .children()
+            .first()
+            .map_or(0.0, |child| estimate_net_seek_cost(child, f)),
     }
 }
 
@@ -66,7 +69,10 @@ fn table_net_factor(plan: &PhysicalPlan, f: &Ver1Factors) -> f64 {
     match plan {
         PhysicalPlan::TableScan(x) => f.network(x.is_temporary),
         PhysicalPlan::IndexScan(x) => f.network(x.is_temporary),
-        _ => plan.children().first().map_or(f.network, |child| table_net_factor(child, f)),
+        _ => plan
+            .children()
+            .first()
+            .map_or(f.network, |child| table_net_factor(child, f)),
     }
 }
 
@@ -74,7 +80,13 @@ fn table_net_factor(plan: &PhysicalPlan, f: &Ver1Factors) -> f64 {
 fn extract_rows(plan: &PhysicalPlan) -> f64 {
     plan.children()
         .iter()
-        .map(|child| if child.children().is_empty() { card(child) } else { extract_rows(child) })
+        .map(|child| {
+            if child.children().is_empty() {
+                card(child)
+            } else {
+                extract_rows(child)
+            }
+        })
         .sum()
 }
 
@@ -84,7 +96,12 @@ impl Ver2Coster {
     }
 
     /// Go `calcPagingCost`.
-    fn calc_paging_cost(&self, index_plan: &PhysicalPlan, mut expect_cnt: u64, f: &Ver1Factors) -> f64 {
+    fn calc_paging_cost(
+        &self,
+        index_plan: &PhysicalPlan,
+        mut expect_cnt: u64,
+        f: &Ver1Factors,
+    ) -> f64 {
         let index_rows = card(index_plan);
         let source_rows = extract_rows(index_plan);
         // with paging, the scanned rows is always less than or equal to source rows.
@@ -107,14 +124,15 @@ impl Ver2Coster {
             get_index_avg_row_size, get_table_avg_row_size, RowSizeColumn, RowSizeStore,
         };
         let chunk_rpc = self.session.enable_chunk_rpc;
-        let columns = |cols: &mut dyn Iterator<Item = &tidb_expr::column::Column>,
-                       hist: Option<&tidb_planner_property::stats_info::HistColl>| {
-            cols.map(|column| RowSizeColumn {
-                stats: hist.and_then(|hist| hist.column(column.unique_id)),
-                estimated_width: 0.0,
-            })
-            .collect::<Vec<_>>()
-        };
+        let columns =
+            |cols: &mut dyn Iterator<Item = &tidb_expr::column::Column>,
+             hist: Option<&tidb_planner_property::stats_info::HistColl>| {
+                cols.map(|column| RowSizeColumn {
+                    stats: hist.and_then(|hist| hist.column(column.unique_id)),
+                    estimated_width: 0.0,
+                })
+                .collect::<Vec<_>>()
+            };
         match plan {
             PhysicalPlan::TableScan(x) => {
                 let hist = x.tbl_col_hists.as_deref();
@@ -123,26 +141,59 @@ impl Ver2Coster {
                 if x.store_type == StoreType::TiKv {
                     // _tidb_commit_ts is not stored, so it costs nothing.
                     let cols = columns(
-                        &mut x.tbl_cols.iter().filter(|c| c.id != crate::plan_builder::EXTRA_COMMIT_TS_ID),
+                        &mut x
+                            .tbl_cols
+                            .iter()
+                            .filter(|c| c.id != crate::plan_builder::EXTRA_COMMIT_TS_ID),
                         hist,
                     );
-                    return get_table_avg_row_size(&cols, pseudo, count, RowSizeStore::TiKv, true, chunk_rpc);
+                    return get_table_avg_row_size(
+                        &cols,
+                        pseudo,
+                        count,
+                        RowSizeStore::TiKv,
+                        true,
+                        chunk_rpc,
+                    );
                 }
-                let schema_cols = plan.schema().map(|s| s.columns.as_slice()).unwrap_or_default();
+                let schema_cols = plan
+                    .schema()
+                    .map(|s| s.columns.as_slice())
+                    .unwrap_or_default();
                 let cols = columns(&mut schema_cols.iter(), hist);
-                let store = if x.store_type == StoreType::TiFlash { RowSizeStore::TiFlash } else { RowSizeStore::TiKv };
-                get_table_avg_row_size(&cols, pseudo, count, store, x.handle_cols.is_some(), chunk_rpc)
+                let store = if x.store_type == StoreType::TiFlash {
+                    RowSizeStore::TiFlash
+                } else {
+                    RowSizeStore::TiKv
+                };
+                get_table_avg_row_size(
+                    &cols,
+                    pseudo,
+                    count,
+                    store,
+                    x.handle_cols.is_some(),
+                    chunk_rpc,
+                )
             }
             PhysicalPlan::IndexScan(x) => {
                 let hist = x.tbl_col_hists.as_deref();
                 let pseudo = hist.is_none_or(|hist| hist.pseudo());
                 let count = hist.map_or(0, |hist| hist.realtime_count());
-                let schema_cols = plan.schema().map(|s| s.columns.as_slice()).unwrap_or_default();
-                let index_cols = x.index.as_ref().map_or(0, |index| index.read().columns.len());
+                let schema_cols = plan
+                    .schema()
+                    .map(|s| s.columns.as_slice())
+                    .unwrap_or_default();
+                let index_cols = x
+                    .index
+                    .as_ref()
+                    .map_or(0, |index| index.read().columns.len());
                 // If `initSchema` has already appended the handle column in the
                 // schema, use the schema columns, otherwise add the handle column.
                 let cols = if index_cols == schema_cols.len() {
-                    columns(&mut schema_cols.iter().chain(x.pk_is_handle_col.iter()), hist)
+                    columns(
+                        &mut schema_cols.iter().chain(x.pk_is_handle_col.iter()),
+                        hist,
+                    )
                 } else {
                     columns(&mut schema_cols.iter(), hist)
                 };
@@ -154,7 +205,12 @@ impl Ver2Coster {
     }
 
     /// Go `GetPlanCostVer1(taskType, option)` dispatched per operator.
-    pub(super) fn price_ver1(&self, plan: &PhysicalPlan, task_type: TaskType, f: &Ver1Factors) -> f64 {
+    pub(super) fn price_ver1(
+        &self,
+        plan: &PhysicalPlan,
+        task_type: TaskType,
+        f: &Ver1Factors,
+    ) -> f64 {
         let s = &self.session;
         match plan {
             PhysicalPlan::Selection(sel) => {
@@ -164,7 +220,11 @@ impl Ver2Coster {
                 };
                 let child = &plan.children()[0];
                 // for compatibility, see https://github.com/pingcap/tidb/issues/36243
-                let self_cost = if sel.from_data_source { 0.0 } else { card(child) * cpu_factor };
+                let self_cost = if sel.from_data_source {
+                    0.0
+                } else {
+                    card(child) * cpu_factor
+                };
                 self.child_ver1(child, task_type) + self_cost
             }
             PhysicalPlan::Projection(_) => {
@@ -180,7 +240,9 @@ impl Ver2Coster {
                 child_cost + cpu_cost + (1.0 + concurrency) * f.concurrency
             }
             PhysicalPlan::IndexLookUpReader(reader) => {
-                let (Some(index_plan), Some(table_plan)) = (reader.index_plan.as_deref(), reader.table_plan.as_deref()) else {
+                let (Some(index_plan), Some(table_plan)) =
+                    (reader.index_plan.as_deref(), reader.table_plan.as_deref())
+                else {
                     return 0.0;
                 };
                 let mut cost = self.child_ver1(index_plan, TaskType::CopMultiRead)
@@ -197,11 +259,15 @@ impl Ver2Coster {
                 }
                 // index-side net I/O cost: rows * row-size * net-factor
                 let net_factor = table_net_factor(table_plan, f);
-                cost += card(index_plan) * index_plan.cop_avg_row_size(true, s.enable_chunk_rpc) * net_factor;
+                cost += card(index_plan)
+                    * index_plan.cop_avg_row_size(true, s.enable_chunk_rpc)
+                    * net_factor;
                 // index-side net seek cost
                 cost += estimate_net_seek_cost(index_plan, f);
                 // table-side net I/O cost: rows * row-size * net-factor
-                cost += card(table_plan) * table_plan.cop_avg_row_size(false, s.enable_chunk_rpc) * net_factor;
+                cost += card(table_plan)
+                    * table_plan.cop_avg_row_size(false, s.enable_chunk_rpc)
+                    * net_factor;
                 // table-side seek cost
                 cost += estimate_net_seek_cost(table_plan, f);
                 // consider concurrency
@@ -209,8 +275,12 @@ impl Ver2Coster {
                 // lookup-cpu-cost in TiDB: getCost4PhysicalIndexLookUpReader
                 let index_rows = card(index_plan);
                 let mut idx_cst = index_rows * f.cpu;
-                if s.enable_paging && reader.expected_cnt > 0 && reader.expected_cnt <= tidb_paging::THRESHOLD {
-                    idx_cst = idx_cst.min(self.calc_paging_cost(index_plan, reader.expected_cnt, f));
+                if s.enable_paging
+                    && reader.expected_cnt > 0
+                    && reader.expected_cnt <= tidb_paging::THRESHOLD
+                {
+                    idx_cst =
+                        idx_cst.min(self.calc_paging_cost(index_plan, reader.expected_cnt, f));
                 }
                 cost += idx_cst;
                 let num_tbl_workers = s.index_lookup_concurrency;
@@ -262,7 +332,8 @@ impl Ver2Coster {
                                 self.child_ver1(table_plan, TaskType::CopSingleRead),
                             )
                         };
-                        let mut cost = child_cost + card(table_plan) * row_size * net_factor + seek_cost;
+                        let mut cost =
+                            child_cost + card(table_plan) * row_size * net_factor + seek_cost;
                         cost /= concurrency;
                         // show the real cost in explain-statements
                         if is_mpp && s.mpp_enforced && !self.recalculates() {
@@ -272,7 +343,9 @@ impl Ver2Coster {
                     }
                     _ => {
                         let mut cost = self.child_ver1(table_plan, TaskType::CopSingleRead);
-                        cost += card(table_plan) * table_plan.cop_avg_row_size(false, s.enable_chunk_rpc) * net_factor;
+                        cost += card(table_plan)
+                            * table_plan.cop_avg_row_size(false, s.enable_chunk_rpc)
+                            * net_factor;
                         cost += estimate_net_seek_cost(table_plan, f);
                         cost / s.distsql_scan_concurrency
                     }
@@ -303,13 +376,27 @@ impl Ver2Coster {
                 cost / s.distsql_scan_concurrency
             }
             PhysicalPlan::TableScan(x) => {
-                let desc_big = x.desc && x.prop.as_ref().is_some_and(|prop| prop.expected_cnt >= SMALL_SCAN_THRESHOLD);
-                let scan_factor = if desc_big { f.desc_scan(x.is_temporary) } else { f.scan(x.is_temporary) };
+                let desc_big = x.desc
+                    && x.prop
+                        .as_ref()
+                        .is_some_and(|prop| prop.expected_cnt >= SMALL_SCAN_THRESHOLD);
+                let scan_factor = if desc_big {
+                    f.desc_scan(x.is_temporary)
+                } else {
+                    f.scan(x.is_temporary)
+                };
                 card(plan) * self.scan_row_size(plan) * scan_factor
             }
             PhysicalPlan::IndexScan(x) => {
-                let desc_big = x.desc && x.prop.as_ref().is_some_and(|prop| prop.expected_cnt >= SMALL_SCAN_THRESHOLD);
-                let scan_factor = if desc_big { f.desc_scan(x.is_temporary) } else { f.scan(x.is_temporary) };
+                let desc_big = x.desc
+                    && x.prop
+                        .as_ref()
+                        .is_some_and(|prop| prop.expected_cnt >= SMALL_SCAN_THRESHOLD);
+                let scan_factor = if desc_big {
+                    f.desc_scan(x.is_temporary)
+                } else {
+                    f.scan(x.is_temporary)
+                };
                 card(plan) * self.scan_row_size(plan) * scan_factor
             }
             PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_) => {
@@ -334,7 +421,11 @@ impl Ver2Coster {
                 let concurrency = s.index_lookup_join_concurrency;
                 let mut num_pairs = outer_cnt * inner_cnt;
                 if is_semi(join.join_type) {
-                    num_pairs = if join.other_conditions.is_empty() { 0.0 } else { num_pairs * 0.5 };
+                    num_pairs = if join.other_conditions.is_empty() {
+                        0.0
+                    } else {
+                        num_pairs * 0.5
+                    };
                 }
                 if matches!(plan, PhysicalPlan::IndexHashJoin(_)) {
                     // getCost4PhysicalIndexHashJoin
@@ -353,7 +444,8 @@ impl Ver2Coster {
                     cpu_cost += inner_cpu_cost / concurrency;
                     cpu_cost += num_pairs * f.cpu + (concurrency + 1.0) * f.concurrency;
                 }
-                let memory_cost = concurrency * (batch_size * DISTINCT_FACTOR) * inner_cnt * f.memory;
+                let memory_cost =
+                    concurrency * (batch_size * DISTINCT_FACTOR) * inner_cnt * f.memory;
                 outer_cost + outer_cnt * inner_cost + cpu_cost + memory_cost
             }
             PhysicalPlan::Apply(apply) => {
@@ -373,7 +465,11 @@ impl Ver2Coster {
                     cpu_cost += l_count * r_count * f.cpu;
                     r_count *= SELECTION_FACTOR;
                 }
-                if join.equal_conditions.len() + join.other_conditions.len() + join.na_equal_conditions.len() > 0 {
+                if join.equal_conditions.len()
+                    + join.other_conditions.len()
+                    + join.na_equal_conditions.len()
+                    > 0
+                {
                     if is_semi(join.join_type) {
                         cpu_cost += l_count * r_count * f.cpu * 0.5;
                     } else {
@@ -386,16 +482,27 @@ impl Ver2Coster {
                 let [left, right] = plan.children() else {
                     return 0.0;
                 };
-                let children_cost = self.child_ver1(left, task_type) + self.child_ver1(right, task_type);
+                let children_cost =
+                    self.child_ver1(left, task_type) + self.child_ver1(right, task_type);
                 let (l_cnt, r_cnt) = (card(left), card(right));
-                let (outer_cnt, inner_cnt, inner_keys, inner) = if join.join_type == LogicalJoinType::RightOuter {
-                    (r_cnt, l_cnt, &join.left_join_keys, left)
-                } else {
-                    (l_cnt, r_cnt, &join.right_join_keys, right)
-                };
-                let mut num_pairs = self.full_join_row_count(left, right, &join.left_join_keys, &join.right_join_keys);
+                let (outer_cnt, inner_cnt, inner_keys, inner) =
+                    if join.join_type == LogicalJoinType::RightOuter {
+                        (r_cnt, l_cnt, &join.left_join_keys, left)
+                    } else {
+                        (l_cnt, r_cnt, &join.right_join_keys, right)
+                    };
+                let mut num_pairs = self.full_join_row_count(
+                    left,
+                    right,
+                    &join.left_join_keys,
+                    &join.right_join_keys,
+                );
                 if is_semi(join.join_type) {
-                    num_pairs = if join.other_conditions.is_empty() { 0.0 } else { num_pairs * 0.5 };
+                    num_pairs = if join.other_conditions.is_empty() {
+                        0.0
+                    } else {
+                        num_pairs * 0.5
+                    };
                 }
                 let mut probe_cost = num_pairs * f.cpu;
                 let mut cpu_cost = 0.0;
@@ -419,9 +526,11 @@ impl Ver2Coster {
                 let [left, right] = plan.children() else {
                     return 0.0;
                 };
-                let children_cost = self.child_ver1(left, task_type) + self.child_ver1(right, task_type);
+                let children_cost =
+                    self.child_ver1(left, task_type) + self.child_ver1(right, task_type);
                 let (l_cnt, r_cnt) = (card(left), card(right));
-                let (build_cnt, probe_cnt, build) = if (join.inner_child_idx == 1 && !join.use_outer_to_build)
+                let (build_cnt, probe_cnt, build) = if (join.inner_child_idx == 1
+                    && !join.use_outer_to_build)
                     || (join.inner_child_idx == 0 && join.use_outer_to_build)
                 {
                     (r_cnt, l_cnt, right)
@@ -437,9 +546,18 @@ impl Ver2Coster {
                 let mut cpu_cost = build_cnt * f.cpu;
                 let mut memory_cost = build_cnt * f.memory;
                 let mut disk_cost = build_cnt * f.disk * row_size;
-                let mut num_pairs = self.full_join_row_count(left, right, &join.left_join_keys, &join.right_join_keys);
+                let mut num_pairs = self.full_join_row_count(
+                    left,
+                    right,
+                    &join.left_join_keys,
+                    &join.right_join_keys,
+                );
                 if is_semi(join.join_type) {
-                    num_pairs = if join.other_conditions.is_empty() { 0.0 } else { num_pairs * 0.5 };
+                    num_pairs = if join.other_conditions.is_empty() {
+                        0.0
+                    } else {
+                        num_pairs * 0.5
+                    };
                 }
                 let mut probe_cost = num_pairs * f.cpu;
                 let mut probe_disk_cost = num_pairs * f.disk * row_size;
@@ -477,7 +595,11 @@ impl Ver2Coster {
                     input_rows * f.cop_cpu * agg_func_factor
                 };
                 let rows_per_group = input_rows / card(plan);
-                let num_distinct = agg.agg_funcs.iter().filter(|func| func.has_distinct).count() as f64;
+                let num_distinct = agg
+                    .agg_funcs
+                    .iter()
+                    .filter(|func| func.has_distinct)
+                    .count() as f64;
                 let memory_cost = rows_per_group * DISTINCT_FACTOR * f.memory * num_distinct;
                 self.child_ver1(child, task_type) + cpu_cost + memory_cost
             }
@@ -490,13 +612,18 @@ impl Ver2Coster {
                     _ => (false, false),
                 };
                 let cardinality = card(plan);
-                let num_distinct = agg.agg_funcs.iter().filter(|func| func.has_distinct).count();
+                let num_distinct = agg
+                    .agg_funcs
+                    .iter()
+                    .filter(|func| func.has_distinct)
+                    .count();
                 let agg_func_factor = agg_func_cost_factor(&agg.agg_funcs, is_mpp);
                 let mut cpu_cost;
                 if is_root {
                     cpu_cost = input_rows * f.cpu * agg_func_factor;
                     // CPUCostDivisor
-                    let (final_con, partial_con) = (s.hashagg_final_concurrency, s.hashagg_partial_concurrency);
+                    let (final_con, partial_con) =
+                        (s.hashagg_final_concurrency, s.hashagg_partial_concurrency);
                     if num_distinct == 0 && !(final_con == 1.0 && partial_con == 1.0) {
                         let divisor = final_con.min(partial_con);
                         let con = final_con + partial_con;
@@ -522,7 +649,9 @@ impl Ver2Coster {
                 let mut memory_cost = count * f.memory;
                 let mem_quota = s.mem_quota;
                 let row_size = Self::row_size(plan);
-                let spill = s.enable_tmp_storage_on_oom && mem_quota > 0 && row_size * count > mem_quota as f64;
+                let spill = s.enable_tmp_storage_on_oom
+                    && mem_quota > 0
+                    && row_size * count > mem_quota as f64;
                 let mut disk_cost = count * f.disk * row_size;
                 if spill {
                     memory_cost *= mem_quota as f64 / (row_size * count);
@@ -558,7 +687,8 @@ impl Ver2Coster {
                 let temp = plan_is_temporary(plan);
                 let row_count = point.ranges.len() as f64;
                 let row_size = plan.point_avg_row_size(s.enable_chunk_rpc);
-                (row_count * row_size * f.network(temp) + row_count * f.seek(temp)) / s.distsql_scan_concurrency
+                (row_count * row_size * f.network(temp) + row_count * f.seek(temp))
+                    / s.distsql_scan_concurrency
             }
             PhysicalPlan::UnionAll(union) => {
                 let child_max_cost = plan
@@ -579,7 +709,11 @@ impl Ver2Coster {
             }
             // Go `BasePhysicalPlan.GetPlanCostVer1`: the operator costs nothing,
             // the plan is the sum of its children.
-            _ => plan.children().iter().map(|child| self.child_ver1(child, task_type)).sum(),
+            _ => plan
+                .children()
+                .iter()
+                .map(|child| self.child_ver1(child, task_type))
+                .sum(),
         }
     }
 
@@ -616,14 +750,18 @@ impl Ver2Coster {
 fn agg_func_cost_factor(funcs: &[tidb_expression_aggregation::AggFuncDesc], is_mpp: bool) -> f64 {
     let mut factor: f64 = funcs
         .iter()
-        .map(|agg| tidb_planner_core_cost::aggregation_factor(&agg.base.name).unwrap_or_else(|| {
-            tidb_planner_core_cost::aggregation_factor("default").expect("the default factor")
-        }))
+        .map(|agg| {
+            tidb_planner_core_cost::aggregation_factor(&agg.base.name).unwrap_or_else(|| {
+                tidb_planner_core_cost::aggregation_factor("default").expect("the default factor")
+            })
+        })
         .sum();
     if factor == 0.0 {
         factor = if is_mpp {
-            tidb_planner_core_cost::aggregation_factor(tidb_expression_aggregation::names::FIRST_ROW)
-                .expect("firstrow has a factor")
+            tidb_planner_core_cost::aggregation_factor(
+                tidb_expression_aggregation::names::FIRST_ROW,
+            )
+            .expect("firstrow has a factor")
         } else {
             1.0
         };
@@ -633,7 +771,10 @@ fn agg_func_cost_factor(funcs: &[tidb_expression_aggregation::AggFuncDesc], is_m
 
 /// Go `collectRowSizeFromMPPPlan`.
 fn collect_row_size_from_mpp_plan(plan: &PhysicalPlan, enable_chunk_rpc: bool) -> f64 {
-    let Some(hist) = plan.stats_info().and_then(tidb_planner_property::stats_info::StatsInfo::hist_coll) else {
+    let Some(hist) = plan
+        .stats_info()
+        .and_then(tidb_planner_property::stats_info::StatsInfo::hist_coll)
+    else {
         return 1.0; // use 1 as lower-bound for safety
     };
     let columns: Vec<_> = plan
@@ -659,7 +800,13 @@ fn collect_row_size_from_mpp_plan(plan: &PhysicalPlan, enable_chunk_rpc: bool) -
 /// Go `accumulateNetSeekCost4MPP`.
 fn accumulate_net_seek_cost_4_mpp(plan: &PhysicalPlan, f: &Ver1Factors) -> f64 {
     match plan {
-        PhysicalPlan::TableScan(x) => x.ranges.len() as f64 * x.columns.len() as f64 * f.seek(x.is_temporary),
-        _ => plan.children().iter().map(|child| accumulate_net_seek_cost_4_mpp(child, f)).sum(),
+        PhysicalPlan::TableScan(x) => {
+            x.ranges.len() as f64 * x.columns.len() as f64 * f.seek(x.is_temporary)
+        }
+        _ => plan
+            .children()
+            .iter()
+            .map(|child| accumulate_net_seek_cost_4_mpp(child, f))
+            .sum(),
     }
 }

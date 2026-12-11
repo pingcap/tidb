@@ -55,7 +55,10 @@ fn static_type_reads_share_metadata_and_keep_null_defaults() {
     let field_type = string_field_type(UTF8MB4, UTF8MB4_UNICODE_CI);
     let expressions = [
         Expression::Column(Column::new(1, field_type.clone())),
-        Expression::Constant(Constant::new(Datum::new_string_datum("a"), field_type.clone())),
+        Expression::Constant(Constant::new(
+            Datum::new_string_datum("a"),
+            field_type.clone(),
+        )),
         Expression::CorrelatedColumn(crate::column::CorrelatedColumn {
             column: Column::new(2, field_type.clone()),
             data: Default::default(),
@@ -65,7 +68,8 @@ fn static_type_reads_share_metadata_and_keep_null_defaults() {
             "concat",
             field_type.clone(),
             vec![Expression::Column(Column::new(3, field_type))],
-        ).unwrap(),
+        )
+        .unwrap(),
     ];
     for mut expression in expressions {
         {

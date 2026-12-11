@@ -10,7 +10,9 @@ fn seed(session: &mut Session) {
     session.run("create table t (a int primary key)").unwrap();
     session.run("insert into t values (1), (2), (9)").unwrap();
     session.run("create table s (k int, v int)").unwrap();
-    session.run("insert into s values (1, 111), (1, 222), (2, 50)").unwrap();
+    session
+        .run("insert into s values (1, 111), (1, 222), (2, 50)")
+        .unwrap();
 }
 
 #[test]

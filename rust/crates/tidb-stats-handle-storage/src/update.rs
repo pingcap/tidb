@@ -16,7 +16,9 @@
 
 use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::SqlExecError;
-use tidb_stats_handle_util::{exec_rows, exec_with_ctx, get_start_ts, StatsSessionContext, STATS_CONTEXT};
+use tidb_stats_handle_util::{
+    exec_rows, exec_with_ctx, get_start_ts, StatsSessionContext, STATS_CONTEXT,
+};
 use tidb_variable::table_delta::TableDelta;
 
 /// Go `UpdateStatsMetaVerAndLastHistUpdateVer`.
@@ -100,7 +102,10 @@ pub fn update_stats_meta<C: StatsSessionContext + ?Sized>(
         let (count, delta) = (update.delta.count, update.delta.delta);
         if update.is_locked {
             locked_table_ids.push(update.table_id.to_string());
-            locked_values.push(format!("({start_ts}, {}, {count}, {delta})", update.table_id));
+            locked_values.push(format!(
+                "({start_ts}, {}, {count}, {delta})",
+                update.table_id
+            ));
         } else {
             unlocked_table_ids.push(update.table_id.to_string());
             if delta < 0 {
@@ -110,7 +115,10 @@ pub fn update_stats_meta<C: StatsSessionContext + ?Sized>(
                     delta.wrapping_neg()
                 ));
             } else {
-                unlocked_pos_values.push(format!("({start_ts}, {}, {count}, {delta})", update.table_id));
+                unlocked_pos_values.push(format!(
+                    "({start_ts}, {}, {count}, {delta})",
+                    update.table_id
+                ));
             }
         }
     }
@@ -176,8 +184,16 @@ pub fn update_stats_meta<C: StatsSessionContext + ?Sized>(
 /// cluster flashback).
 pub fn update_stats_version<C: StatsSessionContext + ?Sized>(sctx: &C) -> Result<(), SqlExecError> {
     let start_ts = get_start_ts(sctx)?;
-    exec_rows(sctx, "update mysql.stats_meta set version = %?", &[SqlArg::Unsigned(start_ts)])?;
-    exec_rows(sctx, "update mysql.stats_histograms set version = %?", &[SqlArg::Unsigned(start_ts)])?;
+    exec_rows(
+        sctx,
+        "update mysql.stats_meta set version = %?",
+        &[SqlArg::Unsigned(start_ts)],
+    )?;
+    exec_rows(
+        sctx,
+        "update mysql.stats_histograms set version = %?",
+        &[SqlArg::Unsigned(start_ts)],
+    )?;
     Ok(())
 }
 

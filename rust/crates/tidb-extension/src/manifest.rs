@@ -124,7 +124,11 @@ fn setup_manifest(
         for opt in factory()? {
             opt(&mut m);
         }
-        Ok::<_, EvalError>(m.close.clone().map(|close| Box::new(move || close()) as ClearFunc))
+        Ok::<_, EvalError>(
+            m.close
+                .clone()
+                .map(|close| Box::new(move || close()) as ClearFunc),
+        )
     })?;
     // setup dynamic privileges
     for privilege in &m.dyn_privs {
@@ -141,13 +145,19 @@ fn setup_manifest(
         clear_builder.do_with_collect_clear(|| {
             let name = sys_var.def.name;
             if name.is_empty() {
-                return Err(EvalError::Raw("system var name should not be empty".to_owned()));
+                return Err(EvalError::Raw(
+                    "system var name should not be empty".to_owned(),
+                ));
             }
             if tidb_variable::sysvar::get_sys_var(name).is_some() {
-                return Err(EvalError::Raw(format!("system var '{name}' has already registered")));
+                return Err(EvalError::Raw(format!(
+                    "system var '{name}' has already registered"
+                )));
             }
             tidb_variable::sysvar::register_sys_var(sys_var.clone());
-            Ok(Some(Box::new(move || tidb_variable::sysvar::unregister_sys_var(name)) as ClearFunc))
+            Ok(Some(
+                Box::new(move || tidb_variable::sysvar::unregister_sys_var(name)) as ClearFunc,
+            ))
         })?;
     }
     // setup functions

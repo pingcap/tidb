@@ -19,14 +19,17 @@ use tidb_resourcegroup_ruv2::{StmtResult, StmtUnits, StmtWeights};
 
 use crate::statement_ru_reporting::{
     publish_statement_ru_failure_safely, publish_statement_ru_full_metrics, statement_ru_failed,
-    StatementRuComputeUnits, StatementRuEngineResult, StatementRuFailureReason, StatementRuFullReport,
-    StatementRuOperatorState, STATEMENT_RU_ENGINE_COUNT, STATEMENT_RU_TIFLASH_MULTIPLIER,
+    StatementRuComputeUnits, StatementRuEngineResult, StatementRuFailureReason,
+    StatementRuFullReport, StatementRuOperatorState, STATEMENT_RU_ENGINE_COUNT,
+    STATEMENT_RU_TIFLASH_MULTIPLIER,
 };
 
 /// Go `currentStatementRUWeights`: the loaded config's statement weights
 /// (RU v3 shares the `ru-v2` section; not dynamically reloadable).
 pub(crate) fn current_statement_ru_weights() -> StmtWeights {
-    tidb_config::config_tree::config::get_global_config().ru_v2.stmt_weights
+    tidb_config::config_tree::config::get_global_config()
+        .ru_v2
+        .stmt_weights
 }
 
 /// Go `statementRUCalibrationState`. The current producers cannot prove
@@ -85,7 +88,11 @@ pub(crate) struct StatementRuFinalizedSnapshot {
 /// length (the text's when the statement has none), zero for a plan-cache
 /// hit, which compiles nothing.
 #[allow(clippy::cast_precision_loss, reason = "Go float64(len)")]
-pub(crate) fn statement_ru_frontend_compile_bytes(found_in_plan_cache: bool, normalized_sql: &str, sql: &str) -> f64 {
+pub(crate) fn statement_ru_frontend_compile_bytes(
+    found_in_plan_cache: bool,
+    normalized_sql: &str,
+    sql: &str,
+) -> f64 {
     if found_in_plan_cache {
         return 0.0;
     }
@@ -99,7 +106,10 @@ pub(crate) fn statement_ru_frontend_compile_bytes(found_in_plan_cache: bool, nor
 
 /// Go `trimStatementRUExplainPrefix`.
 pub(crate) fn trim_statement_ru_explain_prefix(normalized_sql: &str) -> &str {
-    for prefix in ["explain analyze format = ? ", "explain analyze format = ru "] {
+    for prefix in [
+        "explain analyze format = ? ",
+        "explain analyze format = ru ",
+    ] {
         if normalized_sql.len() > prefix.len() && normalized_sql.starts_with(prefix) {
             return &normalized_sql[prefix.len()..];
         }
@@ -117,9 +127,14 @@ pub(crate) struct StatementRuCalculator {
 }
 
 /// Go `newStatementRUCalculator`.
-pub(crate) fn new_statement_ru_calculator(setup: StatementRuCalculationSetup) -> StatementRuCalculator {
+pub(crate) fn new_statement_ru_calculator(
+    setup: StatementRuCalculationSetup,
+) -> StatementRuCalculator {
     StatementRuCalculator {
-        units: StmtUnits { frontend_compile_bytes: setup.frontend_compile_bytes, ..StmtUnits::default() },
+        units: StmtUnits {
+            frontend_compile_bytes: setup.frontend_compile_bytes,
+            ..StmtUnits::default()
+        },
         compute: [StatementRuComputeUnits::default(); STATEMENT_RU_ENGINE_COUNT],
         report: setup.full_report.then(StatementRuFullReport::default),
     }
@@ -181,7 +196,10 @@ impl StatementRuCalculator {
     pub(crate) fn finalize(mut self) -> (StatementRuFinalizedSnapshot, bool) {
         let weights = current_statement_ru_weights();
         let Some(mut result) = tidb_resourcegroup_ruv2::calculate(self.units, weights) else {
-            return (statement_ru_failed(StatementRuOperatorState::Invalid), false);
+            return (
+                statement_ru_failed(StatementRuOperatorState::Invalid),
+                false,
+            );
         };
         let mut engine_ru = self.engine_result(&weights);
         // TotalRU already includes the original TiFlash RU: add only the
@@ -189,9 +207,17 @@ impl StatementRuCalculator {
         result.total_ru += engine_ru.tiflash * (STATEMENT_RU_TIFLASH_MULTIPLIER - 1.0);
         // Keep the per-engine value consistent with the adjusted total.
         engine_ru.tiflash *= STATEMENT_RU_TIFLASH_MULTIPLIER;
-        for ru in [result.total_ru, engine_ru.tidb, engine_ru.tikv, engine_ru.tiflash] {
+        for ru in [
+            result.total_ru,
+            engine_ru.tidb,
+            engine_ru.tikv,
+            engine_ru.tiflash,
+        ] {
             if ru < 0.0 || !ru.is_finite() {
-                return (statement_ru_failed(StatementRuOperatorState::Invalid), false);
+                return (
+                    statement_ru_failed(StatementRuOperatorState::Invalid),
+                    false,
+                );
             }
         }
         let report = self.report.take().map(|report| report.freeze(&self.units));
@@ -231,7 +257,10 @@ pub(crate) fn publish_statement_ru_finalized_snapshot(
     }
     publish_statement_ru_calibration_safely(
         connection_id,
-        StatementRuCalibrationSnapshot { state: finalized.calibration_state, units: finalized.units },
+        StatementRuCalibrationSnapshot {
+            state: finalized.calibration_state,
+            units: finalized.units,
+        },
     );
 }
 
@@ -277,7 +306,10 @@ fn publish_statement_ru_metrics_safely(finalized: &StatementRuFinalizedSnapshot)
 /// Go `publishStatementRUCalibrationSafely`: full-mode tests observe the
 /// terminal units the metrics consumer sees (`InjectCall`
 /// `observeStatementRUCalibrationUnitsForTest`).
-fn publish_statement_ru_calibration_safely(connection_id: u64, snapshot: StatementRuCalibrationSnapshot) {
+fn publish_statement_ru_calibration_safely(
+    connection_id: u64,
+    snapshot: StatementRuCalibrationSnapshot,
+) {
     let mut observed = (connection_id, snapshot.state.as_str(), snapshot.units);
     tidb_failpoint::inject_call(
         "github.com/pingcap/tidb/pkg/executor/observeStatementRUCalibrationUnitsForTest",

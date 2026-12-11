@@ -133,7 +133,11 @@ impl ArtAllocator {
     }
 
     fn free_node(&mut self, kind: NodeKind, addr: ArenaAddress) {
-        let blocked = self.node_allocator.blocked_snapshot_cnt.load(Ordering::SeqCst) != 0;
+        let blocked = self
+            .node_allocator
+            .blocked_snapshot_cnt
+            .load(Ordering::SeqCst)
+            != 0;
         let list = match (kind, blocked) {
             (NodeKind::Node4, false) => &mut self.node_allocator.free_node4,
             (NodeKind::Node4, true) => &mut self.node_allocator.unused_node4,

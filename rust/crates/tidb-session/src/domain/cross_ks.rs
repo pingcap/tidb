@@ -147,12 +147,14 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         let legacy_next_gen = std::sync::OnceLock::new();
         let loaded = {
             let mut snapshot = TransactionMetaSnapshot::new(txn.as_mut(), timeout);
-            tidb_infoschema_issyncer::cross_ks::init_legacy_next_gen(&mut snapshot, &legacy_next_gen)
-                .and_then(|_| tidb_infoschema_issyncer::cross_ks::load_info_schema(&mut snapshot))
-                .map_err(|error| error.to_string())?
+            tidb_infoschema_issyncer::cross_ks::init_legacy_next_gen(
+                &mut snapshot,
+                &legacy_next_gen,
+            )
+            .and_then(|_| tidb_infoschema_issyncer::cross_ks::load_info_schema(&mut snapshot))
+            .map_err(|error| error.to_string())?
         };
-        txn.rollback()
-            .map_err(|error| error.to_string())?;
+        txn.rollback().map_err(|error| error.to_string())?;
         let auto_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> = Arc::new(
             tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(
                 opener.clone(),
@@ -233,8 +235,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
                     reload_catalog.legacy_next_gen_cell(),
                 )
                 .map_err(|error| error.to_string())?;
-                txn.rollback()
-                    .map_err(|error| error.to_string())?;
+                txn.rollback().map_err(|error| error.to_string())?;
                 Ok(note_reload(
                     &reload_validator,
                     current.schema_meta_version(),
@@ -607,7 +608,9 @@ mod live_tests {
             dyn tidb_dxf_storage::SessionContext,
         >::new("SYSTEM".into()));
         let handle = manager
-            .acquire(&target, "o15-live", |ctx, target| factory.create(ctx, target))
+            .acquire(&target, "o15-live", |ctx, target| {
+                factory.create(ctx, target)
+            })
             .unwrap();
         assert_eq!(handle.store_keyspace(), target);
         let created: Vec<_> = registrations().difference(&before).cloned().collect();

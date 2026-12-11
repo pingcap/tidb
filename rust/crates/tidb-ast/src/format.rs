@@ -165,7 +165,11 @@ impl RestoreContext {
 
     /// Go `restoreExprWithBinaryOpParent`: the context a child restores under.
     #[must_use]
-    pub fn restore_expr_with_binary_op_parent(&self, op: RestoreParentOp, side: RestoreParentSide) -> Self {
+    pub fn restore_expr_with_binary_op_parent(
+        &self,
+        op: RestoreParentOp,
+        side: RestoreParentSide,
+    ) -> Self {
         let mut context = self.clone();
         context.parent = Some((op, side));
         context

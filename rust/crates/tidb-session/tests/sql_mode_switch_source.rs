@@ -10,12 +10,17 @@ use crate::support::quoted_string_integer_rows_with_sql as rows;
 #[test]
 fn strict_failure_then_relaxed_success_in_one_session() {
     let mut session = Session::new();
-    session.run("create table t (a int primary key, b varchar(3))").unwrap();
+    session
+        .run("create table t (a int primary key, b varchar(3))")
+        .unwrap();
 
     let error = session
         .run("insert into t values (1, 'abcdef')")
         .expect_err("strict mode refuses the over-long value");
-    assert!(error.to_string().contains("Data too long for column 'b'"), "{error}");
+    assert!(
+        error.to_string().contains("Data too long for column 'b'"),
+        "{error}"
+    );
 
     session.run("set sql_mode = ''").unwrap();
     session

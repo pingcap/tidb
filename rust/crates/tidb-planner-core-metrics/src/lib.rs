@@ -42,13 +42,6 @@ const LBL_SESSION_LOOKUP: &str = " session-plan-cache-lookup";
 const LBL_INSTANCE_LOOKUP: &str = " instance-plan-cache-lookup";
 const LBL_CLONE: &str = " instance-plan-cache-clone";
 
-
-
-
-
-
-
-
 struct Children {
     pseudo_nodata: Counter,
     pseudo_outdate: Counter,
@@ -71,18 +64,29 @@ static CHILDREN: LazyLock<Children> = LazyLock::new(|| Children {
     pseudo_nodata: tidb_metrics::stats::PSEUDO_ESTIMATION.with_label_values(&["nodata"]),
     pseudo_outdate: tidb_metrics::stats::PSEUDO_ESTIMATION.with_label_values(&["outdate"]),
     prepared_hit: tidb_metrics::server::PLAN_CACHE_COUNTER.with_label_values(&[LBL_PREPARED]),
-    non_prepared_hit: tidb_metrics::server::PLAN_CACHE_COUNTER.with_label_values(&[LBL_NON_PREPARED]),
+    non_prepared_hit: tidb_metrics::server::PLAN_CACHE_COUNTER
+        .with_label_values(&[LBL_NON_PREPARED]),
     prepared_miss: tidb_metrics::server::PLAN_CACHE_MISS_COUNTER.with_label_values(&[LBL_PREPARED]),
-    non_prepared_miss: tidb_metrics::server::PLAN_CACHE_MISS_COUNTER.with_label_values(&[LBL_NON_PREPARED]),
-    non_prepared_unsupported: tidb_metrics::server::PLAN_CACHE_MISS_COUNTER.with_label_values(&[LBL_UNSUPPORTED]),
-    session_plan_num: tidb_metrics::server::PLAN_CACHE_INSTANCE_PLAN_NUM_COUNTER.with_label_values(&[LBL_SESSION]),
-    session_memory: tidb_metrics::server::PLAN_CACHE_INSTANCE_MEMORY_USAGE.with_label_values(&[LBL_SESSION]),
-    instance_plan_num: tidb_metrics::server::PLAN_CACHE_INSTANCE_PLAN_NUM_COUNTER.with_label_values(&[LBL_INSTANCE]),
-    instance_memory: tidb_metrics::server::PLAN_CACHE_INSTANCE_MEMORY_USAGE.with_label_values(&[LBL_INSTANCE]),
-    instance_evict: tidb_metrics::server::PLAN_CACHE_INSTANCE_PLAN_NUM_COUNTER.with_label_values(&[LBL_LAST_EVICT]),
-    session_lookup: tidb_metrics::server::PLAN_CACHE_PROCESS_DURATION.with_label_values(&[LBL_SESSION_LOOKUP]),
-    instance_lookup: tidb_metrics::server::PLAN_CACHE_PROCESS_DURATION.with_label_values(&[LBL_INSTANCE_LOOKUP]),
-    instance_clone: tidb_metrics::server::PLAN_CACHE_PROCESS_DURATION.with_label_values(&[LBL_CLONE]),
+    non_prepared_miss: tidb_metrics::server::PLAN_CACHE_MISS_COUNTER
+        .with_label_values(&[LBL_NON_PREPARED]),
+    non_prepared_unsupported: tidb_metrics::server::PLAN_CACHE_MISS_COUNTER
+        .with_label_values(&[LBL_UNSUPPORTED]),
+    session_plan_num: tidb_metrics::server::PLAN_CACHE_INSTANCE_PLAN_NUM_COUNTER
+        .with_label_values(&[LBL_SESSION]),
+    session_memory: tidb_metrics::server::PLAN_CACHE_INSTANCE_MEMORY_USAGE
+        .with_label_values(&[LBL_SESSION]),
+    instance_plan_num: tidb_metrics::server::PLAN_CACHE_INSTANCE_PLAN_NUM_COUNTER
+        .with_label_values(&[LBL_INSTANCE]),
+    instance_memory: tidb_metrics::server::PLAN_CACHE_INSTANCE_MEMORY_USAGE
+        .with_label_values(&[LBL_INSTANCE]),
+    instance_evict: tidb_metrics::server::PLAN_CACHE_INSTANCE_PLAN_NUM_COUNTER
+        .with_label_values(&[LBL_LAST_EVICT]),
+    session_lookup: tidb_metrics::server::PLAN_CACHE_PROCESS_DURATION
+        .with_label_values(&[LBL_SESSION_LOOKUP]),
+    instance_lookup: tidb_metrics::server::PLAN_CACHE_PROCESS_DURATION
+        .with_label_values(&[LBL_INSTANCE_LOOKUP]),
+    instance_clone: tidb_metrics::server::PLAN_CACHE_PROCESS_DURATION
+        .with_label_values(&[LBL_CLONE]),
 });
 
 /// Go `PseudoEstimationNotAvailable`.
@@ -180,7 +184,10 @@ mod tests {
     #[test]
     fn accessors_route_prepared_and_non_prepared_to_distinct_children() {
         assert!(
-            std::ptr::eq(get_plan_cache_hit_counter(false), get_plan_cache_hit_counter(false)),
+            std::ptr::eq(
+                get_plan_cache_hit_counter(false),
+                get_plan_cache_hit_counter(false)
+            ),
             "the same child is handed out per kind"
         );
         assert!(!std::ptr::eq(

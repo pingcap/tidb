@@ -18,43 +18,60 @@ use std::collections::BTreeMap;
 
 /// Go `time.UTC`, the zone these source tests encode and decode in.
 const UTC: tidb_datatype::SessionTimeZone = tidb_datatype::SessionTimeZone::Named(chrono_tz::UTC);
-use tidb_codec::{cut_one, decode_int, decode_one, encode_bytes, encode_int, encode_key, encode_value, Encoder, BYTES_FLAG, DECIMAL_FLAG};
-use tidb_tablecodec::table_key::decode_table_id;
-use tidb_rowcodec::{encode_row, ColumnInfo};
-use tidb_datatype::{BinaryLiteral, BinaryLiteralWidth, CoreTime, Datum, Decimal, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType, UNSPECIFIED_LENGTH};
 use tidb_charset::Collation;
-use tidb_tablecodec::table_key::TABLE_PREFIX;
-use tidb_tablecodec::table_key::RECORD_ROW_KEY_LEN;
-use tidb_tablecodec::table_key::META_PREFIX;
-use tidb_tablecodec::table_key::RecordHandle;
-use tidb_tablecodec::table_key::KeyHead;
-use tidb_tablecodec::table_key::truncate_to_row_key_len;
-use tidb_tablecodec::table_key::get_table_handle_key_range;
-use tidb_tablecodec::table_key::gen_table_record_prefix;
-use tidb_tablecodec::table_key::gen_table_prefix;
-use tidb_tablecodec::table_key::gen_table_index_prefix;
-use tidb_tablecodec::table_key::encode_table_prefix;
-use tidb_tablecodec::table_key::encode_table_index_prefix;
-use tidb_tablecodec::table_key::{encode_common_row_key_into, encode_row_key_with_handle};
-use tidb_tablecodec::table_key::encode_record_key;
-use tidb_tablecodec::table_key::encode_meta_key_prefix;
-use tidb_tablecodec::table_key::encode_index_seek_key;
-use tidb_tablecodec::table_key::encode_row_key;
-use tidb_tablecodec::table_key::decode_row_key;
-use tidb_tablecodec::table_key::decode_record_key;
-use tidb_tablecodec::table_key::encode_meta_key;
-use tidb_tablecodec::table_key::decode_key_head;
-use tidb_tablecodec::table_key::{decode_index_key, decode_index_key_bytes};
-use tidb_tablecodec::table_key::decode_meta_key;
-use tidb_tablecodec::table_key::decode_index_id;
-use tidb_tablecodec::table_key::cut_row_key_prefix;
+use tidb_codec::{
+    cut_one, decode_int, decode_one, encode_bytes, encode_int, encode_key, encode_value, Encoder,
+    BYTES_FLAG, DECIMAL_FLAG,
+};
+use tidb_datatype::{
+    BinaryLiteral, BinaryLiteralWidth, CoreTime, Datum, Decimal, FieldType, FieldTypeCode,
+    MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType, UNSPECIFIED_LENGTH,
+};
+use tidb_kv::{CommonHandle, Handle, IntHandle, PartitionHandle};
+use tidb_rowcodec::{encode_row, ColumnInfo};
 use tidb_tablecodec::table_key::cut_index_prefix;
-use tidb_tablecodec::{cut_index_key, cut_index_key_by_ids, cut_table_row, decode_column_value, decode_handle_in_index_value, decode_index_handle, decode_index_kv, decode_table_row_into_map, decode_table_row_to_map, decode_temp_index_value, encode_handle_in_unique_index_value, encode_old_table_row, encode_table_row, encode_table_value, filter_overwritten_temp_index_values, generate_index_key, generate_index_value, get_table_index_key_range, index_key_to_temp_index_key, index_kv_is_unique, is_record_key, is_table_key, split_index_value, temp_index_key_to_index_key, temp_index_value_is_untouched, truncate_index_value, unflatten_datum, unflatten_datums, verify_table_ids_for_ranges, HandleStatus, IndexColumn, IndexInfo, TableColumn, TableInfo, TableKeyRange, TempIndexValue, TempIndexValueElem, COMMON_HANDLE_FLAG, INDEX_ID_MASK, INDEX_VERSION_FLAG, PARTITION_ID_FLAG};
+use tidb_tablecodec::table_key::cut_row_key_prefix;
+use tidb_tablecodec::table_key::decode_index_id;
+use tidb_tablecodec::table_key::decode_key_head;
+use tidb_tablecodec::table_key::decode_meta_key;
+use tidb_tablecodec::table_key::decode_record_key;
+use tidb_tablecodec::table_key::decode_row_key;
+use tidb_tablecodec::table_key::decode_table_id;
+use tidb_tablecodec::table_key::encode_index_seek_key;
+use tidb_tablecodec::table_key::encode_meta_key;
+use tidb_tablecodec::table_key::encode_meta_key_prefix;
+use tidb_tablecodec::table_key::encode_record_key;
+use tidb_tablecodec::table_key::encode_row_key;
+use tidb_tablecodec::table_key::encode_table_index_prefix;
+use tidb_tablecodec::table_key::encode_table_prefix;
+use tidb_tablecodec::table_key::gen_table_index_prefix;
+use tidb_tablecodec::table_key::gen_table_prefix;
+use tidb_tablecodec::table_key::gen_table_record_prefix;
+use tidb_tablecodec::table_key::get_table_handle_key_range;
 use tidb_tablecodec::table_key::is_index_key;
 use tidb_tablecodec::table_key::is_temp_index_key;
 use tidb_tablecodec::table_key::is_untouched_index_kv;
+use tidb_tablecodec::table_key::truncate_to_row_key_len;
+use tidb_tablecodec::table_key::KeyHead;
+use tidb_tablecodec::table_key::RecordHandle;
+use tidb_tablecodec::table_key::META_PREFIX;
+use tidb_tablecodec::table_key::RECORD_ROW_KEY_LEN;
+use tidb_tablecodec::table_key::TABLE_PREFIX;
 use tidb_tablecodec::table_key::UNCOMMITTED_INDEX_KV_FLAG;
-use tidb_kv::{CommonHandle, Handle, IntHandle, PartitionHandle};
+use tidb_tablecodec::table_key::{decode_index_key, decode_index_key_bytes};
+use tidb_tablecodec::table_key::{encode_common_row_key_into, encode_row_key_with_handle};
+use tidb_tablecodec::{
+    cut_index_key, cut_index_key_by_ids, cut_table_row, decode_column_value,
+    decode_handle_in_index_value, decode_index_handle, decode_index_kv, decode_table_row_into_map,
+    decode_table_row_to_map, decode_temp_index_value, encode_handle_in_unique_index_value,
+    encode_old_table_row, encode_table_row, encode_table_value,
+    filter_overwritten_temp_index_values, generate_index_key, generate_index_value,
+    get_table_index_key_range, index_key_to_temp_index_key, index_kv_is_unique, is_record_key,
+    is_table_key, split_index_value, temp_index_key_to_index_key, temp_index_value_is_untouched,
+    truncate_index_value, unflatten_datum, unflatten_datums, verify_table_ids_for_ranges,
+    HandleStatus, IndexColumn, IndexInfo, TableColumn, TableInfo, TableKeyRange, TempIndexValue,
+    TempIndexValueElem, COMMON_HANDLE_FLAG, INDEX_ID_MASK, INDEX_VERSION_FLAG, PARTITION_ID_FLAG,
+};
 
 fn int_handle(value: i64) -> Handle {
     IntHandle::new(value).into()
@@ -96,7 +113,10 @@ fn test_table_codec() {
     assert_eq!(decode_row_key(&start).unwrap(), RecordHandle::Int(100));
     let end = encode_row_key_with_handle(100, &RecordHandle::Int(101));
     assert!(start < end);
-    assert_eq!(tidb_kv::Key::from_bytes(start).prefix_next().as_bytes(), end);
+    assert_eq!(
+        tidb_kv::Key::from_bytes(start).prefix_next().as_bytes(),
+        end
+    );
 }
 
 /// Source: `tablecodec_test.go::TestTableCodecInvalid`.
@@ -105,7 +125,8 @@ fn test_table_codec_invalid() {
     let mut handle = Vec::new();
     encode_int(&mut handle, -9_078_412_423_848_787_968);
     handle.push(b'0');
-    let error = decode_row_key(&tidb_tablecodec::table_key::encode_row_key(100, &handle)).unwrap_err();
+    let error =
+        decode_row_key(&tidb_tablecodec::table_key::encode_row_key(100, &handle)).unwrap_err();
     assert_eq!(error.mysql_error_code(), 8221);
 }
 
@@ -330,11 +351,17 @@ fn decode_compact_column_in_place_retains_the_encoded_payload() {
 fn unflatten_restores_a_duration_decoded_from_an_index_key() {
     let mut time = field(FieldTypeCode::Duration);
     time.set_decimal(2);
-    let decoded = Datum::Duration(tidb_datatype::MySqlDuration::from_raw_parts(36_000_000_000_000, 6));
+    let decoded = Datum::Duration(tidb_datatype::MySqlDuration::from_raw_parts(
+        36_000_000_000_000,
+        6,
+    ));
     let restored = unflatten_datum(decoded, &time, Some(&UTC)).unwrap();
     assert_eq!(
         restored,
-        Datum::Duration(tidb_datatype::MySqlDuration::from_raw_parts(36_000_000_000_000, 2))
+        Datum::Duration(tidb_datatype::MySqlDuration::from_raw_parts(
+            36_000_000_000_000,
+            2
+        ))
     );
     let from_row = unflatten_datum(Datum::Int(36_000_000_000_000), &time, Some(&UTC)).unwrap();
     assert_eq!(from_row, restored);
@@ -399,7 +426,10 @@ fn cut_legacy_row_counts_repeated_ids_toward_the_projection_limit() {
     .unwrap();
     let offsets = BTreeMap::from([(4, 0), (5, 1)]);
     let expected = tidb_codec::encode_value(&[Datum::Int(2)]).unwrap();
-    assert_eq!(cut_table_row(&row, &offsets).unwrap(), [Some(expected.clone()), None]);
+    assert_eq!(
+        cut_table_row(&row, &offsets).unwrap(),
+        [Some(expected.clone()), None]
+    );
     let borrowed = tidb_tablecodec::cut_table_row_refs(&row, &offsets).unwrap();
     assert_eq!(borrowed, [Some(expected.as_slice()), None]);
     assert_eq!(borrowed[0].unwrap().as_ptr(), row[6..].as_ptr());
@@ -566,7 +596,11 @@ fn test_prefix() {
 /// Source: `tablecodec_test.go::TestDecodeIndexKey`.
 #[test]
 fn test_decode_index_key() {
-    let values = [Datum::Int(1), Datum::new_bytes_datum(b"abc"), Datum::Real(123.45)];
+    let values = [
+        Datum::Int(1),
+        Datum::new_bytes_datum(b"abc"),
+        Datum::Real(123.45),
+    ];
     let key = encode_index_seek_key(4, 5, &encode_key(&values).unwrap());
     assert_eq!(
         decode_index_key(&key).unwrap(),
@@ -603,7 +637,11 @@ fn decode_index_key_preserves_go_string_bytes() {
 
     let mut late_invalid = vec![b'a'; 512];
     late_invalid.push(0xff);
-    let key = encode_index_seek_key(-3, 7, &encode_key(&[Datum::new_bytes_datum(late_invalid)]).unwrap());
+    let key = encode_index_seek_key(
+        -3,
+        7,
+        &encode_key(&[Datum::new_bytes_datum(late_invalid)]).unwrap(),
+    );
     assert!(decode_index_key(&key).is_err());
 
     for tail in [
@@ -1230,15 +1268,8 @@ fn clustered_v1_bin_padding_restores_memcomparable_bytes() {
     let mut value = vec![0, INDEX_VERSION_FLAG, 1];
     value.extend_from_slice(&restored);
 
-    let decoded = decode_index_kv(
-        true,
-        &key,
-        &value,
-        1,
-        HandleStatus::NotNeeded,
-        &columns,
-    )
-    .unwrap();
+    let decoded =
+        decode_index_kv(true, &key, &value, 1, HandleStatus::NotNeeded, &columns).unwrap();
     let mut expected = vec![BYTES_FLAG];
     encode_bytes(&mut expected, b"ab  ");
     assert_eq!(decoded, [expected]);
@@ -1266,7 +1297,10 @@ fn clustered_v1_zero_bin_padding_still_validates_the_terminal_group() {
     let values =
         decode_index_kv_refs(true, &key, &value, 1, HandleStatus::NotNeeded, &columns).unwrap();
     assert_eq!(values[0].as_ref(), encoded);
-    assert_eq!(values[0].as_ptr(), key[key.len() - encoded.len()..].as_ptr());
+    assert_eq!(
+        values[0].as_ptr(),
+        key[key.len() - encoded.len()..].as_ptr()
+    );
 
     let marker = encoded.len() - 1;
     for (offset, byte, message) in [
@@ -1302,15 +1336,7 @@ fn extensible_v0_single_integer_common_handle_reencodes_as_varint() {
         field_type: field(FieldTypeCode::LongLong),
     }];
 
-    let decoded = decode_index_kv(
-        true,
-        &key,
-        &value,
-        1,
-        HandleStatus::Default,
-        &columns,
-    )
-    .unwrap();
+    let decoded = decode_index_kv(true, &key, &value, 1, HandleStatus::Default, &columns).unwrap();
     assert_eq!(decoded[1], encode_value(&[Datum::Int(2022)]).unwrap());
 }
 
@@ -1473,8 +1499,14 @@ fn owned_table_row_retains_large_string_payloads() {
     use tidb_tablecodec::decode_owned_table_row_to_map;
 
     let columns = BTreeMap::from([
-        (1, field(FieldTypeCode::Blob).with_collation(Collation::Utf8Mb4Bin)),
-        (2, field(FieldTypeCode::Varchar).with_collation(Collation::Utf8Mb4Bin)),
+        (
+            1,
+            field(FieldTypeCode::Blob).with_collation(Collation::Utf8Mb4Bin),
+        ),
+        (
+            2,
+            field(FieldTypeCode::Varchar).with_collation(Collation::Utf8Mb4Bin),
+        ),
         (3, field(FieldTypeCode::Varchar)),
         (4, field(FieldTypeCode::LongLong)),
         (5, field(FieldTypeCode::LongLong)),
@@ -1488,8 +1520,8 @@ fn owned_table_row_retains_large_string_payloads() {
         Datum::Null,
     ];
     for new_format in [false, true] {
-        let row = encode_table_row(Some(&UTC), &values, &[1, 2, 3, 4, 5], new_format, None)
-            .unwrap();
+        let row =
+            encode_table_row(Some(&UTC), &values, &[1, 2, 3, 4, 5], new_format, None).unwrap();
         let backing = row.as_ptr().addr()..row.as_ptr().addr() + row.len();
         let expected = decode_table_row_to_map(&row, &columns, Some(&UTC)).unwrap();
         let decoded = decode_owned_table_row_to_map(row, &columns, Some(&UTC)).unwrap();
@@ -1571,11 +1603,14 @@ fn owned_table_row_preserves_validation_for_large_values() {
             };
             assert!(value.element_depth().is_err());
         } else {
-            assert_eq!(decoded.unwrap_err().to_string(), expected.unwrap_err().to_string());
+            assert_eq!(
+                decoded.unwrap_err().to_string(),
+                expected.unwrap_err().to_string()
+            );
         }
 
-        let mut row = encode_table_row(Some(&UTC), &[vector.clone()], &[1], new_format, None)
-            .unwrap();
+        let mut row =
+            encode_table_row(Some(&UTC), &[vector.clone()], &[1], new_format, None).unwrap();
         let header = row.len() - vector_len;
         row[header..header + 4].copy_from_slice(&u32::MAX.to_le_bytes());
         let expected = decode_table_row_to_map(&row, &vector_column, Some(&UTC)).unwrap_err();
@@ -1745,9 +1780,9 @@ fn encode_flat_byte_values_preserves_non_utf8_payload() {
 
 #[test]
 fn non_unique_int_index_key_matches_go_gen_index_key() {
-    use tidb_tablecodec::table_key::non_unique_index_value;
-    use tidb_tablecodec::table_key::hex;
     use tidb_tablecodec::table_key::encode_non_unique_index_key;
+    use tidb_tablecodec::table_key::hex;
+    use tidb_tablecodec::table_key::non_unique_index_value;
 
     // Byte fixtures from Go `tablecodec.GenIndexKey`'s non-unique int-handle
     // composition (`EncodeIndexSeekKey(tableID, idxID, EncodeKey(values...) +

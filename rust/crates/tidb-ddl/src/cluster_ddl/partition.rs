@@ -24,9 +24,13 @@
 //! An ADD on a HASH or KEY table is a reorganization in Go
 //! (`hashPartitionManagement`); it is not queued here.
 
-use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, update_version_and_table_info, table_step_with_diff, AddIndexReorg, AddIndexSubmission, ReorgOutcome, ReorgResult, ReorgStageRequest};
-use tidb_ddl_build::session_pool::ReorgSessionVars;
+use super::add_index::{
+    action_step, get_ddl_reorg_handle, job_batch_size, job_concurrency, reorg_step, reorg_sub_job,
+    table_step_with_diff, update_version_and_table_info, AddIndexReorg, AddIndexSubmission,
+    ReorgOutcome, ReorgResult, ReorgStageRequest,
+};
 use super::*;
+use tidb_ddl_build::session_pool::ReorgSessionVars;
 
 /// Go `mysql.PartitionCountLimit`.
 const PARTITION_COUNT_LIMIT: usize = 8192;
@@ -57,7 +61,8 @@ fn partition_job(
     job.schema_name = schema.go_to_lower().into();
     job.table_name = stored.name.lowercase().to_owned().into();
     job.query =
-        tidb_ddl_build::partition_interval::rewritten_query(job_context.ddl_query(), rewrite).into();
+        tidb_ddl_build::partition_interval::rewritten_query(job_context.ddl_query(), rewrite)
+            .into();
     job
 }
 
@@ -116,10 +121,14 @@ pub(crate) fn add_table_partitions_job<S: MetaSnapshot>(
                 tidb_ast::PartitionType::HASH | tidb_ast::PartitionType::KEY
             )
         {
-            if matches!(**action, tidb_ast::AlterPartitionAction::LastPartitionLessThan { .. }) {
+            if matches!(
+                **action,
+                tidb_ast::AlterPartitionAction::LastPartitionLessThan { .. }
+            ) {
                 return Err(admission(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
-                        .gen_with_stack_by_args(&["LAST PARTITION of HASH/KEY partitioned table".into()]),
+                    &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
+                        "LAST PARTITION of HASH/KEY partitioned table".into(),
+                    ]),
                 )));
             }
             return Ok(None);
@@ -366,8 +375,7 @@ fn job_partition(
         cancel_ddl_job(
             active,
             admission(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
-                    .gen_with_stack_by_args(&[]),
+                &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
             )),
         )
     })
@@ -455,7 +463,10 @@ fn table_bundle<S: MetaSnapshot>(
 }
 
 /// Go `buildPlacementAffects`.
-pub(super) fn build_placement_affects(old_ids: &[i64], new_ids: &[i64]) -> Vec<tidb_model::AffectedOption> {
+pub(super) fn build_placement_affects(
+    old_ids: &[i64],
+    new_ids: &[i64],
+) -> Vec<tidb_model::AffectedOption> {
     old_ids
         .iter()
         .zip(new_ids)
@@ -524,25 +535,25 @@ fn clean_global_index_entries_from_dropped_partitions(
         return Ok(None);
     }
     let outcome = outcome.filter(|outcome| outcome.job_id == active.job.id);
-    let request =
-        |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob, stage: ReorgStageRequest| AddIndexReorg {
-            job_id: active.job.id,
-            query: active.job.query.clone(),
-            stage,
-            table: Box::new(old_info.clone_like_go()),
-            index_ids: index_ids.clone(),
-            merging: false,
-            physical_ids: old_ids.to_vec(),
-            batch_size: job_batch_size(&active.job),
-            concurrency: job_concurrency(&active.job),
-            session_vars: ReorgSessionVars::of_job(&active.job),
-            row_count: active.job.row_count,
-            column: None,
-            sub_job: reorg_sub_job(&active.job),
-            clean_up_global_index: true,
-            partition_phase: None,
-            schema_id: active.job.schema_id,
-        };
+    let request = |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+                   stage: ReorgStageRequest| AddIndexReorg {
+        job_id: active.job.id,
+        query: active.job.query.clone(),
+        stage,
+        table: Box::new(old_info.clone_like_go()),
+        index_ids: index_ids.clone(),
+        merging: false,
+        physical_ids: old_ids.to_vec(),
+        batch_size: job_batch_size(&active.job),
+        concurrency: job_concurrency(&active.job),
+        session_vars: ReorgSessionVars::of_job(&active.job),
+        row_count: active.job.row_count,
+        column: None,
+        sub_job: reorg_sub_job(&active.job),
+        clean_up_global_index: true,
+        partition_phase: None,
+        schema_id: active.job.schema_id,
+    };
     match outcome.map(|outcome| &outcome.result) {
         // Only an index reorganization answers an error.
         Some(ReorgResult::Error(error) | ReorgResult::StepError(error)) => Err(error.clone()),
@@ -573,12 +584,17 @@ fn clean_global_index_entries_from_dropped_partitions(
             Ok(None)
         }
         // The job retries with the error counted.
-        Some(ReorgResult::Failed { code, message, identity, .. }) => {
-            Err(crate::cluster_ddl::reorg_failure(*code, message, *identity))
+        Some(ReorgResult::Failed {
+            code,
+            message,
+            identity,
+            ..
+        }) => Err(crate::cluster_ddl::reorg_failure(*code, message, *identity)),
+        Some(ReorgResult::Checked(_) | ReorgResult::AutoPaused { .. } | ReorgResult::Built(_)) => {
+            Err(DdlPlanError::Encode(
+                "a global-index cleanup got a check's outcome".to_owned(),
+            ))
         }
-        Some(ReorgResult::Checked(_) | ReorgResult::AutoPaused { .. } | ReorgResult::Built(_)) => Err(DdlPlanError::Encode(
-            "a global-index cleanup got a check's outcome".to_owned(),
-        )),
     }
 }
 
@@ -737,7 +753,8 @@ pub(super) fn on_add_table_partition(
             }
             // `updateVersionAndTableInfoWithCheck`.
             check_table_info_valid(&info)?;
-            let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let mut write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             for definition in &adding {
                 placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(
                     txn,
@@ -777,9 +794,14 @@ pub(super) fn on_add_table_partition(
         }
         SchemaState::REPLICA_ONLY => {
             #[cfg(feature = "failpoints")]
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/sleepBeforeReplicaOnly", |val| {
-                std::thread::sleep(std::time::Duration::from_secs(u64::try_from(val.int()).unwrap_or(0)));
-            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/ddl/sleepBeforeReplicaOnly",
+                |val| {
+                    std::thread::sleep(std::time::Duration::from_secs(
+                        u64::try_from(val.int()).unwrap_or(0),
+                    ));
+                },
+            );
             // Here need do some tiflash replica complement check.
             if let Some(replica) = info.tiflash_replica.clone() {
                 let (available, count) = {
@@ -794,7 +816,12 @@ pub(super) fn on_add_table_partition(
                         Ok(need_retry) => need_retry,
                         Err(error) => {
                             return convert_add_table_partition_job2_rollback_job(
-                                txn, active, database_id, &info, start_ts, error,
+                                txn,
+                                active,
+                                database_id,
+                                &info,
+                                start_ts,
+                                error,
                             );
                         }
                     };
@@ -844,7 +871,10 @@ pub(super) fn on_add_table_partition(
                 definitions.extend(adding.iter().cloned());
                 partition.definitions = definitions.into();
                 partition.adding_definitions = Vec::new().into();
-                adding.iter().map(|definition| definition.id).collect::<Vec<_>>()
+                adding
+                    .iter()
+                    .map(|definition| definition.id)
+                    .collect::<Vec<_>>()
             };
             // Go `preSplitAndScatter(..., addingDefinitions, scatterScope)`.
             if let Some(store) = txn.region_store() {
@@ -866,15 +896,20 @@ pub(super) fn on_add_table_partition(
                 partition.ddl_state = SchemaState::NONE;
                 partition.ddl_action = ActionType::ACTION_NONE;
             }
-            let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let mut write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
-                append_schema_change_mutations(txn, active.job.id, &[(
+                append_schema_change_mutations(
+                    txn,
+                    active.job.id,
+                    &[(
                         -1,
                         SchemaChangeEvent::new_add_partition_event(
                             info.clone_like_go(),
                             event_partition_info(part_info.definitions.snapshot()),
                         ),
-                    )])?;
+                    )],
+                )?;
             }
             active.job.finish_table_job(
                 JobState::DONE,
@@ -1076,7 +1111,8 @@ pub(super) fn on_drop_table_partition(
                 partition.ddl_action = active.job.type_;
             }
             active.job.schema_state = SchemaState::WRITE_ONLY;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::WRITE_ONLY => {
@@ -1096,12 +1132,12 @@ pub(super) fn on_drop_table_partition(
             let mut bundles = dropped_partition_bundles(txn, &info, &dropping)
                 .map_err(|error| cancel_ddl_job(active, error))?;
             // The table's bundle loses the dropped partitions' rules.
-            bundles.extend(
-                table_bundle(txn, &info).map_err(|error| cancel_ddl_job(active, error))?,
-            );
+            bundles
+                .extend(table_bundle(txn, &info).map_err(|error| cancel_ddl_job(active, error))?);
             partition.write().ddl_state = SchemaState::DELETE_ONLY;
             active.job.schema_state = SchemaState::DELETE_ONLY;
-            let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let mut write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             write.placement_bundles = bundles;
             write.label_rules = label_rules.steps;
             Ok(action_step(write))
@@ -1112,7 +1148,8 @@ pub(super) fn on_drop_table_partition(
             let partition = job_partition(active, &info)?;
             partition.write().ddl_state = SchemaState::DELETE_REORGANIZATION;
             active.job.schema_state = SchemaState::DELETE_REORGANIZATION;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::DELETE_REORGANIZATION => {
@@ -1144,22 +1181,22 @@ pub(super) fn on_drop_table_partition(
             active.job.schema_state = SchemaState::NONE;
             // `SetSchemaDiffForDropTablePartition`.
             let affects = build_placement_affects(&physical_table_ids, &physical_table_ids);
-            let mut write = table_step_with_diff(txn,
-                active,
-                database_id,
-                &info,
-                true,
-                start_ts,
-                |diff| diff.affected_options = affects.into(),
-            )?;
+            let mut write =
+                table_step_with_diff(txn, active, database_id, &info, true, start_ts, |diff| {
+                    diff.affected_options = affects.into()
+                })?;
             if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
-                append_schema_change_mutations(txn, active.job.id, &[(
+                append_schema_change_mutations(
+                    txn,
+                    active.job.id,
+                    &[(
                         -1,
                         SchemaChangeEvent::new_drop_partition_event(
                             info.clone_like_go(),
                             event_partition_info(dropped),
                         ),
-                    )])?;
+                    )],
+                )?;
             }
             active.job.finish_table_job(
                 JobState::DONE,
@@ -1188,7 +1225,8 @@ pub(super) fn on_truncate_table_partition(
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     // Only the first step may still cancel the job on a fault.
     let can_cancel = active.job.schema_state == SchemaState::PUBLIC;
-    let fault = |active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob, error: DdlPlanError| {
+    let fault = |active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+                 error: DdlPlanError| {
         if can_cancel {
             cancel_ddl_job(active, error)
         } else {
@@ -1225,8 +1263,7 @@ pub(super) fn on_truncate_table_partition(
         return Err(fault(
             active,
             admission(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
-                    .gen_with_stack_by_args(&[]),
+                &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
             )),
         ));
     };
@@ -1236,10 +1273,20 @@ pub(super) fn on_truncate_table_partition(
             .job
             .error
             .as_ref()
-            .map_or_else(cancelled_ddl_job_error, |error| DdlPlanError::from(error.read().clone()));
-        return convert_truncate_table_partition_job2_rollback_job(txn, active, &info, start_ts, rollback_err);
+            .map_or_else(cancelled_ddl_job_error, |error| {
+                DdlPlanError::from(error.read().clone())
+            });
+        return convert_truncate_table_partition_job2_rollback_job(
+            txn,
+            active,
+            &info,
+            start_ts,
+            rollback_err,
+        );
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncatePartCancel1").is_some_and(|val| val.bool()) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncatePartCancel1")
+        .is_some_and(|val| val.bool())
+    {
         return Err(cancel_ddl_job(
             active,
             DdlPlanError::Encode("Injected error by truncatePartCancel1".to_owned()),
@@ -1252,7 +1299,8 @@ pub(super) fn on_truncate_table_partition(
             // A queued job can still reference partitions a previous DDL has
             // replaced.
             let mut post_definitions = partition.read().definitions.snapshot();
-            let (_, replacements) = replace_truncate_partitions(&mut post_definitions, &old_ids, &new_ids);
+            let (_, replacements) =
+                replace_truncate_partitions(&mut post_definitions, &old_ids, &new_ids);
             // Prepare the full post-truncate affinity group set while
             // cancellation is still safe. Publishing new partition ids before
             // this succeeds can lose data if a later PD failure cancels the
@@ -1261,7 +1309,9 @@ pub(super) fn on_truncate_table_partition(
             // partitions (e.g. tables created before PD supported affinity).
             if info.affinity.is_some() {
                 let inherit_policy_from =
-                    crate::ddl_affinity::affinity_policy_sources_of_truncate_partition(&info, &old_ids, &new_ids);
+                    crate::ddl_affinity::affinity_policy_sources_of_truncate_partition(
+                        &info, &old_ids, &new_ids,
+                    );
                 if let Err(error) = crate::ddl_affinity::create_replacement_affinity_groups_in_pd(
                     &info,
                     &inherit_policy_from,
@@ -1281,12 +1331,14 @@ pub(super) fn on_truncate_table_partition(
             // `IDsInDDLToIgnore` uses these ids to filter global index entries.
             {
                 let mut partition = partition.write();
-                partition.new_partition_ids = get_partition_ids_from_definitions(&replacements).into();
+                partition.new_partition_ids =
+                    get_partition_ids_from_definitions(&replacements).into();
                 partition.ddl_action = ActionType::ACTION_TRUNCATE_TABLE_PARTITION;
                 partition.ddl_state = SchemaState::WRITE_ONLY;
             }
             active.job.schema_state = SchemaState::WRITE_ONLY;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::WRITE_ONLY => {
@@ -1300,7 +1352,9 @@ pub(super) fn on_truncate_table_partition(
                 let mut post_definitions = partition.read().definitions.snapshot();
                 replace_truncate_partitions(&mut post_definitions, &old_ids, &new_ids);
                 let inherit_policy_from =
-                    crate::ddl_affinity::affinity_policy_sources_of_truncate_partition(&info, &old_ids, &new_ids);
+                    crate::ddl_affinity::affinity_policy_sources_of_truncate_partition(
+                        &info, &old_ids, &new_ids,
+                    );
                 if let Err(error) = crate::ddl_affinity::create_replacement_affinity_groups_in_pd(
                     &info,
                     &inherit_policy_from,
@@ -1323,7 +1377,9 @@ pub(super) fn on_truncate_table_partition(
                 let mut definitions = partition.definitions.snapshot();
                 let replaced = replace_truncate_partitions(&mut definitions, &old_ids, &new_ids);
                 for (ordinal, definition) in definitions.into_iter().enumerate() {
-                    partition.definitions.update(ordinal, |current| current.id = definition.id);
+                    partition
+                        .definitions
+                        .update(ordinal, |current| current.id = definition.id);
                 }
                 replaced
             };
@@ -1349,9 +1405,13 @@ pub(super) fn on_truncate_table_partition(
                     label_rules::PartitionLabelJob::Truncate,
                 )?;
             }
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncatePartFail1").is_some_and(|val| val.bool()) {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncatePartFail1")
+                .is_some_and(|val| val.bool())
+            {
                 active.job.error_count += tidb_vardef::ddl_error_count_limit() / 2;
-                return Err(DdlPlanError::Encode("Injected error by truncatePartFail1".to_owned()));
+                return Err(DdlPlanError::Encode(
+                    "Injected error by truncatePartFail1".to_owned(),
+                ));
             }
             // Global-index reads skip entries of the old partitions now; the
             // new ones no longer need filtering.
@@ -1361,7 +1421,8 @@ pub(super) fn on_truncate_table_partition(
                 partition.ddl_state = SchemaState::DELETE_ONLY;
             }
             active.job.schema_state = SchemaState::DELETE_ONLY;
-            let mut write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let mut write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             write.placement_bundles = bundles;
             write.label_rules = label_rules.steps;
             Ok(action_step(write))
@@ -1369,7 +1430,8 @@ pub(super) fn on_truncate_table_partition(
         SchemaState::DELETE_ONLY => {
             partition.write().ddl_state = SchemaState::DELETE_REORGANIZATION;
             active.job.schema_state = SchemaState::DELETE_REORGANIZATION;
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             Ok(action_step(write))
         }
         SchemaState::DELETE_REORGANIZATION => {
@@ -1388,20 +1450,30 @@ pub(super) fn on_truncate_table_partition(
                     return Ok(step);
                 }
             }
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncatePartFail2").is_some_and(|val| val.bool()) {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncatePartFail2")
+                .is_some_and(|val| val.bool())
+            {
                 active.job.error_count += tidb_vardef::ddl_error_count_limit() / 2;
-                return Err(DdlPlanError::Encode("Injected error by truncatePartFail2".to_owned()));
+                return Err(DdlPlanError::Encode(
+                    "Injected error by truncatePartFail2".to_owned(),
+                ));
             }
             // The dropping definitions hold only the partitions replaced at
             // write-only; their replacements are found by old id, because
             // the queued ids can be stale.
-            let new_id_by_old_id: std::collections::HashMap<i64, i64> =
-                old_ids.iter().copied().zip(new_ids.iter().copied()).collect();
+            let new_id_by_old_id: std::collections::HashMap<i64, i64> = old_ids
+                .iter()
+                .copied()
+                .zip(new_ids.iter().copied())
+                .collect();
             let new_definitions = old_definitions
                 .iter()
                 .map(|definition| {
                     let mut definition = definition.clone_like_go();
-                    definition.id = new_id_by_old_id.get(&definition.id).copied().unwrap_or_default();
+                    definition.id = new_id_by_old_id
+                        .get(&definition.id)
+                        .copied()
+                        .unwrap_or_default();
                     definition
                 })
                 .collect::<Vec<_>>();
@@ -1418,16 +1490,26 @@ pub(super) fn on_truncate_table_partition(
             // visible.
             if info.affinity.is_some() && !args.read().affinity_groups_prepared.get() {
                 let inherit_policy_from =
-                    crate::ddl_affinity::affinity_policy_sources_of_truncate_partition(&info, &old_ids, &new_ids);
-                crate::ddl_affinity::create_replacement_affinity_groups_in_pd(&info, &inherit_policy_from, &[])
-                    .map_err(|error| pd_step_error(None, error))?;
+                    crate::ddl_affinity::affinity_policy_sources_of_truncate_partition(
+                        &info, &old_ids, &new_ids,
+                    );
+                crate::ddl_affinity::create_replacement_affinity_groups_in_pd(
+                    &info,
+                    &inherit_policy_from,
+                    &[],
+                )
+                .map_err(|error| pd_step_error(None, error))?;
             }
             // Keep old partition affinity groups until delete-range GC removes
             // them after the GC safe point, so flashback/recover can retain
             // them (Go master 6cc48a0c639).
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncatePartFail3").is_some_and(|val| val.bool()) {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/truncatePartFail3")
+                .is_some_and(|val| val.bool())
+            {
                 active.job.error_count += tidb_vardef::ddl_error_count_limit() / 2;
-                return Err(DdlPlanError::Encode("Injected error by truncatePartFail3".to_owned()));
+                return Err(DdlPlanError::Encode(
+                    "Injected error by truncatePartFail3".to_owned(),
+                ));
             }
             active.job.schema_state = SchemaState::NONE;
             // `SetSchemaDiffForTruncateTablePartition` with
@@ -1437,23 +1519,23 @@ pub(super) fn on_truncate_table_partition(
                 &dropped_ids,
                 &get_partition_ids_from_definitions(&new_definitions),
             );
-            let mut write = table_step_with_diff(txn,
-                active,
-                database_id,
-                &info,
-                true,
-                start_ts,
-                |diff| diff.affected_options = affects.into(),
-            )?;
+            let mut write =
+                table_step_with_diff(txn, active, database_id, &info, true, start_ts, |diff| {
+                    diff.affected_options = affects.into()
+                })?;
             if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
-                append_schema_change_mutations(txn, active.job.id, &[(
+                append_schema_change_mutations(
+                    txn,
+                    active.job.id,
+                    &[(
                         -1,
                         SchemaChangeEvent::new_truncate_partition_event(
                             info.clone_like_go(),
                             event_partition_info(new_definitions),
                             event_partition_info(old_definitions),
                         ),
-                    )])?;
+                    )],
+                )?;
             }
             active.job.finish_table_job(
                 JobState::DONE,
@@ -1481,11 +1563,17 @@ fn replace_truncate_partitions(
     definitions: &mut [tidb_model::PartitionDefinition],
     old_ids: &[i64],
     new_ids: &[i64],
-) -> (Vec<tidb_model::PartitionDefinition>, Vec<tidb_model::PartitionDefinition>) {
+) -> (
+    Vec<tidb_model::PartitionDefinition>,
+    Vec<tidb_model::PartitionDefinition>,
+) {
     let mut old_definitions = Vec::with_capacity(old_ids.len());
     let mut new_definitions = Vec::with_capacity(old_ids.len());
     for (old_id, new_id) in old_ids.iter().zip(new_ids) {
-        if let Some(definition) = definitions.iter_mut().find(|definition| definition.id == *old_id) {
+        if let Some(definition) = definitions
+            .iter_mut()
+            .find(|definition| definition.id == *old_id)
+        {
             old_definitions.push(definition.clone_like_go());
             definition.id = *new_id;
             new_definitions.push(definition.clone_like_go());
@@ -1510,14 +1598,20 @@ fn clear_truncate_partition_tiflash_status(
     let Some((count, labels)) = tiflash_replica_spec(info) else {
         return Ok(());
     };
-    let mut result = configure_tiflash_pd_for_partitions(true, new_partitions, count, &labels, info.id);
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/FailTiFlashTruncatePartition").is_some() {
+    let mut result =
+        configure_tiflash_pd_for_partitions(true, new_partitions, count, &labels, info.id);
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/FailTiFlashTruncatePartition")
+        .is_some()
+    {
         result = Err(DdlPlanError::Encode("enforced error".to_owned()));
     }
     if let Err(error) = result {
         tidb_ddl_logutil::ddl_logger().error(
             "ConfigureTiFlashPDForPartitions fails",
-            &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+            &[tidb_log::Field::new(
+                "error",
+                tidb_log::Value::Str(error.to_string()),
+            )],
         );
         return Err(error);
     }
@@ -1540,7 +1634,13 @@ pub(super) fn rollingback_truncate_table_partition(
     if info.partition.is_none() {
         return Err(cancelled_ddl_job(active));
     }
-    convert_truncate_table_partition_job2_rollback_job(txn, active, &info, start_ts, cancelled_ddl_job_error())
+    convert_truncate_table_partition_job2_rollback_job(
+        txn,
+        active,
+        &info,
+        start_ts,
+        cancelled_ddl_job_error(),
+    )
 }
 
 /// Go `convertTruncateTablePartitionJob2RollbackJob`.
@@ -1574,7 +1674,9 @@ fn convert_truncate_table_partition_job2_rollback_job(
                 } else {
                     crate::ddl_affinity::delete_table_affinity_groups_with_timeout(
                         info,
-                        Some(&crate::ddl_affinity::partition_definitions_from_ids(&new_ids)),
+                        Some(&crate::ddl_affinity::partition_definitions_from_ids(
+                            &new_ids,
+                        )),
                     )
                     .err()
                 }
@@ -1612,10 +1714,16 @@ fn convert_truncate_table_partition_job2_rollback_job(
         if let Ok(Some(args)) = args {
             active.job.fill_args(Some(args));
         }
-        let write = update_version_and_table_info(txn, active, active.job.schema_id, info, true, start_ts)?;
+        let write =
+            update_version_and_table_info(txn, active, active.job.schema_id, info, true, start_ts)?;
         active.job.state = JobState::ROLLINGBACK;
         super::step_savepoint::keep_rollback_transition(txn, write.schema_version);
-        return Ok(PersistedDdlActionStep { write, update_raw_args: true, run_error: Some(otherwise_err), reorg: None });
+        return Ok(PersistedDdlActionStep {
+            write,
+            update_raw_args: true,
+            run_error: Some(otherwise_err),
+            reorg: None,
+        });
     }
     // No change yet: cancel the job.
     Err(cancel_ddl_job(active, otherwise_err))
@@ -1641,10 +1749,14 @@ pub(super) fn check_partition_replica(
 ) -> Result<bool, DdlPlanError> {
     #[cfg(feature = "failpoints")]
     {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockWaitTiFlashReplica").is_some_and(|val| val.bool()) {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockWaitTiFlashReplica")
+            .is_some_and(|val| val.bool())
+        {
             return Ok(true);
         }
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockWaitTiFlashReplicaOK").is_some_and(|val| val.bool()) {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockWaitTiFlashReplicaOK")
+            .is_some_and(|val| val.bool())
+        {
             return Ok(false);
         }
     }
@@ -1659,7 +1771,9 @@ pub(super) fn check_partition_replica(
     let pd_cli = txn
         .region_store()
         .ok_or_else(|| DdlPlanError::plain_refusal("region cache unavailable"))?;
-    let stores = pd_cli.pd_get_all_stores().map_err(DdlPlanError::plain_refusal)?;
+    let stores = pd_cli
+        .pd_get_all_stores()
+        .map_err(DdlPlanError::plain_refusal)?;
     // Check whether stores have `count` tiflash engines.
     let tiflash_store_count = stores
         .iter()
@@ -1682,9 +1796,12 @@ pub(super) fn check_partition_replica(
             let mut tiflash_peer_at_least_one =
                 check_tiflash_peer_store_at_least_one(&stores, &region.peers);
             #[cfg(feature = "failpoints")]
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/ForceTiflashNotAvailable", |val| {
-                tiflash_peer_at_least_one = val.bool();
-            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/ddl/ForceTiflashNotAvailable",
+                |val| {
+                    tiflash_peer_at_least_one = val.bool();
+                },
+            );
             // It's unnecessary to wait all tiflash peer to be replicated.
             // Here only make sure that tiflash peer count > 0 (at least one).
             if tiflash_peer_at_least_one {
@@ -1704,7 +1821,8 @@ pub(super) fn check_partition_replica(
             return Ok(true);
         }
     }
-    tidb_ddl_logutil::ddl_logger().info("partition replicas check ok in replica-only DDL state", &[]);
+    tidb_ddl_logutil::ddl_logger()
+        .info("partition replicas check ok in replica-only DDL state", &[]);
     Ok(false)
 }
 

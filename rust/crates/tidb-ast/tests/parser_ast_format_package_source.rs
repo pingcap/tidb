@@ -64,10 +64,7 @@ fn ast_format() {
         (Expr::Null, "NULL"),
         (string("Hello, world"), "\"Hello, world\""),
         (string("Hello, world"), "\"Hello, world\""),
-        (
-            string("Hello, \"world\""),
-            "\"Hello, \\\"world\\\"\"",
-        ),
+        (string("Hello, \"world\""), "\"Hello, \\\"world\\\"\""),
         (
             Expr::CharsetString {
                 charset: "UTF8".to_string(),
@@ -83,7 +80,11 @@ fn ast_format() {
             "b'111111'",
         ),
         (
-            cast(string("10:10:10.123"), CastStyle::TimeLiteral, CastType::Time { fsp: None }),
+            cast(
+                string("10:10:10.123"),
+                CastStyle::TimeLiteral,
+                CastType::Time { fsp: None },
+            ),
             "'tidb`.(timeliteral(\"10:10:10.123\")",
         ),
         (
@@ -122,11 +123,7 @@ fn ast_format() {
             "345 + \"  hello  \"",
         ),
         (
-            binary(
-                BinaryOp::Ge,
-                string("hello world"),
-                string("hello world"),
-            ),
+            binary(BinaryOp::Ge, string("hello world"), string("hello world")),
             "\"hello world\" >= \"hello world\"",
         ),
         (
@@ -137,7 +134,10 @@ fn ast_format() {
             },
             "CASE 3 WHEN 1 THEN FALSE ELSE TRUE END",
         ),
-        (column(&["database", "table", "column"]), "`database`.`table`.`column`"),
+        (
+            column(&["database", "table", "column"]),
+            "`database`.`table`.`column`",
+        ),
         (
             Expr::Is {
                 expr: Box::new(int("3")),
@@ -189,12 +189,7 @@ fn ast_format() {
         (
             Expr::In {
                 expr: Box::new(int("3")),
-                list: vec![
-                    column(&["a"]),
-                    column(&["b"]),
-                    string("h"),
-                    int("6"),
-                ],
+                list: vec![column(&["a"]), column(&["b"]), string("h"), int("6")],
                 not: false,
             },
             "3 IN (`a`,`b`,\"h\",6)",
@@ -202,12 +197,7 @@ fn ast_format() {
         (
             Expr::In {
                 expr: Box::new(int("3")),
-                list: vec![
-                    column(&["a"]),
-                    column(&["b"]),
-                    string("h"),
-                    int("6"),
-                ],
+                list: vec![column(&["a"]), column(&["b"]), string("h"), int("6")],
                 not: true,
             },
             "3 NOT IN (`a`,`b`,\"h\",6)",
@@ -242,10 +232,19 @@ fn ast_format() {
         ),
         (Expr::Unary(UnaryOp::Minus, Box::new(int("4"))), "-4"),
         (
-            Expr::Unary(UnaryOp::Minus, Box::new(Expr::Paren(Box::new(Expr::Unary(UnaryOp::Minus, Box::new(int("4"))))))),
+            Expr::Unary(
+                UnaryOp::Minus,
+                Box::new(Expr::Paren(Box::new(Expr::Unary(
+                    UnaryOp::Minus,
+                    Box::new(int("4")),
+                )))),
+            ),
             "-(-4)",
         ),
-        (binary(BinaryOp::Mod, column(&["a"]), column(&["b"])), "`a` % `b`"),
+        (
+            binary(BinaryOp::Mod, column(&["a"]), column(&["b"])),
+            "`a` % `b`",
+        ),
         (
             binary(
                 BinaryOp::Plus,
@@ -258,11 +257,7 @@ fn ast_format() {
             binary(
                 BinaryOp::Mod,
                 column(&["a"]),
-                Expr::Paren(Box::new(binary(
-                    BinaryOp::Plus,
-                    column(&["b"]),
-                    int("6"),
-                ))),
+                Expr::Paren(Box::new(binary(BinaryOp::Plus, column(&["b"]), int("6")))),
             ),
             "`a` % (`b` + 6)",
         ),
@@ -278,7 +273,10 @@ fn ast_format() {
     }
 
     // Remaining function-family rows from the Go table.
-    assert_eq!(plain_func("length", vec![column(&["a"])]).format(), "length(`a`)");
+    assert_eq!(
+        plain_func("length", vec![column(&["a"])]).format(),
+        "length(`a`)"
+    );
     assert_eq!(
         plain_func(
             "DATE_ADD",
@@ -307,19 +305,39 @@ fn ast_format() {
         "CAST(`a` AS UNSIGNED)"
     );
     assert_eq!(
-        cast(column(&["a"]), CastStyle::Cast, CastType::Binary { len: Some(3) }).format(),
+        cast(
+            column(&["a"]),
+            CastStyle::Cast,
+            CastType::Binary { len: Some(3) }
+        )
+        .format(),
         "CAST(`a` AS BINARY(3))"
     );
     assert_eq!(
-        cast(column(&["a"]), CastStyle::Cast, CastType::Decimal { flen: 10, scale: 0 }).format(),
+        cast(
+            column(&["a"]),
+            CastStyle::Cast,
+            CastType::Decimal { flen: 10, scale: 0 }
+        )
+        .format(),
         "CAST(`a` AS DECIMAL(10))"
     );
     assert_eq!(
-        cast(column(&["a"]), CastStyle::Cast, CastType::Decimal { flen: 3, scale: 0 }).format(),
+        cast(
+            column(&["a"]),
+            CastStyle::Cast,
+            CastType::Decimal { flen: 3, scale: 0 }
+        )
+        .format(),
         "CAST(`a` AS DECIMAL(3))"
     );
     assert_eq!(
-        cast(column(&["a"]), CastStyle::Cast, CastType::Decimal { flen: 3, scale: 3 }).format(),
+        cast(
+            column(&["a"]),
+            CastStyle::Cast,
+            CastType::Decimal { flen: 3, scale: 3 }
+        )
+        .format(),
         "CAST(`a` AS DECIMAL(3, 3))"
     );
 
@@ -328,19 +346,11 @@ fn ast_format() {
         value: None,
         when_clauses: vec![
             (
-                Expr::Paren(Box::new(binary(
-                    BinaryOp::Eq,
-                    column(&["c0"]),
-                    int("0"),
-                ))),
+                Expr::Paren(Box::new(binary(BinaryOp::Eq, column(&["c0"]), int("0")))),
                 int("0"),
             ),
             (
-                Expr::Paren(Box::new(binary(
-                    BinaryOp::Gt,
-                    column(&["c0"]),
-                    int("0"),
-                ))),
+                Expr::Paren(Box::new(binary(BinaryOp::Gt, column(&["c0"]), int("0")))),
                 Expr::Paren(Box::new(binary(
                     BinaryOp::Div,
                     column(&["c1"]),
@@ -361,7 +371,12 @@ fn ast_format() {
         "CONVERT(`a`, SIGNED)"
     );
     assert_eq!(
-        cast(string("hello"), CastStyle::BinaryOperator, CastType::Binary { len: None }).format(),
+        cast(
+            string("hello"),
+            CastStyle::BinaryOperator,
+            CastType::Binary { len: None }
+        )
+        .format(),
         "BINARY \"hello\""
     );
 }

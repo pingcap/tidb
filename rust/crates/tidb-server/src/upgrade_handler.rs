@@ -71,16 +71,23 @@ struct ClusterUpgradeInfo {
     owner_id: String,
     #[serde(rename = "upgraded_percent")]
     upgraded_percent: usize,
-    #[serde(rename = "is_all_server_version_consistent", skip_serializing_if = "is_false")]
+    #[serde(
+        rename = "is_all_server_version_consistent",
+        skip_serializing_if = "is_false"
+    )]
     is_all_upgraded: bool,
-    #[serde(rename = "all_servers_diff_info", skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        rename = "all_servers_diff_info",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     all_servers_diff_infos: Vec<SimpleServerInfo>,
 }
 
 impl ClusterUpgrade {
     /// Go `StartUpgrade` is used to start the upgrade.
     fn start_upgrade(&self) -> Result<bool, String> {
-        let is_upgrading = tidb_session::sync_upgrade::is_upgrading_cluster_state(self.state_syncer.as_ref())?;
+        let is_upgrading =
+            tidb_session::sync_upgrade::is_upgrading_cluster_state(self.state_syncer.as_ref())?;
         if is_upgrading {
             return Ok(true);
         }
@@ -95,19 +102,24 @@ impl ClusterUpgrade {
 
     /// Go `FinishUpgrade` is used to finish the upgrade.
     fn finish_upgrade(&self) -> Result<bool, String> {
-        let is_upgrading = tidb_session::sync_upgrade::is_upgrading_cluster_state(self.state_syncer.as_ref())?;
+        let is_upgrading =
+            tidb_session::sync_upgrade::is_upgrading_cluster_state(self.state_syncer.as_ref())?;
         if !is_upgrading {
             return Ok(true);
         }
 
-        tidb_session::sync_upgrade::sync_normal_running(self.state_syncer.as_ref(), self.sess_pool.as_ref())?;
+        tidb_session::sync_upgrade::sync_normal_running(
+            self.state_syncer.as_ref(),
+            self.sess_pool.as_ref(),
+        )?;
         Ok(false)
     }
 
     /// Go `showUpgrade`: the compact JSON `WriteData` marshals.
     fn show_upgrade(&self) -> Result<String, String> {
         // Check if we are upgrading by pausing user DDL(in other words by "/upgrade/start").
-        let is_upgrading = tidb_session::sync_upgrade::is_upgrading_cluster_state(self.state_syncer.as_ref())?;
+        let is_upgrading =
+            tidb_session::sync_upgrade::is_upgrading_cluster_state(self.state_syncer.as_ref())?;
         if !is_upgrading {
             return Ok("\"The cluster state is normal.\"".to_owned());
         }
@@ -182,7 +194,9 @@ pub fn cluster_upgrade_response(
         return Some(Err("This API only support POST method".to_owned()));
     }
     let Some(h) = upgrade else {
-        return Some(Err("the cluster upgrade handler is not initialized".to_owned()));
+        return Some(Err(
+            "the cluster upgrade handler is not initialized".to_owned()
+        ));
     };
 
     let (result, has_done) = match op {
@@ -217,10 +231,12 @@ pub fn cluster_upgrade_response(
     if has_done {
         match op {
             "start" => data.push(
-                "\"It's a duplicated operation and the cluster is already in upgrading state.\"".to_owned(),
+                "\"It's a duplicated operation and the cluster is already in upgrading state.\""
+                    .to_owned(),
             ),
             "finish" => data.push(
-                "\"It's a duplicated operation and the cluster is already in normal state.\"".to_owned(),
+                "\"It's a duplicated operation and the cluster is already in normal state.\""
+                    .to_owned(),
             ),
             _ => {}
         }

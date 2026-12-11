@@ -16,10 +16,10 @@
 use super::{AnalyzeError, AnalyzePlan};
 use tidb_datatype::{Datum, FieldType};
 use tidb_ddl_build::generated_column;
-use tidb_table::generated_column::GeneratedColumnSlot;
-use tidb_table::generated_column::GeneratedColumn;
 use tidb_exprctx::Columns;
 use tidb_model::TableInfo;
+use tidb_table::generated_column::GeneratedColumn;
+use tidb_table::generated_column::GeneratedColumnSlot;
 
 struct SampleColumn {
     name: String,

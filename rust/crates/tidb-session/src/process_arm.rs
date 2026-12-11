@@ -20,15 +20,17 @@
 //! This is distinct from the `process` module, which owns the process
 //! registry and kill-target trait a server front end wires in.
 
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use crate::*;
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 
 impl Session {
     /// Go `newTableReaderExecutorContext`'s `getDDLOwner`: the owner's ID
     /// (`OwnerManager.GetOwnerID`), then its server info
     /// (`infosync.GetServerInfoByID`), as the server ID a request on the DDL
     /// owner names. `None` without a DDL (the in-process tier).
-    fn ddl_owner_server_id(&self) -> Option<std::sync::Arc<dyn Fn() -> Result<u64, String> + Send + Sync>> {
+    fn ddl_owner_server_id(
+        &self,
+    ) -> Option<std::sync::Arc<dyn Fn() -> Result<u64, String> + Send + Sync>> {
         let owner = self.ddl_owner_manager.clone()?;
         let syncer = self.server_info_syncer.clone()?;
         Some(std::sync::Arc::new(move || {
@@ -64,7 +66,11 @@ impl Session {
             registry: self.process.as_ref().map(|guard| guard.registry().clone()),
             // Go's internal sessions have no session manager: the domain's
             // stands in (bf712cf67f6).
-            domain_registry: self.vars.restricted_sql.then(|| self.domain_process_registry.clone()).flatten(),
+            domain_registry: self
+                .vars
+                .restricted_sql
+                .then(|| self.domain_process_registry.clone())
+                .flatten(),
             connection_id: self.vars.connection_id.unwrap_or(0),
             own_process_id: self.process.as_ref().map(|guard| guard.id()),
             process_user: self.process_list_user(),
@@ -99,7 +105,6 @@ impl Session {
             ddl_owner_server_id: self.ddl_owner_server_id(),
         }
     }
-
 }
 
 impl Session {
@@ -119,5 +124,4 @@ impl Session {
             })
             || self.vars.login_user.is_none()
     }
-
 }

@@ -21,8 +21,8 @@
 //! walks nodes while the single writer links new ones, as Go's readers do over
 //! raw memory with `atomic.LoadUint64`.
 
-use std::collections::VecDeque;
 use std::cmp::Ordering as CmpOrdering;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -139,7 +139,9 @@ impl Grace {
         loop {
             let epoch = self.epoch.load(Ordering::SeqCst);
             let parity = epoch & 1;
-            self.readers[parity][stripe].0.fetch_add(1, Ordering::SeqCst);
+            self.readers[parity][stripe]
+                .0
+                .fetch_add(1, Ordering::SeqCst);
             // A flip between the load and the count means the writer may not
             // see this reader; it pins the new epoch instead.
             if self.epoch.load(Ordering::SeqCst) == epoch {
@@ -149,7 +151,9 @@ impl Grace {
                     stripe,
                 };
             }
-            self.readers[parity][stripe].0.fetch_sub(1, Ordering::SeqCst);
+            self.readers[parity][stripe]
+                .0
+                .fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -296,7 +300,9 @@ impl ArenaBlock {
     #[must_use]
     pub fn new(block_size: usize) -> Self {
         Self {
-            buf: (0..block_size.div_ceil(8)).map(|_| AtomicU64::new(0)).collect(),
+            buf: (0..block_size.div_ceil(8))
+                .map(|_| AtomicU64::new(0))
+                .collect(),
             size: block_size,
             ref_count: AtomicU64::new(0),
             length: AtomicUsize::new(0),
@@ -346,8 +352,11 @@ impl ArenaBlock {
         // lexicographic order on eight bytes.
         if offset % 8 == 0 {
             while pos + 8 <= shared {
-                let word = self.buf[(offset + pos) / 8].load(Ordering::Relaxed).swap_bytes();
-                let theirs = u64::from_be_bytes(other[pos..pos + 8].try_into().expect("eight bytes"));
+                let word = self.buf[(offset + pos) / 8]
+                    .load(Ordering::Relaxed)
+                    .swap_bytes();
+                let theirs =
+                    u64::from_be_bytes(other[pos..pos + 8].try_into().expect("eight bytes"));
                 match word.cmp(&theirs) {
                     CmpOrdering::Equal => pos += 8,
                     unequal => return unequal,

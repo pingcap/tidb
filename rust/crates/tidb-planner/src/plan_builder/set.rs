@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `PlanBuilder.buildSet` (`pkg/planner/core/planbuilder.go`): a `SET`
 //! statement planned as Go's `core.Set`, every value rewritten over a
 //! one-row dual and a value whose rewrite is not a dual evaluated to its
@@ -25,12 +24,12 @@ use tidb_hack::go_to_lower;
 
 use tidb_exprctx::Columns;
 
-use tidb_infoschema::table_source::TableSource;
 use super::visit_info::VisitAuthError;
 use super::{PlanBuilder, SubqueryKind};
 use crate::common_plans::{Plan, Set, VarAssignment};
-use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalTableDual};
+use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalTableDual};
 
 impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// Go `buildSet`.
@@ -52,9 +51,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 );
             }
             let var_name = go_to_lower(vars.name.as_str());
-            if tidb_sem_compat::is_enabled()
-                && tidb_sem_compat::is_invisible_sys_var(&var_name)
-            {
+            if tidb_sem_compat::is_enabled() && tidb_sem_compat::is_invisible_sys_var(&var_name) {
                 self.append_dynamic_visit(
                     &["RESTRICTED_VARIABLES_ADMIN"],
                     false,
@@ -67,8 +64,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 && tidb_vardef::is_read_only_var_in_next_gen(&var_name)
             {
                 return Err(PlanError::eval(tidb_exprctx::EvalError::Conversion(
-                    tidb_variable::variable_errors::ERR_NOT_SUPPORTED_IN_NEXT_GEN
-                        .generate(format!("setting {var_name} is not supported in the next generation of TiDB")),
+                    tidb_variable::variable_errors::ERR_NOT_SUPPORTED_IN_NEXT_GEN.generate(
+                        format!(
+                            "setting {var_name} is not supported in the next generation of TiDB"
+                        ),
+                    ),
                 )));
             }
             let mut assign = VarAssignment {
@@ -128,7 +128,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .static_type()
             .cloned()
             .ok_or_else(|| PlanError::internal("a SET value has no type"))?;
-        let evaluated = evaluator(&possible_plan, SubqueryKind::Scalar, self.get_opt_flag(), true)?;
+        let evaluated = evaluator(
+            &possible_plan,
+            SubqueryKind::Scalar,
+            self.get_opt_flag(),
+            true,
+        )?;
         let datum = evaluated.row.into_iter().next().unwrap_or_default();
         Ok(Expression::Constant(Constant::new(datum, ret_type)))
     }

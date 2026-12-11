@@ -18,13 +18,13 @@
 //! for every outer row. The same build reruns on plan-cache reuse
 //! (`mutableIndexJoinRange.Rebuild`) without the range memory limit.
 
-use tidb_planner_core_operator_physicalop::range_rebuild::IndexJoinPathRebuild;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
+use tidb_planner_core_operator_physicalop::range_rebuild::IndexJoinPathRebuild;
 
-use tidb_planner_core_operator_physicalop::{ColWithCmpFuncManager, IndexJoinCompareOp};
 use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_physicalop::{ColWithCmpFuncManager, IndexJoinCompareOp};
 use tidb_ranger::points::ExpressionEvaluator;
 use tidb_ranger::types::{Range, Ranges};
 
@@ -147,9 +147,12 @@ pub(crate) fn index_join_path_range_info(
 ) -> String {
     let mut parts = Vec::new();
     for (idx_off, key_off) in core.idx_off2_key_off.iter().enumerate() {
-        let (Some(idx_col), Some(outer)) =
-            (idx_cols.get(idx_off), usize::try_from(*key_off).ok().and_then(|key| outer_join_keys.get(key)))
-        else {
+        let (Some(idx_col), Some(outer)) = (
+            idx_cols.get(idx_off),
+            usize::try_from(*key_off)
+                .ok()
+                .and_then(|key| outer_join_keys.get(key)),
+        ) else {
             continue;
         };
         parts.push(format!(
@@ -172,7 +175,9 @@ pub(crate) fn index_join_path_range_info(
                 access_ctx,
                 access,
                 &[],
-                tidb_expr::explain::ExpressionTextStyle::StringWithCtx(tidb_expr::explain::redaction_mode(&ectx.tidb_redact_log())),
+                tidb_expr::explain::ExpressionTextStyle::StringWithCtx(
+                    tidb_expr::explain::redaction_mode(&ectx.tidb_redact_log()),
+                ),
             )
             .unwrap_or_default(),
         );
@@ -184,7 +189,10 @@ pub(crate) fn index_join_path_range_info(
 fn collect_param_values(expression: &Expression, params: &mut Vec<tidb_datatype::Datum>) {
     match expression {
         Expression::Constant(constant) => {
-            if let Some(order) = constant.param_marker.and_then(|marker| usize::try_from(marker.order).ok()) {
+            if let Some(order) = constant
+                .param_marker
+                .and_then(|marker| usize::try_from(marker.order).ok())
+            {
                 if params.len() <= order {
                     params.resize(order + 1, tidb_datatype::Datum::Null);
                 }
@@ -201,10 +209,17 @@ fn collect_param_values(expression: &Expression, params: &mut Vec<tidb_datatype:
 }
 
 /// Go `indexJoinIntPKRangeInfo`: the outer join keys on the integer handle.
-pub(crate) fn index_join_int_pk_range_info(ectx: &dyn tidb_exprctx::Columns, outer_join_keys: &[Column]) -> String {
+pub(crate) fn index_join_int_pk_range_info(
+    ectx: &dyn tidb_exprctx::Columns,
+    outer_join_keys: &[Column],
+) -> String {
     format!(
         "[{}]",
-        outer_join_keys.iter().map(|key| range_info_column_text(ectx, key)).collect::<Vec<_>>().join(" ")
+        outer_join_keys
+            .iter()
+            .map(|key| range_info_column_text(ectx, key))
+            .collect::<Vec<_>>()
+            .join(" ")
     )
 }
 
@@ -286,15 +301,17 @@ pub(crate) fn index_join_path_build(
         }
         (last_col_pos, accesses, remained) =
             index_join_path_update_tmp_range(&mut tmp, &tmp_range, accesses, remained);
-        return Ok(IndexJoinPathOutcome::Built(index_join_path_construct_result(
-            &tmp,
-            tmp_range.ranges,
-            accesses,
-            remained,
-            None,
-            false,
-            last_col_pos,
-        )));
+        return Ok(IndexJoinPathOutcome::Built(
+            index_join_path_construct_result(
+                &tmp,
+                tmp_range.ranges,
+                accesses,
+                remained,
+                None,
+                false,
+                last_col_pos,
+            ),
+        ));
     }
     let last_possible_col = &idx_cols[last_col_pos];
     let (mut last_col_manager, last_col_access) = index_join_path_build_col_manager(
@@ -316,10 +333,9 @@ pub(crate) fn index_join_path_build(
         );
         let mut next_col_range = None;
         if !col_accesses.is_empty() {
-            let field_type = last_possible_col
-                .ret_type
-                .clone()
-                .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+            let field_type = last_possible_col.ret_type.clone().unwrap_or_else(|| {
+                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
+            });
             let built = tidb_ranger::ranger::build_column_range_in(
                 &col_accesses,
                 &field_type,
@@ -368,15 +384,17 @@ pub(crate) fn index_join_path_build(
         } else {
             remained.extend(col_accesses);
         }
-        return Ok(IndexJoinPathOutcome::Built(index_join_path_construct_result(
-            &tmp,
-            tmp_range.ranges,
-            accesses,
-            remained,
-            None,
-            last_col_is_range,
-            last_col_pos,
-        )));
+        return Ok(IndexJoinPathOutcome::Built(
+            index_join_path_construct_result(
+                &tmp,
+                tmp_range.ranges,
+                accesses,
+                remained,
+                None,
+                last_col_is_range,
+                last_col_pos,
+            ),
+        ));
     }
     let tmp_range = index_join_path_build_tmp_range(
         &tmp,
@@ -403,15 +421,17 @@ pub(crate) fn index_join_path_build(
         }
         last_col_manager = None;
     }
-    Ok(IndexJoinPathOutcome::Built(index_join_path_construct_result(
-        &tmp,
-        tmp_range.ranges,
-        accesses,
-        remained,
-        last_col_manager,
-        last_col_is_range,
-        last_col_pos,
-    )))
+    Ok(IndexJoinPathOutcome::Built(
+        index_join_path_construct_result(
+            &tmp,
+            tmp_range.ranges,
+            accesses,
+            remained,
+            last_col_manager,
+            last_col_is_range,
+            last_col_pos,
+        ),
+    ))
 }
 
 /// Go `indexJoinPathTmpInit`: map each index column to its inner join key,
@@ -439,17 +459,24 @@ fn index_join_path_tmp_init(
                     && is_string_column(idx_col)
                     && is_string_column(outer_key)
                 {
-                    let compatible = tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
-                        "equal",
-                        tidb_datatype::EvalType::Int,
-                        &[Expression::Column(idx_col.clone()), Expression::Column(outer_key.clone())],
-                    )
-                    .is_ok_and(|derived| {
-                        tidb_datatype::compatible_collate(
-                            idx_col.ret_type.as_ref().map_or("", |ft| ft.collation_name()),
-                            &derived.collation,
+                    let compatible =
+                        tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
+                            "equal",
+                            tidb_datatype::EvalType::Int,
+                            &[
+                                Expression::Column(idx_col.clone()),
+                                Expression::Column(outer_key.clone()),
+                            ],
                         )
-                    });
+                        .is_ok_and(|derived| {
+                            tidb_datatype::compatible_collate(
+                                idx_col
+                                    .ret_type
+                                    .as_ref()
+                                    .map_or("", |ft| ft.collation_name()),
+                                &derived.collation,
+                            )
+                        });
                     if !compatible {
                         tmp.cur_idx_off2_key_off[i] = -1;
                     }
@@ -464,7 +491,10 @@ fn index_join_path_tmp_init(
 }
 
 fn is_string_column(column: &Column) -> bool {
-    column.ret_type.as_ref().is_some_and(|ft| ft.code().is_string())
+    column
+        .ret_type
+        .as_ref()
+        .is_some_and(|ft| ft.code().is_string())
 }
 
 /// Go `indexJoinPathRemoveUselessEQIn`: an EQ/IN column after a gap that is
@@ -479,7 +509,8 @@ fn index_join_path_remove_useless_eq_in(
     let mut not_key_col_pos = 0;
     for idx_col_pos in 0..idx_cols.len() {
         if tmp.cur_idx_off2_key_off[idx_col_pos] != -1 {
-            tmp.cur_possible_used_keys.push(idx_cols[idx_col_pos].clone());
+            tmp.cur_possible_used_keys
+                .push(idx_cols[idx_col_pos].clone());
             continue;
         }
         if not_key_col_pos < not_key_eq_and_in.len()
@@ -538,7 +569,11 @@ fn index_join_path_build_col_manager(
             continue;
         };
         let affected = tidb_expr::simple_expr::extract_columns(another_arg);
-        if affected.is_empty() || affected.iter().any(|column| info.inner_schema.contains(column)) {
+        if affected.is_empty()
+            || affected
+                .iter()
+                .any(|column| info.inner_schema.contains(column))
+        {
             continue;
         }
         last_col_accesses.push(filter.clone());
@@ -585,7 +620,14 @@ fn index_join_path_build_tmp_range(
     have_extra_col: bool,
     env: IndexJoinRangeEnv<'_>,
 ) -> Result<IndexJoinTmpRange, PlanError> {
-    let res = build_tmp_range(tmp, matched_key_cnt, eq_and_in_funcs, next_col_range, have_extra_col, &env);
+    let res = build_tmp_range(
+        tmp,
+        matched_key_cnt,
+        eq_and_in_funcs,
+        next_col_range,
+        have_extra_col,
+        &env,
+    );
     // Go's deferred charge of the template ranges the result holds.
     if let Ok(res) = &res {
         if let Some(first) = res.ranges.first() {
@@ -626,7 +668,9 @@ fn build_tmp_range(
             let field_type = tmp.cur_not_used_index_cols[j]
                 .ret_type
                 .clone()
-                .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+                .unwrap_or_else(|| {
+                    tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
+                });
             let built = tidb_ranger::ranger::build_column_range_in(
                 exprs,
                 &field_type,
@@ -737,7 +781,8 @@ fn index_join_path_update_tmp_range(
     remained: Vec<Expression>,
 ) -> (usize, Vec<Expression>, Vec<Expression>) {
     let last_col_pos = tmp_range.key_cnt_in_range + tmp_range.eq_and_in_cnt_in_range;
-    tmp.cur_possible_used_keys.truncate(tmp_range.key_cnt_in_range);
+    tmp.cur_possible_used_keys
+        .truncate(tmp_range.key_cnt_in_range);
     for off in tmp.cur_idx_off2_key_off.iter_mut().skip(last_col_pos) {
         *off = -1;
     }
@@ -768,7 +813,9 @@ pub(crate) fn index_join_path_count_after_access_4_compare(
     used_cols_len: usize,
 ) -> (f64, bool) {
     let Some(hist_coll) = inner_table_stats
-        .filter(|stats| count_after_access > 0.0 && stats.stats_version() != tidb_stats::PSEUDO_VERSION)
+        .filter(|stats| {
+            count_after_access > 0.0 && stats.stats_version() != tidb_stats::PSEUDO_VERSION
+        })
         .and_then(|stats| stats.hist_coll())
     else {
         return (count_after_access, false);
@@ -780,7 +827,8 @@ pub(crate) fn index_join_path_count_after_access_4_compare(
         if *key_off < 0 {
             continue;
         }
-        let Some(Some((column, tidb_datatype::UNSPECIFIED_LENGTH))) = full_idx_cols.get(idx_off) else {
+        let Some(Some((column, tidb_datatype::UNSPECIFIED_LENGTH))) = full_idx_cols.get(idx_off)
+        else {
             return (count_after_access, false);
         };
         join_key = Some(column);
@@ -794,7 +842,9 @@ pub(crate) fn index_join_path_count_after_access_4_compare(
         return (count_after_access, false);
     };
     let ndv = hist_coll.get_column(join_key.unique_id).and_then(|column| {
-        let column = column.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let column = column
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (column.is_stats_initialized() && column.histogram.ndv > 0).then_some(column.histogram.ndv)
     });
     match ndv {
@@ -846,8 +896,6 @@ pub(crate) fn index_join_path_max_one_row(
     }
 }
 
-
-
 #[cfg(test)]
 mod tests {
     //! Ports of Go `TestIndexJoinAnalyzeLookUpFilters` and
@@ -856,11 +904,11 @@ mod tests {
 
     use super::*;
     use std::sync::Arc;
+    use tidb_context::{PlanCacheTracker, RangeFallbackHandler, StaticWarnHandler, WarnHandler};
     use tidb_datatype::{
         FieldName, FieldNameMetadata, FieldType, FieldTypeCode, IdentifierMetadata,
         UNSPECIFIED_LENGTH,
     };
-    use tidb_context::{PlanCacheTracker, RangeFallbackHandler, StaticWarnHandler, WarnHandler};
 
     struct Fixture {
         ds_schema: Schema,
@@ -894,7 +942,12 @@ mod tests {
             ("d", long()),
             ("c_ascii", varchar("ascii_bin")),
         ];
-        let outer = [("e", long()), ("f", long()), ("g", varchar("utf8mb4_bin")), ("h", long())];
+        let outer = [
+            ("e", long()),
+            ("f", long()),
+            ("g", varchar("utf8mb4_bin")),
+            ("h", long()),
+        ];
         let mut id = 0;
         let mut columns = |items: &[(&str, FieldType)], table: &str| {
             items
@@ -916,7 +969,13 @@ mod tests {
             ds_names,
             join_schema: Schema::new(join_columns),
             join_names,
-            idx_col_lens: vec![UNSPECIFIED_LENGTH, UNSPECIFIED_LENGTH, 2, UNSPECIFIED_LENGTH, 2],
+            idx_col_lens: vec![
+                UNSPECIFIED_LENGTH,
+                UNSPECIFIED_LENGTH,
+                2,
+                UNSPECIFIED_LENGTH,
+                2,
+            ],
         }
     }
 
@@ -954,20 +1013,32 @@ mod tests {
             Expression::ScalarFunction(function) => format!(
                 "{}({})",
                 function.func_name.lowercase(),
-                function.args.iter().map(render).collect::<Vec<_>>().join(", ")
+                function
+                    .args
+                    .iter()
+                    .map(render)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             Expression::ScalarSubQuery(subquery) => subquery.explain_info(),
         }
     }
 
     fn render_list(exprs: &[Expression]) -> String {
-        format!("[{}]", exprs.iter().map(render).collect::<Vec<_>>().join(" "))
+        format!(
+            "[{}]",
+            exprs.iter().map(render).collect::<Vec<_>>().join(" ")
+        )
     }
 
     fn render_ranges(ranges: &[Range]) -> String {
         format!(
             "[{}]",
-            ranges.iter().map(Range::to_display_string).collect::<Vec<_>>().join(" ")
+            ranges
+                .iter()
+                .map(Range::to_display_string)
+                .collect::<Vec<_>>()
+                .join(" ")
         )
     }
 
@@ -1037,13 +1108,9 @@ mod tests {
             evaluate: &tidb_ranger::points::evaluate_static,
             plan_cache_marker: None,
         };
-        let outcome = index_join_path_build(
-            info,
-            &fixture.ds_schema.columns,
-            &fixture.idx_col_lens,
-            env,
-        )
-        .expect("builds");
+        let outcome =
+            index_join_path_build(info, &fixture.ds_schema.columns, &fixture.idx_col_lens, env)
+                .expect("builds");
         match outcome {
             IndexJoinPathOutcome::Built(core) => (
                 Output {
@@ -1077,10 +1144,16 @@ mod tests {
 
     fn assert_output(actual: &Output, expected: [&str; 5], message: &str) {
         assert_eq!(actual.ranges, expected[0], "ranges: {message}");
-        assert_eq!(actual.idx_off2_key_off, expected[1], "idxOff2KeyOff: {message}");
+        assert_eq!(
+            actual.idx_off2_key_off, expected[1],
+            "idxOff2KeyOff: {message}"
+        );
         assert_eq!(actual.accesses, expected[2], "accesses: {message}");
         assert_eq!(actual.remained, expected[3], "remained: {message}");
-        assert_eq!(actual.compare_filters, expected[4], "compareFilters: {message}");
+        assert_eq!(
+            actual.compare_filters, expected[4],
+            "compareFilters: {message}"
+        );
     }
 
     #[test]
@@ -1291,8 +1364,15 @@ mod tests {
         }
 
         // "building ranges doesn't have mem limit under rebuild mode"
-        let pushed = rewrite("b in (1, 3) and d in (2, 4)", &fixture.ds_schema, &fixture.ds_names);
-        let keys = vec![fixture.ds_schema.columns[0].clone(), fixture.ds_schema.columns[2].clone()];
+        let pushed = rewrite(
+            "b in (1, 3) and d in (2, 4)",
+            &fixture.ds_schema,
+            &fixture.ds_names,
+        );
+        let keys = vec![
+            fixture.ds_schema.columns[0].clone(),
+            fixture.ds_schema.columns[2].clone(),
+        ];
         let rebuild = IndexJoinPathRebuild {
             idx_cols: fixture.ds_schema.columns.clone(),
             idx_col_lens: fixture.idx_col_lens.clone(),
@@ -1369,8 +1449,12 @@ pub(crate) fn rebuild_index_join_path(
     // rebuilt result.
     let ranges = match index_join_path_build(info, &path.idx_cols, &path.idx_col_lens, env)? {
         IndexJoinPathOutcome::Built(core) if !core.ranges.is_empty() => {
-            let range_info =
-                index_join_path_range_info(&tidb_exprctx::NoColumns, &path.outer_join_keys, &path.idx_cols, &core);
+            let range_info = index_join_path_range_info(
+                &tidb_exprctx::NoColumns,
+                &path.outer_join_keys,
+                &path.idx_cols,
+                &core,
+            );
             Some((core.ranges, range_info))
         }
         _ => None,

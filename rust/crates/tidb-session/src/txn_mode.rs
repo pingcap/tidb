@@ -86,9 +86,9 @@ pub fn decide_txn_mode(inputs: StatementTxnModeInputs<'_>) -> SessionTxnMode {
 
 #[cfg(test)]
 mod tests {
-    use super::{txn_mode_for_begin, decide_txn_mode, StatementTxnModeInputs};
-    use tidb_vardef::txn_mode::SessionTxnMode;
+    use super::{decide_txn_mode, txn_mode_for_begin, StatementTxnModeInputs};
     use tidb_ast::TransactionMode;
+    use tidb_vardef::txn_mode::SessionTxnMode;
 
     fn statement(txn_mode_var: &str) -> StatementTxnModeInputs<'_> {
         StatementTxnModeInputs {

@@ -54,7 +54,9 @@ pub struct Client {
 /// Go `newClient(nil, pdCli)`: `None` without a PD client.
 #[must_use]
 pub fn new_client(pd_cli: Option<Arc<dyn PdClient>>) -> Option<Client> {
-    pd_cli.map(|pd_cli| Client { pd_cli: Some(pd_cli) })
+    pd_cli.map(|pd_cli| Client {
+        pd_cli: Some(pd_cli),
+    })
 }
 
 impl Client {
@@ -86,8 +88,12 @@ impl Client {
 /// # Errors
 ///
 /// No PD client, the members RPC failing past its backoff, or no usable URL.
-pub fn get_pd_addrs(pd_client: Option<&dyn PdClient>, with_scheme: bool) -> Result<Vec<String>, MetaServiceError> {
-    let pd_client = pd_client.ok_or_else(|| MetaServiceError::Other("PD client not found".to_owned()))?;
+pub fn get_pd_addrs(
+    pd_client: Option<&dyn PdClient>,
+    with_scheme: bool,
+) -> Result<Vec<String>, MetaServiceError> {
+    let pd_client =
+        pd_client.ok_or_else(|| MetaServiceError::Other("PD client not found".to_owned()))?;
     // Go `tikv.NewBackoffer(ctx, getAllMembersBackoffMs)` with
     // `BoRegionMiss`: the RPC is retried until the backoffer has slept its
     // budget. `// boundary:` the error then is the RPC's own, where
@@ -113,7 +119,9 @@ pub fn get_pd_addrs(pd_client: Option<&dyn PdClient>, with_scheme: bool) -> Resu
         .map(|endpoint| endpoint.endpoint(with_scheme))
         .collect();
     if pd_addrs.is_empty() {
-        return Err(MetaServiceError::Other("no usable PD client URL found in PD members".to_owned()));
+        return Err(MetaServiceError::Other(
+            "no usable PD client URL found in PD members".to_owned(),
+        ));
     }
     Ok(pd_addrs)
 }
@@ -135,7 +143,10 @@ pub fn parse_url(raw_url: &str) -> Result<(String, String), String> {
 /// # Errors
 ///
 /// [`get_pd_addrs`]'s and [`get_info`]'s.
-pub fn fetch_info(pd_client: Option<&dyn PdClient>, keyspace_meta: Option<&KeyspaceMeta>) -> Result<Info, MetaServiceError> {
+pub fn fetch_info(
+    pd_client: Option<&dyn PdClient>,
+    keyspace_meta: Option<&KeyspaceMeta>,
+) -> Result<Info, MetaServiceError> {
     let pd_addrs = get_pd_addrs(pd_client, false)?;
     get_info(keyspace_meta, &pd_addrs)
 }
@@ -183,7 +194,10 @@ pub fn resolve_etcd_dial_info(
 
     let info = get_info(keyspace_meta, &pd_addrs)?;
 
-    let mut dial_info = EtcdDialInfo { endpoints: info.group_addrs().to_vec(), namespace: String::new() };
+    let mut dial_info = EtcdDialInfo {
+        endpoints: info.group_addrs().to_vec(),
+        namespace: String::new(),
+    };
     if let Some(keyspace_meta) = keyspace_meta {
         let codec = new_codec_v2(keyspace_meta)?;
         dial_info.namespace = tidb_keyspace::make_keyspace_etcd_namespace(&codec);
@@ -209,7 +223,8 @@ fn new_codec_v2(keyspace_meta: &KeyspaceMeta) -> Result<CodecV2, MetaServiceErro
     let keyspace_id = match &keyspace_meta.keyspace {
         Some(Keyspace::KeyspaceIdentity(_)) => {
             return Err(MetaServiceError::Other(
-                "unsupported keyspace identity: codec V2 only supports the numeric keyspace ID".to_owned(),
+                "unsupported keyspace identity: codec V2 only supports the numeric keyspace ID"
+                    .to_owned(),
             ));
         }
         Some(Keyspace::Id(id)) => *id,
@@ -241,14 +256,19 @@ mod tests {
     }
 
     fn mock(client_urls: &[&str]) -> Arc<dyn PdClient> {
-        Arc::new(MockPdClient { members: vec![client_urls.iter().map(|url| (*url).to_owned()).collect()] })
+        Arc::new(MockPdClient {
+            members: vec![client_urls.iter().map(|url| (*url).to_owned()).collect()],
+        })
     }
 
     fn keyspace(id: u32, name: &str, config: &[(&str, &str)]) -> KeyspaceMeta {
         KeyspaceMeta {
             keyspace: Some(Keyspace::Id(id)),
             name: name.to_owned(),
-            config: config.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect(),
+            config: config
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
             ..Default::default()
         }
     }
@@ -256,13 +276,23 @@ mod tests {
     /// Go `TestGetPDAddrsPDOnlyClient`.
     #[test]
     fn test_get_pd_addrs_pd_only_client() {
-        let service_client = new_client(Some(mock(&["http://127.0.0.1:1111"]))).expect("a PD-only client");
+        let service_client =
+            new_client(Some(mock(&["http://127.0.0.1:1111"]))).expect("a PD-only client");
         assert_eq!(service_client.get_pd_addrs().unwrap(), ["127.0.0.1:1111"]);
-        assert_eq!(service_client.get_pd_service_urls().unwrap(), ["http://127.0.0.1:1111"]);
+        assert_eq!(
+            service_client.get_pd_service_urls().unwrap(),
+            ["http://127.0.0.1:1111"]
+        );
 
         let unix_service_client = new_client(Some(mock(&["unix://localhost:m0"]))).unwrap();
-        assert_eq!(unix_service_client.get_pd_addrs().unwrap(), ["unix://localhost:m0"]);
-        assert_eq!(unix_service_client.get_pd_service_urls().unwrap(), ["unix://localhost:m0"]);
+        assert_eq!(
+            unix_service_client.get_pd_addrs().unwrap(),
+            ["unix://localhost:m0"]
+        );
+        assert_eq!(
+            unix_service_client.get_pd_service_urls().unwrap(),
+            ["unix://localhost:m0"]
+        );
 
         // dedicated meta service group ignores pd member urls
         {
@@ -270,9 +300,14 @@ mod tests {
             let keyspace_meta = keyspace(
                 42,
                 "ks1",
-                &[("gc_management_type", "keyspace_level"), (GROUP_ID_KEY, "group1"), (GROUP_ADDRS_KEY, "meta-service:2379")],
+                &[
+                    ("gc_management_type", "keyspace_level"),
+                    (GROUP_ID_KEY, "group1"),
+                    (GROUP_ADDRS_KEY, "meta-service:2379"),
+                ],
             );
-            let dial_info = resolve_etcd_dial_info(Some(pd_cli.as_ref()), Some(&keyspace_meta), &[]).unwrap();
+            let dial_info =
+                resolve_etcd_dial_info(Some(pd_cli.as_ref()), Some(&keyspace_meta), &[]).unwrap();
             assert_eq!(dial_info.endpoints, ["meta-service:2379"]);
             assert!(!dial_info.namespace.is_empty());
         }
@@ -281,9 +316,12 @@ mod tests {
         {
             let pd_cli = mock(&["http://127.0.0.1"]);
             let keyspace_meta = keyspace(43, "ks2", &[("gc_management_type", "keyspace_level")]);
-            let dial_info =
-                resolve_etcd_dial_info(Some(pd_cli.as_ref()), Some(&keyspace_meta), &["pd-proxy:2379".to_owned()])
-                    .unwrap();
+            let dial_info = resolve_etcd_dial_info(
+                Some(pd_cli.as_ref()),
+                Some(&keyspace_meta),
+                &["pd-proxy:2379".to_owned()],
+            )
+            .unwrap();
             assert_eq!(dial_info.endpoints, ["pd-proxy:2379"]);
             assert!(!dial_info.namespace.is_empty());
         }
@@ -301,10 +339,25 @@ mod tests {
         // rawURL, prefix, address, err
         let tests = [
             // Successful test cases
-            ("http://example.com:8080", "http://", "example.com:8080", false),
+            (
+                "http://example.com:8080",
+                "http://",
+                "example.com:8080",
+                false,
+            ),
             ("https://localhost:443", "https://", "localhost:443", false),
-            ("http://[2001:db8::1]:2379", "http://", "[2001:db8::1]:2379", false),
-            ("https://[2001:db8::1]:443", "https://", "[2001:db8::1]:443", false),
+            (
+                "http://[2001:db8::1]:2379",
+                "http://",
+                "[2001:db8::1]:2379",
+                false,
+            ),
+            (
+                "https://[2001:db8::1]:443",
+                "https://",
+                "[2001:db8::1]:443",
+                false,
+            ),
             // Unsuccessful test cases
             ("ftp://example.com", "ftp://", "", true), // Invalid prefix
             ("unix://localhost:m0", "unix://", "localhost:m0", false),
@@ -325,7 +378,10 @@ mod tests {
                 Ok((got_prefix, got_address)) => {
                     assert!(!err, "Expected an error for input: {raw_url}");
                     assert_eq!(got_prefix, prefix, "prefix mismatch for input: {raw_url}");
-                    assert_eq!(got_address, address, "address mismatch for input: {raw_url}");
+                    assert_eq!(
+                        got_address, address,
+                        "address mismatch for input: {raw_url}"
+                    );
                 }
             }
         }

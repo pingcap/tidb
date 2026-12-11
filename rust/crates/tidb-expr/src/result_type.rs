@@ -408,7 +408,10 @@ pub fn binary_literal_type(byte_len: usize, unsigned: bool) -> FieldType {
 pub(crate) fn builtin_return_type(name: &str, args: &[Expression]) -> Option<FieldType> {
     crate::builtin_registry::verify_args_by_count(name, args.len()).ok()?;
     let f = crate::builtin::funcs(name)?
-        .get_function(&crate::builtin::ColumnsBuildContext(&tidb_exprctx::NoColumns), args.to_vec())
+        .get_function(
+            &crate::builtin::ColumnsBuildContext(&tidb_exprctx::NoColumns),
+            args.to_vec(),
+        )
         .ok()?;
     Some(f.get_ret_tp())
 }

@@ -35,12 +35,12 @@ mod distsql_storage;
 mod gc;
 mod innodb;
 mod logging;
-mod master_dml;
 mod master_ddl;
-mod master_stats;
-mod master_ttl;
+mod master_dml;
 mod master_join;
 mod master_optimizer;
+mod master_stats;
+mod master_ttl;
 mod memory_limits;
 mod mview;
 mod mysql_compat_inert;
@@ -320,19 +320,22 @@ mod registry_tests {
         // switch they build on, ported from Go master with the rest of its
         // materialized views (E29), and its later optimizer variables
         // (`tidb_opt_range_max_count`); this branch's Go has none of them.
-        let master_mview: std::collections::BTreeSet<String> =
-            mview::ENTRIES
-                .iter()
-                .chain(master_join::ENTRIES.iter())
-                .chain(master_optimizer::ENTRIES.iter())
-                .chain(master_dml::ENTRIES.iter())
-                .chain(master_ddl::ENTRIES.iter())
-                .chain(master_stats::ENTRIES.iter())
-                .chain(master_ttl::ENTRIES.iter())
-                .map(|def| def.name.to_owned())
-                .collect();
-        assert!(master_mview.is_disjoint(&go), "a materialized view variable reached this branch's Go");
-        let rust: std::collections::BTreeSet<String> = rust.difference(&master_mview).cloned().collect();
+        let master_mview: std::collections::BTreeSet<String> = mview::ENTRIES
+            .iter()
+            .chain(master_join::ENTRIES.iter())
+            .chain(master_optimizer::ENTRIES.iter())
+            .chain(master_dml::ENTRIES.iter())
+            .chain(master_ddl::ENTRIES.iter())
+            .chain(master_stats::ENTRIES.iter())
+            .chain(master_ttl::ENTRIES.iter())
+            .map(|def| def.name.to_owned())
+            .collect();
+        assert!(
+            master_mview.is_disjoint(&go),
+            "a materialized view variable reached this branch's Go"
+        );
+        let rust: std::collections::BTreeSet<String> =
+            rust.difference(&master_mview).cloned().collect();
         let rust_only: Vec<_> = rust.difference(&go).collect();
         let go_only: Vec<_> = go.difference(&rust).collect();
         assert!(

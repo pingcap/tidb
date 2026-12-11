@@ -17,10 +17,10 @@
 //! The Go anchor is `TestTableDual` at
 //! `pkg/planner/core/casetest/cbotest/cbo_test.go:367`.
 
-use tidb_planner_property::{PhysicalProperty, SortItem};
 use tidb_planner_core_base::PlanIdAllocator;
-use tidb_planner_core_operator_physicalop::{find_best_task_4_logical_table_dual, PhysicalPlan};
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalTableDual};
+use tidb_planner_core_operator_physicalop::{find_best_task_4_logical_table_dual, PhysicalPlan};
+use tidb_planner_property::{PhysicalProperty, SortItem};
 
 fn logical_dual(allocator: &PlanIdAllocator, row_count: usize, offset: i32) -> LogicalTableDual {
     LogicalTableDual::new(

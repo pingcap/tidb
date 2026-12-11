@@ -187,10 +187,7 @@ pub fn go_time_to_ts(time: SystemTime) -> u64 {
 /// `max_transaction_time_ms` is the maximum number of milliseconds from begin
 /// to commit. A negative value follows Go duration behavior and moves the lower
 /// limit forward.
-pub fn go_time_to_lower_limit_start_ts(
-    now: SystemTime,
-    max_transaction_time_ms: i64,
-) -> u64 {
+pub fn go_time_to_lower_limit_start_ts(now: SystemTime, max_transaction_time_ms: i64) -> u64 {
     let nanoseconds = max_transaction_time_ms
         .wrapping_neg()
         .wrapping_mul(1_000_000);
@@ -232,10 +229,7 @@ mod tests {
         assert_eq!(extract_logical(timestamp), 123_456);
 
         assert_eq!(compose_ts(0, -1), u64::MAX);
-        assert_eq!(
-            compose_ts(i64::MAX, 0),
-            u64::MAX << PHYSICAL_SHIFT_BITS
-        );
+        assert_eq!(compose_ts(i64::MAX, 0), u64::MAX << PHYSICAL_SHIFT_BITS);
         assert_eq!(extract_physical(u64::MAX), (1_i64 << 46) - 1);
         assert_eq!(extract_logical(u64::MAX), (1_i64 << 18) - 1);
     }
@@ -474,9 +468,9 @@ impl StoreOracle {
                         .flatten()
                         .is_none()
                 {
-                    result = Err(crate::Error::PdServerTimeout(crate::error::new_pd_server_timeout(
-                        "mock PD timeout",
-                    )));
+                    result = Err(crate::Error::PdServerTimeout(
+                        crate::error::new_pd_server_timeout("mock PD timeout"),
+                    ));
                 }
                 match result {
                     Ok(timestamp) => return Ok(timestamp),
@@ -551,13 +545,23 @@ mod store_oracle_retry_tests {
         let mut bo = RetryBackoffer::new(Cancellation::default(), 15_000);
         let timestamp = store.get_timestamp_with_retry(&pd, &mut bo).await.unwrap();
         assert!(timestamp.version() > 0);
-        assert!(bo.times_by_type().get("pdRPC").copied().unwrap_or(0) >= 1, "{:?}", bo.times_by_type());
+        assert!(
+            bo.times_by_type().get("pdRPC").copied().unwrap_or(0) >= 1,
+            "{:?}",
+            bo.times_by_type()
+        );
 
         // An oracle that never answers fails once the budget is spent.
         oracle.disable();
         let mut bo = RetryBackoffer::new(Cancellation::default(), 600);
-        let error = store.get_timestamp_with_retry(&pd, &mut bo).await.unwrap_err();
+        let error = store
+            .get_timestamp_with_retry(&pd, &mut bo)
+            .await
+            .unwrap_err();
         // client-go `BoPDRPC` gives up with its `ErrPDServerTimeout`.
-        assert!(matches!(error, crate::Error::PdServerTimeout(_)), "{error:?}");
+        assert!(
+            matches!(error, crate::Error::PdServerTimeout(_)),
+            "{error:?}"
+        );
     }
 }

@@ -105,12 +105,17 @@ impl<M: Send + 'static, S: Send + 'static> BaseWorker<M, S> {
 
     /// Go `init`'s `w.loopFunc = loop`.
     pub fn set_loop(&self, loop_fn: LoopFn) {
-        *self.loop_fn.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(loop_fn);
+        *self
+            .loop_fn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(loop_fn);
     }
 
     /// Go's `w.Lock()`.
     pub fn lock(&self) -> MutexGuard<'_, BaseState<S>> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Go `Start`.
@@ -157,7 +162,11 @@ impl<M: Send + 'static, S: Send + 'static> BaseWorker<M, S> {
 
     /// Go `WaitStopped`: waits for the loop to return, at most `timeout`
     /// and no longer than `ctx` lives.
-    pub fn wait_stopped(&self, ctx: &Context, timeout: Duration) -> std::result::Result<(), CtxError> {
+    pub fn wait_stopped(
+        &self,
+        ctx: &Context,
+        timeout: Duration,
+    ) -> std::result::Result<(), CtxError> {
         // consider the situation when the worker has stopped, but the context
         // has also stopped. We should return without error
         if self.status() == WorkerStatus::Stopped {
@@ -165,7 +174,9 @@ impl<M: Send + 'static, S: Send + 'static> BaseWorker<M, S> {
         }
         let deadline = std::time::Instant::now() + timeout;
         let (finished, changed) = &self.finished;
-        let mut is_finished = finished.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut is_finished = finished
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut ctx_err = None;
         while !*is_finished {
             if let Some(err) = ctx.err() {
@@ -196,7 +207,11 @@ impl<M: Send + 'static, S: Send + 'static> BaseWorker<M, S> {
 
     /// Go `loop`: runs the loop function, recovering a panic, then stops.
     fn run_loop(&self) {
-        let loop_fn = self.loop_fn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let loop_fn = self
+            .loop_fn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop_fn.map_or(Ok(()), |loop_fn| loop_fn())
         }));
@@ -208,7 +223,10 @@ impl<M: Send + 'static, S: Send + 'static> BaseWorker<M, S> {
                     .map(|text| (*text).to_owned())
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_default();
-                bg_logger().info("ttl worker panic", &[Field::new("recover", Value::Str(message))]);
+                bg_logger().info(
+                    "ttl worker panic",
+                    &[Field::new("recover", Value::Str(message))],
+                );
                 debug_assert!(false, "ttl worker panic");
                 None
             }
@@ -227,7 +245,9 @@ impl<M: Send + 'static, S: Send + 'static> BaseWorker<M, S> {
 
     fn mark_finished(&self) {
         let (finished, changed) = &self.finished;
-        *finished.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        *finished
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         changed.notify_all();
     }
 }

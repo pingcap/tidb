@@ -298,7 +298,11 @@ pub fn append_table_for_stats_meta<TZ: chrono::TimeZone>(
 /// order would be Go's randomised map order. A caller reproducing
 /// `fetchShowStatsLocked` must sort by physical ID, not by name.
 #[must_use]
-pub fn append_table_for_stats_locked(db_name: &str, table_name: &str, partition: &PartitionLabel) -> Vec<Datum> {
+pub fn append_table_for_stats_locked(
+    db_name: &str,
+    table_name: &str,
+    partition: &PartitionLabel,
+) -> Vec<Datum> {
     vec![
         Datum::new_string_datum(db_name.as_bytes().to_vec()),
         Datum::new_string_datum(table_name.as_bytes().to_vec()),
@@ -731,8 +735,9 @@ mod tests {
         stats.hist_coll.realtime_count = 100;
         stats.last_analyze_version = 0;
 
-        let row = append_table_for_stats_meta("d", "t", &PartitionLabel::None, &stats, &chrono::Utc)
-            .expect("a non-pseudo table produces a row");
+        let row =
+            append_table_for_stats_meta("d", "t", &PartitionLabel::None, &stats, &chrono::Utc)
+                .expect("a non-pseudo table produces a row");
         assert_eq!(row.len(), 7);
         assert_eq!(row[4], Datum::Int(5));
         assert_eq!(row[5], Datum::Int(100));
@@ -740,8 +745,9 @@ mod tests {
         assert_eq!(row[6], Datum::Null);
 
         stats.last_analyze_version = version;
-        let row = append_table_for_stats_meta("d", "t", &PartitionLabel::None, &stats, &chrono::Utc)
-            .unwrap();
+        let row =
+            append_table_for_stats_meta("d", "t", &PartitionLabel::None, &stats, &chrono::Utc)
+                .unwrap();
         assert!(matches!(row[6], Datum::Time(_)));
 
         // A pseudo table produces no row at all.
@@ -755,7 +761,8 @@ mod tests {
     // WRITTEN test for :135-142.
     #[test]
     fn locked_row_always_says_locked() {
-        let row = append_table_for_stats_locked("d", "t", &PartitionLabel::Definition("p0".to_owned()));
+        let row =
+            append_table_for_stats_locked("d", "t", &PartitionLabel::Definition("p0".to_owned()));
         assert_eq!(row.len(), 4);
         assert_eq!(row[2], Datum::new_string_datum(b"p0".to_vec()));
         assert_eq!(row[3], Datum::new_string_datum(b"locked".to_vec()));

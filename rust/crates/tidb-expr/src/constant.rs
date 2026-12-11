@@ -20,14 +20,14 @@
 //! conversion flags and warnings. Typed evaluation, contextual type inference,
 //! comparison, display and memory accounting remain incomplete.
 
-use tidb_datatype::RuntimeCollator;
 use std::hash::{Hash, Hasher};
+use tidb_datatype::RuntimeCollator;
 
-use tidb_exprctx::context::EvalError;
 use crate::expr_collation::CollationInfo;
 use crate::expression::{ConstLevel, Expression, CONSTANT_FLAG, PARAMETER_FLAG};
 use tidb_codec::{encode_int, hash_code};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_exprctx::context::EvalError;
 
 /// Go `ParamMarker`: a reference to a placeholder parameter in a prepared
 /// statement, by its position in `sessionVars.PreparedParams`.
@@ -164,7 +164,10 @@ impl Constant {
             let order = usize::try_from(marker.order)
                 .map_err(|_| EvalError::Unsupported("unbound prepared parameter"))?;
             let value = ctx.param_value(order)?;
-            (std::borrow::Cow::Owned(tidb_datatype::infer_param_type_from_datum(&value)), value)
+            (
+                std::borrow::Cow::Owned(tidb_datatype::infer_param_type_from_datum(&value)),
+                value,
+            )
         } else {
             let field = self.get_type(ctx)?;
             let value = match self.deferred_expr.as_deref() {
@@ -479,7 +482,9 @@ fn constant_decimal_error(error: tidb_datatype::DecimalError) -> EvalError {
         DecimalError::Truncated => tidb_datatype::types_errors::ERR_TRUNCATED.clone(),
         DecimalError::Overflow => tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
         DecimalError::BadNumber => tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
-        DecimalError::TruncatedWrongValue => tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.clone(),
+        DecimalError::TruncatedWrongValue => {
+            tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.clone()
+        }
     })
 }
 
@@ -702,12 +707,7 @@ mod tests {
     }
 
     fn scalar(name: &str, args: Vec<Expression>) -> Expression {
-        crate::new_function::new_function_base(
-            &crate::NoColumns,
-            name,
-            ft(),
-            args,
-        ).unwrap()
+        crate::new_function::new_function_base(&crate::NoColumns, name, ft(), args).unwrap()
     }
 
     fn int(value: i64) -> Expression {
@@ -802,7 +802,8 @@ mod tests {
                 Expression::Constant(Constant::new(Datum::Int(7), ft())),
                 Expression::Constant(Constant::new(Datum::Int(11), ft())),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         crate::fold_constant_in_mode(
             &mut expression,
             &Parameters(vec![Datum::Int(1)]),
@@ -908,13 +909,15 @@ mod tests {
             "minus",
             decimal.clone(),
             vec![Expression::Constant(marker), column(1)],
-        ).unwrap();
+        )
+        .unwrap();
         let expression = crate::new_function::new_function_base(
             &crate::NoColumns,
             "mul",
             decimal.clone(),
             vec![column(0), minus],
-        ).unwrap();
+        )
+        .unwrap();
         let suite = crate::evaluator::EvaluatorSuite::new(vec![expression.clone()], false);
         for (value, coefficient) in [
             (Datum::Int(2), Some(175000)),

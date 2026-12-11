@@ -16,9 +16,12 @@
 
 //! Behavioral tests retained from the Go source inventory.
 
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
-use tidb_planner_cardinality::row_count_estimator::{ColumnRange, EstimatorOptions, IndexColumnStats, get_column_row_count, get_index_row_count_for_stats_v2};
+use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_planner_cardinality::row_count_estimator::{
+    get_column_row_count, get_index_row_count_for_stats_v2, ColumnRange, EstimatorOptions,
+    IndexColumnStats,
+};
 use tidb_planner_property::stats_info::IndexRowCounts;
 use tidb_ranger::Range;
 use tidb_stats::histogram::Histogram;
@@ -978,7 +981,9 @@ fn equal_estimate_on_zero_repeat_bucket_upper_falls_back_to_uniform() {
 /// upper with Repeat 0 falls back to the uniform average.
 #[test]
 fn index_equal_estimate_on_zero_repeat_bucket_upper_falls_back_to_uniform() {
-    let encode = |value| Datum::Bytes(tidb_codec::encode_key(&[Datum::Int(value)]).expect("index key encodes"));
+    let encode = |value| {
+        Datum::Bytes(tidb_codec::encode_key(&[Datum::Int(value)]).expect("index key encodes"))
+    };
     let mut index_histogram = Histogram::new(1, 100, 0, 0, &blob(), 2, 0);
     index_histogram.append_bucket(encode(1), encode(50), 100, 0);
     index_histogram.append_bucket(encode(51), encode(100), 200, 5);
@@ -1012,8 +1017,16 @@ fn index_equal_estimate_on_zero_repeat_bucket_upper_falls_back_to_uniform() {
         .unwrap()
         .est
     };
-    assert_eq!(estimate_index(50), 2.0, "a zero Repeat must fall back to the uniform average");
-    assert_eq!(estimate_index(100), 5.0, "an observed Repeat must still be used as is");
+    assert_eq!(
+        estimate_index(50),
+        2.0,
+        "a zero Repeat must fall back to the uniform average"
+    );
+    assert_eq!(
+        estimate_index(100),
+        5.0,
+        "an observed Repeat must still be used as is"
+    );
 }
 
 /// Go master `TestMissingStatsIndexRangeMaxIncludesTopN`'s column estimate
@@ -1035,12 +1048,20 @@ fn column_range_max_estimate_includes_topn() {
     };
     let estimate = get_column_row_count(
         &column,
-        &[ColumnRange::new(Datum::Int(10), Datum::Int(20), false, true)],
+        &[ColumnRange::new(
+            Datum::Int(10),
+            Datum::Int(20),
+            false,
+            true,
+        )],
         Collation::Binary,
         1000,
         0,
         false,
-        &EstimatorOptions { risk_range_skew_ratio: 0.0, ..EstimatorOptions::default() },
+        &EstimatorOptions {
+            risk_range_skew_ratio: 0.0,
+            ..EstimatorOptions::default()
+        },
     )
     .unwrap();
     assert!((estimate.est - 369.0).abs() < 1e-9, "{estimate:?}");

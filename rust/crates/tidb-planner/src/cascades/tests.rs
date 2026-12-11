@@ -33,7 +33,8 @@ use tidb_expression_aggregation::ByItems;
 use tidb_planner_cascades_base::new_hash_equaler;
 use tidb_planner_core_base::{LogicalJoinType, PlanError, PlanIdAllocator};
 use tidb_planner_core_operator_logicalop::{
-    BaseLogicalPlan, DataSource, LogicalJoin, LogicalLimit, LogicalPlan, LogicalProjection, LogicalSort,
+    BaseLogicalPlan, DataSource, LogicalJoin, LogicalLimit, LogicalPlan, LogicalProjection,
+    LogicalSort,
 };
 
 use super::memo::{CopyInPlan, GePlan, GroupIdGenerator, Memo};
@@ -48,7 +49,8 @@ fn column(unique_id: i64) -> Column {
 
 fn data_source(id: i32, unique_id: i64, alias: Option<&str>) -> LogicalPlan {
     let mut base = BaseLogicalPlan::with_id(id, DataSource::TYPE, 0);
-    base.base.set_schema(Some(Schema::new(vec![column(unique_id)])));
+    base.base
+        .set_schema(Some(Schema::new(vec![column(unique_id)])));
     LogicalPlan::DataSource(DataSource {
         base,
         table_as_name: alias.map(str::to_owned),
@@ -76,7 +78,11 @@ fn sort(by_items: usize) -> LogicalPlan {
 }
 
 fn limit(id: i32, offset: u64) -> LogicalPlan {
-    LogicalPlan::Limit(LogicalLimit::new(BaseLogicalPlan::with_id(id, LogicalLimit::TYPE, 0), offset, 0))
+    LogicalPlan::Limit(LogicalLimit::new(
+        BaseLogicalPlan::with_id(id, LogicalLimit::TYPE, 0),
+        offset,
+        0,
+    ))
 }
 
 fn projection_one() -> LogicalPlan {
@@ -223,7 +229,10 @@ fn recursive_merge_group_merges_the_parents_that_collide() {
     assert!(!mm.get_groups().contains(&src_parent_group));
     assert_eq!(mm.get_groups().len(), 5);
     mm.check_group(dst_parent_group);
-    assert_eq!(mm.group(dst_parent_group).get_logical_expressions(), &[dst_parent_ge]);
+    assert_eq!(
+        mm.group(dst_parent_group).get_logical_expressions(),
+        &[dst_parent_ge]
+    );
     mm.check_group(proj_g2);
     mm.check_group(child_g1);
     let child_parents: Vec<_> = mm
@@ -303,14 +312,27 @@ fn binder_success() {
         Pattern::new(Operand::DataSource, EngineTypeSet::ALL),
         Pattern::new(Operand::DataSource, EngineTypeSet::ALL),
     ]);
-    let root_ge = *mm.group(mm.get_root_group().unwrap()).get_logical_expressions().last().unwrap();
+    let root_ge = *mm
+        .group(mm.get_root_group().unwrap())
+        .get_logical_expressions()
+        .last()
+        .unwrap();
     let mut binder = Binder::new(&pa, root_ge);
     let holder = binder.next(&mm).unwrap();
-    assert!(std::ptr::eq(mm.ge(holder.ge).get_wrapped_logical_plan(), &plan));
+    assert!(std::ptr::eq(
+        mm.ge(holder.ge).get_wrapped_logical_plan(),
+        &plan
+    ));
     let left = holder.children[0].as_ref().unwrap().ge;
     let right = holder.children[1].as_ref().unwrap().ge;
-    assert!(std::ptr::eq(mm.ge(left).get_wrapped_logical_plan(), &plan.children()[0]));
-    assert!(std::ptr::eq(mm.ge(right).get_wrapped_logical_plan(), &plan.children()[1]));
+    assert!(std::ptr::eq(
+        mm.ge(left).get_wrapped_logical_plan(),
+        &plan.children()[0]
+    ));
+    assert!(std::ptr::eq(
+        mm.ge(right).get_wrapped_logical_plan(),
+        &plan.children()[1]
+    ));
 }
 
 #[test]
@@ -323,7 +345,11 @@ fn binder_fail() {
         Pattern::new(Operand::DataSource, EngineTypeSet::ALL),
         Pattern::new(Operand::Projection, EngineTypeSet::ALL),
     ]);
-    let root_ge = *mm.group(mm.get_root_group().unwrap()).get_logical_expressions().last().unwrap();
+    let root_ge = *mm
+        .group(mm.get_root_group().unwrap())
+        .get_logical_expressions()
+        .last()
+        .unwrap();
     let mut binder = Binder::new(&pa, root_ge);
     binder.bsw = Some(String::new());
     assert!(binder.next(&mm).is_none());
@@ -346,7 +372,11 @@ fn binder_fail() {
     let p1 = LogicalPlan::Projection(LogicalProjection::new(proj_base, Vec::new()));
     let mut mm = Memo::new();
     mm.init(&p1).unwrap();
-    let root_ge = *mm.group(mm.get_root_group().unwrap()).get_logical_expressions().last().unwrap();
+    let root_ge = *mm
+        .group(mm.get_root_group().unwrap())
+        .get_logical_expressions()
+        .last()
+        .unwrap();
     let mut binder = Binder::new(&pa, root_ge);
     binder.bsw = Some(String::new());
     assert!(binder.next(&mm).is_none());
@@ -359,19 +389,33 @@ fn binder_top_node_and_one_node() {
     let mut mm = Memo::new();
     mm.init(&plan).unwrap();
     let pa = Pattern::new(Operand::Join, EngineTypeSet::ALL);
-    let root_ge = *mm.group(mm.get_root_group().unwrap()).get_logical_expressions().last().unwrap();
+    let root_ge = *mm
+        .group(mm.get_root_group().unwrap())
+        .get_logical_expressions()
+        .last()
+        .unwrap();
     let mut binder = Binder::new(&pa, root_ge);
     let holder = binder.next(&mm).unwrap();
-    assert_eq!(get_operand(mm.ge(holder.ge).get_wrapped_logical_plan()), Operand::Join);
+    assert_eq!(
+        get_operand(mm.ge(holder.ge).get_wrapped_logical_plan()),
+        Operand::Join
+    );
 
     let lone = join(1, Vec::new());
     let mut mm = Memo::new();
     mm.init(&lone).unwrap();
     assert_eq!(mm.get_groups().len(), 1);
-    let root_ge = *mm.group(mm.get_root_group().unwrap()).get_logical_expressions().last().unwrap();
+    let root_ge = *mm
+        .group(mm.get_root_group().unwrap())
+        .get_logical_expressions()
+        .last()
+        .unwrap();
     let mut binder = Binder::new(&pa, root_ge);
     let holder = binder.next(&mm).unwrap();
-    assert_eq!(get_operand(mm.ge(holder.ge).get_wrapped_logical_plan()), Operand::Join);
+    assert_eq!(
+        get_operand(mm.ge(holder.ge).get_wrapped_logical_plan()),
+        Operand::Join
+    );
 }
 
 #[test]
@@ -387,16 +431,25 @@ fn binder_sub_tree_match() {
         Pattern::new(Operand::Join, EngineTypeSet::ALL),
         Pattern::new(Operand::Join, EngineTypeSet::ALL),
     ]);
-    let root_ge = *mm.group(mm.get_root_group().unwrap()).get_logical_expressions().last().unwrap();
+    let root_ge = *mm
+        .group(mm.get_root_group().unwrap())
+        .get_logical_expressions()
+        .last()
+        .unwrap();
     let mut binder = Binder::new(&pa, root_ge);
     let holder = binder.next(&mm).unwrap().clone();
-    assert!(std::ptr::eq(mm.ge(holder.ge).get_wrapped_logical_plan(), &join3));
     assert!(std::ptr::eq(
-        mm.ge(holder.children[0].as_ref().unwrap().ge).get_wrapped_logical_plan(),
+        mm.ge(holder.ge).get_wrapped_logical_plan(),
+        &join3
+    ));
+    assert!(std::ptr::eq(
+        mm.ge(holder.children[0].as_ref().unwrap().ge)
+            .get_wrapped_logical_plan(),
         &join3.children()[0]
     ));
     assert!(std::ptr::eq(
-        mm.ge(holder.children[1].as_ref().unwrap().ge).get_wrapped_logical_plan(),
+        mm.ge(holder.children[1].as_ref().unwrap().ge)
+            .get_wrapped_logical_plan(),
         &join3.children()[1]
     ));
     assert!(binder.next(&mm).is_none());
@@ -409,7 +462,11 @@ fn binder_sub_tree_match() {
     assert!(binder.next(&mm).is_none());
 }
 
-fn multi_memo<'a>(join1: &'a LogicalPlan, t3: &'a LogicalPlan, t4: &'a LogicalPlan) -> (Memo<'a>, usize) {
+fn multi_memo<'a>(
+    join1: &'a LogicalPlan,
+    t3: &'a LogicalPlan,
+    t4: &'a LogicalPlan,
+) -> (Memo<'a>, usize) {
     let mut mm = Memo::new();
     let ge = mm.init(join1).unwrap();
     let inputs = mm.ge(ge).inputs.clone();
@@ -420,7 +477,10 @@ fn multi_memo<'a>(join1: &'a LogicalPlan, t3: &'a LogicalPlan, t4: &'a LogicalPl
 
 fn bound(mm: &Memo<'_>, binder: &mut Binder<'_>) -> Option<(String, String)> {
     let holder = binder.next(mm)?.clone();
-    assert_eq!(get_operand(mm.ge(holder.ge).get_wrapped_logical_plan()), Operand::Join);
+    assert_eq!(
+        get_operand(mm.ge(holder.ge).get_wrapped_logical_plan()),
+        Operand::Join
+    );
     Some((
         alias(mm, holder.children[0].as_ref().unwrap().ge),
         alias(mm, holder.children[1].as_ref().unwrap().ge),
@@ -429,7 +489,10 @@ fn bound(mm: &Memo<'_>, binder: &mut Binder<'_>) -> Option<(String, String)> {
 
 #[test]
 fn binder_multi_next() {
-    let join1 = join(3, vec![data_source(1, 1, Some("t1")), data_source(2, 2, Some("t2"))]);
+    let join1 = join(
+        3,
+        vec![data_source(1, 1, Some("t1")), data_source(2, 2, Some("t2"))],
+    );
     let t3 = data_source(4, 4, Some("t3"));
     let t4 = data_source(5, 5, Some("t4"));
     let (mm, ge) = multi_memo(&join1, &t3, &t4);
@@ -444,7 +507,9 @@ fn binder_multi_next() {
     let want = [("t1", "t2"), ("t1", "t4"), ("t3", "t2"), ("t3", "t4")];
     assert_eq!(
         pairs,
-        want.iter().map(|(a, b)| ((*a).to_owned(), (*b).to_owned())).collect::<Vec<_>>()
+        want.iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect::<Vec<_>>()
     );
     assert!(binder.bsw.as_deref().unwrap().starts_with(
         "GE:DataSource_1{} -> GE:DataSource_2{}\n\
@@ -457,7 +522,10 @@ fn binder_multi_next() {
 
 #[test]
 fn binder_any_matches_a_group_once() {
-    let join1 = join(3, vec![data_source(1, 1, Some("t1")), data_source(2, 2, Some("t2"))]);
+    let join1 = join(
+        3,
+        vec![data_source(1, 1, Some("t1")), data_source(2, 2, Some("t2"))],
+    );
     let t3 = data_source(4, 4, Some("t3"));
     let t4 = data_source(5, 5, Some("t4"));
     let (mm, ge) = multi_memo(&join1, &t3, &t4);
@@ -468,8 +536,14 @@ fn binder_any_matches_a_group_once() {
     ]);
     let mut binder = Binder::new(&pa, ge);
     binder.bsw = Some(String::new());
-    assert_eq!(bound(&mm, &mut binder), Some(("t1".to_owned(), "t2".to_owned())));
-    assert_eq!(bound(&mm, &mut binder), Some(("t3".to_owned(), "t2".to_owned())));
+    assert_eq!(
+        bound(&mm, &mut binder),
+        Some(("t1".to_owned(), "t2".to_owned()))
+    );
+    assert_eq!(
+        bound(&mm, &mut binder),
+        Some(("t3".to_owned(), "t2".to_owned()))
+    );
     assert_eq!(bound(&mm, &mut binder), None);
     assert_eq!(
         binder.bsw.as_deref(),
@@ -488,7 +562,10 @@ fn binder_any_matches_a_group_once() {
     ]);
     let mut binder = Binder::new(&pa, ge);
     binder.bsw = Some(String::new());
-    assert_eq!(bound(&mm, &mut binder), Some(("t1".to_owned(), "t2".to_owned())));
+    assert_eq!(
+        bound(&mm, &mut binder),
+        Some(("t1".to_owned(), "t2".to_owned()))
+    );
     assert_eq!(bound(&mm, &mut binder), None);
     assert_eq!(
         binder.bsw.as_deref(),
@@ -547,7 +624,10 @@ fn simple_task_scheduler_stops_at_the_first_error() {
         ctx.push_task(Box::new(TestTaskImpl(a)));
     }
     let err = super::task::execute_tasks(&mut ctx).unwrap_err();
-    assert!(err.to_string().contains("mock error at task id = 2"), "{err}");
+    assert!(
+        err.to_string().contains("mock error at task id = 2"),
+        "{err}"
+    );
 }
 
 // ***** pattern/pattern_test.go, pattern/engine_test.go *****
@@ -584,7 +664,10 @@ fn engine_type_set_contains() {
 /// with Go's plan-id hash.
 #[test]
 fn iterator_logical_plan_enumerates_every_combination() {
-    let join1 = join(3, vec![data_source(1, 1, Some("t1")), data_source(2, 2, Some("t2"))]);
+    let join1 = join(
+        3,
+        vec![data_source(1, 1, Some("t1")), data_source(2, 2, Some("t2"))],
+    );
     let t3 = data_source(4, 4, Some("t3"));
     let t4 = data_source(5, 5, Some("t4"));
     let (mm, _) = multi_memo(&join1, &t3, &t4);
@@ -600,15 +683,33 @@ fn iterator_logical_plan_enumerates_every_combination() {
     mm.new_iterator().each(|plan| {
         let lhs = &plan.children[0];
         let rhs = &plan.children[1];
-        assert_eq!(plan.plan_ids_hash, hash_of(&[lhs.plan_ids_hash, rhs.plan_ids_hash], 3));
-        got.push((alias(&mm, lhs.ge), alias(&mm, rhs.ge), lhs.plan_ids_hash, rhs.plan_ids_hash));
+        assert_eq!(
+            plan.plan_ids_hash,
+            hash_of(&[lhs.plan_ids_hash, rhs.plan_ids_hash], 3)
+        );
+        got.push((
+            alias(&mm, lhs.ge),
+            alias(&mm, rhs.ge),
+            lhs.plan_ids_hash,
+            rhs.plan_ids_hash,
+        ));
         true
     });
-    let want = [("t1", 1, "t2", 2), ("t1", 1, "t4", 5), ("t3", 4, "t2", 2), ("t3", 4, "t4", 5)];
+    let want = [
+        ("t1", 1, "t2", 2),
+        ("t1", 1, "t4", 5),
+        ("t3", 4, "t2", 2),
+        ("t3", 4, "t4", 5),
+    ];
     assert_eq!(
         got,
         want.iter()
-            .map(|(l, lid, r, rid)| ((*l).to_owned(), (*r).to_owned(), hash_of(&[], *lid), hash_of(&[], *rid)))
+            .map(|(l, lid, r, rid)| (
+                (*l).to_owned(),
+                (*r).to_owned(),
+                hash_of(&[], *lid),
+                hash_of(&[], *rid)
+            ))
             .collect::<Vec<_>>()
     );
 }

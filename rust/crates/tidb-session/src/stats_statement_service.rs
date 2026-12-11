@@ -13,4 +13,3 @@
 // limitations under the License.
 
 //! The statistics statements' executors live in `tidb_executor::stats_exec`.
-

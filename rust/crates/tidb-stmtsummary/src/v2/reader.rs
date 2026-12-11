@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use crossbeam_channel::{Receiver, Sender, bounded, never, select_biased};
+use crossbeam_channel::{bounded, never, select_biased, Receiver, Sender};
 use tidb_datatype::Datum;
 use tidb_datatype::SessionTimeZone;
 use tidb_gocontext::{CancelFunc, Context};
@@ -680,7 +680,12 @@ fn parse_end_ts_in<Tz: TimeZone>(path: &Path, local: &Tz) -> Result<i64, String>
     // (8d826c0273a: `timeutil.IsUniqueLocalTime`).
     match local.from_local_datetime(&naive) {
         chrono::LocalResult::Single(end) => {
-            if end.naive_local().format("%Y-%m-%dT%H-%M-%S%.3f").to_string() != time_str {
+            if end
+                .naive_local()
+                .format("%Y-%m-%dT%H-%M-%S%.3f")
+                .to_string()
+                != time_str
+            {
                 return Ok(0);
             }
             Ok(end.timestamp())
@@ -1710,13 +1715,22 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         set_config_filename(dir.path());
         let end = local_unix(2022, 12, 27, 16, 21, 20, 245);
-        let rotated = dir.path().join("tidb-statements-2022-12-27T16-21-20.245.log");
-        std::fs::write(&rotated, format!("{{\"begin\":{},\"end\":{}}}\n", end - 10, end)).unwrap();
+        let rotated = dir
+            .path()
+            .join("tidb-statements-2022-12-27T16-21-20.245.log");
+        std::fs::write(
+            &rotated,
+            format!("{{\"begin\":{},\"end\":{}}}\n", end - 10, end),
+        )
+        .unwrap();
 
         let mut f = open_stmt_file(&rotated).unwrap();
         assert_eq!(end, f.end);
         let checker = StmtChecker {
-            time_ranges: vec![StmtTimeRange { begin: end + 1, end: end + 2 }],
+            time_ranges: vec![StmtTimeRange {
+                begin: end + 1,
+                end: end + 2,
+            }],
             ..StmtChecker::default()
         };
         assert!(!checker.is_time_valid(f.begin, f.end));
@@ -1734,7 +1748,9 @@ pub(crate) mod tests {
         // so the two tests sharing that name each take a directory.
         use_default_config_filename();
         let dir = tempfile::tempdir().unwrap();
-        let path = &dir.path().join("tidb-statements-2022-12-27T16-21-20.245.log");
+        let path = &dir
+            .path()
+            .join("tidb-statements-2022-12-27T16-21-20.245.log");
         std::fs::write(path, "{\"begin\":1,\"end\":2}\n{\"begin\":3,\"end\":4}\n").unwrap();
 
         let mut f = open_stmt_file(path).unwrap();
@@ -1754,7 +1770,9 @@ pub(crate) mod tests {
         let _guard = CONFIG_TEST_LOCK.lock().unwrap();
         use_default_config_filename();
         let dir = tempfile::tempdir().unwrap();
-        let path = &dir.path().join("tidb-statements-2022-12-27T16-21-20.245.log");
+        let path = &dir
+            .path()
+            .join("tidb-statements-2022-12-27T16-21-20.245.log");
         std::fs::write(
             path,
             "invalid line\n{\"begin\":1,\"end\":2}\n{\"begin\":3,\"end\":4}\n",
@@ -2311,20 +2329,52 @@ mod rotation_time_zone_tests {
             filename[..filename.len() - ext.len()].to_owned()
         };
         for (name, zone, stamp, unbounded) in [
-            ("NewYorkFold", chrono_tz::America::New_York, "2024-11-03T01-45-00.000", true),
-            ("NewYorkGap", chrono_tz::America::New_York, "2024-03-10T02-30-00.000", true),
-            ("LordHoweFold", chrono_tz::Australia::Lord_Howe, "2024-04-07T01-45-00.000", true),
-            ("LordHoweGap", chrono_tz::Australia::Lord_Howe, "2024-10-06T02-15-00.000", true),
-            ("NewYorkAfterFold", chrono_tz::America::New_York, "2024-11-03T03-45-00.000", false),
+            (
+                "NewYorkFold",
+                chrono_tz::America::New_York,
+                "2024-11-03T01-45-00.000",
+                true,
+            ),
+            (
+                "NewYorkGap",
+                chrono_tz::America::New_York,
+                "2024-03-10T02-30-00.000",
+                true,
+            ),
+            (
+                "LordHoweFold",
+                chrono_tz::Australia::Lord_Howe,
+                "2024-04-07T01-45-00.000",
+                true,
+            ),
+            (
+                "LordHoweGap",
+                chrono_tz::Australia::Lord_Howe,
+                "2024-10-06T02-15-00.000",
+                true,
+            ),
+            (
+                "NewYorkAfterFold",
+                chrono_tz::America::New_York,
+                "2024-11-03T03-45-00.000",
+                false,
+            ),
             ("UTC", chrono_tz::UTC, "2024-11-03T01-45-00.000", false),
         ] {
             let path = std::path::PathBuf::from(format!("/tmp/{prefix}-{stamp}.log"));
             let end = parse_end_ts_in(&path, &zone).unwrap();
             if unbounded {
-                assert_eq!(end, 0, "{name}: ambiguous or nonexistent wall time must not prune");
+                assert_eq!(
+                    end, 0,
+                    "{name}: ambiguous or nonexistent wall time must not prune"
+                );
             } else {
                 let naive = NaiveDateTime::parse_from_str(stamp, "%Y-%m-%dT%H-%M-%S%.f").unwrap();
-                assert_eq!(end, zone.from_local_datetime(&naive).unwrap().timestamp(), "{name}");
+                assert_eq!(
+                    end,
+                    zone.from_local_datetime(&naive).unwrap().timestamp(),
+                    "{name}"
+                );
             }
         }
     }

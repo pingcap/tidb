@@ -15,16 +15,16 @@
 //! Behavioral tests retained from the Go source inventory.
 
 use tidb_ast::Stmt;
+use tidb_datatype::SessionTimeZone;
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_exprctx::ZonedNoColumns;
-use tidb_datatype::SessionTimeZone;
-use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_core_base::PlanIdAllocator;
-use tidb_planner::plan_builder::PlanBuilder;
-use tidb_infoschema::table_source::TableSource;
-use tidb_infoschema::table_source::SourceTable;
 use tidb_infoschema::table_source::SourceColumn;
+use tidb_infoschema::table_source::SourceTable;
+use tidb_infoschema::table_source::TableSource;
+use tidb_planner::plan_builder::PlanBuilder;
+use tidb_planner_core_base::ColumnIdAllocator;
+use tidb_planner_core_base::PlanIdAllocator;
+use tidb_planner_core_operator_logicalop::LogicalPlan;
 
 /// The catalog of `TestLogicalPlanTypeRegression`: t1/t2/t3 as created by the
 /// test's `CREATE TABLE`s (`logical_plan_builder_test.go:63-68`).

@@ -15,14 +15,14 @@
 //! The DataSource derivation (`stats::CoreDataSourceStats`) under the
 //! statement's prepared parameters.
 
-use tidb_planner_core_operator_logicalop::rewrite::*;
-use tidb_planner_core_operator_logicalop::*;
-use tidb_expr::expression::Expression;
-use tidb_expr::schema::Schema;
-use tidb_planner_property::stats_info::StatsInfo;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_expr::constant::{Constant, ParamMarker};
+use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
+use tidb_expr::schema::Schema;
+use tidb_planner_core_operator_logicalop::rewrite::*;
+use tidb_planner_core_operator_logicalop::*;
+use tidb_planner_property::stats_info::StatsInfo;
 
 struct Parameters([i64; 2]);
 
@@ -54,14 +54,18 @@ fn logical_range_derivation_uses_current_statement_parameters() {
         let mut value = Constant::new(Datum::Int(99), ty.clone());
         value.param_marker = Some(ParamMarker { order });
         tidb_expr::new_function_base(
-            &tidb_exprctx::PlanCacheParams(&[tidb_datatype::Datum::Int(0), tidb_datatype::Datum::Int(0)]),
+            &tidb_exprctx::PlanCacheParams(&[
+                tidb_datatype::Datum::Int(0),
+                tidb_datatype::Datum::Int(0),
+            ]),
             name,
             ty.clone(),
             vec![
                 Expression::Column(column.clone()),
                 Expression::Constant(value),
             ],
-        ).unwrap()
+        )
+        .unwrap()
     };
     let mut source = tidb_planner_core_operator_logicalop::data_source::DataSource {
         handle_is_int: true,
@@ -70,24 +74,25 @@ fn logical_range_derivation_uses_current_statement_parameters() {
         // Go `initStats` attaches `PseudoTable`'s collection, whose
         // handle column is `IsHandle`.
         table_stats: Some(StatsInfo::new(10_000.0, [(1, 10_000.0)]).with_hist_coll({
-            let mut coll = tidb_planner_property::stats_info::HistColl::new_hist_coll_with_cols_and_idxs(
-                0,
-                10_000,
-                0,
-                [(
-                    1,
-                    tidb_stats::column::Column {
-                        info: Some(tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                            id: 1,
-                            name: tidb_ast::CiString::new("id"),
-                            ..tidb_model::ColumnInfo::default()
-                        })),
-                        is_handle: true,
-                        ..tidb_stats::column::Column::default()
-                    },
-                )],
-                [],
-            );
+            let mut coll =
+                tidb_planner_property::stats_info::HistColl::new_hist_coll_with_cols_and_idxs(
+                    0,
+                    10_000,
+                    0,
+                    [(
+                        1,
+                        tidb_stats::column::Column {
+                            info: Some(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+                                id: 1,
+                                name: tidb_ast::CiString::new("id"),
+                                ..tidb_model::ColumnInfo::default()
+                            })),
+                            is_handle: true,
+                            ..tidb_stats::column::Column::default()
+                        },
+                    )],
+                    [],
+                );
             coll.pseudo = true;
             std::sync::Arc::new(coll)
         })),
@@ -133,7 +138,8 @@ fn analyzed_derivation_evaluates_parameters_like_literal_predicates() {
                 ndv: 10,
                 lower_bound: Datum::Int(1),
                 upper_bound: Datum::Int(10),
-            }].into(),
+            }]
+            .into(),
             ..Default::default()
         },
         top_n: None,
@@ -142,7 +148,16 @@ fn analyzed_derivation_evaluates_parameters_like_literal_predicates() {
         ..Default::default()
     });
     let profile = StatsInfo::new(100.0, [(1, 10.0), (2, 10.0)]).with_hist_coll(
-        tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, 100, 0, [(1, std::sync::Arc::unwrap_or_clone(histogram.clone())), (2, std::sync::Arc::unwrap_or_clone(histogram))], []),
+        tidb_planner_property::stats_info::loaded_hist_coll_for_test(
+            false,
+            100,
+            0,
+            [
+                (1, std::sync::Arc::unwrap_or_clone(histogram.clone())),
+                (2, std::sync::Arc::unwrap_or_clone(histogram)),
+            ],
+            [],
+        ),
     );
     let scalar = |name: &str, args| {
         tidb_expr::new_function_base(
@@ -152,7 +167,8 @@ fn analyzed_derivation_evaluates_parameters_like_literal_predicates() {
             name,
             ty.clone(),
             args,
-        ).unwrap()
+        )
+        .unwrap()
     };
     let predicates = |mode: u8| {
         let value = |order: i64| {

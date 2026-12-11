@@ -160,7 +160,9 @@ pub(super) fn on_alter_table_mode(
         .map_err(|error| DdlPlanError::Encode(error.to_string()))?
         .ok_or_else(|| DdlPlanError::Encode("alter table mode job has nil args".to_owned()))?;
     let target = args.read().table_mode.get();
-    let mut info = checked_job_table(txn, active, false)?.read().clone_like_go();
+    let mut info = checked_job_table(txn, active, false)?
+        .read()
+        .clone_like_go();
     let schema_id = active.job.schema_id;
     match info.mode {
         tidb_model::TableMode::NORMAL

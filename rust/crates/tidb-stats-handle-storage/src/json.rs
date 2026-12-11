@@ -70,12 +70,17 @@ use tidb_datatype::{
 };
 use tidb_stats::cmsketch::{cmsketch_and_topn_from_decoded, TopNEntry};
 use tidb_stats::histogram::Histogram;
-use tidb_stats::{ColAndIdxExistenceMap, Column, FmSketch, HistColl, Index, StatsLoadedStatus, Table};
-use tidb_stats_util::{JsonBucket, JsonCmSketch, JsonCmSketchRow, JsonCmSketchTopN, JsonColumn, JsonFmSketch, JsonHistogram, JsonPredicateColumn};
+use tidb_stats::{
+    ColAndIdxExistenceMap, Column, FmSketch, HistColl, Index, StatsLoadedStatus, Table,
+};
 use tidb_stats_util::JsonTable;
+use tidb_stats_util::{
+    JsonBucket, JsonCmSketch, JsonCmSketchRow, JsonCmSketchTopN, JsonColumn, JsonFmSketch,
+    JsonHistogram, JsonPredicateColumn,
+};
 
-use tidb_table::tables::TableCommon;
 use tidb_hack::GoToLower;
+use tidb_table::tables::TableCommon;
 
 /// Why a dump could not be loaded. Go surfaces each of these as the
 /// statement's error, so the text names what the caller can act on.
@@ -206,7 +211,9 @@ fn stats_item_to_json(
 ) -> Result<JsonColumn, LoadStatsError> {
     // Go 6e7213df1bb: a sampled sketch dumps as its binary envelope, which
     // keeps the row, sample and NULL counts.
-    let sampled_fm_sketch = fm_sketch.filter(|sketch| sketch.sampled()).and_then(|sketch| tidb_stats::encode_fm_sketch(Some(sketch)));
+    let sampled_fm_sketch = fm_sketch
+        .filter(|sketch| sketch.sampled())
+        .and_then(|sketch| tidb_stats::encode_fm_sketch(Some(sketch)));
     let fm_sketch = fm_sketch.filter(|sketch| !sketch.sampled()).map(|sketch| {
         let proto = tidb_stats::fm_sketch_to_proto(Some(sketch));
         JsonFmSketch {
@@ -380,18 +387,26 @@ fn cmsketch_from_json(
             .as_deref()
             .unwrap_or_default()
     });
-    Ok(cmsketch_and_topn_from_decoded(rows, topn.into_iter(), proto.default_value)
-        .expect("CMSketch protobuf dimensions exceed addressable memory"))
+    Ok(
+        cmsketch_and_topn_from_decoded(rows, topn.into_iter(), proto.default_value)
+            .expect("CMSketch protobuf dimensions exceed addressable memory"),
+    )
 }
 
 /// Go `statistics.FMSketchFromProto` for the JSON proto-shaped value.
 /// Go `decodeJSONFMSketch` (6e7213df1bb).
-fn decode_json_fm_sketch(column: &JsonColumn) -> Result<Option<tidb_stats::FmSketch>, LoadStatsError> {
+fn decode_json_fm_sketch(
+    column: &JsonColumn,
+) -> Result<Option<tidb_stats::FmSketch>, LoadStatsError> {
     if let Some(data) = &column.sampled_fm_sketch {
         return tidb_stats::decode_fm_sketch(Some(data)).map_err(|error| {
             LoadStatsError::Json(match error {
-                tidb_stats::FmSketchCodecError::UnsupportedSampledFormat => "unsupported sampled NDV sketch format".to_owned(),
-                tidb_stats::FmSketchCodecError::InvalidSampledPayload => "invalid sampled NDV sketch payload".to_owned(),
+                tidb_stats::FmSketchCodecError::UnsupportedSampledFormat => {
+                    "unsupported sampled NDV sketch format".to_owned()
+                }
+                tidb_stats::FmSketchCodecError::InvalidSampledPayload => {
+                    "invalid sampled NDV sketch payload".to_owned()
+                }
                 other => format!("{other:?}"),
             })
         });
@@ -489,7 +504,10 @@ fn column_from_json(
                         &SessionTimeZone::utc(),
                     )
                     .map_err(|error| {
-                        LoadStatsError::Convert(format!("column `{}`: {error:?}", column.name.original()))
+                        LoadStatsError::Convert(format!(
+                            "column `{}`: {error:?}",
+                            column.name.original()
+                        ))
                     })?;
                 if let Some(error) = converted.error {
                     return Err(LoadStatsError::Convert(format!(
@@ -519,7 +537,9 @@ fn column_from_json(
         physical_id,
         stats_version: resolve_stats_version(json),
         is_handle: pk_is_handle
-            && column.field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
+            && column
+                .field_type
+                .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
     })
 }
 
@@ -687,11 +707,11 @@ mod tests {
     fn wide_restore_preserves_dump_order_and_duplicate_metadata_order() {
         use tidb_model::{ColumnInfo, TableInfo};
 
-        let make_column = |id, name| {
-            ColumnInfo::new(id, name, FieldType::new(FieldTypeCode::LongLong))
-        };
+        let make_column =
+            |id, name| ColumnInfo::new(id, name, FieldType::new(FieldTypeCode::LongLong));
         let mut pk = make_column(1, "Zed");
-        pk.field_type.add_flags(tidb_datatype::FieldTypeFlags::PRI_KEY);
+        pk.field_type
+            .add_flags(tidb_datatype::FieldTypeFlags::PRI_KEY);
         let mut columns = vec![
             pk,
             make_column(2, "Key"),
@@ -723,10 +743,24 @@ mod tests {
         let restored = table_stats_from_json(&schema, 42, &json).unwrap();
         assert_eq!(restored.hist_coll.column_count(), 2);
         assert_eq!(restored.hist_coll.stats_version, 2);
-        assert!(restored.hist_coll.get_column(1).unwrap().read().unwrap().is_handle);
+        assert!(
+            restored
+                .hist_coll
+                .get_column(1)
+                .unwrap()
+                .read()
+                .unwrap()
+                .is_handle
+        );
         let duplicate = restored.hist_coll.get_column(2).unwrap();
         let last = schema.columns.iter_deref().nth(2).unwrap();
-        assert!(duplicate.read().unwrap().info.as_ref().unwrap().ptr_eq(&last));
+        assert!(duplicate
+            .read()
+            .unwrap()
+            .info
+            .as_ref()
+            .unwrap()
+            .ptr_eq(&last));
 
         let dumped = json.columns.as_mut().unwrap();
         dumped.get_mut("key").unwrap().as_mut().unwrap().histogram = Some(JsonHistogram {
@@ -763,12 +797,9 @@ mod tests {
 
     #[test]
     fn projection_keeps_analyzed_items_that_are_not_resident() {
-        let mut stats = table_stats_from_json(
-            &tidb_model::TableInfo::default(),
-            41,
-            &JsonTable::default(),
-        )
-        .expect("empty canonical table");
+        let mut stats =
+            table_stats_from_json(&tidb_model::TableInfo::default(), 41, &JsonTable::default())
+                .expect("empty canonical table");
         let mut existence = ColAndIdxExistenceMap::new(1, 1);
         existence.insert_column(3, true);
         existence.insert_index(7, true);
@@ -916,12 +947,8 @@ mod tests {
         let table = Table {
             hist_coll: coll,
             version: 88,
-            ..table_stats_from_json(
-                &tidb_model::TableInfo::default(),
-                41,
-                &JsonTable::default(),
-            )
-            .expect("empty canonical table")
+            ..table_stats_from_json(&tidb_model::TableInfo::default(), 41, &JsonTable::default())
+                .expect("empty canonical table")
         };
 
         let dumped = gen_json_table_from_stats("Test", "T", &table, None).expect("dump stats");
@@ -1077,7 +1104,10 @@ mod tests {
         let index = stats.hist_coll.get_index(7).expect("placeholder index");
         let index = index.read().unwrap();
         assert_eq!(index.total_row_count(), 0.0);
-        assert_eq!(index.stats_loaded_status, tidb_stats::StatsLoadedStatus::default());
+        assert_eq!(
+            index.stats_loaded_status,
+            tidb_stats::StatsLoadedStatus::default()
+        );
         assert!(!stats
             .existence_map
             .as_ref()
@@ -1131,20 +1161,37 @@ mod tests {
     /// rejects; it loads back unchanged; an unknown version fails the load.
     #[test]
     fn sampled_fm_sketch_dumps_as_binary_envelope() {
-        let sketch = tidb_stats::FmSketch::new_sampled(0, &[1, 2], &[], tidb_stats::NdvCounts { rows: 10, samples: 3, nulls: 3 });
+        let sketch = tidb_stats::FmSketch::new_sampled(
+            0,
+            &[1, 2],
+            &[],
+            tidb_stats::NdvCounts {
+                rows: 10,
+                samples: 3,
+                nulls: 3,
+            },
+        );
         let histogram = Histogram::new(1, 0, 0, 0, &FieldType::new(FieldTypeCode::LongLong), 0, 0);
         let column = stats_item_to_json(&histogram, None, None, Some(&sketch), 2, false).unwrap();
         assert!(column.fm_sketch.is_none());
         let encoded = serde_json::to_string(&column).unwrap();
-        assert!(encoded.ends_with(&format!(
-            ",\"fm_sketch\":\"{}\"}}",
-            "AAEQAxgKIgYIABABEAJAAw=="
-        )), "{encoded}");
+        assert!(
+            encoded.ends_with(&format!(
+                ",\"fm_sketch\":\"{}\"}}",
+                "AAEQAxgKIgYIABABEAJAAw=="
+            )),
+            "{encoded}"
+        );
         // A legacy reader expects an object under fm_sketch.
         let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
-        assert!(serde_json::from_value::<Option<JsonFmSketch>>(value["fm_sketch"].clone()).is_err());
+        assert!(
+            serde_json::from_value::<Option<JsonFmSketch>>(value["fm_sketch"].clone()).is_err()
+        );
         let decoded: JsonColumn = serde_json::from_str(&encoded).unwrap();
-        assert_eq!((&decoded.fm_sketch, &decoded.sampled_fm_sketch), (&column.fm_sketch, &column.sampled_fm_sketch));
+        assert_eq!(
+            (&decoded.fm_sketch, &decoded.sampled_fm_sketch),
+            (&column.fm_sketch, &column.sampled_fm_sketch)
+        );
         assert_eq!(decode_json_fm_sketch(&decoded).unwrap(), Some(sketch));
         let mut unknown = decoded;
         unknown.sampled_fm_sketch.as_mut().unwrap()[1] = 2;
@@ -1154,6 +1201,8 @@ mod tests {
         full.insert_hash(4);
         let column = stats_item_to_json(&histogram, None, None, Some(&full), 2, false).unwrap();
         assert!(column.sampled_fm_sketch.is_none());
-        assert!(serde_json::to_string(&column).unwrap().contains("\"fm_sketch\":{\"mask\":0,\"hashset\":[4]}"));
+        assert!(serde_json::to_string(&column)
+            .unwrap()
+            .contains("\"fm_sketch\":{\"mask\":0,\"hashset\":[4]}"));
     }
 }

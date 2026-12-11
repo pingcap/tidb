@@ -25,8 +25,6 @@ use tidb_ast::{CiString, PartitionType};
 use crate::action_type::ActionType;
 use crate::engine_attribute::{shared_storage_class_string, StorageClassTransitRule};
 use crate::go_runtime::GoShared;
-use tidb_goruntime::go_runtime::{go_64_slice_decode_capacity, GoSliceElementLayout};
-use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::placement::PolicyRefInfo;
 use crate::schema_state::SchemaState;
 use crate::serde_helpers::{
@@ -37,6 +35,8 @@ use crate::serde_helpers::{
 use crate::serde_shared_slices::{
     SharedIntBoolMapSeed, SharedNestedStringSliceSeed, SharedObjectSliceSeed, SharedScalarSliceSeed,
 };
+use tidb_goruntime::go_runtime::GoSharedSlice;
+use tidb_goruntime::go_runtime::{go_64_slice_decode_capacity, GoSliceElementLayout};
 
 /// Go marshals `ast.PartitionType` (an `int`) and `ActionType` (a `byte`) as
 /// plain JSON numbers: neither has a `MarshalJSON`. These adapters reproduce
@@ -663,7 +663,8 @@ impl PartitionInfo {
         }
         if self.states.len() <= DIRECT_LIMIT {
             // A short list can probe definitions directly, without constructing an ID index.
-            self.states.with_visible(|states| kept.extend_from_slice(states));
+            self.states
+                .with_visible(|states| kept.extend_from_slice(states));
             self.definitions.with_visible(|definitions| {
                 kept.retain(|state| definitions.iter().any(|def| def.id == state.id));
             });
@@ -672,16 +673,15 @@ impl PartitionInfo {
             ids.sort_unstable();
             self.states.with_visible(|states| {
                 kept.extend(
-                    states.iter().copied().filter(|s| ids.binary_search(&s.id).is_ok()),
+                    states
+                        .iter()
+                        .copied()
+                        .filter(|s| ids.binary_search(&s.id).is_ok()),
                 );
             });
         }
-        let capacity = go_64_slice_decode_capacity(
-            count,
-            kept.len(),
-            16,
-            GoSliceElementLayout::NoPointers,
-        );
+        let capacity =
+            go_64_slice_decode_capacity(count, kept.len(), 16, GoSliceElementLayout::NoPointers);
         GoSharedSlice::from_vec_with_capacity(kept, capacity)
     }
 
@@ -872,9 +872,8 @@ impl PartitionInfo {
         let id = self
             .definitions
             .with_visible(|definitions| definitions[index as usize].id);
-        self.dropping_definitions.with_visible(|definitions| {
-            definitions.iter().any(|definition| definition.id == id)
-        })
+        self.dropping_definitions
+            .with_visible(|definitions| definitions.iter().any(|definition| definition.id == id))
     }
 
     /// Go `SetOriginalPartitionIDs`.
@@ -913,10 +912,7 @@ impl PartitionInfo {
                 SchemaState::DELETE_ONLY | SchemaState::DELETE_REORGANIZATION
                     if !self.dropping_definitions.is_empty() =>
                 {
-                    Self::partition_ids(
-                        &self.dropping_definitions,
-                        self.dropping_definitions.len(),
-                    )
+                    Self::partition_ids(&self.dropping_definitions, self.dropping_definitions.len())
                 }
                 _ => GoSharedSlice::default(),
             },
@@ -929,8 +925,10 @@ impl PartitionInfo {
             ActionType::ACTION_REORGANIZE_PARTITION
             | ActionType::ACTION_REMOVE_PARTITIONING
             | ActionType::ACTION_ALTER_TABLE_PARTITIONING
-                if matches!(self.ddl_state, SchemaState::DELETE_REORGANIZATION | SchemaState::PUBLIC)
-                    && !self.dropping_definitions.is_empty() =>
+                if matches!(
+                    self.ddl_state,
+                    SchemaState::DELETE_REORGANIZATION | SchemaState::PUBLIC
+                ) && !self.dropping_definitions.is_empty() =>
             {
                 Self::partition_ids(&self.dropping_definitions, self.dropping_definitions.len())
             }
@@ -975,13 +973,27 @@ mod tests {
                 dropping_definitions: dropping(),
                 ..Default::default()
             };
-            assert!(pi.ids_in_ddl_to_ignore().snapshot().is_empty(), "{action:?}");
+            assert!(
+                pi.ids_in_ddl_to_ignore().snapshot().is_empty(),
+                "{action:?}"
+            );
             pi.ddl_state = SchemaState::WRITE_REORGANIZATION;
-            assert!(pi.ids_in_ddl_to_ignore().snapshot().is_empty(), "{action:?}");
+            assert!(
+                pi.ids_in_ddl_to_ignore().snapshot().is_empty(),
+                "{action:?}"
+            );
             pi.ddl_state = SchemaState::DELETE_REORGANIZATION;
-            assert_eq!(pi.ids_in_ddl_to_ignore().snapshot(), vec![101, 102], "{action:?}");
+            assert_eq!(
+                pi.ids_in_ddl_to_ignore().snapshot(),
+                vec![101, 102],
+                "{action:?}"
+            );
             pi.ddl_state = SchemaState::PUBLIC;
-            assert_eq!(pi.ids_in_ddl_to_ignore().snapshot(), vec![101, 102], "{action:?}");
+            assert_eq!(
+                pi.ids_in_ddl_to_ignore().snapshot(),
+                vec![101, 102],
+                "{action:?}"
+            );
         }
     }
 
@@ -1311,7 +1323,9 @@ mod tests {
             ddl_state: SchemaState::WRITE_ONLY,
             ..Default::default()
         };
-        assert!(range.definitions.backing_ptr_eq(&range.dropping_definitions));
+        assert!(range
+            .definitions
+            .backing_ptr_eq(&range.dropping_definitions));
         assert_eq!(range.get_overlapping_dropping_partition_idx(0), 13);
         range.definitions.set(13, def(20, "dropped_too"));
         let reversed = (1..=12).rev().chain([20]).map(|id| def(id, "drop"));
@@ -1500,7 +1514,9 @@ mod tests {
     #[test]
     fn legacy_partition_name_keeps_decoded_private_use_characters() {
         let mut definition = PartitionDefinition::default();
-        definition.decode(r#"{"name":"A\uDBFF\uDF80"}"#.as_bytes()).unwrap();
+        definition
+            .decode(r#"{"name":"A\uDBFF\uDF80"}"#.as_bytes())
+            .unwrap();
         assert_eq!(definition.name.original(), "A\u{10ff80}");
         assert_eq!(definition.name.lowercase(), "a\u{10ff80}");
     }

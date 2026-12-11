@@ -140,7 +140,12 @@ impl<K: Ord + Clone, V: Clone> Versions<K, V> {
                 }
             }
         }
-        let mut batcher = Batcher { dels: Vec::new(), batch_size, on_batch, tomb_pivot: None };
+        let mut batcher = Batcher {
+            dels: Vec::new(),
+            batch_size,
+            on_batch,
+            tomb_pivot: None,
+        };
         let mut prev: Option<(&K, i64)> = None;
         for ((key, ver), record) in self.0.iter().rev() {
             let in_same_group = prev.is_some_and(|(prev_key, _)| prev_key == key);
@@ -166,7 +171,12 @@ impl<K: Ord + Clone, V: Clone> Versions<K, V> {
     /// collects -- one batch, or every batch when `drain_all` -- and returns
     /// them. One write lock covers the scan and the removal, so no live
     /// record can replace a collected key in between.
-    fn gc_drain(&mut self, cut: i64, batch_size: usize, drain_all: bool) -> Vec<((K, i64), VersionRecord<V>)> {
+    fn gc_drain(
+        &mut self,
+        cut: i64,
+        batch_size: usize,
+        drain_all: bool,
+    ) -> Vec<((K, i64), VersionRecord<V>)> {
         let mut keys = Vec::new();
         self.gc_visit_old_keys(cut, batch_size, |batch| {
             keys.extend(batch);
@@ -479,7 +489,9 @@ impl Data {
     /// Go `Data.gcOldFKVersion`: one batch of old referred foreign keys.
     pub fn gc_old_fk_version(&self, version: i64) -> usize {
         let mut idx = self.indexes.write().unwrap();
-        idx.referred_foreign_keys.gc_drain(version, GC_BATCH_SIZE, false).len()
+        idx.referred_foreign_keys
+            .gc_drain(version, GC_BATCH_SIZE, false)
+            .len()
     }
     /// Go `Data.GCOldVersion`: removes up to one batch of every index's
     /// records older than `version`; returns the count and the by-name size.
@@ -494,25 +506,47 @@ impl Data {
     /// Go `Data.gcOldVersion`.
     fn gc_old_version_inner(&self, version: i64, drain_all: bool) -> (usize, usize) {
         let mut idx = self.indexes.write().unwrap();
-        let mut deleted = idx.by_name.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
+        let mut deleted = idx
+            .by_name
+            .gc_drain(version, GC_BATCH_SIZE, drain_all)
+            .len();
         let by_id = idx.by_id.gc_drain(version, GC_BATCH_SIZE, drain_all);
         deleted += by_id.len();
-        deleted += idx.table_info_resident.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
-        deleted += idx.pid2tid.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
-        deleted += idx.schema_map.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
-        deleted += idx.schema_id2name.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
-        deleted += idx.referred_foreign_keys.gc_drain(version, GC_BATCH_SIZE, drain_all).len();
+        deleted += idx
+            .table_info_resident
+            .gc_drain(version, GC_BATCH_SIZE, drain_all)
+            .len();
+        deleted += idx
+            .pid2tid
+            .gc_drain(version, GC_BATCH_SIZE, drain_all)
+            .len();
+        deleted += idx
+            .schema_map
+            .gc_drain(version, GC_BATCH_SIZE, drain_all)
+            .len();
+        deleted += idx
+            .schema_id2name
+            .gc_drain(version, GC_BATCH_SIZE, drain_all)
+            .len();
+        deleted += idx
+            .referred_foreign_keys
+            .gc_drain(version, GC_BATCH_SIZE, drain_all)
+            .len();
         // This index represents Go base infoSchema.globalTemporaryTableIDs.
         // Retain only history still reachable by a cached schema, just as the
         // Go base maps are released with their InfoSchema images.
-        idx.global_temporary_tables.gc_drain(version, usize::MAX, true);
+        idx.global_temporary_tables
+            .gc_drain(version, usize::MAX, true);
         let total = idx.by_name.0.len();
         drop(idx);
         // Go's by-ID batch callback: a collected live item's table leaves
         // the table cache with it.
         for ((table_id, schema_version), record) in by_id {
             if !record.tomb {
-                self.table_cache.remove(&TableCacheKey { table_id, schema_version });
+                self.table_cache.remove(&TableCacheKey {
+                    table_id,
+                    schema_version,
+                });
             }
         }
         (deleted, total)
@@ -1052,7 +1086,11 @@ impl<T> BorrowCache<T> {
     pub fn get(&self, key: &crate::CatalogTableKey) -> Option<(&crate::CatalogTableKey, &T)> {
         self.get_by_strs(&key.database, &key.table)
     }
-    pub fn get_by_strs(&self, database: &str, table: &str) -> Option<(&crate::CatalogTableKey, &T)> {
+    pub fn get_by_strs(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Option<(&crate::CatalogTableKey, &T)> {
         let hash = self.hash_parts(database, table);
         let mut cell = &self.root;
         loop {

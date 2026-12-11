@@ -80,7 +80,8 @@ pub trait InfoSchema {
 
 impl InfoSchema for tidb_infoschema::SessionExtendedInfoSchema {
     fn table_info_by_id(&self, id: i64) -> Option<TableInfo> {
-        tidb_infoschema::SessionExtendedInfoSchema::table_info_by_id(self, id).map(|table| table.read().clone_like_go())
+        tidb_infoschema::SessionExtendedInfoSchema::table_info_by_id(self, id)
+            .map(|table| table.read().clone_like_go())
     }
 
     fn table_item_db_name(&self, id: i64) -> Option<String> {
@@ -91,8 +92,14 @@ impl InfoSchema for tidb_infoschema::SessionExtendedInfoSchema {
 /// Go master `FindVisibleIndexesWithPrefixCoveringColumns`: every usable key
 /// layout for the MIN/MAX full-update lookup.
 #[must_use]
-pub fn find_visible_indexes_with_prefix_covering_columns(base_table_info: &TableInfo, group_by_cols: &[String]) -> Vec<String> {
-    tidb_mviewutil::find_visible_indexes_with_prefix_covering_columns(base_table_info, group_by_cols)
+pub fn find_visible_indexes_with_prefix_covering_columns(
+    base_table_info: &TableInfo,
+    group_by_cols: &[String],
+) -> Vec<String> {
+    tidb_mviewutil::find_visible_indexes_with_prefix_covering_columns(
+        base_table_info,
+        group_by_cols,
+    )
 }
 
 /// Go master `SetFullUpdateLookupIndexHint`: binds the full-update lookup's
@@ -102,7 +109,10 @@ pub fn find_visible_indexes_with_prefix_covering_columns(base_table_info: &Table
 ///
 /// The template is not the full-update lookup shape, or `index_names` is
 /// empty.
-pub fn set_full_update_lookup_index_hint(sel: &mut SelectStmt, index_names: &[String]) -> Result<(), String> {
+pub fn set_full_update_lookup_index_hint(
+    sel: &mut SelectStmt,
+    index_names: &[String],
+) -> Result<(), String> {
     let base_table_name = full_update_lookup_inner_base_table_name(sel)?;
     if index_names.is_empty() {
         return Err("mview full-update lookup template: no index hint names".to_owned());
@@ -116,21 +126,33 @@ pub fn set_full_update_lookup_index_hint(sel: &mut SelectStmt, index_names: &[St
 }
 
 /// Go master `fullUpdateLookupInnerBaseTableName`.
-fn full_update_lookup_inner_base_table_name(sel: &mut SelectStmt) -> Result<&mut tidb_ast::TableRef, String> {
+fn full_update_lookup_inner_base_table_name(
+    sel: &mut SelectStmt,
+) -> Result<&mut tidb_ast::TableRef, String> {
     let Some(from) = sel.from.as_mut() else {
         return Err("mview full-update lookup template: invalid select for index hint".to_owned());
     };
     let Some(JoinNode::Derived { subquery, .. }) = from.right.as_mut() else {
-        return Err("mview full-update lookup template: inner table source not found for index hint".to_owned());
+        return Err(
+            "mview full-update lookup template: inner table source not found for index hint"
+                .to_owned(),
+        );
     };
     let QueryStmt::Select(inner_sel) = &mut **subquery else {
-        return Err("mview full-update lookup template: inner select not found for index hint".to_owned());
+        return Err(
+            "mview full-update lookup template: inner select not found for index hint".to_owned(),
+        );
     };
     let Some(inner_from) = inner_sel.from.as_mut() else {
-        return Err("mview full-update lookup template: inner select not found for index hint".to_owned());
+        return Err(
+            "mview full-update lookup template: inner select not found for index hint".to_owned(),
+        );
     };
     let JoinNode::Table(base_table_name) = &mut inner_from.left else {
-        return Err("mview full-update lookup template: inner base table source not found for index hint".to_owned());
+        return Err(
+            "mview full-update lookup template: inner base table source not found for index hint"
+                .to_owned(),
+        );
     };
     Ok(base_table_name)
 }
@@ -245,17 +267,25 @@ impl CompleteDiffBuildResult {
             ));
         }
         if self.op_col_offset >= self.source_column_count {
-            return Err(format!("complete diff build result: invalid OpColOffset {}", self.op_col_offset));
+            return Err(format!(
+                "complete diff build result: invalid OpColOffset {}",
+                self.op_col_offset
+            ));
         }
         if self.marker_mv_offset >= self.mv_column_count {
-            return Err(format!("complete diff build result: invalid MarkerMVOffset {}", self.marker_mv_offset));
+            return Err(format!(
+                "complete diff build result: invalid MarkerMVOffset {}",
+                self.marker_mv_offset
+            ));
         }
         if self.group_key_mv_offsets.is_empty() {
             return Err("complete diff build result: GroupKeyMVOffsets is empty".to_owned());
         }
         for (i, &off) in self.group_key_mv_offsets.iter().enumerate() {
             if off >= self.mv_column_count {
-                return Err(format!("complete diff build result: invalid GroupKeyMVOffsets[{i}]={off}"));
+                return Err(format!(
+                    "complete diff build result: invalid GroupKeyMVOffsets[{i}]={off}"
+                ));
             }
         }
         if self.current_row_offsets.len() != self.mv_column_count {
@@ -267,7 +297,9 @@ impl CompleteDiffBuildResult {
         }
         for (i, &off) in self.current_row_offsets.iter().enumerate() {
             if off >= self.source_column_count {
-                return Err(format!("complete diff build result: invalid CurrentRowOffsets[{i}]={off}"));
+                return Err(format!(
+                    "complete diff build result: invalid CurrentRowOffsets[{i}]={off}"
+                ));
             }
         }
         if self.recomputed_row_offsets.len() != self.mv_column_count {
@@ -279,13 +311,17 @@ impl CompleteDiffBuildResult {
         }
         for (i, &off) in self.recomputed_row_offsets.iter().enumerate() {
             if off >= self.source_column_count {
-                return Err(format!("complete diff build result: invalid RecomputedRowOffsets[{i}]={off}"));
+                return Err(format!(
+                    "complete diff build result: invalid RecomputedRowOffsets[{i}]={off}"
+                ));
             }
         }
         for i in 0..self.current_handle_cols.num_cols() {
             let index = self.current_handle_cols.get_col(i).index;
             if index < 0 || index as usize >= self.source_column_count {
-                return Err(format!("complete diff build result: handle column {i} has invalid index {index}"));
+                return Err(format!(
+                    "complete diff build result: handle column {i} has invalid index {index}"
+                ));
             }
         }
         Ok(())
@@ -416,9 +452,19 @@ pub struct FastRefreshSource {
 ///
 /// The view, its source or the source's log is missing, not public, not
 /// ready or malformed.
-pub fn resolve_fast_refresh_source(is: &dyn InfoSchema, mv: &TableInfo) -> Result<FastRefreshSource, String> {
-    let Some(info) = mv.materialized_view.as_ref().map(|info| info.read().clone()) else {
-        return Err(format!("table {} is not a materialized view", mv.name.original()));
+pub fn resolve_fast_refresh_source(
+    is: &dyn InfoSchema,
+    mv: &TableInfo,
+) -> Result<FastRefreshSource, String> {
+    let Some(info) = mv
+        .materialized_view
+        .as_ref()
+        .map(|info| info.read().clone())
+    else {
+        return Err(format!(
+            "table {} is not a materialized view",
+            mv.name.original()
+        ));
     };
     if info.base_table_ids.len() != 1 {
         return Err(format!(
@@ -432,25 +478,48 @@ pub fn resolve_fast_refresh_source(is: &dyn InfoSchema, mv: &TableInfo) -> Resul
         .table_info_by_id(base_table_id)
         .ok_or_else(|| format!("base table id {base_table_id} not found in infoschema"))?;
     if base_table.state != tidb_model::SchemaState::PUBLIC {
-        return Err(format!("source object {} is not public", base_table.name.original()));
+        return Err(format!(
+            "source object {} is not public",
+            base_table.name.original()
+        ));
     }
     if base_table.materialized_view.as_ref().is_some_and(|source| {
-        !tidb_model::table::MaterializedViewInfo::get_init_build_state(Some(&source.read())).is_ready()
+        !tidb_model::table::MaterializedViewInfo::get_init_build_state(Some(&source.read()))
+            .is_ready()
     }) {
-        return Err(format!("source materialized view {} is not ready", base_table.name.original()));
+        return Err(format!(
+            "source materialized view {} is not ready",
+            base_table.name.original()
+        ));
     }
-    let mlog_table_id = base_table.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+    let mlog_table_id = base_table
+        .materialized_view_base
+        .as_ref()
+        .map_or(0, |base| base.read().mlog_id);
     if mlog_table_id == 0 {
-        return Err(format!("base table {} has no materialized view log", base_table.name.original()));
+        return Err(format!(
+            "base table {} has no materialized view log",
+            base_table.name.original()
+        ));
     }
-    let mlog_table = is
-        .table_info_by_id(mlog_table_id)
-        .ok_or_else(|| format!("materialized view log table id {mlog_table_id} not found in infoschema"))?;
+    let mlog_table = is.table_info_by_id(mlog_table_id).ok_or_else(|| {
+        format!("materialized view log table id {mlog_table_id} not found in infoschema")
+    })?;
     if mlog_table.state != tidb_model::SchemaState::PUBLIC {
-        return Err(format!("materialized view log {} is not public", mlog_table.name.original()));
+        return Err(format!(
+            "materialized view log {} is not public",
+            mlog_table.name.original()
+        ));
     }
-    let Some(mlog_info) = mlog_table.materialized_view_log.as_ref().map(|info| info.read().clone()) else {
-        return Err(format!("table {} is not a materialized view log", mlog_table.name.original()));
+    let Some(mlog_info) = mlog_table
+        .materialized_view_log
+        .as_ref()
+        .map(|info| info.read().clone())
+    else {
+        return Err(format!(
+            "table {} is not a materialized view log",
+            mlog_table.name.original()
+        ));
     };
     if mlog_info.base_table_id != base_table_id {
         return Err(format!(
@@ -469,18 +538,31 @@ pub fn resolve_fast_refresh_source(is: &dyn InfoSchema, mv: &TableInfo) -> Resul
             ));
         }
     }
-    Ok(FastRefreshSource { base_table, mlog_table, base_table_id, mlog_table_id })
+    Ok(FastRefreshSource {
+        base_table,
+        mlog_table,
+        base_table_id,
+        mlog_table_id,
+    })
 }
 
 /// Go master `buildLocal`: validates the view, its source and log, parses
 /// the definition, and derives the layout.
-fn build_local(sctx: Parse<'_>, is: &dyn InfoSchema, mv: &TableInfo) -> Result<BuildLocalResult, String> {
+fn build_local(
+    sctx: Parse<'_>,
+    is: &dyn InfoSchema,
+    mv: &TableInfo,
+) -> Result<BuildLocalResult, String> {
     // Stage 0: validate MV/MLog metadata and locate all required tables.
     let fast_source = resolve_fast_refresh_source(is, mv)?;
 
     // Stage 1: parse MV definition and derive merge key/aggregate layout from it.
     let mv_db_name = db_name_by_table_id(is, mv.id)?;
-    let sql_content = mv.materialized_view.as_ref().map(|info| info.read().sql_content.clone()).unwrap_or_default();
+    let sql_content = mv
+        .materialized_view
+        .as_ref()
+        .map(|info| info.read().sql_content.clone())
+        .unwrap_or_default();
     let mv_sel = parse_select_from_sql(sctx, &sql_content)?;
 
     let group_key_offsets = extract_group_key_offsets_from_mv_select(&mv_sel)?;
@@ -492,7 +574,11 @@ fn build_local(sctx: Parse<'_>, is: &dyn InfoSchema, mv: &TableInfo) -> Result<B
 
     let (agg_cols, has_min_max) = extract_agg_infos_from_mv_select(&mv_sel)?;
 
-    let mview_columns: Vec<ColumnInfo> = mv.columns.iter_deref().map(|column| column.read().clone()).collect();
+    let mview_columns: Vec<ColumnInfo> = mv
+        .columns
+        .iter_deref()
+        .map(|column| column.read().clone())
+        .collect();
     if mview_columns.len() != mv_sel.fields.fields().len() {
         // This should never happen for valid MV metadata. Keep it as a guard to avoid mismatched join schema.
         return Err(format!(
@@ -502,8 +588,10 @@ fn build_local(sctx: Parse<'_>, is: &dyn InfoSchema, mv: &TableInfo) -> Result<B
         ));
     }
 
-    let Some(count_star_mv_offset) =
-        agg_cols.iter().find(|ac| ac.info.kind == AggKind::CountStar).map(|ac| ac.info.mv_offset)
+    let Some(count_star_mv_offset) = agg_cols
+        .iter()
+        .find(|ac| ac.info.kind == AggKind::CountStar)
+        .map(|ac| ac.info.mv_offset)
     else {
         return Err("materialized view definition must include COUNT(*) for mview".to_owned());
     };
@@ -540,9 +628,15 @@ fn build_from_local(
     opt: BuildOptions,
     agg_arg_not_null_by_offset: Option<HashMap<usize, bool>>,
 ) -> Result<BuildResult, String> {
-    let agg_arg_not_null_by_offset =
-        agg_arg_not_null_by_offset.or_else(|| infer_agg_arg_not_null_by_offset(&local)).unwrap_or_default();
-    let not_null = |mv_offset: usize| agg_arg_not_null_by_offset.get(&mv_offset).copied().unwrap_or(false);
+    let agg_arg_not_null_by_offset = agg_arg_not_null_by_offset
+        .or_else(|| infer_agg_arg_not_null_by_offset(&local))
+        .unwrap_or_default();
+    let not_null = |mv_offset: usize| {
+        agg_arg_not_null_by_offset
+            .get(&mv_offset)
+            .copied()
+            .unwrap_or(false)
+    };
 
     // Stage 2: build merge source SQL in two steps:
     //   1) aggregate mlog rows into per-group deltas
@@ -602,12 +696,16 @@ fn build_from_local(
     // TODO: Revisit dependency-check ownership. We currently validate/derive aggregate dependencies
     // in planner mview, but this may be moved to another stage (for example, MV creation-time checks)
     // after we evaluate end-to-end guarantees and maintenance cost.
-    let sum_to_count_expr_idx = map_sum_to_count_expr_dependencies(&local.agg_cols, &agg_arg_not_null_by_offset)?;
-    let min_max_to_count_expr_idx = map_min_max_to_count_expr_dependencies(&local.agg_cols, &agg_arg_not_null_by_offset)?;
+    let sum_to_count_expr_idx =
+        map_sum_to_count_expr_dependencies(&local.agg_cols, &agg_arg_not_null_by_offset)?;
+    let min_max_to_count_expr_idx =
+        map_min_max_to_count_expr_dependencies(&local.agg_cols, &agg_arg_not_null_by_offset)?;
 
     // Patch delta offsets into AggInfos so executor can read delta payload by offset directly.
-    let delta_offset_by_name: HashMap<&str, usize> =
-        delta_columns.iter().map(|dc| (dc.name.as_str(), dc.offset)).collect();
+    let delta_offset_by_name: HashMap<&str, usize> = delta_columns
+        .iter()
+        .map(|dc| (dc.name.as_str(), dc.offset))
+        .collect();
     let delta_offset = |name: &str| {
         delta_offset_by_name
             .get(name)
@@ -648,10 +746,20 @@ fn build_from_local(
         out_agg_infos.push(di);
     }
     // TODO: See the TODO above; dependency validation location may be adjusted in future.
-    validate_agg_dependencies(&out_agg_infos, mv_column_offset_base, local.mview_columns.len(), expected_len)?;
+    validate_agg_dependencies(
+        &out_agg_infos,
+        mv_column_offset_base,
+        local.mview_columns.len(),
+        expected_len,
+    )?;
 
-    let mv_table_pk_cols = build_mv_table_pk_handle_cols(&local.mview_table, mv_column_offset_base, row_id_handle_offset)?;
-    let group_key_base_cols = group_key_base_col_names_at_offsets(&local.mv_select, &local.group_key_offs)?;
+    let mv_table_pk_cols = build_mv_table_pk_handle_cols(
+        &local.mview_table,
+        mv_column_offset_base,
+        row_id_handle_offset,
+    )?;
+    let group_key_base_cols =
+        group_key_base_col_names_at_offsets(&local.mv_select, &local.group_key_offs)?;
 
     Ok(BuildResult {
         merge_source_select: merge_sel,
@@ -673,7 +781,11 @@ fn build_from_local(
 }
 
 /// Go `expression.Column{ID, RetType, Index}`.
-fn handle_column(id: i64, ret_type: &tidb_datatype::FieldType, index: usize) -> tidb_expr::column::Column {
+fn handle_column(
+    id: i64,
+    ret_type: &tidb_datatype::FieldType,
+    index: usize,
+) -> tidb_expr::column::Column {
     let mut col = tidb_expr::column::Column::default();
     col.id = id;
     col.ret_type = Some(ret_type.clone());
@@ -688,36 +800,64 @@ fn build_mv_table_pk_handle_cols(
     mv_column_offset_base: usize,
     row_id_handle_offset: Option<usize>,
 ) -> Result<HandleCols, String> {
-    let columns: Vec<ColumnInfo> = mv.columns.iter_deref().map(|column| column.read().clone()).collect();
-    let mv_offset_by_col_id: HashMap<i64, usize> =
-        columns.iter().enumerate().map(|(i, col)| (col.id, i)).collect();
+    let columns: Vec<ColumnInfo> = mv
+        .columns
+        .iter_deref()
+        .map(|column| column.read().clone())
+        .collect();
+    let mv_offset_by_col_id: HashMap<i64, usize> = columns
+        .iter()
+        .enumerate()
+        .map(|(i, col)| (col.id, i))
+        .collect();
     let name = mv.name.original();
     if mv.pk_is_handle {
         let Some(pk_col) = mv.get_pk_col_info().map(|col| col.read().clone()) else {
-            return Err(format!("mv table {name} has PKIsHandle but no primary key column"));
+            return Err(format!(
+                "mv table {name} has PKIsHandle but no primary key column"
+            ));
         };
         let Some(&mv_offset) = mv_offset_by_col_id.get(&pk_col.id) else {
-            return Err(format!("mv table {name} primary key column id {} not found in mv columns", pk_col.id));
+            return Err(format!(
+                "mv table {name} primary key column id {} not found in mv columns",
+                pk_col.id
+            ));
         };
-        return Ok(new_int_handle_cols(handle_column(pk_col.id, &pk_col.field_type, mv_column_offset_base + mv_offset)));
+        return Ok(new_int_handle_cols(handle_column(
+            pk_col.id,
+            &pk_col.field_type,
+            mv_column_offset_base + mv_offset,
+        )));
     }
     if mv.is_common_handle {
         let Some(pk_idx) = tidb_table::tables::scan_from_infos::find_primary_index(mv) else {
-            return Err(format!("mv table {name} has common handle but no primary index"));
+            return Err(format!(
+                "mv table {name} has common handle but no primary index"
+            ));
         };
         let mut cols = Vec::new();
         for idx_col in pk_idx.read().columns.iter_deref() {
             let offset = idx_col.read().offset;
-            let Some(col) = usize::try_from(offset).ok().and_then(|offset| columns.get(offset)) else {
+            let Some(col) = usize::try_from(offset)
+                .ok()
+                .and_then(|offset| columns.get(offset))
+            else {
                 return Err(format!(
                     "mv table {name} primary index {} has invalid column offset {offset}",
                     pk_idx.read().name.original()
                 ));
             };
             let Some(&mv_offset) = mv_offset_by_col_id.get(&col.id) else {
-                return Err(format!("mv table {name} primary key column id {} not found in mv columns", col.id));
+                return Err(format!(
+                    "mv table {name} primary key column id {} not found in mv columns",
+                    col.id
+                ));
             };
-            cols.push(handle_column(col.id, &col.field_type, mv_column_offset_base + mv_offset));
+            cols.push(handle_column(
+                col.id,
+                &col.field_type,
+                mv_column_offset_base + mv_offset,
+            ));
         }
         return Ok(new_common_handles_cols_without_cols_align(
             tidb_model::GoShared::new(mv.clone_like_go()),
@@ -731,7 +871,11 @@ fn build_mv_table_pk_handle_cols(
         ));
     };
     let extra_handle_col = ColumnInfo::new_extra_handle_col_info();
-    Ok(new_int_handle_cols(handle_column(extra_handle_col.id, &extra_handle_col.field_type, row_id_handle_offset)))
+    Ok(new_int_handle_cols(handle_column(
+        extra_handle_col.id,
+        &extra_handle_col.field_type,
+        row_id_handle_offset,
+    )))
 }
 
 /// Go master `inferAggArgNotNullByOffset`: the aggregates whose base column
@@ -746,13 +890,22 @@ fn infer_agg_arg_not_null_by_offset(local: &BuildLocalResult) -> Option<HashMap<
         .iter_deref()
         .map(|c| {
             let c = c.read();
-            (c.name.lowercase().to_owned(), tidb_mysql::types::has_not_null_flag(c.field_type.flags() as usize))
+            (
+                c.name.lowercase().to_owned(),
+                tidb_mysql::types::has_not_null_flag(c.field_type.flags() as usize),
+            )
         })
         .collect();
     let out: HashMap<usize, bool> = local
         .agg_cols
         .iter()
-        .filter(|ac| !ac.info.arg_col_name.is_empty() && base_col_not_null.get(&ac.info.arg_col_name).copied().unwrap_or(false))
+        .filter(|ac| {
+            !ac.info.arg_col_name.is_empty()
+                && base_col_not_null
+                    .get(&ac.info.arg_col_name)
+                    .copied()
+                    .unwrap_or(false)
+        })
         .map(|ac| (ac.info.mv_offset, true))
         .collect();
     (!out.is_empty()).then_some(out)
@@ -763,9 +916,15 @@ fn parse_select_from_sql(sctx: Parse<'_>, sql: &str) -> Result<SelectStmt, Strin
     match sctx(sql)? {
         Stmt::Query(query) => match &*query {
             QueryStmt::Select(sel) => Ok((**sel).clone()),
-            other => Err(format!("expected select statement, got {}", query_type_name(other))),
+            other => Err(format!(
+                "expected select statement, got {}",
+                query_type_name(other)
+            )),
         },
-        other => Err(format!("expected select statement, got {}", stmt_type_name(&other))),
+        other => Err(format!(
+            "expected select statement, got {}",
+            stmt_type_name(&other)
+        )),
     }
 }
 
@@ -780,7 +939,10 @@ fn query_type_name(query: &QueryStmt) -> &'static str {
 /// Go's `%T` of a statement that is not a query: its variant's AST type.
 fn stmt_type_name(stmt: &Stmt) -> String {
     let debug = format!("{stmt:?}");
-    let variant = debug.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default();
+    let variant = debug
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or_default();
     format!("*ast.{variant}Stmt")
 }
 
@@ -811,7 +973,11 @@ fn extract_group_key_offsets_from_mv_select(sel: &SelectStmt) -> Result<Vec<usiz
     }
     let mut offset_by_col_name = HashMap::with_capacity(8);
     for (i, f) in sel.fields.fields().iter().enumerate() {
-        let SelectField::Expr { expr: Expr::Column(path), .. } = f else {
+        let SelectField::Expr {
+            expr: Expr::Column(path),
+            ..
+        } = f
+        else {
             continue;
         };
         if let Some(name) = path.last() {
@@ -838,11 +1004,27 @@ fn extract_agg_infos_from_mv_select(sel: &SelectStmt) -> Result<(Vec<AggColInfo>
     let mut agg_cols = Vec::new();
     let mut has_min_max = false;
     for (i, f) in sel.fields.fields().iter().enumerate() {
-        let SelectField::Expr { expr: Expr::Aggregate { name, written, distinct, args }, .. } = f else {
+        let SelectField::Expr {
+            expr:
+                Expr::Aggregate {
+                    name,
+                    written,
+                    distinct,
+                    args,
+                },
+            ..
+        } = f
+        else {
             continue;
         };
         let new = |kind, arg_col_name: String, delta_name: String| AggColInfo {
-            info: AggInfo { kind, mv_offset: i, arg_col_name, arg_not_null: false, dependencies: Vec::new() },
+            info: AggInfo {
+                kind,
+                mv_offset: i,
+                arg_col_name,
+                arg_not_null: false,
+                dependencies: Vec::new(),
+            },
             delta_name,
             added_count_delta_name: String::new(),
             removed_value_delta: String::new(),
@@ -850,7 +1032,10 @@ fn extract_agg_infos_from_mv_select(sel: &SelectStmt) -> Result<(Vec<AggColInfo>
             arg_expr: None,
         };
         let arg_col_name = || match args.first() {
-            Some(Expr::Column(path)) => path.last().map(|name| tidb_hack::go_to_lower(name)).unwrap_or_default(),
+            Some(Expr::Column(path)) => path
+                .last()
+                .map(|name| tidb_hack::go_to_lower(name))
+                .unwrap_or_default(),
             _ => String::new(),
         };
         match tidb_hack::go_to_lower(name).as_str() {
@@ -862,10 +1047,18 @@ fn extract_agg_infos_from_mv_select(sel: &SelectStmt) -> Result<(Vec<AggColInfo>
                     return Err("COUNT(DISTINCT ...) is not supported in mview stage-1".to_owned());
                 }
                 if is_count_star_or_one_arg(args.first()) {
-                    agg_cols.push(new(AggKind::CountStar, String::new(), DELTA_CNT_STAR_NAME.to_owned()));
+                    agg_cols.push(new(
+                        AggKind::CountStar,
+                        String::new(),
+                        DELTA_CNT_STAR_NAME.to_owned(),
+                    ));
                     continue;
                 }
-                let mut ac = new(AggKind::Count, arg_col_name(), format!("__mview_delta_cnt_{i}"));
+                let mut ac = new(
+                    AggKind::Count,
+                    arg_col_name(),
+                    format!("__mview_delta_cnt_{i}"),
+                );
                 ac.arg_expr = args.first().map(strip_column_qualifier);
                 agg_cols.push(ac);
             }
@@ -876,17 +1069,29 @@ fn extract_agg_infos_from_mv_select(sel: &SelectStmt) -> Result<(Vec<AggColInfo>
                 if *distinct {
                     return Err("SUM(DISTINCT ...) is not supported in mview stage-1".to_owned());
                 }
-                let mut ac = new(AggKind::Sum, arg_col_name(), format!("__mview_delta_sum_{i}"));
+                let mut ac = new(
+                    AggKind::Sum,
+                    arg_col_name(),
+                    format!("__mview_delta_sum_{i}"),
+                );
                 ac.arg_expr = args.first().map(strip_column_qualifier);
                 agg_cols.push(ac);
             }
             lower @ ("max" | "min") => {
-                let (kind, upper) = if lower == "max" { (AggKind::Max, "MAX") } else { (AggKind::Min, "MIN") };
+                let (kind, upper) = if lower == "max" {
+                    (AggKind::Max, "MAX")
+                } else {
+                    (AggKind::Min, "MIN")
+                };
                 if !matches!(args.first(), Some(Expr::Column(_))) {
                     return Err(format!("{upper} argument must be a column name for mview"));
                 }
                 has_min_max = true;
-                let mut ac = new(kind, arg_col_name(), format!("__mview_{lower}_in_added_{i}"));
+                let mut ac = new(
+                    kind,
+                    arg_col_name(),
+                    format!("__mview_{lower}_in_added_{i}"),
+                );
                 ac.added_count_delta_name = format!("__mview_{lower}_cnt_in_added_{i}");
                 ac.removed_value_delta = format!("__mview_{lower}_in_removed_{i}");
                 ac.removed_count_delta = format!("__mview_{lower}_cnt_in_removed_{i}");
@@ -895,7 +1100,9 @@ fn extract_agg_infos_from_mv_select(sel: &SelectStmt) -> Result<(Vec<AggColInfo>
             }
             _ => {
                 let f = written.clone().unwrap_or_else(|| name.clone());
-                return Err(format!("unsupported aggregate function {f} in mview stage-1"));
+                return Err(format!(
+                    "unsupported aggregate function {f} in mview stage-1"
+                ));
             }
         }
     }
@@ -914,14 +1121,25 @@ fn map_sum_to_count_expr_dependencies(
         if ac.info.kind != AggKind::Sum {
             continue;
         }
-        if sum_arg_not_null_by_offset.get(&ac.info.mv_offset).copied().unwrap_or(false) {
+        if sum_arg_not_null_by_offset
+            .get(&ac.info.mv_offset)
+            .copied()
+            .unwrap_or(false)
+        {
             continue;
         }
         let Some(arg_expr) = &ac.arg_expr else {
-            return Err(format!("SUM aggregate argument is nil at mv offset {}", ac.info.mv_offset));
+            return Err(format!(
+                "SUM aggregate argument is nil at mv offset {}",
+                ac.info.mv_offset
+            ));
         };
         let match_idx = agg_cols.iter().position(|cand| {
-            cand.info.kind == AggKind::Count && cand.arg_expr.as_ref().is_some_and(|cand| expr_structural_equal(arg_expr, cand))
+            cand.info.kind == AggKind::Count
+                && cand
+                    .arg_expr
+                    .as_ref()
+                    .is_some_and(|cand| expr_structural_equal(arg_expr, cand))
         });
         let Some(match_idx) = match_idx else {
             return Err(format!(
@@ -946,14 +1164,25 @@ fn map_min_max_to_count_expr_dependencies(
         if ac.info.kind != AggKind::Max && ac.info.kind != AggKind::Min {
             continue;
         }
-        if agg_arg_not_null_by_offset.get(&ac.info.mv_offset).copied().unwrap_or(false) {
+        if agg_arg_not_null_by_offset
+            .get(&ac.info.mv_offset)
+            .copied()
+            .unwrap_or(false)
+        {
             continue;
         }
         let Some(arg_expr) = &ac.arg_expr else {
-            return Err(format!("{} aggregate argument is nil at mv offset {}", ac.info.kind, ac.info.mv_offset));
+            return Err(format!(
+                "{} aggregate argument is nil at mv offset {}",
+                ac.info.kind, ac.info.mv_offset
+            ));
         };
         let match_idx = agg_cols.iter().position(|cand| {
-            cand.info.kind == AggKind::Count && cand.arg_expr.as_ref().is_some_and(|cand| expr_structural_equal(arg_expr, cand))
+            cand.info.kind == AggKind::Count
+                && cand
+                    .arg_expr
+                    .as_ref()
+                    .is_some_and(|cand| expr_structural_equal(arg_expr, cand))
         });
         if let Some(match_idx) = match_idx {
             min_max_to_count_idx.insert(i, match_idx);
@@ -964,7 +1193,14 @@ fn map_min_max_to_count_expr_dependencies(
 
 /// Go's `%v` of an `[]int`.
 fn go_int_slice(values: &[usize]) -> String {
-    format!("[{}]", values.iter().map(usize::to_string).collect::<Vec<_>>().join(" "))
+    format!(
+        "[{}]",
+        values
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
 }
 
 /// Go master `validateAggDependencies`: each aggregate's dependency layout,
@@ -978,11 +1214,17 @@ fn validate_agg_dependencies(
     let mv_column_end = mv_column_offset_base + mv_column_count;
     for ai in agg_infos {
         if ai.mv_offset >= mv_column_count {
-            return Err(format!("invalid mv offset {} for {}", ai.mv_offset, ai.kind));
+            return Err(format!(
+                "invalid mv offset {} for {}",
+                ai.mv_offset, ai.kind
+            ));
         }
         for &dep in &ai.dependencies {
             if dep >= schema_len {
-                return Err(format!("invalid dependency offset {dep} for {} at mv offset {}", ai.kind, ai.mv_offset));
+                return Err(format!(
+                    "invalid dependency offset {dep} for {} at mv offset {}",
+                    ai.kind, ai.mv_offset
+                ));
             }
         }
         let deps = &ai.dependencies;
@@ -997,7 +1239,10 @@ fn validate_agg_dependencies(
                     ));
                 }
                 if deps[0] >= mv_column_offset_base {
-                    return Err(format!("{} at mv offset {} has invalid self_delta offset {}", ai.kind, ai.mv_offset, deps[0]));
+                    return Err(format!(
+                        "{} at mv offset {} has invalid self_delta offset {}",
+                        ai.kind, ai.mv_offset, deps[0]
+                    ));
                 }
             }
             AggKind::Sum => {
@@ -1010,9 +1255,13 @@ fn validate_agg_dependencies(
                     ));
                 }
                 if deps[0] >= mv_column_offset_base {
-                    return Err(format!("SUM at mv offset {} has invalid self_delta offset {}", ai.mv_offset, deps[0]));
+                    return Err(format!(
+                        "SUM at mv offset {} has invalid self_delta offset {}",
+                        ai.mv_offset, deps[0]
+                    ));
                 }
-                if deps.len() == 2 && (deps[1] < mv_column_offset_base || deps[1] >= mv_column_end) {
+                if deps.len() == 2 && (deps[1] < mv_column_offset_base || deps[1] >= mv_column_end)
+                {
                     return Err(format!(
                         "SUM at mv offset {} has invalid matched_count_expr_mv offset {}",
                         ai.mv_offset, deps[1]
@@ -1037,7 +1286,8 @@ fn validate_agg_dependencies(
                         ));
                     }
                 }
-                if deps.len() == 5 && (deps[4] < mv_column_offset_base || deps[4] >= mv_column_end) {
+                if deps.len() == 5 && (deps[4] < mv_column_offset_base || deps[4] >= mv_column_end)
+                {
                     return Err(format!(
                         "{} at mv offset {} has invalid matched_count_expr_mv offset {}",
                         ai.kind, ai.mv_offset, deps[4]
@@ -1046,7 +1296,10 @@ fn validate_agg_dependencies(
             }
         }
         if deps.is_empty() {
-            return Err(format!("{} at mv offset {} has empty Dependencies", ai.kind, ai.mv_offset));
+            return Err(format!(
+                "{} at mv offset {} has empty Dependencies",
+                ai.kind, ai.mv_offset
+            ));
         }
     }
     Ok(())
@@ -1134,7 +1387,9 @@ fn stripped_mv_where(sctx: Parse<'_>, mv_sel: &SelectStmt) -> Result<Option<Expr
     mv_sel
         .where_clause
         .as_ref()
-        .map(|mv_where| clone_expr_by_restore(sctx, mv_where).map(|mv_where| strip_column_qualifier(&mv_where)))
+        .map(|mv_where| {
+            clone_expr_by_restore(sctx, mv_where).map(|mv_where| strip_column_qualifier(&mv_where))
+        })
         .transpose()
 }
 
@@ -1143,7 +1398,12 @@ fn stripped_mv_where(sctx: Parse<'_>, mv_sel: &SelectStmt) -> Result<Option<Expr
 /// aggregate it renames.
 fn set_internal_aggregates(sel: &mut SelectStmt, renames: &[(String, &'static str)]) {
     for field in sel.fields.fields_mut() {
-        let SelectField::Expr { expr: Expr::Aggregate { name, written, .. }, alias: Some(alias), .. } = field else {
+        let SelectField::Expr {
+            expr: Expr::Aggregate { name, written, .. },
+            alias: Some(alias),
+            ..
+        } = field
+        else {
             continue;
         };
         if let Some((_, to)) = renames.iter().find(|(candidate, _)| candidate == alias) {
@@ -1163,7 +1423,12 @@ fn set_derived_table(sel: &mut SelectStmt, alias: &str, sub: SelectStmt) -> Resu
         nodes.push(right);
     }
     for node in nodes {
-        if let JoinNode::Derived { subquery, alias: Some(name), .. } = node {
+        if let JoinNode::Derived {
+            subquery,
+            alias: Some(name),
+            ..
+        } = node
+        {
             if name == alias {
                 **subquery = QueryStmt::Select(Box::new(sub));
                 return Ok(());
@@ -1237,7 +1502,10 @@ fn build_m_log_delta_select(
                 };
                 let arg_expr = clone_expr_by_restore(sctx, arg)?.restore();
                 let cond = format!("{arg_expr} IS NOT NULL");
-                phase1_fields.push(field(&format!("SUM({})", if_expr(&cond, &old_new_col, "0")), &ac.delta_name));
+                phase1_fields.push(field(
+                    &format!("SUM({})", if_expr(&cond, &old_new_col, "0")),
+                    &ac.delta_name,
+                ));
                 internal.push((ac.delta_name.clone(), sum_int));
             }
             AggKind::Sum => {
@@ -1247,7 +1515,10 @@ fn build_m_log_delta_select(
                 let arg_expr = clone_expr_by_restore(sctx, arg)?.restore();
                 let added_cond = format!("{old_new_col} = 1");
                 phase1_fields.push(field(
-                    &format!("SUM({})", if_expr(&added_cond, &arg_expr, &format!("-({arg_expr})"))),
+                    &format!(
+                        "SUM({})",
+                        if_expr(&added_cond, &arg_expr, &format!("-({arg_expr})"))
+                    ),
                     &ac.delta_name,
                 ));
             }
@@ -1258,15 +1529,26 @@ fn build_m_log_delta_select(
                     ("MIN", tidb_expression_aggregation::names::MIN_COUNT, "MIN")
                 };
                 if ac.info.arg_col_name.is_empty() {
-                    return Err(format!("{upper} aggregate argument column is empty for mview"));
+                    return Err(format!(
+                        "{upper} aggregate argument column is empty for mview"
+                    ));
                 }
                 let arg_col = col_expr(&ac.info.arg_col_name);
                 let added_arg = if_expr(&format!("{old_new_col} = 1"), &arg_col, "NULL");
                 let removed_arg = if_expr(&format!("{old_new_col} = -1"), &arg_col, "NULL");
                 phase1_fields.push(field(&format!("{func}({added_arg})"), &ac.delta_name));
-                phase1_fields.push(field(&format!("{func}({added_arg})"), &ac.added_count_delta_name));
-                phase1_fields.push(field(&format!("{func}({removed_arg})"), &ac.removed_value_delta));
-                phase1_fields.push(field(&format!("{func}({removed_arg})"), &ac.removed_count_delta));
+                phase1_fields.push(field(
+                    &format!("{func}({added_arg})"),
+                    &ac.added_count_delta_name,
+                ));
+                phase1_fields.push(field(
+                    &format!("{func}({removed_arg})"),
+                    &ac.removed_value_delta,
+                ));
+                phase1_fields.push(field(
+                    &format!("{func}({removed_arg})"),
+                    &ac.removed_count_delta,
+                ));
                 internal.push((ac.added_count_delta_name.clone(), count));
                 internal.push((ac.removed_count_delta.clone(), count));
             }
@@ -1307,8 +1589,16 @@ fn build_merge_source_select(
     for &mv_offset in group_key_offsets {
         let mv_col_info = &mv_cols[mv_offset];
         let col_name = mv_col_info.name.original();
-        let op = if tidb_mysql::types::has_not_null_flag(mv_col_info.field_type.flags() as usize) { "=" } else { "<=>" };
-        let cmp = binary(op, &qual_col_expr(DELTA_TABLE_ALIAS, col_name), &qual_col_expr(MV_TABLE_ALIAS, col_name));
+        let op = if tidb_mysql::types::has_not_null_flag(mv_col_info.field_type.flags() as usize) {
+            "="
+        } else {
+            "<=>"
+        };
+        let cmp = binary(
+            op,
+            &qual_col_expr(DELTA_TABLE_ALIAS, col_name),
+            &qual_col_expr(MV_TABLE_ALIAS, col_name),
+        );
         on_expr = Some(match on_expr {
             None => cmp,
             Some(on_expr) => and_expr(&on_expr, &cmp),
@@ -1323,7 +1613,10 @@ fn build_merge_source_select(
     let mut delta_columns: Vec<DeltaColumn> = Vec::with_capacity(1 + agg_cols.len());
     let mut add_delta_col = |name: &str, fields: &mut Vec<String>| {
         let offset = delta_columns.len();
-        delta_columns.push(DeltaColumn { name: name.to_owned(), offset });
+        delta_columns.push(DeltaColumn {
+            name: name.to_owned(),
+            offset,
+        });
         fields.push(field(&qual_col_expr(DELTA_TABLE_ALIAS, name), name));
     };
     // delta_cnt_star is always included.
@@ -1332,7 +1625,12 @@ fn build_merge_source_select(
         match ac.info.kind {
             AggKind::CountStar => {}
             AggKind::Max | AggKind::Min => {
-                for name in [&ac.delta_name, &ac.added_count_delta_name, &ac.removed_value_delta, &ac.removed_count_delta] {
+                for name in [
+                    &ac.delta_name,
+                    &ac.added_count_delta_name,
+                    &ac.removed_value_delta,
+                    &ac.removed_count_delta,
+                ] {
                     add_delta_col(name, &mut fields);
                 }
             }
@@ -1340,14 +1638,24 @@ fn build_merge_source_select(
         }
     }
     for (i, col) in mv_cols.iter().enumerate() {
-        let alias = if group_key_set.contains(&i) { DELTA_TABLE_ALIAS } else { MV_TABLE_ALIAS };
-        fields.push(field(&qual_col_expr(alias, col.name.original()), col.name.original()));
+        let alias = if group_key_set.contains(&i) {
+            DELTA_TABLE_ALIAS
+        } else {
+            MV_TABLE_ALIAS
+        };
+        fields.push(field(
+            &qual_col_expr(alias, col.name.original()),
+            col.name.original(),
+        ));
     }
     // Keep extra row-id handle outside delta payload so delta offsets and MV offsets stay stable.
     let mut row_id_handle_offset = None;
     if !mv.pk_is_handle && !mv.is_common_handle {
         row_id_handle_offset = Some(fields.len());
-        fields.push(field(&qual_col_expr(MV_TABLE_ALIAS, tidb_model::column::EXTRA_HANDLE_NAME), MV_ROW_ID_NAME));
+        fields.push(field(
+            &qual_col_expr(MV_TABLE_ALIAS, tidb_model::column::EXTRA_HANDLE_NAME),
+            MV_ROW_ID_NAME,
+        ));
     }
 
     // Use delta as left side so every changed group survives even when MV row doesn't exist yet.
@@ -1384,14 +1692,24 @@ fn build_full_update_lookup_template_select(
     group_key_offsets: &[usize],
     agg_cols: &[AggColInfo],
 ) -> Result<(SelectStmt, Vec<usize>), String> {
-    let (outer_sel, outer_gk_alias_by_mv_offset) =
-        build_full_update_lookup_outer_select(sctx, db_name, base_table, mv_sel, group_key_offsets)?;
+    let (outer_sel, outer_gk_alias_by_mv_offset) = build_full_update_lookup_outer_select(
+        sctx,
+        db_name,
+        base_table,
+        mv_sel,
+        group_key_offsets,
+    )?;
     let mut group_key_base_col_by_mv_offset = HashMap::with_capacity(group_key_offsets.len());
     for &mv_offset in group_key_offsets {
-        group_key_base_col_by_mv_offset.insert(mv_offset, group_key_base_col_expr_at_offset(mv_sel, mv_offset)?);
+        group_key_base_col_by_mv_offset.insert(
+            mv_offset,
+            group_key_base_col_expr_at_offset(mv_sel, mv_offset)?,
+        );
     }
-    let agg_kind_by_mv_offset: HashMap<usize, AggKind> =
-        agg_cols.iter().map(|ac| (ac.info.mv_offset, ac.info.kind)).collect();
+    let agg_kind_by_mv_offset: HashMap<usize, AggKind> = agg_cols
+        .iter()
+        .map(|ac| (ac.info.mv_offset, ac.info.kind))
+        .collect();
     let inner_sel = build_full_update_lookup_inner_select(
         sctx,
         db_name,
@@ -1406,8 +1724,14 @@ fn build_full_update_lookup_template_select(
 
     let mut on_expr: Option<String> = None;
     for mv_offset in group_key_offsets {
-        let outer_gk = qual_col_expr(FULL_UPDATE_OUTER_ALIAS, &outer_gk_alias_by_mv_offset[mv_offset]);
-        let inner_gk = qual_col_expr(FULL_UPDATE_INNER_ALIAS, &group_key_base_col_by_mv_offset[mv_offset]);
+        let outer_gk = qual_col_expr(
+            FULL_UPDATE_OUTER_ALIAS,
+            &outer_gk_alias_by_mv_offset[mv_offset],
+        );
+        let inner_gk = qual_col_expr(
+            FULL_UPDATE_INNER_ALIAS,
+            &group_key_base_col_by_mv_offset[mv_offset],
+        );
         // Group keys can be NULL, so full-update lookup must use null-safe equality.
         let cmp = binary("<=>", &outer_gk, &inner_gk);
         on_expr = Some(match on_expr {
@@ -1423,14 +1747,20 @@ fn build_full_update_lookup_template_select(
     let mut mv_offsets = Vec::with_capacity(mv_cols.len());
     for (mv_offset, mv_col) in mv_cols.iter().enumerate() {
         // Full-update fallback only returns group keys and MIN/MAX aggregate columns.
-        if agg_kind_by_mv_offset.get(&mv_offset).is_some_and(|kind| *kind != AggKind::Min && *kind != AggKind::Max) {
+        if agg_kind_by_mv_offset
+            .get(&mv_offset)
+            .is_some_and(|kind| *kind != AggKind::Min && *kind != AggKind::Max)
+        {
             continue;
         }
         let out_col_name = group_key_base_col_by_mv_offset
             .get(&mv_offset)
             .cloned()
             .unwrap_or_else(|| mv_col.name.original().to_owned());
-        fields.push(field(&qual_col_expr(FULL_UPDATE_INNER_ALIAS, &out_col_name), mv_col.name.original()));
+        fields.push(field(
+            &qual_col_expr(FULL_UPDATE_INNER_ALIAS, &out_col_name),
+            mv_col.name.original(),
+        ));
         mv_offsets.push(mv_offset);
     }
 
@@ -1477,7 +1807,8 @@ fn build_full_update_lookup_outer_select(
         fields.push(field(&col_expr(&base_col), &alias));
         group_key_alias_by_mv_offset.insert(mv_offset, alias);
     }
-    let r#where = stripped_mv_where(sctx, mv_sel)?.map(|r#where| format!(" WHERE {}", r#where.restore()));
+    let r#where =
+        stripped_mv_where(sctx, mv_sel)?.map(|r#where| format!(" WHERE {}", r#where.restore()));
     // Outer side only provides one probe key tuple; runtime will refill real keys per changed group.
     let sql = format!(
         "SELECT {} FROM {}{} LIMIT 1",
@@ -1485,7 +1816,10 @@ fn build_full_update_lookup_outer_select(
         qual_table(db_name, base_table.name.original()),
         r#where.unwrap_or_default()
     );
-    Ok((parse_select_from_sql(sctx, &sql)?, group_key_alias_by_mv_offset))
+    Ok((
+        parse_select_from_sql(sctx, &sql)?,
+        group_key_alias_by_mv_offset,
+    ))
 }
 
 /// Go master `buildFullUpdateLookupInnerSelect`: the recomputation of one
@@ -1510,12 +1844,16 @@ fn build_full_update_lookup_inner_select(
     if group_key_offsets.is_empty() {
         return Err("mview: empty group key offsets for full-update lookup template".to_owned());
     }
-    let agg_by_mv_offset: HashMap<usize, &AggColInfo> = agg_cols.iter().map(|ac| (ac.info.mv_offset, ac)).collect();
+    let agg_by_mv_offset: HashMap<usize, &AggColInfo> =
+        agg_cols.iter().map(|ac| (ac.info.mv_offset, ac)).collect();
     let mut fields = Vec::with_capacity(mv_cols.len());
     for (i, mv_col) in mv_cols.iter().enumerate() {
         if group_key_set.contains(&i) {
             let base_col = group_key_base_col_expr_at_offset(mv_sel, i)?;
-            fields.push(field(&col_expr(&base_col), &group_key_base_col_by_mv_offset[&i]));
+            fields.push(field(
+                &col_expr(&base_col),
+                &group_key_base_col_by_mv_offset[&i],
+            ));
             continue;
         }
         let Some(ac) = agg_by_mv_offset.get(&i) else {
@@ -1525,12 +1863,18 @@ fn build_full_update_lookup_inner_select(
         if ac.info.kind != AggKind::Min && ac.info.kind != AggKind::Max {
             continue;
         }
-        fields.push(field(&build_full_update_agg_expr(sctx, ac)?, mv_col.name.original()));
+        fields.push(field(
+            &build_full_update_agg_expr(sctx, ac)?,
+            mv_col.name.original(),
+        ));
     }
-    let r#where = stripped_mv_where(sctx, mv_sel)?.map(|r#where| format!(" WHERE {}", r#where.restore()));
+    let r#where =
+        stripped_mv_where(sctx, mv_sel)?.map(|r#where| format!(" WHERE {}", r#where.restore()));
     let mut group_by = Vec::with_capacity(group_key_offsets.len());
     for &mv_offset in group_key_offsets {
-        group_by.push(col_expr(&group_key_base_col_expr_at_offset(mv_sel, mv_offset)?));
+        group_by.push(col_expr(&group_key_base_col_expr_at_offset(
+            mv_sel, mv_offset,
+        )?));
     }
     let sql = format!(
         "SELECT {} FROM {}{} GROUP BY {}",
@@ -1550,13 +1894,19 @@ fn build_full_update_agg_expr(sctx: Parse<'_>, ac: &AggColInfo) -> Result<String
             let Some(arg) = &ac.arg_expr else {
                 return Err("COUNT aggregate argument is nil for full-update".to_owned());
             };
-            Ok(format!("COUNT({})", clone_expr_by_restore(sctx, arg)?.restore()))
+            Ok(format!(
+                "COUNT({})",
+                clone_expr_by_restore(sctx, arg)?.restore()
+            ))
         }
         AggKind::Sum => {
             let Some(arg) = &ac.arg_expr else {
                 return Err("SUM aggregate argument is nil for full-update".to_owned());
             };
-            Ok(format!("SUM({})", clone_expr_by_restore(sctx, arg)?.restore()))
+            Ok(format!(
+                "SUM({})",
+                clone_expr_by_restore(sctx, arg)?.restore()
+            ))
         }
         AggKind::Max => {
             if ac.info.arg_col_name.is_empty() {
@@ -1575,19 +1925,33 @@ fn build_full_update_agg_expr(sctx: Parse<'_>, ac: &AggColInfo) -> Result<String
 
 /// Go master `groupKeyBaseColExprAtOffset`: the base column (by its
 /// written name, unqualified) of one group-key output.
-fn group_key_base_col_expr_at_offset(mv_sel: &SelectStmt, mv_offset: usize) -> Result<String, String> {
+fn group_key_base_col_expr_at_offset(
+    mv_sel: &SelectStmt,
+    mv_offset: usize,
+) -> Result<String, String> {
     match mv_sel.fields.fields().get(mv_offset) {
         None => Err(format!("invalid mv offset {mv_offset}")),
-        Some(SelectField::Expr { expr: Expr::Column(path), .. }) => Ok(path.last().cloned().unwrap_or_default()),
-        Some(_) => Err(format!("mv field at offset {mv_offset} is not a group key column")),
+        Some(SelectField::Expr {
+            expr: Expr::Column(path),
+            ..
+        }) => Ok(path.last().cloned().unwrap_or_default()),
+        Some(_) => Err(format!(
+            "mv field at offset {mv_offset} is not a group key column"
+        )),
     }
 }
 
 /// Go master `groupKeyBaseColNamesAtOffsets`: lowercase.
-fn group_key_base_col_names_at_offsets(mv_sel: &SelectStmt, group_key_offsets: &[usize]) -> Result<Vec<String>, String> {
+fn group_key_base_col_names_at_offsets(
+    mv_sel: &SelectStmt,
+    group_key_offsets: &[usize],
+) -> Result<Vec<String>, String> {
     group_key_offsets
         .iter()
-        .map(|&mv_offset| group_key_base_col_expr_at_offset(mv_sel, mv_offset).map(|name| tidb_hack::go_to_lower(&name)))
+        .map(|&mv_offset| {
+            group_key_base_col_expr_at_offset(mv_sel, mv_offset)
+                .map(|name| tidb_hack::go_to_lower(&name))
+        })
         .collect()
 }
 
@@ -1595,7 +1959,9 @@ fn group_key_base_col_names_at_offsets(mv_sel: &SelectStmt, group_key_offsets: &
 fn db_name_by_table_id(is: &dyn InfoSchema, table_id: i64) -> Result<String, String> {
     match is.table_item_db_name(table_id) {
         None => Err(format!("table id {table_id} not found in infoschema")),
-        Some(name) if name.is_empty() => Err(format!("table id {table_id} has empty schema name in infoschema")),
+        Some(name) if name.is_empty() => Err(format!(
+            "table id {table_id} has empty schema name in infoschema"
+        )),
         Some(name) => Ok(name),
     }
 }
@@ -1603,7 +1969,9 @@ fn db_name_by_table_id(is: &dyn InfoSchema, table_id: i64) -> Result<String, Str
 /// Go master `hasColumn`.
 fn has_column(t: &TableInfo, col_name: &str) -> bool {
     let col_name = tidb_hack::go_to_lower(col_name);
-    t.columns.iter_deref().any(|c| c.read().name.lowercase() == col_name)
+    t.columns
+        .iter_deref()
+        .any(|c| c.read().name.lowercase() == col_name)
 }
 
 /// A back-quoted identifier.
@@ -1648,7 +2016,10 @@ fn field(expr: &str, as_name: &str) -> String {
 
 /// Go master `buildReadFromStorageTiFlashHint`.
 fn build_read_from_storage_tiflash_hint(db_name: &str, table_name: &str) -> String {
-    format!("READ_FROM_STORAGE(TIFLASH[{}])", qual_table(db_name, table_name))
+    format!(
+        "READ_FROM_STORAGE(TIFLASH[{}])",
+        qual_table(db_name, table_name)
+    )
 }
 
 /// Go master `buildHashJoinProbeHint`.
@@ -1698,7 +2069,11 @@ pub fn build_complete_diff_source(
     mv: &TableInfo,
 ) -> Result<CompleteDiffBuildResult, String> {
     let name = mv.name.original();
-    let Some(info) = mv.materialized_view.as_ref().map(|info| info.read().clone()) else {
+    let Some(info) = mv
+        .materialized_view
+        .as_ref()
+        .map(|info| info.read().clone())
+    else {
         return Err(format!("table {name} is not a materialized view"));
     };
     if info.sql_content.is_empty() {
@@ -1706,7 +2081,11 @@ pub fn build_complete_diff_source(
     }
     let mut mv_sel = parse_select_from_sql(sctx, &info.sql_content)?;
     validate_complete_diff_select_fields(&mv_sel, mv)?;
-    let mv_columns: Vec<ColumnInfo> = mv.columns.iter_deref().map(|column| column.read().clone()).collect();
+    let mv_columns: Vec<ColumnInfo> = mv
+        .columns
+        .iter_deref()
+        .map(|column| column.read().clone())
+        .collect();
     for (i, f) in mv_sel.fields.fields_mut().iter_mut().enumerate() {
         let SelectField::Expr { alias, .. } = f else {
             return Err(format!("materialized view {name} select field {i} is nil"));
@@ -1716,12 +2095,16 @@ pub fn build_complete_diff_source(
 
     let group_key_offsets = extract_group_key_offsets_from_mv_select(&mv_sel)?;
     if group_key_offsets.is_empty() {
-        return Err(format!("materialized view {name} has empty group key offsets"));
+        return Err(format!(
+            "materialized view {name} has empty group key offsets"
+        ));
     }
     let mut group_key_set = HashSet::with_capacity(group_key_offsets.len());
     for &off in &group_key_offsets {
         if off >= mv_columns.len() {
-            return Err(format!("materialized view {name} has invalid group key offset {off}"));
+            return Err(format!(
+                "materialized view {name} has invalid group key offset {off}"
+            ));
         }
         group_key_set.insert(off);
     }
@@ -1729,11 +2112,16 @@ pub fn build_complete_diff_source(
     let (marker_offset, marker_col) = pick_complete_diff_marker_column(mv)?;
     let db_name = db_name_by_table_id(is, mv.id)?;
 
-    let not_null = |col: &ColumnInfo| tidb_mysql::types::has_not_null_flag(col.field_type.flags() as usize);
+    let not_null =
+        |col: &ColumnInfo| tidb_mysql::types::has_not_null_flag(col.field_type.flags() as usize);
     let mut join_cond: Option<String> = None;
     for &off in &group_key_offsets {
         let col_name = mv_columns[off].name.original();
-        let op = if not_null(&mv_columns[off]) { "=" } else { "<=>" };
+        let op = if not_null(&mv_columns[off]) {
+            "="
+        } else {
+            "<=>"
+        };
         let cmp = binary(
             op,
             &qual_col_expr(DIFF_RECOMPUTED_ALIAS, col_name),
@@ -1751,11 +2139,19 @@ pub fn build_complete_diff_source(
     let recomputed_marker_expr = qual_col_expr(DIFF_RECOMPUTED_ALIAS, marker_col.name.original());
     let current_marker_expr = qual_col_expr(DIFF_CURRENT_ALIAS, marker_col.name.original());
 
-    let payload_eq = build_complete_diff_payload_eq_expr(mv, &group_key_set, DIFF_RECOMPUTED_ALIAS, DIFF_CURRENT_ALIAS)
-        .unwrap_or_else(|| "1".to_owned());
+    let payload_eq = build_complete_diff_payload_eq_expr(
+        mv,
+        &group_key_set,
+        DIFF_RECOMPUTED_ALIAS,
+        DIFF_CURRENT_ALIAS,
+    )
+    .unwrap_or_else(|| "1".to_owned());
     let payload_changed = format!("NOT ({payload_eq})");
     let where_expr = or_expr(
-        &or_expr(&format!("{recomputed_marker_expr} IS NULL"), &format!("{current_marker_expr} IS NULL")),
+        &or_expr(
+            &format!("{recomputed_marker_expr} IS NULL"),
+            &format!("{current_marker_expr} IS NULL"),
+        ),
         &payload_changed,
     );
 
@@ -1769,7 +2165,10 @@ pub fn build_complete_diff_source(
         row_id_handle_offset = Some(fields.len());
         fields.push(field(
             &qual_col_expr(DIFF_CURRENT_ALIAS, tidb_model::column::EXTRA_HANDLE_NAME),
-            &format!("{DIFF_HANDLE_PREFIX}{}", tidb_model::column::EXTRA_HANDLE_NAME),
+            &format!(
+                "{DIFF_HANDLE_PREFIX}{}",
+                tidb_model::column::EXTRA_HANDLE_NAME
+            ),
         ));
     }
 
@@ -1790,7 +2189,8 @@ pub fn build_complete_diff_source(
         ));
     }
 
-    let current_handle_cols = build_complete_diff_handle_cols(mv, &current_row_offsets, row_id_handle_offset)?;
+    let current_handle_cols =
+        build_complete_diff_handle_cols(mv, &current_row_offsets, row_id_handle_offset)?;
 
     let sql = format!(
         "SELECT /*+ {}, {} */ {} FROM (SELECT 1) AS {} FULL OUTER JOIN {} AS {} ON {join_cond} WHERE {where_expr}",
@@ -1832,7 +2232,10 @@ fn pick_complete_diff_marker_column(mv: &TableInfo) -> Result<(usize, ColumnInfo
             return Ok((i, col.clone()));
         }
     }
-    Err(format!("materialized view {} has no visible NOT NULL column for diff marker", mv.name.original()))
+    Err(format!(
+        "materialized view {} has no visible NOT NULL column for diff marker",
+        mv.name.original()
+    ))
 }
 
 /// Go master `buildCompleteDiffHandleCols`: the view's handle columns at
@@ -1843,28 +2246,55 @@ fn build_complete_diff_handle_cols(
     row_id_handle_offset: Option<usize>,
 ) -> Result<HandleCols, String> {
     let name = mv.name.original();
-    let columns: Vec<ColumnInfo> = mv.columns.iter_deref().map(|column| column.read().clone()).collect();
+    let columns: Vec<ColumnInfo> = mv
+        .columns
+        .iter_deref()
+        .map(|column| column.read().clone())
+        .collect();
     if mv.pk_is_handle {
         let Some(pk_col) = mv.get_pk_col_info().map(|col| col.read().clone()) else {
-            return Err(format!("mv table {name} has PKIsHandle but no primary key column"));
+            return Err(format!(
+                "mv table {name} has PKIsHandle but no primary key column"
+            ));
         };
-        let Some(&index) = usize::try_from(pk_col.offset).ok().and_then(|offset| current_row_offsets.get(offset)) else {
-            return Err(format!("mv table {name} primary key column offset {} is invalid", pk_col.offset));
+        let Some(&index) = usize::try_from(pk_col.offset)
+            .ok()
+            .and_then(|offset| current_row_offsets.get(offset))
+        else {
+            return Err(format!(
+                "mv table {name} primary key column offset {} is invalid",
+                pk_col.offset
+            ));
         };
-        return Ok(new_int_handle_cols(handle_column(pk_col.id, &pk_col.field_type, index)));
+        return Ok(new_int_handle_cols(handle_column(
+            pk_col.id,
+            &pk_col.field_type,
+            index,
+        )));
     }
     if mv.is_common_handle {
         let Some(pk_idx) = tidb_table::tables::scan_from_infos::find_primary_index(mv) else {
-            return Err(format!("mv table {name} has common handle but no primary index"));
+            return Err(format!(
+                "mv table {name} has common handle but no primary index"
+            ));
         };
         let mut cols = Vec::new();
         for idx_col in pk_idx.read().columns.iter_deref() {
             let offset = idx_col.read().offset;
-            let Some(slot) = usize::try_from(offset).ok().filter(|&offset| offset < columns.len()) else {
-                return Err(format!("mv table {name} primary index column offset {offset} is invalid"));
+            let Some(slot) = usize::try_from(offset)
+                .ok()
+                .filter(|&offset| offset < columns.len())
+            else {
+                return Err(format!(
+                    "mv table {name} primary index column offset {offset} is invalid"
+                ));
             };
             let col = &columns[slot];
-            cols.push(handle_column(col.id, &col.field_type, current_row_offsets[slot]));
+            cols.push(handle_column(
+                col.id,
+                &col.field_type,
+                current_row_offsets[slot],
+            ));
         }
         return Ok(new_common_handles_cols_without_cols_align(
             tidb_model::GoShared::new(mv.clone_like_go()),
@@ -1876,7 +2306,11 @@ fn build_complete_diff_handle_cols(
         return Err(format!("mv table {name} rowid handle offset is invalid"));
     };
     let extra_col = ColumnInfo::new_extra_handle_col_info();
-    Ok(new_int_handle_cols(handle_column(extra_col.id, &extra_col.field_type, row_id_handle_offset)))
+    Ok(new_int_handle_cols(handle_column(
+        extra_col.id,
+        &extra_col.field_type,
+        row_id_handle_offset,
+    )))
 }
 
 /// Go master `buildCompleteDiffOpExpr`: current missing is INSERT,
@@ -1902,8 +2336,15 @@ fn build_complete_diff_payload_eq_expr(
         }
         let col = col.read();
         let col_name = col.name.original();
-        let op = if tidb_mysql::types::has_not_null_flag(col.field_type.flags() as usize) { "=" } else { "<=>" };
-        let (mut left, mut right) = (qual_col_expr(recomputed_alias, col_name), qual_col_expr(current_alias, col_name));
+        let op = if tidb_mysql::types::has_not_null_flag(col.field_type.flags() as usize) {
+            "="
+        } else {
+            "<=>"
+        };
+        let (mut left, mut right) = (
+            qual_col_expr(recomputed_alias, col_name),
+            qual_col_expr(current_alias, col_name),
+        );
         // Go master (c347025e200): string payloads compare HEX values to
         // detect changed bytes while keeping the filter compatible with
         // TiFlash.
@@ -2000,7 +2441,9 @@ impl MLogCommitTSFilterWindow {
         let [left, right] = sf.get_args() else {
             return false;
         };
-        let Some((op, mut value)) = extract_mlog_commit_ts_filter_bound(eval, commit_ts_col, op, left, right) else {
+        let Some((op, mut value)) =
+            extract_mlog_commit_ts_filter_bound(eval, commit_ts_col, op, left, right)
+        else {
             return false;
         };
         // The selectivity estimate uses physical TSO milliseconds and models the
@@ -2035,10 +2478,11 @@ fn extract_mlog_commit_ts_filter_bound(
     right: &tidb_expr::expression::Expression,
 ) -> Option<(BoundOp, u64)> {
     use tidb_expr::expression::Expression;
-    let constant = |expr| match tidb_expr::expr_util::predicates::get_uint64_from_constant(expr, eval) {
-        Some((value, false)) => Some(value),
-        _ => None,
-    };
+    let constant =
+        |expr| match tidb_expr::expr_util::predicates::get_uint64_from_constant(expr, eval) {
+            Some((value, false)) => Some(value),
+            _ => None,
+        };
     if matches!(left, Expression::Column(_)) && commit_ts_col.equal_column(left) {
         return Some((op, constant(right)?));
     }
@@ -2084,12 +2528,20 @@ fn estimate_mlog_commit_ts_selectivity(
     let retained_lower_from_fallback = estimation.retained_lower_tso == 0;
 
     // Missing filter bounds are unbounded on that side, so use the retained mlog window boundary.
-    let filter_lower_tso = filter.lower_tso.map_or(retained_lower_tso, |lower| lower.max(retained_lower_tso));
+    let filter_lower_tso = filter
+        .lower_tso
+        .map_or(retained_lower_tso, |lower| lower.max(retained_lower_tso));
     let filter_upper_tso = filter
         .upper_tso
-        .map_or(estimation.retained_upper_tso, |upper| upper.min(estimation.retained_upper_tso));
+        .map_or(estimation.retained_upper_tso, |upper| {
+            upper.min(estimation.retained_upper_tso)
+        });
     if filter_lower_tso >= filter_upper_tso {
-        if retained_lower_from_fallback && filter.lower_tso.is_none_or(|lower| lower <= retained_lower_tso) {
+        if retained_lower_from_fallback
+            && filter
+                .lower_tso
+                .is_none_or(|lower| lower <= retained_lower_tso)
+        {
             return None;
         }
         return Some(0.0);
@@ -2097,7 +2549,8 @@ fn estimate_mlog_commit_ts_selectivity(
 
     // This is a physical-time estimate. Logical TSO parts and strict/inclusive bound differences
     // are too fine-grained for this planner-only cardinality hint.
-    let retained_duration = tso_physical(estimation.retained_upper_tso) - tso_physical(retained_lower_tso);
+    let retained_duration =
+        tso_physical(estimation.retained_upper_tso) - tso_physical(retained_lower_tso);
     let filter_duration = tso_physical(filter_upper_tso) - tso_physical(filter_lower_tso);
     if retained_duration <= 0 || filter_duration <= 0 {
         return None;
@@ -2109,8 +2562,9 @@ fn estimate_mlog_commit_ts_selectivity(
 #[cfg(test)]
 mod mlog_commit_ts_stats_tests {
     use super::{
-        estimate_mlog_commit_ts_selectivity, extract_mlog_commit_ts_filter_bound, normalize_mlog_commit_ts_inclusive_lower,
-        split_mlog_commit_ts_filter_selectivity, BoundOp, MLogCommitTSFilterWindow,
+        estimate_mlog_commit_ts_selectivity, extract_mlog_commit_ts_filter_bound,
+        normalize_mlog_commit_ts_inclusive_lower, split_mlog_commit_ts_filter_selectivity, BoundOp,
+        MLogCommitTSFilterWindow,
     };
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
@@ -2125,17 +2579,29 @@ mod mlog_commit_ts_stats_tests {
     }
 
     fn commit_ts_col(unique_id: i64) -> Column {
-        let mut column = Column::new(unique_id, tidb_model::ColumnInfo::new_extra_commit_ts_col_info().field_type);
+        let mut column = Column::new(
+            unique_id,
+            tidb_model::ColumnInfo::new_extra_commit_ts_col_info().field_type,
+        );
         column.id = tidb_model::column::EXTRA_COMMIT_TS_ID;
         column
     }
 
     fn constant(value: u64) -> Expression {
-        Expression::Constant(Constant::new(Datum::UInt(value), FieldType::new(FieldTypeCode::LongLong)))
+        Expression::Constant(Constant::new(
+            Datum::UInt(value),
+            FieldType::new(FieldTypeCode::LongLong),
+        ))
     }
 
     fn function(name: &str, left: Expression, right: Expression) -> Expression {
-        tidb_expr::new_function_base(&NoColumns, name, FieldType::new(FieldTypeCode::Tiny), vec![left, right]).unwrap()
+        tidb_expr::new_function_base(
+            &NoColumns,
+            name,
+            FieldType::new(FieldTypeCode::Tiny),
+            vec![left, right],
+        )
+        .unwrap()
     }
 
     /// Go's `mlogStatsTestContext`: a planning context carrying the window.
@@ -2157,12 +2623,48 @@ mod mlog_commit_ts_stats_tests {
         let other = Expression::Column(commit_ts_col(2));
         let column = Expression::Column(col.clone());
         let cases = [
-            ("column on left", BoundOp::Gt, &column, &constant(42), Some(BoundOp::Gt)),
-            ("column on right", BoundOp::Gt, &constant(42), &column, Some(BoundOp::Lt)),
-            ("column on right greater or equal", BoundOp::Ge, &constant(42), &column, Some(BoundOp::Le)),
-            ("column on right less than", BoundOp::Lt, &constant(42), &column, Some(BoundOp::Gt)),
-            ("column on right inclusive", BoundOp::Le, &constant(42), &column, Some(BoundOp::Ge)),
-            ("different commit ts column", BoundOp::Gt, &other, &constant(42), None),
+            (
+                "column on left",
+                BoundOp::Gt,
+                &column,
+                &constant(42),
+                Some(BoundOp::Gt),
+            ),
+            (
+                "column on right",
+                BoundOp::Gt,
+                &constant(42),
+                &column,
+                Some(BoundOp::Lt),
+            ),
+            (
+                "column on right greater or equal",
+                BoundOp::Ge,
+                &constant(42),
+                &column,
+                Some(BoundOp::Le),
+            ),
+            (
+                "column on right less than",
+                BoundOp::Lt,
+                &constant(42),
+                &column,
+                Some(BoundOp::Gt),
+            ),
+            (
+                "column on right inclusive",
+                BoundOp::Le,
+                &constant(42),
+                &column,
+                Some(BoundOp::Ge),
+            ),
+            (
+                "different commit ts column",
+                BoundOp::Gt,
+                &other,
+                &constant(42),
+                None,
+            ),
         ];
         for (name, op, left, right, expected) in cases {
             let got = extract_mlog_commit_ts_filter_bound(&NoColumns, &col, op, left, right);
@@ -2175,31 +2677,56 @@ mod mlog_commit_ts_stats_tests {
 
     #[test]
     fn test_normalize_m_log_commit_ts_inclusive_lower() {
-        assert_eq!(normalize_mlog_commit_ts_inclusive_lower(compose_ts(1000, 123)), compose_ts(999, 0));
-        assert_eq!(normalize_mlog_commit_ts_inclusive_lower(compose_ts(0, 123)), compose_ts(0, 123));
+        assert_eq!(
+            normalize_mlog_commit_ts_inclusive_lower(compose_ts(1000, 123)),
+            compose_ts(999, 0)
+        );
+        assert_eq!(
+            normalize_mlog_commit_ts_inclusive_lower(compose_ts(0, 123)),
+            compose_ts(0, 123)
+        );
     }
 
     #[test]
     fn test_m_log_commit_ts_filter_window_normalizes_inclusive_lower() {
         let col = commit_ts_col(1);
-        let cond = function("ge", Expression::Column(col.clone()), constant(compose_ts(1000, 123)));
+        let cond = function(
+            "ge",
+            Expression::Column(col.clone()),
+            constant(compose_ts(1000, 123)),
+        );
         let mut filter = MLogCommitTSFilterWindow::default();
         assert!(filter.add_cond(&NoColumns, &col, &cond));
         assert_eq!(filter.lower_tso, Some(compose_ts(999, 0)));
 
         filter.upper_tso = Some(compose_ts(998, 0));
-        let estimation = MLogCommitTSEstimation { retained_upper_tso: compose_ts(2000, 0), ..Default::default() };
-        let table = TableInfo { update_ts: compose_ts(999, 0), ..TableInfo::default() };
-        assert_eq!(estimate_mlog_commit_ts_selectivity(&estimation, &table, &filter), None);
+        let estimation = MLogCommitTSEstimation {
+            retained_upper_tso: compose_ts(2000, 0),
+            ..Default::default()
+        };
+        let table = TableInfo {
+            update_ts: compose_ts(999, 0),
+            ..TableInfo::default()
+        };
+        assert_eq!(
+            estimate_mlog_commit_ts_selectivity(&estimation, &table, &filter),
+            None
+        );
     }
 
     #[test]
     fn test_estimate_m_log_commit_ts_selectivity_disjoint_lower() {
-        let window = |lower: Option<u64>, upper: Option<u64>| MLogCommitTSFilterWindow { lower_tso: lower, upper_tso: upper };
+        let window = |lower: Option<u64>, upper: Option<u64>| MLogCommitTSFilterWindow {
+            lower_tso: lower,
+            upper_tso: upper,
+        };
         let cases = [
             (
                 "fallback lower is not proven empty",
-                MLogCommitTSEstimation { retained_upper_tso: compose_ts(20, 0), ..Default::default() },
+                MLogCommitTSEstimation {
+                    retained_upper_tso: compose_ts(20, 0),
+                    ..Default::default()
+                },
                 compose_ts(15, 0),
                 window(None, Some(compose_ts(14, 0))),
                 None,
@@ -2217,22 +2744,35 @@ mod mlog_commit_ts_stats_tests {
             ),
             (
                 "sql lower proves empty despite fallback retained lower",
-                MLogCommitTSEstimation { retained_upper_tso: compose_ts(20, 0), ..Default::default() },
+                MLogCommitTSEstimation {
+                    retained_upper_tso: compose_ts(20, 0),
+                    ..Default::default()
+                },
                 compose_ts(10, 0),
                 window(Some(compose_ts(15, 0)), Some(compose_ts(14, 0))),
                 Some(0.0),
             ),
             (
                 "fallback lower equal upper is not proven empty",
-                MLogCommitTSEstimation { retained_upper_tso: compose_ts(20, 0), ..Default::default() },
+                MLogCommitTSEstimation {
+                    retained_upper_tso: compose_ts(20, 0),
+                    ..Default::default()
+                },
                 compose_ts(15, 0),
                 window(None, Some(compose_ts(15, 0))),
                 None,
             ),
         ];
         for (name, estimation, update_ts, filter, expected) in cases {
-            let table = TableInfo { update_ts, ..TableInfo::default() };
-            assert_eq!(estimate_mlog_commit_ts_selectivity(&estimation, &table, &filter), expected, "{name}");
+            let table = TableInfo {
+                update_ts,
+                ..TableInfo::default()
+            };
+            assert_eq!(
+                estimate_mlog_commit_ts_selectivity(&estimation, &table, &filter),
+                expected,
+                "{name}"
+            );
         }
     }
 
@@ -2242,7 +2782,9 @@ mod mlog_commit_ts_stats_tests {
     fn split_mlog_commit_ts_filter_selectivity_over_the_retained_window() {
         let table = TableInfo {
             id: 100,
-            materialized_view_log: Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewLogInfo::default())),
+            materialized_view_log: Some(tidb_model::GoShared::new(
+                tidb_model::table::MaterializedViewLogInfo::default(),
+            )),
             ..TableInfo::default()
         };
         let col = commit_ts_col(1);
@@ -2253,15 +2795,28 @@ mod mlog_commit_ts_stats_tests {
             retained_upper_tso: compose_ts(110, 0),
         });
         let conds = vec![
-            function("gt", Expression::Column(col.clone()), constant(compose_ts(20, 0))),
+            function(
+                "gt",
+                Expression::Column(col.clone()),
+                constant(compose_ts(20, 0)),
+            ),
             function("le", Expression::Column(col), constant(compose_ts(50, 0))),
         ];
-        let (remaining, selectivity) = split_mlog_commit_ts_filter_selectivity(&ctx, Some(&table), &schema, &conds).unwrap();
+        let (remaining, selectivity) =
+            split_mlog_commit_ts_filter_selectivity(&ctx, Some(&table), &schema, &conds).unwrap();
         assert!(remaining.is_empty());
         assert!((selectivity - 0.3).abs() < 0.0001);
         // Another mlog table, or no window, keeps the ordinary estimate.
-        let other = TableInfo { id: 101, ..table.clone() };
-        assert!(split_mlog_commit_ts_filter_selectivity(&ctx, Some(&other), &schema, &conds).is_none());
-        assert!(split_mlog_commit_ts_filter_selectivity(&NoColumns, Some(&table), &schema, &conds).is_none());
+        let other = TableInfo {
+            id: 101,
+            ..table.clone()
+        };
+        assert!(
+            split_mlog_commit_ts_filter_selectivity(&ctx, Some(&other), &schema, &conds).is_none()
+        );
+        assert!(
+            split_mlog_commit_ts_filter_selectivity(&NoColumns, Some(&table), &schema, &conds)
+                .is_none()
+        );
     }
 }

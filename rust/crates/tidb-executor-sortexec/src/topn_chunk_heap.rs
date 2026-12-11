@@ -68,21 +68,21 @@
 //!   file so an external test package can reach unexported fields; its test is
 //!   `crate::topn`'s `test_kill_signal_in_topn`.
 
-use tidb_goruntime::go_heap;
 use std::cmp::Ordering;
+use tidb_goruntime::go_heap;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::column::RawCells;
 use tidb_chunk::compare::ColumnCompareFunc;
-use tidb_chunk::ColumnRead;
 use tidb_chunk::list::ROW_PTR_SIZE;
 use tidb_chunk::row::Row;
+use tidb_chunk::ColumnRead;
 use tidb_datatype::{FieldType, FieldTypeCode};
 
-use tidb_driver_error::ExecError;
 use crate::{compare_rows, compile_compare_funcs};
-use tidb_expression_aggregation::ByItems;
+use tidb_driver_error::ExecError;
 use tidb_expr::expression::Expression;
+use tidb_expression_aggregation::ByItems;
 
 /// Go `chunk.RowPtr`: `(chunk index, row index)` into the heap's row store.
 pub type RowPtr = (usize, usize);
@@ -119,8 +119,8 @@ impl RowOrder {
                         index: column_index(item)?,
                         compare: compare?,
                         desc: item.desc,
-                        integer_sign_bit: item.expr.as_column()?.get_static_type().and_then(|field| {
-                            match field.code() {
+                        integer_sign_bit: item.expr.as_column()?.get_static_type().and_then(
+                            |field| match field.code() {
                                 FieldTypeCode::Tiny
                                 | FieldTypeCode::Short
                                 | FieldTypeCode::Int24
@@ -130,14 +130,17 @@ impl RowOrder {
                                     Some(if field.is_unsigned() { 0 } else { 1 << 63 })
                                 }
                                 _ => None,
-                            }
-                        }),
+                            },
+                        ),
                     })
                 })
                 .collect();
             Self::Columns(keys)
         } else {
-            Self::Expressions { items, compare_funcs }
+            Self::Expressions {
+                items,
+                compare_funcs,
+            }
         }
     }
 
@@ -148,7 +151,8 @@ impl RowOrder {
                     if key.index >= left.len() || key.index >= right.len() {
                         return Err(tidb_exprctx::EvalError::Unsupported(
                             "column index is outside the input row",
-                        ).into());
+                        )
+                        .into());
                     }
                     let left_column = left
                         .chunk()
@@ -165,7 +169,10 @@ impl RowOrder {
                 }
                 Ok(Ordering::Equal)
             }
-            Self::Expressions { items, compare_funcs } => compare_rows(
+            Self::Expressions {
+                items,
+                compare_funcs,
+            } => compare_rows(
                 items,
                 compare_funcs,
                 &tidb_exprctx::context::NoColumns,
@@ -193,7 +200,10 @@ impl RowOrder {
         }
 
         let stored: usize = chunks.iter().map(Chunk::num_rows).sum();
-        let integer_keys = keys.iter().filter(|key| key.integer_sign_bit.is_some()).count();
+        let integer_keys = keys
+            .iter()
+            .filter(|key| key.integer_sign_bit.is_some())
+            .count();
         // Limit the temporary ranks to 1 MiB and skip them when most stored
         // rows have been evicted from the heap.
         let pack_integers = retained >= 128
@@ -221,9 +231,7 @@ impl RowOrder {
                             .map(|(column, chunk)| {
                                 let cells = column.raw_cells();
                                 (0..chunk.num_rows())
-                                    .map(|row| {
-                                        integer_rank(&cells, row, sign_bit, key.desc)
-                                    })
+                                    .map(|row| integer_rank(&cells, row, sign_bit, key.desc))
                                     .collect()
                             })
                             .collect();
@@ -245,7 +253,11 @@ fn integer_rank(cells: &RawCells<'_>, row: usize, sign_bit: u64, desc: bool) -> 
         let bytes = cells.get(row).try_into().expect("integer chunk cell");
         u128::from(u64::from_ne_bytes(bytes) ^ sign_bit) + 1
     };
-    if desc { !rank } else { rank }
+    if desc {
+        !rank
+    } else {
+        rank
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -289,7 +301,11 @@ fn compare_bound_rows(keys: &[BoundSortColumn<'_>], left: RowPtr, right: RowPtr)
             }
             BoundSortColumn::Borrowed { key, columns } => {
                 let cmp = (key.compare)(&columns[left.0], left.1, &columns[right.0], right.1);
-                if key.desc { cmp.reverse() } else { cmp }
+                if key.desc {
+                    cmp.reverse()
+                } else {
+                    cmp
+                }
             }
         };
         if cmp != Ordering::Equal {
@@ -683,7 +699,11 @@ impl TopNChunkHeap {
                 if key.index >= chunk.num_cols() || key.index >= input.num_cols() {
                     return None;
                 }
-                Some((key, chunk.try_column(key.index)?, input.try_column(key.index)?))
+                Some((
+                    key,
+                    chunk.try_column(key.index)?,
+                    input.try_column(key.index)?,
+                ))
             })
             .collect::<Option<_>>()?;
 
@@ -790,7 +810,8 @@ impl TopNChunkHeap {
             let ptr = self.append_row(old_chunks[c].get_row(r));
             new_ptrs.push(ptr);
         }
-        self.row_ptr_bytes += (ROW_PTR_SIZE as i64) * (new_ptrs.len() as i64 - old_ptrs.len() as i64);
+        self.row_ptr_bytes +=
+            (ROW_PTR_SIZE as i64) * (new_ptrs.len() as i64 - old_ptrs.len() as i64);
         self.row_ptrs = new_ptrs;
     }
 
@@ -865,11 +886,11 @@ mod tests {
     //! and collation ordering, and compaction.
 
     use super::*;
+    use tidb_charset::Collation;
     use tidb_datatype::FieldTypeCode;
-use tidb_charset::Collation;
-use tidb_goruntime::GoString;
     use tidb_expr::column::Column;
     use tidb_expr::expression::Expression;
+    use tidb_goruntime::GoString;
 
     fn long() -> FieldType {
         FieldType::new(FieldTypeCode::Long)

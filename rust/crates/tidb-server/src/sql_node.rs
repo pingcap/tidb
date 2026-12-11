@@ -14,27 +14,27 @@
 
 //! Bounded concurrent listener and worker-local query-session ownership.
 
-use tidb_domain_core::connection_ids::new_connection_id_allocator;
-use tidb_worker_stack::SQL_WORKER_STACK_BYTES;
 use std::fmt;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tidb_domain_core::connection_ids::new_connection_id_allocator;
+use tidb_worker_stack::SQL_WORKER_STACK_BYTES;
 
 use tidb_globalconn::Allocator;
 
-use crate::configured_user_store::ConfiguredUserStore;
 use crate::client_socket::ClientSocket;
-use tidb_session::domain::peer_address::PeerAddress;
+use crate::configured_user_store::ConfiguredUserStore;
+use crate::driver::QuerySessionFactory;
 use crate::mysql_connection::{
     serve_mysql_connection_with_runtime, MysqlConnectionError, MysqlConnectionRuntime,
 };
 use crate::mysql_tls::{MysqlTlsManager, TlsRotation};
 use crate::node_config::{NodeConfig, MAX_CONNECTION_WORKERS};
 pub use crate::session_api::*;
-use crate::driver::QuerySessionFactory;
+use tidb_session::domain::peer_address::PeerAddress;
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// Wakes the accept loop out of its blocking `accept` by connecting to the
@@ -91,7 +91,10 @@ impl ShutdownHandle {
         }
         // Go `Server.startShutdown`.
         let logger = tidb_logutil::bg_logger();
-        logger.info("setting tidb-server to report unhealthy (shutting-down)", &[]);
+        logger.info(
+            "setting tidb-server to report unhealthy (shutting-down)",
+            &[],
+        );
         crate::standby_node::SERVER_HEALTH.store(false, Ordering::Release);
         // give the load balancer a chance to receive a few unhealthy health
         // reports before blocking connections.
@@ -106,7 +109,9 @@ impl ShutdownHandle {
                 "waiting for stray connections before starting shutdown process",
                 &[tidb_log::Field::new(
                     "waitTime",
-                    tidb_log::Value::Duration(i64::try_from(wait_time.as_nanos()).unwrap_or(i64::MAX)),
+                    tidb_log::Value::Duration(
+                        i64::try_from(wait_time.as_nanos()).unwrap_or(i64::MAX),
+                    ),
                 )],
             );
             std::thread::sleep(wait_time);
@@ -139,7 +144,6 @@ pub struct ConnectionTracker {
     failed: AtomicU64,
 }
 
-
 /// Go `Server.clients`: the connections past their handshake, which
 /// `checkConnectionCount` counts against `Instance.MaxConnections`.
 #[derive(Default)]
@@ -159,7 +163,9 @@ impl ServerClients {
     pub(crate) fn check_connection_count(
         &self,
     ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError> {
-        let max_connections = tidb_config::config_tree::config::get_global_config().instance.max_connections;
+        let max_connections = tidb_config::config_tree::config::get_global_config()
+            .instance
+            .max_connections;
         // When the value of Instance.MaxConnections is 0, the number of
         // connections is unlimited.
         if max_connections == 0 {
@@ -170,7 +176,10 @@ impl ServerClients {
             tidb_logutil::bg_logger().error(
                 "too many connections",
                 &[
-                    tidb_log::Field::new("max connections", tidb_log::Value::U64(u64::from(max_connections))),
+                    tidb_log::Field::new(
+                        "max connections",
+                        tidb_log::Value::U64(u64::from(max_connections)),
+                    ),
                     tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
                 ],
             );
@@ -700,18 +709,20 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             .transpose()?;
         factory.install_tls_manager(tls.clone(), tls_variables);
         // Go `NewServer`: `variable.RegisterStatistics(s)`.
-        let statistics = crate::stat::RegisteredStatistics::register(Arc::new(
-            crate::stat::ServerStatistics {
+        let statistics =
+            crate::stat::RegisteredStatistics::register(Arc::new(crate::stat::ServerStatistics {
                 tls: Arc::clone(&tls),
-            },
-        ));
+            }));
         let tls_rotation = TlsRotation::start(Arc::clone(&tls));
-        let auth_token_jwks = AuthTokenJwksReload::start(&tidb_config::config_tree::config::get_global_config().security);
+        let auth_token_jwks = AuthTokenJwksReload::start(
+            &tidb_config::config_tree::config::get_global_config().security,
+        );
         let session_manager = factory.session_manager();
         let server_memory_limit = session_manager
             .as_ref()
             .map(|manager| ServerMemoryLimitRunner::start(Arc::clone(manager)));
-        if let (Some(handle), Some(manager)) = (factory.expensive_query_handle(), &session_manager) {
+        if let (Some(handle), Some(manager)) = (factory.expensive_query_handle(), &session_manager)
+        {
             run_expensive_query_handle(handle, Arc::clone(manager));
         }
         let standby_session_manager = session_manager.clone();
@@ -789,7 +800,8 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
 
     fn shutdown_grace(&self) -> Duration {
         self.shutdown_grace.unwrap_or_else(|| {
-            let timeout = tidb_config::config_tree::config::get_global_config().graceful_close_connections_timeout;
+            let timeout = tidb_config::config_tree::config::get_global_config()
+                .graceful_close_connections_timeout;
             Duration::from_secs(u64::try_from(timeout).unwrap_or(0))
         })
     }
@@ -947,8 +959,10 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             // the connection anyway: one client's socket never ends the
             // listener (a peer that already closed fails its handshake).
             if let Err(error) = prepare_stream(&stream) {
-                tidb_logutil::bg_logger()
-                    .error("failed to set connection socket options", &[crate::zap_error(error)]);
+                tidb_logutil::bg_logger().error(
+                    "failed to set connection socket options",
+                    &[crate::zap_error(error)],
+                );
             }
             let connection_key = u64::try_from(accepted)
                 .ok()
@@ -1025,13 +1039,12 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         drop(terminal_sender);
         workers.append(&mut dedicated_workers);
         // Go `cleanup`: a forced starter shutdown waits for no client.
-        let drain_client_wait = if tidb_config_deploymode::is_starter()
-            && crate::standby_node::get_force_shutdown()
-        {
-            Duration::ZERO
-        } else {
-            self.shutdown_grace()
-        };
+        let drain_client_wait =
+            if tidb_config_deploymode::is_starter() && crate::standby_node::get_force_shutdown() {
+                Duration::ZERO
+            } else {
+                self.shutdown_grace()
+            };
         let drain_result = drain_workers(workers, &active_sockets, drain_client_wait);
         combine_node_results(accept_result, drain_result)
     }
@@ -1053,7 +1066,10 @@ impl SocketListener {
             std::os::unix::net::UnixListener::bind(socket).map_err(SqlNodeError::Bind)?;
         tidb_logutil::bg_logger().info(
             "server is running MySQL protocol",
-            &[tidb_log::Field::new("socket", tidb_log::Value::Str(socket.to_owned()))],
+            &[tidb_log::Field::new(
+                "socket",
+                tidb_log::Value::Str(socket.to_owned()),
+            )],
         );
         Ok(Self {
             listener,
@@ -1099,7 +1115,9 @@ fn cleanup_stale_socket(socket: &str) -> Result<(), SqlNodeError> {
         )));
     }
     std::fs::remove_file(socket).map_err(|error| {
-        refuse(format!("failed to cleanup stale Unix socket file {socket}: {error}"))
+        refuse(format!(
+            "failed to cleanup stale Unix socket file {socket}: {error}"
+        ))
     })
 }
 
@@ -1128,7 +1146,10 @@ impl Acceptors {
         })?);
         #[cfg(unix)]
         if let Some(socket) = socket {
-            let unix = socket.listener.try_clone().map_err(SqlNodeError::Listener)?;
+            let unix = socket
+                .listener
+                .try_clone()
+                .map_err(SqlNodeError::Listener)?;
             threads.push(Self::spawn(&stop, &sender, move || {
                 // The peer's address is unused (Go's `PeerHost` is
                 // `localhost`), and std's `accept` fails on macOS for an
@@ -1342,12 +1363,20 @@ fn spawn_workers<F: QuerySessionFactory>(
     connection: WorkerConnectionConfig,
     waker: AcceptWaker,
 ) -> Result<WorkerPool, SqlNodeError> {
-    spawn_workers_with(count, factory, users, tracker, connection, waker, |index, job| {
-        std::thread::Builder::new()
-            .name(format!("tidb-sql-connection-{index}"))
-            .stack_size(SQL_WORKER_STACK_BYTES)
-            .spawn(job)
-    })
+    spawn_workers_with(
+        count,
+        factory,
+        users,
+        tracker,
+        connection,
+        waker,
+        |index, job| {
+            std::thread::Builder::new()
+                .name(format!("tidb-sql-connection-{index}"))
+                .stack_size(SQL_WORKER_STACK_BYTES)
+                .spawn(job)
+        },
+    )
 }
 
 fn spawn_workers_with<F, S>(
@@ -1623,8 +1652,8 @@ mod tests {
     use std::io::Read;
     use std::net::{IpAddr, Ipv4Addr};
     use std::path::PathBuf;
-    use tidb_store_driver_error::sql_query_error::SqlQueryError;
     use std::sync::atomic::AtomicUsize;
+    use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
     #[test]
     fn cluster_lifecycle_batch_disabled_global_kill_uses_simple_ids() {
@@ -1674,9 +1703,9 @@ mod tests {
             tidb_pd_client::EtcdClient::connect(["127.0.0.1:1"], Duration::from_millis(100))
                 .unwrap();
         let identity = tidb_domain::server_id::ServerIdAuthority::new(
-            Some(Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(
-                Arc::new(client),
-            ))),
+            Some(Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(Arc::new(
+                client,
+            )))),
             true,
         );
         let users =
@@ -1706,9 +1735,9 @@ mod tests {
     impl QuerySession for UnusedSession {
         fn parse_statement(&mut self, sql: &str) -> Result<tidb_ast::Stmt, SqlQueryError> {
             // A fixture session takes any command text; one that is not SQL
-        // stands as a plain statement.
-        Ok(tidb_parser::parse(sql)
-            .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
+            // stands as a plain statement.
+            Ok(tidb_parser::parse(sql)
+                .unwrap_or_else(|_| tidb_parser::parse("SELECT 1").expect("a statement")))
         }
 
         fn execute_stmt<'a>(
@@ -2041,7 +2070,10 @@ mod tests {
         let node =
             ConcurrentSqlNode::bind(&test_config(), Arc::new(UnusedFactory), Arc::new(users))
                 .unwrap();
-        assert!(!SERVER_HEALTH.load(Ordering::Acquire), "server should not be healthy");
+        assert!(
+            !SERVER_HEALTH.load(Ordering::Acquire),
+            "server should not be healthy"
+        );
         let shutdown = node.shutdown_handle();
         let server = std::thread::spawn(move || node.run());
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2057,7 +2089,9 @@ mod tests {
     /// Go `TestStartShutdownMarksUnhealthyBeforeStarterCallback`.
     #[test]
     fn test_start_shutdown_marks_unhealthy_before_starter_callback() {
-        use crate::standby_node::{set_server_standby_controller, StandbyController, SERVER_HEALTH};
+        use crate::standby_node::{
+            set_server_standby_controller, StandbyController, SERVER_HEALTH,
+        };
         if tidb_config_kerneltype::is_classic() {
             // only for nextgen kernel
             return;
@@ -2178,7 +2212,9 @@ mod tests {
         let (server, _) = listener.accept().unwrap();
         let sockets = Arc::new(ActiveSockets::default());
         let cancellation = ConnectionCancellation::default();
-        sockets.register(23, server.into(), cancellation.clone()).unwrap();
+        sockets
+            .register(23, server.into(), cancellation.clone())
+            .unwrap();
         let poisoned_sockets = Arc::clone(&sockets);
         assert!(std::thread::spawn(move || {
             let _guard = poisoned_sockets.streams.lock().unwrap();
@@ -2233,28 +2269,35 @@ impl AuthTokenJwksReload {
         if security.auth_token_jwks.is_empty() {
             return None;
         }
-        let interval = match tidb_config_configtypes::parse_duration(&security.auth_token_refresh_interval) {
-            Ok(nanos) => std::time::Duration::from_nanos(nanos.max(0) as u64),
-            Err(_) => {
-                tidb_logutil::bg_logger().error(
-                    "Fail to parse security.auth-token-refresh-interval. Use default value",
-                    &[tidb_log::Field::new(
-                        "security.auth-token-refresh-interval",
-                        tidb_log::Value::Str(security.auth_token_refresh_interval.clone()),
-                    )],
-                );
-                // Go `config.DefAuthTokenRefreshInterval`.
-                std::time::Duration::from_secs(3600)
-            }
-        };
+        let interval =
+            match tidb_config_configtypes::parse_duration(&security.auth_token_refresh_interval) {
+                Ok(nanos) => std::time::Duration::from_nanos(nanos.max(0) as u64),
+                Err(_) => {
+                    tidb_logutil::bg_logger().error(
+                        "Fail to parse security.auth-token-refresh-interval. Use default value",
+                        &[tidb_log::Field::new(
+                            "security.auth-token-refresh-interval",
+                            tidb_log::Value::Str(security.auth_token_refresh_interval.clone()),
+                        )],
+                    );
+                    // Go `config.DefAuthTokenRefreshInterval`.
+                    std::time::Duration::from_secs(3600)
+                }
+            };
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if tidb_privilege::tidb_auth_token::GLOBAL_JWKS
-            .load_jwks_4_auth_token(Some((interval, Arc::clone(&stop))), &security.auth_token_jwks)
+            .load_jwks_4_auth_token(
+                Some((interval, Arc::clone(&stop))),
+                &security.auth_token_jwks,
+            )
             .is_err()
         {
             tidb_logutil::bg_logger().error(
                 "Fail to load JWKS from the path",
-                &[tidb_log::Field::new("jwks", tidb_log::Value::Str(security.auth_token_jwks.clone()))],
+                &[tidb_log::Field::new(
+                    "jwks",
+                    tidb_log::Value::Str(security.auth_token_jwks.clone()),
+                )],
             );
         }
         Some(Self { stop })

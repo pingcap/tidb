@@ -1,8 +1,8 @@
 //! Go `pkg/lightning/mydump/parser.go` and `parser.rl`: SQL dump rows and chunks.
 
 use crate::{unescape, CsvError, EscapeFlavor};
-use tidb_datatype::{parse_bit_str, parse_hex_str, Datum};
 use std::ops::Range;
+use tidb_datatype::{parse_bit_str, parse_hex_str, Datum};
 
 /// Go `mydump.Parser`: the row, column and checkpoint contract used by import.
 pub trait Parser {
@@ -84,12 +84,24 @@ impl ChunkParser {
     }
 
     /// [`Self::new`] with a read block size.
-    pub fn with_block_size(source: Vec<u8>, no_backslash_escapes: bool, read_block_size: usize) -> Self {
-        Self::from_reader(Box::new(std::io::Cursor::new(source)), no_backslash_escapes, read_block_size)
+    pub fn with_block_size(
+        source: Vec<u8>,
+        no_backslash_escapes: bool,
+        read_block_size: usize,
+    ) -> Self {
+        Self::from_reader(
+            Box::new(std::io::Cursor::new(source)),
+            no_backslash_escapes,
+            read_block_size,
+        )
     }
 
     /// Go `NewChunkParser`: the read size is scaled by `BufferSizeScale`.
-    pub fn from_reader(reader: Box<dyn crate::ReadSeek>, no_backslash_escapes: bool, read_block_size: usize) -> Self {
+    pub fn from_reader(
+        reader: Box<dyn crate::ReadSeek>,
+        no_backslash_escapes: bool,
+        read_block_size: usize,
+    ) -> Self {
         assert!(read_block_size > 0);
         Self {
             reader: crate::BlockReader::new(reader, read_block_size * crate::BUFFER_SIZE_SCALE),
@@ -357,7 +369,13 @@ impl ChunkParser {
         }
         let escapes = quote != b'`' && !self.no_backslash_escapes;
         let resume_at = |cursor, last_close| {
-            LexError::NeedMore(start, Scan::Quoted { next: cursor - start, last_close })
+            LexError::NeedMore(
+                start,
+                Scan::Quoted {
+                    next: cursor - start,
+                    last_close,
+                },
+            )
         };
         loop {
             let tail = &bytes[cursor..];
@@ -392,14 +410,22 @@ impl ChunkParser {
     }
 
     fn quoted_base_end(
-        &self, start: usize, digits: usize, hex: bool, scan: Scan,
+        &self,
+        start: usize,
+        digits: usize,
+        hex: bool,
+        scan: Scan,
     ) -> Result<Option<usize>, LexError> {
         let cursor = match scan {
             Scan::QuotedBase(next) => start + next,
             _ => digits,
         };
         let invalid = |&byte: &u8| {
-            if hex { !byte.is_ascii_hexdigit() } else { !matches!(byte, b'0' | b'1') }
+            if hex {
+                !byte.is_ascii_hexdigit()
+            } else {
+                !matches!(byte, b'0' | b'1')
+            }
         };
         let end = self.buf[cursor..]
             .iter()
@@ -484,9 +510,15 @@ impl ChunkParser {
                     state = State::Values
                 }
                 (State::TableName, Token::Unquoted | Token::DoubleQuoted | Token::BackQuoted) => {}
-                (State::Columns, Token::Unquoted | Token::DoubleQuoted | Token::BackQuoted) => self
-                    .columns
-                    .push(String::from_utf8_lossy(&Self::unescape_string(content, self.no_backslash_escapes)).to_lowercase()),
+                (State::Columns, Token::Unquoted | Token::DoubleQuoted | Token::BackQuoted) => {
+                    self.columns.push(
+                        String::from_utf8_lossy(&Self::unescape_string(
+                            content,
+                            self.no_backslash_escapes,
+                        ))
+                        .to_lowercase(),
+                    )
+                }
                 (State::Values, Token::RowBegin) => {
                     self.last_row.row_id += 1;
                     self.last_row.row.clear();
@@ -516,7 +548,10 @@ impl ChunkParser {
                         None
                     };
                     self.last_row.row.push(int.unwrap_or_else(|| {
-                        Datum::new_string_datum(Self::unescape_string(content, self.no_backslash_escapes))
+                        Datum::new_string_datum(Self::unescape_string(
+                            content,
+                            self.no_backslash_escapes,
+                        ))
                     }));
                 }
                 (State::Row, Token::HexString | Token::BinString) => {
@@ -662,7 +697,10 @@ enum Scan {
     Start,
     BlockComment(usize),
     LineComment(usize),
-    Quoted { next: usize, last_close: Option<usize> },
+    Quoted {
+        next: usize,
+        last_close: Option<usize>,
+    },
     Unquoted(usize),
     QuotedBase(usize),
 }

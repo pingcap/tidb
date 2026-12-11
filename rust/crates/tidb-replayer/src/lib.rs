@@ -75,7 +75,8 @@ impl Storage for dyn tidb_objstore::storeapi::Storage {
 
     fn create(&self, path: &Path) -> io::Result<Self::Writer> {
         let ctx = tidb_gocontext::Context::background();
-        let writer = tidb_objstore::storeapi::Storage::create(self, &ctx, &path.to_string_lossy(), None)?;
+        let writer =
+            tidb_objstore::storeapi::Storage::create(self, &ctx, &path.to_string_lossy(), None)?;
         Ok(StorageWriter { writer, ctx })
     }
 }
@@ -145,9 +146,12 @@ pub fn generate_plan_replayer_file_name(
         Ok(duration) => duration.as_nanos() as i64,
         Err(error) => -(error.duration().as_nanos() as i64),
     };
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/util/replayer/InjectPlanReplayerFileNameTimeField", |value| {
-        time = value.int();
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/util/replayer/InjectPlanReplayerFileNameTimeField",
+        |value| {
+            time = value.int();
+        },
+    );
     let mut bytes = [0_u8; 16];
     getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
     let key = URL_SAFE.encode(bytes);

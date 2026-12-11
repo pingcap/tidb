@@ -43,7 +43,11 @@ impl MockTimeModule {
     #[must_use]
     pub fn new(initial: GoTime) -> Arc<Self> {
         Arc::new(Self {
-            inner: Mutex::new(MockInner { now: initial, auto_advance_on_sleep: true, after_waiters: Vec::new() }),
+            inner: Mutex::new(MockInner {
+                now: initial,
+                auto_advance_on_sleep: true,
+                after_waiters: Vec::new(),
+            }),
         })
     }
 
@@ -239,7 +243,12 @@ struct TimerInner {
 impl MvsTimer {
     /// Go `mvsNewTimer`.
     pub(crate) fn new(d: i64) -> Self {
-        let timer = Self { inner: Mutex::new(TimerInner { rx: never(), deadline: None }) };
+        let timer = Self {
+            inner: Mutex::new(TimerInner {
+                rx: never(),
+                deadline: None,
+            }),
+        };
         timer.reset(d);
         timer
     }
@@ -250,7 +259,10 @@ impl MvsTimer {
     }
 
     fn active(inner: &TimerInner) -> bool {
-        inner.deadline.as_ref().is_some_and(|deadline| mvs_now().before(deadline))
+        inner
+            .deadline
+            .as_ref()
+            .is_some_and(|deadline| mvs_now().before(deadline))
     }
 
     /// Go `Stop`: whether the timer was still armed.

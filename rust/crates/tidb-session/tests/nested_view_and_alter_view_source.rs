@@ -13,7 +13,9 @@ fn nested_views_compose() {
     let mut session = Session::new();
     session.run("create table t (a int)").unwrap();
     session.run("insert into t values (1), (2), (3)").unwrap();
-    session.run("create view v as select a from t where a > 1").unwrap();
+    session
+        .run("create view v as select a from t where a > 1")
+        .unwrap();
     session.run("create view v2 as select a from v").unwrap();
 
     assert_eq!(rows(&mut session, "select * from v"), "Int(2);Int(3)");

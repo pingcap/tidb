@@ -187,7 +187,6 @@ pub async fn load_record_region_stats(
     })
 }
 
-
 /// Go `PDHelper.GetApproximateTableCountFromStorage` on a store with no PD
 /// HTTP client: a cached count is `(count, true)`; a miss is the loader's
 /// `(0, false)`, cached for the next 30 seconds (Go `defaultPDHelper`'s
@@ -217,7 +216,10 @@ impl ApproximateTableCountProvider for NoPdApproximateTableCounts {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
-        let mut cache = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(count) = cache.get(&key, now) {
             return (count, true);
         }

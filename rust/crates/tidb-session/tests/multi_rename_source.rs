@@ -20,7 +20,10 @@ fn multi_rename_moves_both_tables() {
     let mut session = Session::new();
     setup(&mut session);
 
-    assert_eq!(try_sql(&mut session, "rename table a to b, c to d"), "affected 0");
+    assert_eq!(
+        try_sql(&mut session, "rename table a to b, c to d"),
+        "affected 0"
+    );
 
     assert_eq!(rows(&mut session, "select v from b"), "i:1");
     assert_eq!(rows(&mut session, "select v from d"), "i:2");

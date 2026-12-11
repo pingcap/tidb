@@ -66,7 +66,9 @@ impl RestrictedSqlIssuer {
     /// session here takes them as its session variables, which is where its
     /// planner reads them.
     pub(crate) fn inherit(&self, internal: &mut Session) -> Result<(), DriverError> {
-        use tidb_vardef::tidb_vars::{TIDB_OPT_USE_INVISIBLE_INDEXES, TIDB_SKIP_MISSING_PARTITION_STATS};
+        use tidb_vardef::tidb_vars::{
+            TIDB_OPT_USE_INVISIBLE_INDEXES, TIDB_SKIP_MISSING_PARTITION_STATS,
+        };
         // `se.sessionVars.InspectionTableCache = s.sessionVars.InspectionTableCache`:
         // the internal session reads the issuer's inspection snapshots.
         if let Some(cache) = self.state().inspection_table_cache.clone() {
@@ -75,9 +77,12 @@ impl RestrictedSqlIssuer {
         let Some(values) = self.state().inherited.clone() else {
             return Ok(());
         };
-        for (name, value) in [TIDB_OPT_USE_INVISIBLE_INDEXES, TIDB_SKIP_MISSING_PARTITION_STATS]
-            .into_iter()
-            .zip(values)
+        for (name, value) in [
+            TIDB_OPT_USE_INVISIBLE_INDEXES,
+            TIDB_SKIP_MISSING_PARTITION_STATS,
+        ]
+        .into_iter()
+        .zip(values)
         {
             internal.set_session_sys_var(name, value)?;
         }
@@ -95,11 +100,17 @@ impl Session {
     /// This session as the issuer of a restricted statement, carrying the
     /// variables an internal session copies from it now.
     pub(crate) fn restricted_sql_issuer(&self) -> Arc<RestrictedSqlIssuer> {
-        use tidb_vardef::tidb_vars::{TIDB_OPT_USE_INVISIBLE_INDEXES, TIDB_SKIP_MISSING_PARTITION_STATS};
+        use tidb_vardef::tidb_vars::{
+            TIDB_OPT_USE_INVISIBLE_INDEXES, TIDB_SKIP_MISSING_PARTITION_STATS,
+        };
         let mut state = self.restricted_sql_issuer.state();
-        state.inherited =
-            Some([TIDB_OPT_USE_INVISIBLE_INDEXES, TIDB_SKIP_MISSING_PARTITION_STATS]
-                .map(|name| self.vars.get_system(name).unwrap_or_default()));
+        state.inherited = Some(
+            [
+                TIDB_OPT_USE_INVISIBLE_INDEXES,
+                TIDB_SKIP_MISSING_PARTITION_STATS,
+            ]
+            .map(|name| self.vars.get_system(name).unwrap_or_default()),
+        );
         state.inspection_table_cache = Some(Arc::clone(&self.inspection_table_cache));
         drop(state);
         Arc::clone(&self.restricted_sql_issuer)
@@ -127,7 +138,11 @@ impl Session {
 
     /// Go `sctx.GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil, sql)`
     /// for a caller outside this crate (the status port's metric profile).
-    pub fn exec_restricted_sql_rows(&mut self, source: &str, sql: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
+    pub fn exec_restricted_sql_rows(
+        &mut self,
+        source: &str,
+        sql: &str,
+    ) -> Result<Vec<Vec<Datum>>, DriverError> {
         self.exec_restricted_sql(source, sql)
     }
 
@@ -137,7 +152,8 @@ impl Session {
         source: &str,
         sql: &str,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
-        let result = exec_restricted_sql_over(self.restricted_sql_executor().as_deref(), source, sql, &[]);
+        let result =
+            exec_restricted_sql_over(self.restricted_sql_executor().as_deref(), source, sql, &[]);
         self.append_restricted_sql_warnings();
         result
     }
@@ -153,11 +169,15 @@ impl Session {
         let domain = self
             .domain_services()
             .and_then(|services| services.domain.upgrade())
-            .ok_or_else(|| DriverError::unsupported("the session has no domain to take a system session from"))?;
+            .ok_or_else(|| {
+                DriverError::unsupported("the session has no domain to take a system session from")
+            })?;
         let session = domain
             .open_system_session()
             .map_err(crate::domain::cluster_session_node::sql_query_error_to_driver)?;
-        Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)))
+        Ok(Box::new(
+            crate::domain::cluster_session_node::SystemSqlExecutor::new(session),
+        ))
     }
 }
 
@@ -262,7 +282,11 @@ impl RestrictedSqlExecutor for SessionRestrictedSql<'_> {
             session.parse_statement(&sql)
         };
         statement.map_err(|error| -> tidb_sqlexec::SqlExecError {
-            Box::new(tidb_store_driver_error::sql_query_error::SqlQueryError::from(error.to_mysql_error()))
+            Box::new(
+                tidb_store_driver_error::sql_query_error::SqlQueryError::from(
+                    error.to_mysql_error(),
+                ),
+            )
         })
     }
 

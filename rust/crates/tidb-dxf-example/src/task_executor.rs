@@ -19,7 +19,9 @@ use std::sync::Arc;
 
 use tidb_dxf::{StepResource, Subtask, Task, TaskBase};
 use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor, SubtaskSummary};
-use tidb_dxf_taskexecutor::{BaseStepExecutor, BaseTaskExecutor, Error, Extension, Param, TaskExecutor};
+use tidb_dxf_taskexecutor::{
+    BaseStepExecutor, BaseTaskExecutor, Error, Extension, Param, TaskExecutor,
+};
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};
 
@@ -34,7 +36,9 @@ pub struct TaskExecutorImpl {
 #[must_use]
 pub fn new_task_executor(ctx: &Context, task: Task, param: Param) -> Arc<TaskExecutorImpl> {
     Arc::<TaskExecutorImpl>::new_cyclic(|this| {
-        let e = TaskExecutorImpl { base: BaseTaskExecutor::new(ctx, task, param) };
+        let e = TaskExecutorImpl {
+            base: BaseTaskExecutor::new(ctx, task, param),
+        };
         e.base.set_extension(this.clone());
         e
     })
@@ -100,7 +104,10 @@ impl StepExecutor for StepExecutorImpl {
         let st_meta: SubtaskMeta = serde_json::from_slice(&subtask.meta)?;
         tidb_logutil::bg_logger().info(
             "RunSubtask",
-            &[Field::new("subtaskID", Value::I64(subtask.base.id)), Field::new("message", Value::Str(st_meta.message))],
+            &[
+                Field::new("subtaskID", Value::I64(subtask.base.id)),
+                Field::new("message", Value::Str(st_meta.message)),
+            ],
         );
         Ok(())
     }
@@ -116,7 +123,11 @@ impl StepExecutor for StepExecutorImpl {
     fn task_meta_modified(&self, ctx: &Context, new_meta: &[u8]) -> tidb_dxf_execute::Result<()> {
         self.base.task_meta_modified(ctx, new_meta)
     }
-    fn resource_modified(&self, ctx: &Context, new_resource: &StepResource) -> tidb_dxf_execute::Result<()> {
+    fn resource_modified(
+        &self,
+        ctx: &Context,
+        new_resource: &StepResource,
+    ) -> tidb_dxf_execute::Result<()> {
         self.base.resource_modified(ctx, new_resource)
     }
 }

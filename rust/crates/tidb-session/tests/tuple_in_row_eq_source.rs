@@ -19,12 +19,21 @@ fn tuple_membership_and_row_equality() {
     setup(&mut session);
 
     assert_eq!(
-        rows(&mut session, "select a from t where (a, b) in ((1, 'x'), (3, 'z')) order by a"),
+        rows(
+            &mut session,
+            "select a from t where (a, b) in ((1, 'x'), (3, 'z')) order by a"
+        ),
         "i:1;i:3"
     );
-    assert_eq!(rows(&mut session, "select a from t where row(a, b) = (2, 'y')"), "i:2");
     assert_eq!(
-        rows(&mut session, "select a from t where (a, b) not in ((1, 'x')) order by a"),
+        rows(&mut session, "select a from t where row(a, b) = (2, 'y')"),
+        "i:2"
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            "select a from t where (a, b) not in ((1, 'x')) order by a"
+        ),
         "i:2;i:3"
     );
 }

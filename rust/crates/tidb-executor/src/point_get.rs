@@ -31,7 +31,9 @@ use crate::access_path::{HandleOutputColumn, PointLock};
 /// index entries; its values encode the record handle itself.
 pub(crate) fn is_common_handle_read(table: &TableCommon, index_id: i64) -> bool {
     !table.common_handle_offsets().is_empty()
-        && table.plan_indexes().any(|index| index.read().id == index_id && index.clustered_primary)
+        && table
+            .plan_indexes()
+            .any(|index| index.read().id == index_id && index.clustered_primary)
 }
 
 /// Go `tblInfo.GetPartitionInfo().IDsInDDLToIgnore()`; empty for an
@@ -45,7 +47,11 @@ pub(crate) fn ids_in_ddl_to_ignore(table: &TableCommon) -> Vec<i64> {
 
 /// Go `idxInfo.Global`.
 pub(crate) fn index_is_global(table: &TableCommon, index_id: i64) -> bool {
-    table.meta().read().find_index_by_id(index_id).is_some_and(|index| index.read().global)
+    table
+        .meta()
+        .read()
+        .find_index_by_id(index_id)
+        .is_some_and(|index| index.read().global)
 }
 
 /// Go `matchPartitionNames(pid, partitionNames, pi)` for a global index
@@ -76,14 +82,18 @@ pub(crate) fn append_point_row(
                 // The physical schema may request a hidden generated column
                 // for an UPDATE/index key. Stored offsets address the full
                 // decoded row, not the wildcard's visible-column prefix.
-                let value = row
-                    .get(source)
-                    .ok_or_else(|| ExecError::unsupported("point-get output column is outside the row"))?;
+                let value = row.get(source).ok_or_else(|| {
+                    ExecError::unsupported("point-get output column is outside the row")
+                })?;
                 req.append_datum(output, value);
             }
             HandleOutputColumn::ExtraHandle => match handle {
                 TableHandle::Int(value) => req.append_datum(output, &Datum::Int(*value)),
-                _ => return Err(ExecError::unsupported("an extra row handle is not an integer handle")),
+                _ => {
+                    return Err(ExecError::unsupported(
+                        "an extra row handle is not an integer handle",
+                    ))
+                }
             },
             HandleOutputColumn::PhysicalTableId => {
                 let physical_id = physical_id
@@ -91,12 +101,19 @@ pub(crate) fn append_point_row(
                         [id] => Some(*id),
                         _ => None,
                     })
-                    .ok_or_else(|| ExecError::internal("physical-table ID output lost its record partition"))?;
+                    .ok_or_else(|| {
+                        ExecError::internal("physical-table ID output lost its record partition")
+                    })?;
                 req.append_int64(output, physical_id);
             }
             HandleOutputColumn::RowChecksum => {
-                let checksum = tidb_table::tables::fill_row_checksum(table, handle, stored_value, decode_context)
-                    .map_err(ExecError::from)?;
+                let checksum = tidb_table::tables::fill_row_checksum(
+                    table,
+                    handle,
+                    stored_value,
+                    decode_context,
+                )
+                .map_err(ExecError::from)?;
                 req.append_datum(output, &checksum);
             }
         }
@@ -143,7 +160,15 @@ impl PointGetExecutor {
         output_columns: Vec<HandleOutputColumn>,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
-        Self::new(meta, table, store, Some(handle), None, output_columns, decode_context)
+        Self::new(
+            meta,
+            table,
+            store,
+            Some(handle),
+            None,
+            output_columns,
+            decode_context,
+        )
     }
 
     /// Go `buildPointGet` over a unique-index plan.
@@ -157,7 +182,15 @@ impl PointGetExecutor {
         output_columns: Vec<HandleOutputColumn>,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
-        Self::new(meta, table, store, None, Some((index_id, index_values)), output_columns, decode_context)
+        Self::new(
+            meta,
+            table,
+            store,
+            None,
+            Some((index_id, index_values)),
+            output_columns,
+            decode_context,
+        )
     }
 
     fn new(
@@ -169,10 +202,14 @@ impl PointGetExecutor {
         output_columns: Vec<HandleOutputColumn>,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
-        let projection = output_columns.iter().map(|output| match output {
-            HandleOutputColumn::Stored(offset) => Some(*offset),
-            _ => None,
-        }).collect::<Option<Vec<_>>>().and_then(|offsets| table.point_row_projection(&offsets));
+        let projection = output_columns
+            .iter()
+            .map(|output| match output {
+                HandleOutputColumn::Stored(offset) => Some(*offset),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+            .and_then(|offsets| table.point_row_projection(&offsets));
         Self {
             meta,
             table,
@@ -208,7 +245,10 @@ impl PointGetExecutor {
 
     /// Go `!StmtCtx.WeakConsistency`: the reporter a missing row answers.
     #[must_use]
-    pub(crate) fn with_consistency_report(mut self, report: Option<crate::admin_check::ReportContext>) -> Self {
+    pub(crate) fn with_consistency_report(
+        mut self,
+        report: Option<crate::admin_check::ReportContext>,
+    ) -> Self {
         self.consistency_report = report;
         self
     }
@@ -235,14 +275,21 @@ impl PointGetExecutor {
             let handle = self
                 .table
                 .common_handle_from_values(index_values, &zone)
-                .map_err(|error| ExecError::unsupported(format!("common primary key encoding failed: {error:?}")))?;
+                .map_err(|error| {
+                    ExecError::unsupported(format!("common primary key encoding failed: {error:?}"))
+                })?;
             return Ok(Some((handle, None)));
         }
         // Go `EncodeUniqueIndexKey`.
-        let idx_keys = match self.table.encode_unique_index_key(index_id, index_values, &zone) {
+        let idx_keys = match self
+            .table
+            .encode_unique_index_key(index_id, index_values, &zone)
+        {
             Ok(keys) => Some(keys),
             Err(error) if self.lock.is_some() => {
-                return Err(ExecError::unsupported(format!("unique index key encoding failed: {error:?}")));
+                return Err(ExecError::unsupported(format!(
+                    "unique index key encoding failed: {error:?}"
+                )));
             }
             Err(_) => None,
         };
@@ -259,8 +306,12 @@ impl PointGetExecutor {
             let snapshot = self
                 .table
                 .lookup_unique_with_partition(&mut *self.store, index_id, index_values, &zone)
-                .map_err(|error| ExecError::unsupported(format!("unique index lookup failed: {error:?}")))?;
-            if snapshot.is_some_and(|(_, partition)| partition.is_some_and(|pid| ignored.contains(&pid))) {
+                .map_err(|error| {
+                    ExecError::unsupported(format!("unique index lookup failed: {error:?}"))
+                })?;
+            if snapshot
+                .is_some_and(|(_, partition)| partition.is_some_and(|pid| ignored.contains(&pid)))
+            {
                 return Ok(None);
             }
         }
@@ -270,11 +321,15 @@ impl PointGetExecutor {
         if let (Some(lock), Some(keys)) = (self.lock.clone(), idx_keys.as_ref()) {
             lock.lock(&mut *self.store, keys, lock.read_committed)?;
         }
-        let idx_key = idx_keys.and_then(|keys| keys.into_iter().next()).map(|key| key.as_bytes().to_vec());
+        let idx_key = idx_keys
+            .and_then(|keys| keys.into_iter().next())
+            .map(|key| key.as_bytes().to_vec());
         let found = self
             .table
             .lookup_unique_with_partition(&mut *self.store, index_id, index_values, &zone)
-            .map_err(|error| ExecError::unsupported(format!("unique index lookup failed: {error:?}")))?;
+            .map_err(|error| {
+                ExecError::unsupported(format!("unique index lookup failed: {error:?}"))
+            })?;
         if found.is_some() {
             // Go: "The injection is used to simulate following scenario: 1.
             // Session A create a point get query but pause before second time
@@ -283,11 +338,20 @@ impl PointGetExecutor {
             // get retrieve data from backend after step 2 finished". Go closes
             // the channel the statement's ctx carries; here the test registers
             // that signal as step1's call.
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pointGetRepeatableReadTest-step1", |_| {
-                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/pointGetRepeatableReadTest-step1", &mut ());
-                // Go: "Wait `UPDATE` finished".
-                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pointGetRepeatableReadTest-step2", |_| {});
-            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/executor/pointGetRepeatableReadTest-step1",
+                |_| {
+                    tidb_failpoint::inject_call(
+                        "github.com/pingcap/tidb/pkg/executor/pointGetRepeatableReadTest-step1",
+                        &mut (),
+                    );
+                    // Go: "Wait `UPDATE` finished".
+                    tidb_failpoint::inject(
+                        "github.com/pingcap/tidb/pkg/executor/pointGetRepeatableReadTest-step2",
+                        |_| {},
+                    );
+                },
+            );
         }
         // Go `checkGlobalIndexPartition`: the entry's partition must be one
         // the statement names and one the running DDL does not hide.
@@ -313,7 +377,11 @@ impl PointGetExecutor {
             Ok(handle) => handle,
             Err(error) => return ExecError::unsupported(format!("{error:?}")),
         };
-        let Some(index) = self.table.plan_indexes().find(|index| index.read().id == index_id) else {
+        let Some(index) = self
+            .table
+            .plan_indexes()
+            .find(|index| index.read().id == index_id)
+        else {
             return ExecError::internal("a unique-index point get lost its index");
         };
         let tbl = self.table.meta().read().clone();
@@ -328,7 +396,10 @@ impl PointGetExecutor {
             enable_redact_log: report.enable_redact_log.clone(),
             storage: report.storage.clone(),
         };
-        let empty = tidb_logutil_consistency::RecordData { handle: kv_handle.clone(), values: Vec::new() };
+        let empty = tidb_logutil_consistency::RecordData {
+            handle: kv_handle.clone(),
+            values: Vec::new(),
+        };
         let handles = [kv_handle];
         ExecError::from(reporter.report_lookup_inconsistent(1, 0, &handles, &handles, &[empty]))
     }
@@ -354,27 +425,37 @@ impl Executor for PointGetExecutor {
                 // (`IDsInDDLToIgnore`) finds no row.
                 let ignored = ids_in_ddl_to_ignore(&self.table);
                 if !ignored.is_empty() {
-                    let kept: Vec<i64> =
-                        self.table.record_physical_ids().into_iter().filter(|id| !ignored.contains(id)).collect();
+                    let kept: Vec<i64> = self
+                        .table
+                        .record_physical_ids()
+                        .into_iter()
+                        .filter(|id| !ignored.contains(id))
+                        .collect();
                     if kept.is_empty() {
                         return Ok(());
                     }
                     self.table.restrict_read_to_partitions(&kept);
                 }
-                self.handle.clone().ok_or_else(|| ExecError::unsupported("a point get lost its retained handle"))?
+                self.handle
+                    .clone()
+                    .ok_or_else(|| ExecError::unsupported("a point get lost its retained handle"))?
             }
-            Some((index_id, index_values)) => match self.handle_from_index(index_id, &index_values)? {
-                Some((handle, key)) => {
-                    idx_key = key;
-                    handle
+            Some((index_id, index_values)) => {
+                match self.handle_from_index(index_id, &index_values)? {
+                    Some((handle, key)) => {
+                        idx_key = key;
+                        handle
+                    }
+                    None => return Ok(()),
                 }
-                None => return Ok(()),
-            },
+            }
         };
         // Go `getAndLock`: "Lock the key before get in RR isolation, then get
         // will get the value from the cache"; read committed locks the key
         // only if it exists (`lockKeyIfExists`).
-        let record_keys = self.table.record_lock_keys(std::slice::from_ref(&handle), None);
+        let record_keys = self
+            .table
+            .record_lock_keys(std::slice::from_ref(&handle), None);
         if let (Some(lock), Some(keys)) = (self.lock.clone(), record_keys.as_ref()) {
             lock.lock(&mut *self.store, keys, lock.read_committed)?;
         }
@@ -389,17 +470,25 @@ impl Executor for PointGetExecutor {
             if let (Some((index_id, _)), Some(report)) = (&self.idx, &self.consistency_report) {
                 if !is_common_handle_read(&self.table, *index_id) {
                     let record_key = record_keys
-                        .or_else(|| self.table.record_lock_keys(std::slice::from_ref(&handle), None))
+                        .or_else(|| {
+                            self.table
+                                .record_lock_keys(std::slice::from_ref(&handle), None)
+                        })
                         .and_then(|keys| keys.into_iter().next())
                         .map(|key| key.as_bytes().to_vec());
-                    return Err(self.report_missing_row(report, *index_id, &handle, record_key, idx_key));
+                    return Err(
+                        self.report_missing_row(report, *index_id, &handle, record_key, idx_key)
+                    );
                 }
             }
             return Ok(());
         };
         self.table.note_keys_read(1).map_err(ExecError::from)?;
         if let Some(projection) = &self.projection {
-            if projection.try_append_v2_row(&value, req).map_err(ExecError::from)? {
+            if projection
+                .try_append_v2_row(&value, req)
+                .map_err(ExecError::from)?
+            {
                 self.produced.set(self.produced.get() + 1);
                 return Ok(());
             }
@@ -407,7 +496,16 @@ impl Executor for PointGetExecutor {
         let row = tidb_table::tables::PointRowDecoder::new(&self.table)
             .decode(&self.table, &handle, &value, &self.decode_context)
             .map_err(ExecError::from)?;
-        append_point_row(&self.table, &self.output_columns, None, &self.decode_context, req, &handle, &row, &value)?;
+        append_point_row(
+            &self.table,
+            &self.output_columns,
+            None,
+            &self.decode_context,
+            req,
+            &handle,
+            &row,
+            &value,
+        )?;
         self.produced.set(self.produced.get() + 1);
         Ok(())
     }
@@ -437,7 +535,9 @@ impl Executor for PointGetExecutor {
         self.meta.new_chunk()
     }
 
-    fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
+    fn table_access(
+        &mut self,
+    ) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
         Some(self)
     }
 }

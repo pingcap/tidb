@@ -311,7 +311,11 @@ impl SnapClient {
     ///
     /// # Errors
     /// The collector cannot be built, or the restore is incremental.
-    pub fn install_pitr_support(&mut self, ctx: &Context, mut deps: super::pitr_collector::PitrCollDep) -> Result<()> {
+    pub fn install_pitr_support(
+        &mut self,
+        ctx: &Context,
+        mut deps: super::pitr_collector::PitrCollDep,
+    ) -> Result<()> {
         deps.load_max_copy_concurrency(ctx, self.concurrency_per_store)?;
         let collector = super::pitr_collector::new_pitr_coll(ctx, &deps)?;
         if !collector.enabled() {
@@ -334,9 +338,14 @@ impl SnapClient {
             );
         }
         collector.set_restore_uuid(restore_uuid);
-        let importer = self.importer.as_ref().ok_or_else(|| errors::errorf("the importer is not initialized"))?;
+        let importer = self
+            .importer
+            .as_ref()
+            .ok_or_else(|| errors::errorf("the importer is not initialized"))?;
         let on_batch = collector.clone();
-        importer.add_before_ingest_callback(Box::new(move |ctx, file_sets| on_batch.on_batch(ctx, file_sets)));
+        importer.add_before_ingest_callback(Box::new(move |ctx, file_sets| {
+            on_batch.on_batch(ctx, file_sets)
+        }));
         importer.add_close_callback(Box::new(move |_| collector.close()));
         Ok(())
     }

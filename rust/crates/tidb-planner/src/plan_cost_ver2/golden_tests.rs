@@ -35,8 +35,8 @@
 
 use super::*;
 use tidb_planner_cardinality::row_size::RowSizeColumn;
-use tidb_planner_property::stats_info::{RowSizeColumnStats, RowSizeType};
 use tidb_planner_costusage::COST_FLAG_TRACE;
+use tidb_planner_property::stats_info::{RowSizeColumnStats, RowSizeType};
 
 /// A child cost taken verbatim from a recording, expressed through the source
 /// constructor so no test-only way to build a [`CostVer2`] is introduced.

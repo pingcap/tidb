@@ -57,7 +57,8 @@ fn storage_class_interval_unit(unit: &str) -> Option<StorageClassIntervalUnit> {
 
 fn invalid_spec(message: impl Into<String>) -> MysqlError {
     MysqlError::from_terror(
-        &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(&[message.into().into()]),
+        &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC
+            .gen_with_stack_by_args(&[message.into().into()]),
     )
 }
 
@@ -73,9 +74,14 @@ fn truncate_64(value: &str) -> String {
 /// # Errors
 /// `ErrStorageClassInvalidSpec` for a value starting with `INTERVAL` that is
 /// not `INTERVAL <n> YEAR|QUARTER|MONTH|WEEK|DAY` with a positive `<n>`.
-pub fn parse_storage_class_interval(value: &str) -> Result<Option<StorageClassInterval>, MysqlError> {
+pub fn parse_storage_class_interval(
+    value: &str,
+) -> Result<Option<StorageClassInterval>, MysqlError> {
     let fields = value.split_whitespace().collect::<Vec<_>>();
-    if fields.first().is_none_or(|first| !first.eq_ignore_ascii_case("INTERVAL")) {
+    if fields
+        .first()
+        .is_none_or(|first| !first.eq_ignore_ascii_case("INTERVAL"))
+    {
         return Ok(None);
     }
     let invalid = || {
@@ -129,9 +135,14 @@ impl StorageClassInterval {
             }
             StorageClassIntervalUnit::Day => days = self.count,
         }
-        let now = now.naive_utc().with_nanosecond(0).expect("zero nanoseconds is valid");
+        let now = now
+            .naive_utc()
+            .with_nanosecond(0)
+            .expect("zero nanoseconds is valid");
         let core = core_time_from_naive(now);
-        let less_than = core.add_date(-years, -months, -days).map_err(|_| out_of_range())?;
+        let less_than = core
+            .add_date(-years, -months, -days)
+            .map_err(|_| out_of_range())?;
         if less_than.year() < 1 {
             return Err(out_of_range());
         }
@@ -158,13 +169,17 @@ fn core_time_from_naive(time: NaiveDateTime) -> CoreTime {
 }
 
 fn naive_from_core_time(time: CoreTime) -> Option<NaiveDateTime> {
-    chrono::NaiveDate::from_ymd_opt(i32::from(time.year()), u32::from(time.month()), u32::from(time.day()))?
-        .and_hms_micro_opt(
-            u32::from(time.hour()),
-            u32::from(time.minute()),
-            u32::from(time.second()),
-            time.microsecond(),
-        )
+    chrono::NaiveDate::from_ymd_opt(
+        i32::from(time.year()),
+        u32::from(time.month()),
+        u32::from(time.day()),
+    )?
+    .and_hms_micro_opt(
+        u32::from(time.hour()),
+        u32::from(time.minute()),
+        u32::from(time.second()),
+        time.microsecond(),
+    )
 }
 
 /// Go `storageClassIntervalNow`: the time interval selectors are evaluated
@@ -172,7 +187,10 @@ fn naive_from_core_time(time: CoreTime) -> Option<NaiveDateTime> {
 #[must_use]
 pub fn storage_class_interval_now() -> DateTime<Utc> {
     let mut now = Utc::now();
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/mockStorageClassIntervalNow", &mut now);
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/ddl/mockStorageClassIntervalNow",
+        &mut now,
+    );
     now
 }
 
@@ -226,9 +244,8 @@ pub fn get_storage_class_interval_key_kind(
             let expr = tidb_model::generated_expr::parse_expression(key.expr)
                 .map_err(|_| err_storage_class_interval_unsupported_partition())?;
             let (name, args) = match unwrap_parentheses(&expr) {
-                tidb_ast::Expr::Func { name, args, .. } | tidb_ast::Expr::GenericFuncCall { name, args, .. } => {
-                    (name, args)
-                }
+                tidb_ast::Expr::Func { name, args, .. }
+                | tidb_ast::Expr::GenericFuncCall { name, args, .. } => (name, args),
                 _ => return Err(err_storage_class_interval_unsupported_partition()),
             };
             if !matches!(args.as_slice(), [tidb_ast::Expr::Column(_)]) {
@@ -258,10 +275,17 @@ pub fn check_storage_class_rules_for_new_partition_key(
     old_tb_info: &TableInfo,
     new_tb_info: &TableInfo,
 ) -> Result<(), MysqlError> {
-    let old_partition = old_tb_info.partition.as_ref().map(|partition| partition.read().clone());
-    let new_partition = new_tb_info.partition.as_ref().map(|partition| partition.read().clone());
+    let old_partition = old_tb_info
+        .partition
+        .as_ref()
+        .map(|partition| partition.read().clone());
+    let new_partition = new_tb_info
+        .partition
+        .as_ref()
+        .map(|partition| partition.read().clone());
     if !storage_class_partition_key_changed(old_partition.as_ref(), new_partition.as_ref())
-        || (is_storage_class_string_range_key(old_tb_info) && is_storage_class_string_range_key(new_tb_info))
+        || (is_storage_class_string_range_key(old_tb_info)
+            && is_storage_class_string_range_key(new_tb_info))
     {
         return Ok(());
     }
@@ -273,7 +297,10 @@ pub fn check_storage_class_rules_for_new_partition_key(
 
 /// Go `storageClassPartitionKeyChanged`.
 #[must_use]
-pub fn storage_class_partition_key_changed(old: Option<&PartitionInfo>, new: Option<&PartitionInfo>) -> bool {
+pub fn storage_class_partition_key_changed(
+    old: Option<&PartitionInfo>,
+    new: Option<&PartitionInfo>,
+) -> bool {
     let (Some(old), Some(new)) = (old, new) else {
         return true;
     };
@@ -287,7 +314,10 @@ pub fn storage_class_partition_key_changed(old: Option<&PartitionInfo>, new: Opt
         return true;
     }
     let (old_columns, new_columns) = (old.columns.snapshot(), new.columns.snapshot());
-    old_columns.iter().zip(&new_columns).any(|(old, new)| old.lowercase() != new.lowercase())
+    old_columns
+        .iter()
+        .zip(&new_columns)
+        .any(|(old, new)| old.lowercase() != new.lowercase())
 }
 
 /// Go `isStorageClassStringRangeKey`: `tb_info` is partitioned by RANGE
@@ -331,13 +361,16 @@ pub fn convert_storage_class_interval_to_less_than(
     let less_than = interval.less_than_time(now)?;
     let less_than_datetime = Time::new(core_time_from_naive(less_than), TimeType::DateTime, 6)
         .expect("a DATETIME(6) built from a calendar time is valid");
-    let zero_date = Time::new(CoreTime::default(), TimeType::Date, 0).expect("the zero date is valid");
+    let zero_date =
+        Time::new(CoreTime::default(), TimeType::Date, 0).expect("the zero date is valid");
     // Each key function rounds the less_than time down, the same way it maps a
     // row, so a partition matches only if all its values are before that time.
     Ok(match kind {
-        StorageClassIntervalKeyKind::ToDays => tidb_datatype::timestamp_diff("DAY", zero_date, less_than_datetime)
-            .expect("DAY is a TIMESTAMPDIFF unit")
-            .to_string(),
+        StorageClassIntervalKeyKind::ToDays => {
+            tidb_datatype::timestamp_diff("DAY", zero_date, less_than_datetime)
+                .expect("DAY is a TIMESTAMPDIFF unit")
+                .to_string()
+        }
         StorageClassIntervalKeyKind::ToSeconds => {
             tidb_datatype::timestamp_diff("SECOND", zero_date, less_than_datetime)
                 .expect("SECOND is a TIMESTAMPDIFF unit")
@@ -368,7 +401,9 @@ pub fn check_storage_class_interval_def(def: &StorageClassDef) -> Result<(), Mys
         return Err(invalid_spec("'less_than' interval only supports tier 'IA'"));
     }
     if !def.transitions().is_empty() {
-        return Err(invalid_spec("can not specify 'less_than' interval and 'transitions' together"));
+        return Err(invalid_spec(
+            "can not specify 'less_than' interval and 'transitions' together",
+        ));
     }
     Ok(())
 }
@@ -397,14 +432,19 @@ fn is_storage_class_date_literal(value: &str) -> bool {
 /// # Errors
 /// `ErrEngineAttributeInvalidFormat` for an unparsable attribute, else
 /// `ErrStorageClassInvalidSpec`.
-pub fn check_storage_class_less_than_partition_key(engine_attribute: &str, tb_info: &TableInfo) -> Result<(), MysqlError> {
+pub fn check_storage_class_less_than_partition_key(
+    engine_attribute: &str,
+    tb_info: &TableInfo,
+) -> Result<(), MysqlError> {
     let Some(partition) = tb_info.partition.as_ref() else {
         return Ok(());
     };
     if engine_attribute.is_empty() {
         return Ok(());
     }
-    let Some(defs) = crate::storage_class::get_storage_class_settings_from_table_info(engine_attribute)? else {
+    let Some(defs) =
+        crate::storage_class::get_storage_class_settings_from_table_info(engine_attribute)?
+    else {
         return Ok(());
     };
     let partition = partition.read().clone();
@@ -447,7 +487,10 @@ pub fn check_storage_class_less_than_partition_key(engine_attribute: &str, tb_in
         };
         check_storage_class_interval_def(def)?;
         let spec = spec()?;
-        get_storage_class_interval_key_kind(StorageClassPartitionKey { kind: &spec.kind, expr: &partition.expr })?;
+        get_storage_class_interval_key_kind(StorageClassPartitionKey {
+            kind: &spec.kind,
+            expr: &partition.expr,
+        })?;
         // An out-of-range interval does not depend on the time, so reject it
         // now rather than when a partition first reaches the rule.
         interval.less_than_time(storage_class_interval_now())?;
@@ -462,12 +505,16 @@ pub fn check_storage_class_less_than_partition_key(engine_attribute: &str, tb_in
 /// # Errors
 /// The server-info read error, or `ErrGeneralUnsupportedDDL` while a node
 /// does not advertise `StorageClassInterval`.
-pub fn check_storage_class_interval_compatibility(engine_attribute: &str) -> Result<(), MysqlError> {
+pub fn check_storage_class_interval_compatibility(
+    engine_attribute: &str,
+) -> Result<(), MysqlError> {
     if engine_attribute.is_empty() {
         return Ok(());
     }
     // A malformed rule is reported by the other admission checks or the job.
-    let Ok(Some(defs)) = crate::storage_class::get_storage_class_settings_from_table_info(engine_attribute) else {
+    let Ok(Some(defs)) =
+        crate::storage_class::get_storage_class_settings_from_table_info(engine_attribute)
+    else {
         return Ok(());
     };
     let has_interval = defs.iter().any(|def| {
@@ -487,7 +534,10 @@ pub fn check_storage_class_interval_compatibility(engine_attribute: &str) -> Res
             "cannot determine whether all TiDB nodes support storage class interval selectors",
         ));
     }
-    if servers.values().any(|server| !server.static_info.storage_class_interval) {
+    if servers
+        .values()
+        .any(|server| !server.static_info.storage_class_interval)
+    {
         return Err(unsupported(
             "some TiDB nodes do not support storage class interval selectors; finish upgrading all nodes before using them",
         ));
@@ -507,22 +557,34 @@ mod tests {
     }
 
     fn utc(text: &str) -> DateTime<Utc> {
-        NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").unwrap().and_utc()
+        NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .and_utc()
     }
 
     /// Go `buildStorageClassTableInfo`.
     fn table_info(sql: &str) -> TableInfo {
-        let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(sql).unwrap() else { panic!("{sql} is DDL") };
-        let tidb_ast::DdlStmt::CreateTable(create) = ddl.as_ref() else { panic!("{sql} creates a table") };
+        let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(sql).unwrap() else {
+            panic!("{sql} is DDL")
+        };
+        let tidb_ast::DdlStmt::CreateTable(create) = ddl.as_ref() else {
+            panic!("{sql} creates a table")
+        };
         let ctx = tidb_metabuild::Context::new([]);
-        let mut info =
-            crate::table_info_build::build_table_info_from_ast(create, "utf8mb4", "utf8mb4_bin", &ctx, false)
-                .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        let mut info = crate::table_info_build::build_table_info_from_ast(
+            create,
+            "utf8mb4",
+            "utf8mb4_bin",
+            &ctx,
+            false,
+        )
+        .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
         // Go `BuildTableInfoFromAST` resolves the partitions' storage classes.
         if let Some(partition) = info.partition.clone() {
             let partition = partition.read().clone();
             let columns = info.columns.iter_deref().collect::<Vec<_>>();
-            let spec = tidb_table::table_from_meta::partition_spec_for(&columns, &partition).unwrap();
+            let spec =
+                tidb_table::table_from_meta::partition_spec_for(&columns, &partition).unwrap();
             let mut definitions = partition.definitions.snapshot();
             crate::storage_class::rebuild_storage_class_for_partitions(
                 &info.engine_attribute,
@@ -541,29 +603,49 @@ mod tests {
 
     fn with_key<T>(info: &TableInfo, f: impl FnOnce(StorageClassPartitionKey<'_>) -> T) -> T {
         let Some(partition) = info.partition.as_ref() else {
-            return f(StorageClassPartitionKey { kind: &PartitionKind::None, expr: "" });
+            return f(StorageClassPartitionKey {
+                kind: &PartitionKind::None,
+                expr: "",
+            });
         };
         let partition = partition.read().clone();
         let columns = info.columns.iter_deref().collect::<Vec<_>>();
         let spec = tidb_table::table_from_meta::partition_spec_for(&columns, &partition).unwrap();
-        f(StorageClassPartitionKey { kind: &spec.kind, expr: &partition.expr })
+        f(StorageClassPartitionKey {
+            kind: &spec.kind,
+            expr: &partition.expr,
+        })
     }
 
     /// Go `evalStorageClassTiers`.
-    fn eval_tiers(info: &TableInfo, storage_class: &str, now: DateTime<Utc>) -> BTreeMap<String, String> {
-        let defs = crate::storage_class::build_storage_class_settings_from_json(Some(storage_class.as_bytes())).unwrap();
-        let definitions = info.partition.as_ref().unwrap().read().definitions.snapshot();
+    fn eval_tiers(
+        info: &TableInfo,
+        storage_class: &str,
+        now: DateTime<Utc>,
+    ) -> BTreeMap<String, String> {
+        let defs = crate::storage_class::build_storage_class_settings_from_json(Some(
+            storage_class.as_bytes(),
+        ))
+        .unwrap();
+        let definitions = info
+            .partition
+            .as_ref()
+            .unwrap()
+            .read()
+            .definitions
+            .snapshot();
         let refs = definitions.iter().collect::<Vec<_>>();
         let ctx = tidb_metabuild::Context::new([]);
         with_key(info, |key| {
-            let evaluator = StorageClassPartitionEvaluator::new(key, &refs, &defs, now, &ctx).unwrap();
+            let evaluator =
+                StorageClassPartitionEvaluator::new(key, &refs, &defs, now, &ctx).unwrap();
             definitions
                 .iter()
                 .map(|definition| {
-                    let tier = evaluator
-                        .matching_def(definition)
-                        .unwrap()
-                        .map_or(tidb_model::engine_attribute::STORAGE_CLASS_TIER_DEFAULT, |def| def.tier());
+                    let tier = evaluator.matching_def(definition).unwrap().map_or(
+                        tidb_model::engine_attribute::STORAGE_CLASS_TIER_DEFAULT,
+                        |def| def.tier(),
+                    );
                     (definition.name.lowercase().to_owned(), tier.to_owned())
                 })
                 .collect()
@@ -576,24 +658,65 @@ mod tests {
         for (value, count, unit) in [
             ("INTERVAL 3 YEAR", 3, StorageClassIntervalUnit::Year),
             ("interval 1 quarter", 1, StorageClassIntervalUnit::Quarter),
-            ("  Interval   12  Month ", 12, StorageClassIntervalUnit::Month),
+            (
+                "  Interval   12  Month ",
+                12,
+                StorageClassIntervalUnit::Month,
+            ),
             ("INTERVAL 2 WEEK", 2, StorageClassIntervalUnit::Week),
             ("INTERVAL 90 DAY", 90, StorageClassIntervalUnit::Day),
-            ("INTERVAL 3650000 DAY", 3_650_000, StorageClassIntervalUnit::Day),
+            (
+                "INTERVAL 3650000 DAY",
+                3_650_000,
+                StorageClassIntervalUnit::Day,
+            ),
         ] {
-            assert_eq!(interval(value), StorageClassInterval { count, unit }, "{value}");
+            assert_eq!(
+                interval(value),
+                StorageClassInterval { count, unit },
+                "{value}"
+            );
         }
-        for literal in ["2023-01-01", "'2023-01-01'", "100", "MAXVALUE", "", "INTERVALS 3 YEAR", "TO_DAYS('2023-01-01')"] {
-            assert_eq!(parse_storage_class_interval(literal).unwrap(), None, "{literal}");
+        for literal in [
+            "2023-01-01",
+            "'2023-01-01'",
+            "100",
+            "MAXVALUE",
+            "",
+            "INTERVALS 3 YEAR",
+            "TO_DAYS('2023-01-01')",
+        ] {
+            assert_eq!(
+                parse_storage_class_interval(literal).unwrap(),
+                None,
+                "{literal}"
+            );
         }
         for invalid in [
-            "INTERVAL", "INTERVAL 3", "INTERVAL YEAR", "INTERVAL 0 DAY", "INTERVAL -1 DAY", "INTERVAL +1 DAY",
-            "INTERVAL 1.5 DAY", "INTERVAL 1 HOUR", "INTERVAL 1 SECOND", "INTERVAL 1 DAYS", "INTERVAL 1 DAY + 1",
-            "INTERVAL 1 DAY 1", "INTERVAL @n DAY", "INTERVAL (SELECT 1) DAY", "INTERVAL a DAY",
-            "INTERVAL 99999999999999999999 DAY", "INTERVAL '3' YEAR",
+            "INTERVAL",
+            "INTERVAL 3",
+            "INTERVAL YEAR",
+            "INTERVAL 0 DAY",
+            "INTERVAL -1 DAY",
+            "INTERVAL +1 DAY",
+            "INTERVAL 1.5 DAY",
+            "INTERVAL 1 HOUR",
+            "INTERVAL 1 SECOND",
+            "INTERVAL 1 DAYS",
+            "INTERVAL 1 DAY + 1",
+            "INTERVAL 1 DAY 1",
+            "INTERVAL @n DAY",
+            "INTERVAL (SELECT 1) DAY",
+            "INTERVAL a DAY",
+            "INTERVAL 99999999999999999999 DAY",
+            "INTERVAL '3' YEAR",
         ] {
             let error = parse_storage_class_interval(invalid).unwrap_err();
-            assert!(error.message.contains("invalid 'less_than' interval"), "{invalid}: {}", error.message);
+            assert!(
+                error.message.contains("invalid 'less_than' interval"),
+                "{invalid}: {}",
+                error.message
+            );
         }
     }
 
@@ -601,14 +724,42 @@ mod tests {
     #[test]
     fn less_than_time_follows_go() {
         for (now, value, expected) in [
-            (utc("2026-10-31 18:00:00"), "INTERVAL 3 YEAR", "2023-10-31 18:00:00"),
+            (
+                utc("2026-10-31 18:00:00"),
+                "INTERVAL 3 YEAR",
+                "2023-10-31 18:00:00",
+            ),
             // MySQL month-end semantics: clamp to the last day of the month.
-            (utc("2024-03-31 00:00:00"), "INTERVAL 1 MONTH", "2024-02-29 00:00:00"),
-            (utc("2023-03-31 00:00:00"), "INTERVAL 1 MONTH", "2023-02-28 00:00:00"),
-            (utc("2024-02-29 12:00:00"), "INTERVAL 1 YEAR", "2023-02-28 12:00:00"),
-            (utc("2026-05-31 00:00:00"), "INTERVAL 1 QUARTER", "2026-02-28 00:00:00"),
-            (utc("2026-01-07 00:00:00"), "INTERVAL 2 WEEK", "2025-12-24 00:00:00"),
-            (utc("2026-03-01 00:00:00"), "INTERVAL 1 DAY", "2026-02-28 00:00:00"),
+            (
+                utc("2024-03-31 00:00:00"),
+                "INTERVAL 1 MONTH",
+                "2024-02-29 00:00:00",
+            ),
+            (
+                utc("2023-03-31 00:00:00"),
+                "INTERVAL 1 MONTH",
+                "2023-02-28 00:00:00",
+            ),
+            (
+                utc("2024-02-29 12:00:00"),
+                "INTERVAL 1 YEAR",
+                "2023-02-28 12:00:00",
+            ),
+            (
+                utc("2026-05-31 00:00:00"),
+                "INTERVAL 1 QUARTER",
+                "2026-02-28 00:00:00",
+            ),
+            (
+                utc("2026-01-07 00:00:00"),
+                "INTERVAL 2 WEEK",
+                "2025-12-24 00:00:00",
+            ),
+            (
+                utc("2026-03-01 00:00:00"),
+                "INTERVAL 1 DAY",
+                "2026-02-28 00:00:00",
+            ),
             // The less_than time is always computed in UTC.
             (
                 chrono::FixedOffset::east_opt(8 * 3600)
@@ -620,7 +771,11 @@ mod tests {
                 "2023-10-31 18:00:00",
             ),
         ] {
-            assert_eq!(interval(value).less_than_time(now).unwrap(), utc(expected).naive_utc(), "{now} - {value}");
+            assert_eq!(
+                interval(value).less_than_time(now).unwrap(),
+                utc(expected).naive_utc(),
+                "{now} - {value}"
+            );
         }
         // Truncated to the second, as a TTL expire time.
         assert_eq!(
@@ -630,12 +785,23 @@ mod tests {
             utc("2026-03-01 10:00:01").naive_utc()
         );
         for out_of_range in [
-            "INTERVAL 2027 YEAR", "INTERVAL 3650001 DAY", "INTERVAL 9000000000000000000 WEEK", "INTERVAL 99999999999 YEAR",
+            "INTERVAL 2027 YEAR",
+            "INTERVAL 3650001 DAY",
+            "INTERVAL 9000000000000000000 WEEK",
+            "INTERVAL 99999999999 YEAR",
             // Longer than a time.Duration can hold, and WEEK or QUARTER counts whose product overflows.
-            "INTERVAL 400 YEAR", "INTERVAL 2635249153387078803 WEEK", "INTERVAL 3074457345618258603 QUARTER",
+            "INTERVAL 400 YEAR",
+            "INTERVAL 2635249153387078803 WEEK",
+            "INTERVAL 3074457345618258603 QUARTER",
         ] {
-            let error = interval(out_of_range).less_than_time(utc("2026-01-01 00:00:00")).unwrap_err();
-            assert!(error.message.contains("out of range"), "{out_of_range}: {}", error.message);
+            let error = interval(out_of_range)
+                .less_than_time(utc("2026-01-01 00:00:00"))
+                .unwrap_err();
+            assert!(
+                error.message.contains("out of range"),
+                "{out_of_range}: {}",
+                error.message
+            );
         }
     }
 
@@ -680,7 +846,10 @@ mod tests {
         let now = utc("2026-10-31 18:00:00");
         let rule = r#"{"tier":"IA","less_than":"INTERVAL 3 YEAR"}"#;
         let tiers = |pairs: &[(&str, &str)]| {
-            pairs.iter().map(|(name, tier)| ((*name).to_owned(), (*tier).to_owned())).collect::<BTreeMap<_, _>>()
+            pairs
+                .iter()
+                .map(|(name, tier)| ((*name).to_owned(), (*tier).to_owned()))
+                .collect::<BTreeMap<_, _>>()
         };
         let cases = [
             (
@@ -722,7 +891,11 @@ partition pmax values less than maxvalue)",
             ),
         ];
         for (create, expected) in &cases {
-            assert_eq!(&eval_tiers(&table_info(create), rule, now), expected, "{create}");
+            assert_eq!(
+                &eval_tiers(&table_info(create), rule, now),
+                expected,
+                "{create}"
+            );
         }
         // names_in wins over an interval rule wherever it is listed; a literal
         // less_than keeps its position in the rule order.
@@ -733,7 +906,12 @@ partition pmax values less than maxvalue)",
         ] {
             assert_eq!(
                 eval_tiers(&info, rule, now),
-                tiers(&[("p202310", "STANDARD"), ("p20231031", "IA"), ("p202311", "IA"), ("pmax", "IA")]),
+                tiers(&[
+                    ("p202310", "STANDARD"),
+                    ("p20231031", "IA"),
+                    ("p202311", "IA"),
+                    ("pmax", "IA")
+                ]),
                 "{rule}"
             );
         }
@@ -748,14 +926,21 @@ partition pmax values less than maxvalue)",
 partition p0 values less than ('2020-01-01'))",
         );
         let admit = |storage_class: &str| {
-            check_storage_class_less_than_partition_key(&format!(r#"{{"storage_class": {storage_class}}}"#), &info)
+            check_storage_class_less_than_partition_key(
+                &format!(r#"{{"storage_class": {storage_class}}}"#),
+                &info,
+            )
         };
         for storage_class in [
             r#"{"tier":"STANDARD","less_than":"INTERVAL 1 YEAR"}"#,
             r#"[{"tier":"IA"},{"tier":"STANDARD","less_than":"INTERVAL 1 YEAR"}]"#,
         ] {
             let error = admit(storage_class).unwrap_err();
-            assert!(error.message.contains("only supports tier 'IA'"), "{storage_class}: {}", error.message);
+            assert!(
+                error.message.contains("only supports tier 'IA'"),
+                "{storage_class}: {}",
+                error.message
+            );
         }
         admit(r#"{"tier":"IA","less_than":"INTERVAL 1 YEAR","transitions":[{"tier":"IA","after_days":1}]}"#).unwrap_err();
         let transitions = vec![tidb_model::StorageClassTransitRule {
@@ -777,10 +962,18 @@ partition p0 values less than ('2020-01-01'))",
             ..StorageClassDef::default()
         })
         .unwrap_err();
-        assert!(error.message.contains("'transitions' together"), "{}", error.message);
+        assert!(
+            error.message.contains("'transitions' together"),
+            "{}",
+            error.message
+        );
         admit(r#"{"tier":"ia","less_than":"interval 1 year"}"#).unwrap();
         let error = admit(r#"{"tier":"IA","less_than":"INTERVAL 1 HOUR"}"#).unwrap_err();
-        assert!(error.message.contains("invalid 'less_than' interval"), "{}", error.message);
+        assert!(
+            error.message.contains("invalid 'less_than' interval"),
+            "{}",
+            error.message
+        );
         // Stored rules are parsed without the key, so they keep any less_than.
         crate::storage_class::build_storage_class_settings_from_json(Some(
             br#"{"tier":"STANDARD","less_than":"INTERVAL 1 HOUR"}"#,
@@ -801,23 +994,43 @@ partition p0 values less than ('2023-02-01'))",
         );
         let non_partitioned = table_info("create table t (dt date)");
         let attr = |less_than: &str| {
-            format!(r#"{{"storage_class":{{"tier":"IA","less_than":{}}}}}"#, serde_json::to_string(less_than).unwrap())
+            format!(
+                r#"{{"storage_class":{{"tier":"IA","less_than":{}}}}}"#,
+                serde_json::to_string(less_than).unwrap()
+            )
         };
-        for less_than in ["744913", "'744913'", "TO_DAYS('2023-02-01')", "MAXVALUE", "INTERVAL 3 YEAR"] {
+        for less_than in [
+            "744913",
+            "'744913'",
+            "TO_DAYS('2023-02-01')",
+            "MAXVALUE",
+            "INTERVAL 3 YEAR",
+        ] {
             check_storage_class_less_than_partition_key(&attr(less_than), &to_days)
                 .unwrap_or_else(|error| panic!("{less_than}: {}", error.message));
         }
         check_storage_class_less_than_partition_key(&attr("2023-02-01"), &range_columns).unwrap();
         // A date literal on an integer RANGE key would be evaluated as 2023-2-1 = 2020.
-        let range_int =
-            table_info("create table t (id int) partition by range (id) (partition p0 values less than (100))");
+        let range_int = table_info(
+            "create table t (id int) partition by range (id) (partition p0 values less than (100))",
+        );
         for info in [&to_days, &range_int] {
             for less_than in [
-                "2023-02-01", "'2023-02-01'", " 2023-2-1 ", "2023-02-01 10:00:00", "'2023-02-01 10:00:00.5'",
-                "'2023/02/01'", "'2023.02.01'",
+                "2023-02-01",
+                "'2023-02-01'",
+                " 2023-2-1 ",
+                "2023-02-01 10:00:00",
+                "'2023-02-01 10:00:00.5'",
+                "'2023/02/01'",
+                "'2023.02.01'",
             ] {
-                let error = check_storage_class_less_than_partition_key(&attr(less_than), info).unwrap_err();
-                assert!(error.message.contains("is a date"), "{less_than}: {}", error.message);
+                let error = check_storage_class_less_than_partition_key(&attr(less_than), info)
+                    .unwrap_err();
+                assert!(
+                    error.message.contains("is a date"),
+                    "{less_than}: {}",
+                    error.message
+                );
             }
             let error = check_storage_class_less_than_partition_key(
                 r#"{"storage_class":[{"tier":"IA","names_in":["p0"]},{"tier":"IA","less_than":"2023-02-01"}]}"#,
@@ -828,12 +1041,19 @@ partition p0 values less than ('2023-02-01'))",
         }
         check_storage_class_less_than_partition_key(&attr("20230201"), &range_int).unwrap();
         // A nonpartitioned table ignores partition selectors, for example after REMOVE PARTITIONING.
-        check_storage_class_less_than_partition_key(&attr("INTERVAL 3 YEAR"), &non_partitioned).unwrap();
-        check_storage_class_less_than_partition_key(r#"{"storage_class":"IA"}"#, &non_partitioned).unwrap();
+        check_storage_class_less_than_partition_key(&attr("INTERVAL 3 YEAR"), &non_partitioned)
+            .unwrap();
+        check_storage_class_less_than_partition_key(r#"{"storage_class":"IA"}"#, &non_partitioned)
+            .unwrap();
         check_storage_class_less_than_partition_key("", &to_days).unwrap();
     }
 
-    fn def(tier: &str, less_than: Option<&str>, names_in: &[&str], values_in: &[&str]) -> StorageClassDef {
+    fn def(
+        tier: &str,
+        less_than: Option<&str>,
+        names_in: &[&str],
+        values_in: &[&str],
+    ) -> StorageClassDef {
         StorageClassDef {
             tier: tier.to_owned(),
             less_than: less_than.map(str::to_owned),
@@ -845,19 +1065,37 @@ partition p0 values less than ('2023-02-01'))",
 
     /// Go `BuildStorageClassForPartitions` over `info`'s definitions, as tiers
     /// by partition.
-    fn build_tiers(info: &TableInfo, defs: &[StorageClassDef]) -> Result<BTreeMap<String, String>, MysqlError> {
-        let definitions = info.partition.as_ref().unwrap().read().definitions.snapshot();
+    fn build_tiers(
+        info: &TableInfo,
+        defs: &[StorageClassDef],
+    ) -> Result<BTreeMap<String, String>, MysqlError> {
+        let definitions = info
+            .partition
+            .as_ref()
+            .unwrap()
+            .read()
+            .definitions
+            .snapshot();
         let refs = definitions.iter().collect::<Vec<_>>();
         let ctx = tidb_metabuild::Context::new([]);
-        let classes = with_key(info, |key| crate::storage_class::build_storage_class_for_partitions(defs, key, &refs, &ctx))?;
-        Ok(definitions.iter().zip(classes).map(|(definition, (tier, _))| (definition.name.lowercase().to_owned(), tier)).collect())
+        let classes = with_key(info, |key| {
+            crate::storage_class::build_storage_class_for_partitions(defs, key, &refs, &ctx)
+        })?;
+        Ok(definitions
+            .iter()
+            .zip(classes)
+            .map(|(definition, (tier, _))| (definition.name.lowercase().to_owned(), tier))
+            .collect())
     }
 
     /// Go `TestStorageClassNamesInOverridesRangeSelectors`.
     #[test]
     fn names_in_overrides_range_selectors() {
         let tiers = |pairs: &[(&str, &str)]| {
-            pairs.iter().map(|(name, tier)| ((*name).to_owned(), (*tier).to_owned())).collect::<BTreeMap<_, _>>()
+            pairs
+                .iter()
+                .map(|(name, tier)| ((*name).to_owned(), (*tier).to_owned()))
+                .collect::<BTreeMap<_, _>>()
         };
         let (ia, std) = ("IA", "STANDARD");
         let range_table = table_info(
@@ -865,11 +1103,25 @@ partition p0 values less than ('2023-02-01'))",
 partition part1 values less than (100), partition part2 values less than (200), partition part3 values less than (1000))",
         );
         assert_eq!(
-            build_tiers(&range_table, &[def(ia, Some("200"), &[], &[]), def(std, None, &["part1"], &[])]).unwrap(),
+            build_tiers(
+                &range_table,
+                &[
+                    def(ia, Some("200"), &[], &[]),
+                    def(std, None, &["part1"], &[])
+                ]
+            )
+            .unwrap(),
             tiers(&[("part1", std), ("part2", ia), ("part3", std)])
         );
         assert_eq!(
-            build_tiers(&range_table, &[def(std, None, &["part1"], &[]), def(ia, Some("200"), &[], &[])]).unwrap(),
+            build_tiers(
+                &range_table,
+                &[
+                    def(std, None, &["part1"], &[]),
+                    def(ia, Some("200"), &[], &[])
+                ]
+            )
+            .unwrap(),
             tiers(&[("part1", std), ("part2", ia), ("part3", std)])
         );
         let list_table = table_info(
@@ -877,16 +1129,32 @@ partition part1 values less than (100), partition part2 values less than (200), 
 partition p0 values in (1, 2), partition p1 values in (3, 4))",
         );
         assert_eq!(
-            build_tiers(&list_table, &[def(ia, None, &[], &["2", "4"]), def(std, None, &["p0"], &[])]).unwrap(),
+            build_tiers(
+                &list_table,
+                &[
+                    def(ia, None, &[], &["2", "4"]),
+                    def(std, None, &["p0"], &[])
+                ]
+            )
+            .unwrap(),
             tiers(&[("p0", std), ("p1", ia)])
         );
 
         // A new rule with an invalid less_than is rejected even when no
         // partition reaches it, but a stored one does not fail partition
         // maintenance.
-        let one_range = table_info("create table t (id int) partition by range (id) (partition p0 values less than (100))");
+        let one_range = table_info(
+            "create table t (id int) partition by range (id) (partition p0 values less than (100))",
+        );
         assert_eq!(
-            build_tiers(&one_range, &[def(std, Some("MAXVALUE"), &[], &[]), def(ia, Some("abc"), &[], &[])]).unwrap(),
+            build_tiers(
+                &one_range,
+                &[
+                    def(std, Some("MAXVALUE"), &[], &[]),
+                    def(ia, Some("abc"), &[], &[])
+                ]
+            )
+            .unwrap(),
             tiers(&[("p0", std)])
         );
         let error = check_storage_class_less_than_partition_key(
@@ -894,11 +1162,19 @@ partition p0 values in (1, 2), partition p1 values in (3, 4))",
             &one_range,
         )
         .unwrap_err();
-        assert!(error.message.contains("invalid 'less_than' value"), "{}", error.message);
+        assert!(
+            error.message.contains("invalid 'less_than' value"),
+            "{}",
+            error.message
+        );
         let date_table =
             table_info("create table t (d date) partition by range columns (d) (partition p0 values less than ('2020-01-01'))");
         assert_eq!(
-            build_tiers(&date_table, &[def(std, None, &["p0"], &[]), def(ia, Some("abc"), &[], &[])]).unwrap(),
+            build_tiers(
+                &date_table,
+                &[def(std, None, &["p0"], &[]), def(ia, Some("abc"), &[], &[])]
+            )
+            .unwrap(),
             tiers(&[("p0", std)])
         );
         let error = check_storage_class_less_than_partition_key(
@@ -906,7 +1182,11 @@ partition p0 values in (1, 2), partition p1 values in (3, 4))",
             &date_table,
         )
         .unwrap_err();
-        assert!(error.message.contains("invalid 'less_than' value"), "{}", error.message);
+        assert!(
+            error.message.contains("invalid 'less_than' value"),
+            "{}",
+            error.message
+        );
         // DEFAULT is a plain string on a string RANGE COLUMNS key.
         let string_table = table_info(
             "create table t (c varchar(20)) partition by range columns (c) (
@@ -922,8 +1202,11 @@ partition p0 values less than ('A'), partition p1 values less than ('Z'))",
             build_tiers(&string_table, &[def(ia, Some("INTERVAL Z"), &[], &[])]).unwrap(),
             tiers(&[("p0", ia), ("p1", std)])
         );
-        check_storage_class_less_than_partition_key(r#"{"storage_class": {"tier": "IA", "less_than": "INTERVAL Z"}}"#, &string_table)
-            .unwrap_err();
+        check_storage_class_less_than_partition_key(
+            r#"{"storage_class": {"tier": "IA", "less_than": "INTERVAL Z"}}"#,
+            &string_table,
+        )
+        .unwrap_err();
         check_storage_class_less_than_partition_key(
             r#"{"storage_class": {"tier": "IA", "less_than": "INTERVAL 3 YEAR"}}"#,
             &string_table,
@@ -942,7 +1225,11 @@ partition p0 values less than (100), partition p1 values less than (200))",
         let mut plain = resplit.clone_like_go();
         plain.partition = None;
         let error = check_storage_class_rules_for_new_partition_key(&plain, &resplit).unwrap_err();
-        assert!(error.message.contains("invalid 'less_than' value"), "{}", error.message);
+        assert!(
+            error.message.contains("invalid 'less_than' value"),
+            "{}",
+            error.message
+        );
         // A valid interval stored on a string key is a string boundary too.
         assert_eq!(
             build_tiers(&string_table, &[def(ia, Some("INTERVAL 3 YEAR"), &[], &[])]).unwrap(),
@@ -954,12 +1241,20 @@ partition p0 values less than (100), partition p1 values less than (200))",
         assert_eq!(
             build_tiers(
                 &range_table,
-                &[def(std, None, &["part1", "part2", "part3"], &[]), def(ia, Some("INTERVAL 3 YEAR"), &[], &[])]
+                &[
+                    def(std, None, &["part1", "part2", "part3"], &[]),
+                    def(ia, Some("INTERVAL 3 YEAR"), &[], &[])
+                ]
             )
             .unwrap(),
             tiers(&[("part1", std), ("part2", std), ("part3", std)])
         );
-        let error = build_tiers(&range_table, &[def(ia, Some("INTERVAL 3 YEAR"), &[], &[])]).unwrap_err();
-        assert!(error.message.contains("interval only supports"), "{}", error.message);
+        let error =
+            build_tiers(&range_table, &[def(ia, Some("INTERVAL 3 YEAR"), &[], &[])]).unwrap_err();
+        assert!(
+            error.message.contains("interval only supports"),
+            "{}",
+            error.message
+        );
     }
 }

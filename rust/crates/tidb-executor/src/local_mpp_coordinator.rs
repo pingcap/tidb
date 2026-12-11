@@ -32,6 +32,10 @@ use std::time::{Duration, Instant};
 use prost::Message;
 use tidb_distsql::remote_scan::PushdownStatementContext;
 use tidb_kv::store_type::StoreType;
+use tidb_kv::{
+    KeyRange, MppBuildTasksRequest, MppClient, MppError, MppQueryId, MppRpcError, MppStoreTask,
+    MppTaskLocation, MppTaskState, MppVersion, QueryResponseError, QueryResultSubset,
+};
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_physicalop::fragment::{
     generate_root_mpp_tasks, Fragment, MppTaskGeneratorContext,
@@ -39,14 +43,12 @@ use tidb_planner_core_operator_physicalop::fragment::{
 use tidb_planner_core_operator_physicalop::{MppTask, PhysicalPlan, PhysicalTableScan};
 use tidb_proto::mpp::{ReportTaskStatusRequest, TaskMeta};
 use tidb_proto::tipb::{self, EncodeType, ExecType};
-use tidb_kv::{
-    KeyRange, MppBuildTasksRequest, MppClient, MppError, MppQueryId, MppRpcError,
-    MppStoreTask, MppTaskLocation, MppTaskState, MppVersion, QueryResponseError, QueryResultSubset,
-};
 use tikv_client::tikv::Backoffer;
 
 use crate::mpp_coordinator::MppGatherResponse;
-use crate::mppcoordmanager::{CoordinatorUniqueId, MppCoordinator, INSTANCE_MPP_COORDINATOR_MANAGER};
+use crate::mppcoordmanager::{
+    CoordinatorUniqueId, MppCoordinator, INSTANCE_MPP_COORDINATOR_MANAGER,
+};
 use crate::StatementMemory;
 use tidb_driver_error::ExecError;
 
@@ -87,21 +89,26 @@ pub fn update_executor_table_id(
             None
         }
         Ok(ExecType::TypeSelection) => exec.selection.as_mut().and_then(|e| e.child.as_deref_mut()),
-        Ok(ExecType::TypeAggregation | ExecType::TypeStreamAgg) => {
-            exec.aggregation.as_mut().and_then(|e| e.child.as_deref_mut())
-        }
+        Ok(ExecType::TypeAggregation | ExecType::TypeStreamAgg) => exec
+            .aggregation
+            .as_mut()
+            .and_then(|e| e.child.as_deref_mut()),
         Ok(ExecType::TypeTopN) => exec.top_n.as_mut().and_then(|e| e.child.as_deref_mut()),
         Ok(ExecType::TypeLimit) => exec.limit.as_mut().and_then(|e| e.child.as_deref_mut()),
-        Ok(ExecType::TypeExchangeSender) => {
-            exec.exchange_sender.as_mut().and_then(|e| e.child.as_deref_mut())
-        }
+        Ok(ExecType::TypeExchangeSender) => exec
+            .exchange_sender
+            .as_mut()
+            .and_then(|e| e.child.as_deref_mut()),
         Ok(ExecType::TypeExchangeReceiver | ExecType::TypeCteSource) => None,
         Ok(ExecType::TypeCteSink) => exec.cte_sink.as_mut().and_then(|e| e.child.as_deref_mut()),
         Ok(ExecType::TypeJoin) => exec.join.as_mut().and_then(|join| {
             let probe = 1 - join.inner_idx.unwrap_or_default() as usize;
             join.children.get_mut(probe)
         }),
-        Ok(ExecType::TypeProjection) => exec.projection.as_mut().and_then(|e| e.child.as_deref_mut()),
+        Ok(ExecType::TypeProjection) => exec
+            .projection
+            .as_mut()
+            .and_then(|e| e.child.as_deref_mut()),
         Ok(ExecType::TypeWindow) => exec.window.as_mut().and_then(|e| e.child.as_deref_mut()),
         Ok(ExecType::TypeSort) => exec.sort.as_mut().and_then(|e| e.child.as_deref_mut()),
         Ok(ExecType::TypeExpand) => exec.expand.as_mut().and_then(|e| e.child.as_deref_mut()),
@@ -194,7 +201,8 @@ impl<'a> TaskZoneInfoHelper<'a> {
             return true;
         }
         if self.is_root && exec.tp == Some(ExecType::TypeExchangeSender as i32) {
-            same_zone_flags.push(self.tidb_zone.is_empty() || self.current_task_zone == self.tidb_zone);
+            same_zone_flags
+                .push(self.tidb_zone.is_empty() || self.current_task_zone == self.tidb_zone);
             return true;
         }
         false
@@ -213,7 +221,11 @@ impl<'a> TaskZoneInfoHelper<'a> {
     }
 
     /// Go `inferSameZoneFlag`.
-    fn infer_same_zone_flag(&mut self, exec: &tipb::Executor, encoded_task_meta: &[Vec<u8>]) -> Vec<bool> {
+    fn infer_same_zone_flag(
+        &mut self,
+        exec: &tipb::Executor,
+        encoded_task_meta: &[Vec<u8>],
+    ) -> Vec<bool> {
         let slots = encoded_task_meta.len();
         let mut same_zone_flags = Vec::with_capacity(slots);
         if self.try_quick_fill_with_uncertain_zones(exec, slots, &mut same_zone_flags) {
@@ -222,7 +234,8 @@ impl<'a> TaskZoneInfoHelper<'a> {
         let executor_id = exec.executor_id.as_deref().unwrap_or_default();
         if !self.exchange_zone_info.contains_key(executor_id) {
             let zone_infos = self.collect_exchange_zone_infos(encoded_task_meta);
-            self.exchange_zone_info.insert(executor_id.to_owned(), zone_infos);
+            self.exchange_zone_info
+                .insert(executor_id.to_owned(), zone_infos);
         }
         let zone_infos = &self.exchange_zone_info[executor_id];
 
@@ -251,18 +264,30 @@ impl<'a> TaskZoneInfoHelper<'a> {
                 | ExecType::TypeIndexScan
                 | ExecType::TypeCteSource,
             ) => {}
-            Ok(ExecType::TypeSelection) => children.extend(exec.selection.as_mut().and_then(|e| e.child.as_deref_mut())),
-            Ok(ExecType::TypeAggregation | ExecType::TypeStreamAgg) => {
-                children.extend(exec.aggregation.as_mut().and_then(|e| e.child.as_deref_mut()));
+            Ok(ExecType::TypeSelection) => {
+                children.extend(exec.selection.as_mut().and_then(|e| e.child.as_deref_mut()))
             }
-            Ok(ExecType::TypeTopN) => children.extend(exec.top_n.as_mut().and_then(|e| e.child.as_deref_mut())),
-            Ok(ExecType::TypeLimit) => children.extend(exec.limit.as_mut().and_then(|e| e.child.as_deref_mut())),
+            Ok(ExecType::TypeAggregation | ExecType::TypeStreamAgg) => {
+                children.extend(
+                    exec.aggregation
+                        .as_mut()
+                        .and_then(|e| e.child.as_deref_mut()),
+                );
+            }
+            Ok(ExecType::TypeTopN) => {
+                children.extend(exec.top_n.as_mut().and_then(|e| e.child.as_deref_mut()))
+            }
+            Ok(ExecType::TypeLimit) => {
+                children.extend(exec.limit.as_mut().and_then(|e| e.child.as_deref_mut()))
+            }
             Ok(ExecType::TypeExchangeSender) => {
                 let same_zone_flag = exec
                     .exchange_sender
                     .as_ref()
                     .map(|sender| self.infer_same_zone_flag(exec, &sender.encoded_task_meta));
-                if let (Some(sender), Some(same_zone_flag)) = (exec.exchange_sender.as_mut(), same_zone_flag) {
+                if let (Some(sender), Some(same_zone_flag)) =
+                    (exec.exchange_sender.as_mut(), same_zone_flag)
+                {
                     sender.same_zone_flag = same_zone_flag;
                     children.extend(sender.child.as_deref_mut());
                 }
@@ -272,19 +297,40 @@ impl<'a> TaskZoneInfoHelper<'a> {
                     .exchange_receiver
                     .as_ref()
                     .map(|receiver| self.infer_same_zone_flag(exec, &receiver.encoded_task_meta));
-                if let (Some(receiver), Some(same_zone_flag)) = (exec.exchange_receiver.as_mut(), same_zone_flag) {
+                if let (Some(receiver), Some(same_zone_flag)) =
+                    (exec.exchange_receiver.as_mut(), same_zone_flag)
+                {
                     receiver.same_zone_flag = same_zone_flag;
                 }
             }
-            Ok(ExecType::TypeCteSink) => children.extend(exec.cte_sink.as_mut().and_then(|e| e.child.as_deref_mut())),
-            Ok(ExecType::TypeJoin) => children.extend(exec.join.as_mut().into_iter().flat_map(|e| e.children.iter_mut())),
-            Ok(ExecType::TypeProjection) => {
-                children.extend(exec.projection.as_mut().and_then(|e| e.child.as_deref_mut()));
+            Ok(ExecType::TypeCteSink) => {
+                children.extend(exec.cte_sink.as_mut().and_then(|e| e.child.as_deref_mut()))
             }
-            Ok(ExecType::TypeWindow) => children.extend(exec.window.as_mut().and_then(|e| e.child.as_deref_mut())),
-            Ok(ExecType::TypeSort) => children.extend(exec.sort.as_mut().and_then(|e| e.child.as_deref_mut())),
-            Ok(ExecType::TypeExpand) => children.extend(exec.expand.as_mut().and_then(|e| e.child.as_deref_mut())),
-            Ok(ExecType::TypeExpand2) => children.extend(exec.expand2.as_mut().and_then(|e| e.child.as_deref_mut())),
+            Ok(ExecType::TypeJoin) => children.extend(
+                exec.join
+                    .as_mut()
+                    .into_iter()
+                    .flat_map(|e| e.children.iter_mut()),
+            ),
+            Ok(ExecType::TypeProjection) => {
+                children.extend(
+                    exec.projection
+                        .as_mut()
+                        .and_then(|e| e.child.as_deref_mut()),
+                );
+            }
+            Ok(ExecType::TypeWindow) => {
+                children.extend(exec.window.as_mut().and_then(|e| e.child.as_deref_mut()))
+            }
+            Ok(ExecType::TypeSort) => {
+                children.extend(exec.sort.as_mut().and_then(|e| e.child.as_deref_mut()))
+            }
+            Ok(ExecType::TypeExpand) => {
+                children.extend(exec.expand.as_mut().and_then(|e| e.child.as_deref_mut()))
+            }
+            Ok(ExecType::TypeExpand2) => {
+                children.extend(exec.expand2.as_mut().and_then(|e| e.child.as_deref_mut()))
+            }
             _ => tidb_logutil::bg_logger().warn(&format!("unknown new tipb protocol {tp}"), &[]),
         }
         for child in children {
@@ -360,8 +406,11 @@ impl MppTaskGeneratorContext for GeneratorContext<'_> {
         let pi = table
             .get_partition_info()
             .ok_or_else(|| PlanError::internal("an MPP partition scan's table is unpartitioned"))?;
-        let partition_names: Vec<String> =
-            info.partition_names.iter().map(|name| name.original.clone()).collect();
+        let partition_names: Vec<String> = info
+            .partition_names
+            .iter()
+            .map(|name| name.original.clone())
+            .collect();
         let idx_arr = crate::driver::planner_bridge::partition_pruning(
             self.catalog,
             table.id,
@@ -391,8 +440,13 @@ impl MppTaskGeneratorContext for GeneratorContext<'_> {
         &self,
         ts: &PhysicalTableScan,
     ) -> Result<Vec<tidb_ranger::types::Range>, PlanError> {
-        let rebuild = crate::driver::physical_builder::correlated_table_range_rebuilder(ts, self.ctx)
-            .ok_or_else(|| PlanError::internal("an MPP scan's correlated access conditions have no range rebuild"))?;
+        let rebuild =
+            crate::driver::physical_builder::correlated_table_range_rebuilder(ts, self.ctx)
+                .ok_or_else(|| {
+                    PlanError::internal(
+                        "an MPP scan's correlated access conditions have no range rebuild",
+                    )
+                })?;
         rebuild().map_err(|err| PlanError::internal(format!("{err:?}")))
     }
 
@@ -546,16 +600,23 @@ impl MppCoordinator for CoordinatorReports {
     /// Go `localMppCoordinator.ReportStatus`.
     fn report_status(&self, request: &ReportTaskStatusRequest) -> Result<(), String> {
         let task_id = request.meta.as_ref().map_or(0, |meta| meta.task_id);
-        let err_msg = request.error.as_ref().map_or_else(String::new, |error| error.msg.clone());
-        let execution_info =
-            tipb::TiFlashExecutionInfo::decode(request.data.as_slice()).map_err(|err| err.to_string())?;
+        let err_msg = request
+            .error
+            .as_ref()
+            .map_or_else(String::new, |error| error.msg.clone());
+        let execution_info = tipb::TiFlashExecutionInfo::decode(request.data.as_slice())
+            .map_err(|err| err.to_string())?;
 
         let mut reports = self.lock();
         let Some(req) = reports.req_map.get_mut(&task_id) else {
-            return Err(format!("ReportMPPTaskStatus task not exists taskID: {task_id}"));
+            return Err(format!(
+                "ReportMPPTaskStatus task not exists taskID: {task_id}"
+            ));
         };
         if req.received_report {
-            return Err(format!("ReportMPPTaskStatus task already received taskID: {task_id}"));
+            return Err(format!(
+                "ReportMPPTaskStatus task already received taskID: {task_id}"
+            ));
         }
         req.received_report = true;
         req.execution_summaries = execution_info.execution_summaries;
@@ -583,9 +644,15 @@ impl MppCoordinator for CoordinatorReports {
 /// execution summary through ReportMPPTaskStatus mpp service. Currently,
 /// return true if there is a limit operator in the path from current
 /// TableReader to root.
-fn need_report_execution_summary(plan: &PhysicalPlan, dest_table_plan_id: i64, found_limit: bool) -> bool {
+fn need_report_execution_summary(
+    plan: &PhysicalPlan,
+    dest_table_plan_id: i64,
+    found_limit: bool,
+) -> bool {
     match plan {
-        PhysicalPlan::Limit(_) => need_report_execution_summary(&plan.children()[0], dest_table_plan_id, true),
+        PhysicalPlan::Limit(_) => {
+            need_report_execution_summary(&plan.children()[0], dest_table_plan_id, true)
+        }
         PhysicalPlan::TableReader(reader) => {
             found_limit
                 && reader
@@ -598,10 +665,9 @@ fn need_report_execution_summary(plan: &PhysicalPlan, dest_table_plan_id: i64, f
         }
         PhysicalPlan::CTE(cte) => {
             need_report_execution_summary(&cte.seed_plan, dest_table_plan_id, found_limit)
-                || cte
-                    .recur_plan
-                    .as_ref()
-                    .is_some_and(|recur| need_report_execution_summary(recur, dest_table_plan_id, found_limit))
+                || cte.recur_plan.as_ref().is_some_and(|recur| {
+                    need_report_execution_summary(recur, dest_table_plan_id, found_limit)
+                })
         }
         _ => plan
             .children()
@@ -627,7 +693,8 @@ pub struct LocalMppCoordinator {
     coordinator_addr: String,
     report_execution_info: bool,
     /// Go `sessionCtx.GetSessionVars().StmtCtx.RuntimeStatsColl`.
-    runtime_stats_coll: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+    runtime_stats_coll:
+        Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
     /// Go `ctx.Value(clientutil.RUDetailsCtxKey)`.
     ru_details: Option<Arc<tikv_client::RuDetails>>,
     /// Go `execdetails.RUV2MetricsFromContext(ctx)`.
@@ -656,7 +723,9 @@ impl LocalMppCoordinator {
             && ctx
                 .stmt_plan()
                 .and_then(|stored| stored.get::<PhysicalPlan>())
-                .is_some_and(|stmt_plan| need_report_execution_summary(&stmt_plan, i64::from(plan.id()), false));
+                .is_some_and(|stmt_plan| {
+                    need_report_execution_summary(&stmt_plan, i64::from(plan.id()), false)
+                });
         Self {
             resp_rx: None,
             reports: Arc::new(CoordinatorReports::default()),
@@ -704,7 +773,8 @@ impl LocalMppCoordinator {
         client: &Arc<dyn MppClient>,
         sender: &PhysicalPlan,
     ) -> Result<Vec<KeyRange>, ExecError> {
-        let (start_ts, mpp_query_id, gather_id) = (self.start_ts, self.mpp_query_id, self.gather_id);
+        let (start_ts, mpp_query_id, gather_id) =
+            (self.start_ts, self.mpp_query_id, self.gather_id);
         let statement = crate::remote_scan::pushdown_statement_context(ctx);
         // Go `ctxChild, c.cancelFunc = context.WithCancel(ctx)`.
         let (mpp_ctx, cancel_func) =
@@ -733,10 +803,20 @@ impl LocalMppCoordinator {
         }
         let mut mpp_reqs = Vec::new();
         for frag in &frags {
-            self.append_mpp_dispatch_req(ctx, &statement, frag, &all_tiflash_store_info, &mut mpp_reqs)
-                .map_err(|err| ExecError::Internal(err.into()))?;
+            self.append_mpp_dispatch_req(
+                ctx,
+                &statement,
+                frag,
+                &all_tiflash_store_info,
+                &mut mpp_reqs,
+            )
+            .map_err(|err| ExecError::Internal(err.into()))?;
         }
-        if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/checkTotalMPPTasks").map(|val| val.int() as usize) {
+        if let Some(val) = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/executor/internal/mpp/checkTotalMPPTasks",
+        )
+        .map(|val| val.int() as usize)
+        {
             if val != mpp_reqs.len() {
                 return Err(ExecError::Internal(
                     format!(
@@ -863,7 +943,10 @@ impl LocalMppCoordinator {
                 &[
                     tidb_log::Field::new("txnStartTS", tidb_log::Value::U64(self.start_ts)),
                     tidb_log::Field::new("gatherID", tidb_log::Value::U64(self.gather_id)),
-                    tidb_log::Field::new("expectCount", tidb_log::Value::U64(self.reports.lock().req_map.len() as u64)),
+                    tidb_log::Field::new(
+                        "expectCount",
+                        tidb_log::Value::U64(self.reports.lock().req_map.len() as u64),
+                    ),
                     tidb_log::Field::new("actualCount", tidb_log::Value::U64(received as u64)),
                 ],
             );
@@ -873,7 +956,11 @@ impl LocalMppCoordinator {
         };
         // Statement RU accepts partial raw evidence independently of legacy
         // RU consumption.
-        let plan_ids: Vec<i64> = self.plan_ids.iter().map(|&plan_id| plan_id as i64).collect();
+        let plan_ids: Vec<i64> = self
+            .plan_ids
+            .iter()
+            .map(|&plan_id| plan_id as i64)
+            .collect();
         for summaries in &reports {
             coll.record_tiflash_execution_summaries(&plan_ids, summaries);
         }
@@ -887,10 +974,18 @@ impl LocalMppCoordinator {
                     && detail.num_produced_rows.is_some()
                     && detail.num_iterations.is_some()
                 {
-                    recorded_plan_ids.insert(coll.record_one_cop_task(-1, StoreType::TiFlash, detail));
+                    recorded_plan_ids.insert(coll.record_one_cop_task(
+                        -1,
+                        StoreType::TiFlash,
+                        detail,
+                    ));
                 }
             }
-            if !self.ruv2_metrics.as_ref().is_some_and(|metrics| metrics.bypass()) {
+            if !self
+                .ruv2_metrics
+                .as_ref()
+                .is_some_and(|metrics| metrics.bypass())
+            {
                 if let Some(ru_details) = &self.ru_details {
                     tidb_execdetails::tiflash_stats::merge_tiflash_ru_consumption(
                         execution_summaries,
@@ -925,8 +1020,9 @@ impl LocalMppCoordinator {
             .sink
             .as_ref()
             .ok_or_else(|| "the fragment has no sink".to_owned())?;
-        let mut dag_req = crate::builder_utils::construct_dag_req(ctx, statement, &[sink], StoreType::TiFlash)
-            .map_err(|err| err.to_string())?;
+        let mut dag_req =
+            crate::builder_utils::construct_dag_req(ctx, statement, &[sink], StoreType::TiFlash)
+                .map_err(|err| err.to_string())?;
         for i in 0..sink.schema().map_or(0, |schema| schema.columns.len()) {
             dag_req.output_offsets.push(i as u32);
         }
@@ -939,16 +1035,25 @@ impl LocalMppCoordinator {
         };
         for mpp_task in sink.mpp_sink_self_tasks() {
             if !mpp_task.partition_table_ids.is_empty() {
-                update_executor_table_id(dag_req.root_executor.as_mut(), true, &mpp_task.partition_table_ids)?;
+                update_executor_table_id(
+                    dag_req.root_executor.as_mut(),
+                    true,
+                    &mpp_task.partition_table_ids,
+                )?;
             } else if !mpp_task.tiflash_static_prune {
                 // If isDisaggregatedTiFlashStaticPrune is true, it means this
                 // TableScan is under PartitionUnion, tableID in TableScan is
                 // already the physical table id of this partition, no need to
                 // update again.
-                update_executor_table_id(dag_req.root_executor.as_mut(), true, &[mpp_task.table_id])?;
+                update_executor_table_id(
+                    dag_req.root_executor.as_mut(),
+                    true,
+                    &[mpp_task.table_id],
+                )?;
             }
             zone_helper.is_root = pf.is_root;
-            zone_helper.current_task_zone = zone_helper.zone_of(mpp_task.location.address()).to_owned();
+            zone_helper.current_task_zone =
+                zone_helper.zone_of(mpp_task.location.address()).to_owned();
             if let Some(root_executor) = dag_req.root_executor.as_mut() {
                 zone_helper.fill_same_zone_flag_for_exchange(root_executor);
             }
@@ -972,7 +1077,10 @@ impl LocalMppCoordinator {
                 plan_digest: ctx.plan_digest().to_owned(),
                 ..TaskMeta::default()
             };
-            self.reports.lock().req_map.insert(mpp_task.id, MppRequestReport::default());
+            self.reports
+                .lock()
+                .req_map
+                .insert(mpp_task.id, MppRequestReport::default());
             mpp_reqs.push(MppDispatchRequest {
                 data: pb_data,
                 task: Arc::clone(mpp_task),
@@ -983,7 +1091,6 @@ impl LocalMppCoordinator {
         Ok(())
     }
 }
-
 
 /// Go `dispatchAll`: every task's `handleDispatchReq` on its own thread;
 /// `respChan` closes once they all end.
@@ -1032,9 +1139,11 @@ fn dispatch_all(
 /// TiKV. The statement's own stop is not a TiFlash failure.
 fn trigger_fallback(need_trigger_fallback: bool, err: MppError) -> MppError {
     match err {
-        MppError::Other(_) if need_trigger_fallback => MppError::Sql(
-            tidb_terror::MysqlError::from_terror(&tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT),
-        ),
+        MppError::Other(_) if need_trigger_fallback => {
+            MppError::Sql(tidb_terror::MysqlError::from_terror(
+                &tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT,
+            ))
+        }
         err => err,
     }
 }
@@ -1080,11 +1189,14 @@ fn handle_dispatch_req(
         });
     // Go `backoff.NewBackoffer(ctx, copr.CopNextMaxBackoff)`.
     let mut bo_max_sleep = tidb_copr::cop_client::COP_NEXT_MAX_BACKOFF;
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/internal/mpp/ReduceCopNextMaxBackoff", |val| {
-        if val.bool() {
-            bo_max_sleep = 2;
-        }
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/executor/internal/mpp/ReduceCopNextMaxBackoff",
+        |val| {
+            if val.bool() {
+                bo_max_sleep = 2;
+            }
+        },
+    );
     let mut bo = Backoffer::new(Default::default(), bo_max_sleep);
     let rpc_resp = loop {
         match client.dispatch_mpp_task(
@@ -1116,7 +1228,12 @@ fn handle_dispatch_req(
             );
             reports.dispatch_failed.store(true, Ordering::Release);
             // if NeedTriggerFallback is true, we return timeout to trigger tikv's fallback
-            send_error(resp_tx, reports, client, &trigger_fallback(need_trigger_fallback, err));
+            send_error(
+                resp_tx,
+                reports,
+                client,
+                &trigger_fallback(need_trigger_fallback, err),
+            );
             return;
         }
     };
@@ -1129,10 +1246,16 @@ fn handle_dispatch_req(
         send_error(resp_tx, reports, client, &MppError::Other(error.msg));
         return;
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/mppNonRootTaskError").is_some_and(|val| val.bool()) && !req.is_root {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/mppNonRootTaskError")
+        .is_some_and(|val| val.bool())
+        && !req.is_root
+    {
         std::thread::sleep(Duration::from_secs(1));
         reports.dispatch_failed.store(true, Ordering::Release);
-        send_error(resp_tx, reports, client,
+        send_error(
+            resp_tx,
+            reports,
+            client,
             &MppError::Sql(tidb_terror::MysqlError::from_terror(
                 &tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT,
             )),
@@ -1176,9 +1299,17 @@ fn handle_dispatch_req(
 /// Go `handleMPPStreamResponse`'s error for a packet that carries its task's
 /// error, whose message is `msg`: the first error the tasks reported, when
 /// there is one, avoids a confusing message.
-fn mpp_stream_error(reports: &CoordinatorReports, msg: &str, req_meta: &TaskMeta) -> QueryResponseError {
+fn mpp_stream_error(
+    reports: &CoordinatorReports,
+    msg: &str,
+    req_meta: &TaskMeta,
+) -> QueryResponseError {
     let first_err_msg = reports.lock().first_err_msg.clone();
-    let msg = if first_err_msg.is_empty() { msg } else { &first_err_msg };
+    let msg = if first_err_msg.is_empty() {
+        msg
+    } else {
+        &first_err_msg
+    };
     let err = format!("other error for mpp stream: {msg}");
     tidb_logutil::bg_logger().warn(
         "other error",
@@ -1244,7 +1375,12 @@ fn receive_results(
         Ok(stream) => stream,
         Err(err) => {
             // if NeedTriggerFallback is true, we return timeout to trigger tikv's fallback
-            send_error(resp_tx, reports, client, &trigger_fallback(need_trigger_fallback, err));
+            send_error(
+                resp_tx,
+                reports,
+                client,
+                &trigger_fallback(need_trigger_fallback, err),
+            );
             return;
         }
     };
@@ -1264,7 +1400,12 @@ fn receive_results(
                     }
                     // if NeedTriggerFallback is true, we return timeout to trigger tikv's fallback
                     (None, QueryResponseError::Source(err)) => {
-                        send_error(resp_tx, reports, client, &trigger_fallback(need_trigger_fallback, MppError::Other(err)));
+                        send_error(
+                            resp_tx,
+                            reports,
+                            client,
+                            &trigger_fallback(need_trigger_fallback, MppError::Other(err)),
+                        );
                     }
                     (None, err) => {
                         let _ = resp_tx.send(Err(err));
@@ -1287,7 +1428,12 @@ fn send_to_resp_ch(
     resp: tidb_kv::QueryResultSubset,
     resp_size: i64,
 ) -> bool {
-    let resp_size = if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/testMPPOOMPanic").is_some_and(|val| val.bool()) && resp_size != 0 {
+    let resp_size = if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/executor/internal/mpp/testMPPOOMPanic",
+    )
+    .is_some_and(|val| val.bool())
+        && resp_size != 0
+    {
         1 << 30
     } else {
         resp_size
@@ -1354,7 +1500,8 @@ impl tidb_kv::Response for LocalMppCoordinator {
     /// Go `Close`.
     fn close(&mut self) -> Result<(), QueryResponseError> {
         self.close_without_report();
-        self.handle_all_reports().map_err(QueryResponseError::Source)
+        self.handle_all_reports()
+            .map_err(QueryResponseError::Source)
     }
 }
 
@@ -1377,7 +1524,6 @@ impl Drop for LocalMppCoordinator {
         self.close_without_report();
     }
 }
-
 
 /// Go `setMPPEncodeType`: an intermediate fragment answers in CHBlock, the
 /// root as `distsql.SetEncodeType` says for the session.
@@ -1434,9 +1580,21 @@ mod tests {
         assert!(!need_report_execution_summary(&limit(reader(5)), 6, false));
         assert!(!need_report_execution_summary(&reader(5), 5, false));
         assert!(need_report_execution_summary(&reader(5), 5, true));
-        assert!(need_report_execution_summary(&limit(selection(30, vec![reader(5)])), 5, false));
-        assert!(need_report_execution_summary(&selection(30, vec![limit(reader(5))]), 5, false));
-        assert!(!need_report_execution_summary(&selection(30, vec![reader(5)]), 5, false));
+        assert!(need_report_execution_summary(
+            &limit(selection(30, vec![reader(5)])),
+            5,
+            false
+        ));
+        assert!(need_report_execution_summary(
+            &selection(30, vec![limit(reader(5))]),
+            5,
+            false
+        ));
+        assert!(!need_report_execution_summary(
+            &selection(30, vec![reader(5)]),
+            5,
+            false
+        ));
         assert!(need_report_execution_summary(
             &selection(30, vec![reader(4), limit(reader(5))]),
             5,
@@ -1460,13 +1618,21 @@ mod tests {
     }
 
     fn task_meta(task_id: i64, address: &str) -> TaskMeta {
-        TaskMeta { task_id, address: address.to_owned(), start_ts: 7, gather_id: 3, ..TaskMeta::default() }
+        TaskMeta {
+            task_id,
+            address: address.to_owned(),
+            start_ts: 7,
+            gather_id: 3,
+            ..TaskMeta::default()
+        }
     }
 
     fn reports_with(tasks: &[(i64, &str, MppTaskState)]) -> CoordinatorReports {
         let reports = CoordinatorReports::default();
-        reports.lock_tasks().tasks =
-            tasks.iter().map(|&(id, address, state)| (task_meta(id, address), state)).collect();
+        reports.lock_tasks().tasks = tasks
+            .iter()
+            .map(|&(id, address, state)| (task_meta(id, address), state))
+            .collect();
         reports
     }
 
@@ -1567,7 +1733,11 @@ mod tests {
         stores.sort();
         assert_eq!(stores, ["a", "c"]);
         assert_eq!(sent[0].requests[0].start_ts, 7);
-        assert!(reports.lock_tasks().tasks.iter().all(|(_, state)| *state == MppTaskState::Cancelled));
+        assert!(reports
+            .lock_tasks()
+            .tasks
+            .iter()
+            .all(|(_, state)| *state == MppTaskState::Cancelled));
         assert!(!reports.try_start_dispatch(1));
     }
 
@@ -1577,10 +1747,20 @@ mod tests {
     fn test_send_error_cancels_running_tasks() {
         let recorder = Arc::new(CancelRecorder::default());
         let client: Arc<dyn MppClient> = Arc::clone(&recorder) as Arc<dyn MppClient>;
-        let reports = reports_with(&[(1, "a", MppTaskState::Running), (2, "b", MppTaskState::Running)]);
+        let reports = reports_with(&[
+            (1, "a", MppTaskState::Running),
+            (2, "b", MppTaskState::Running),
+        ]);
         let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel(1);
-        send_error(&resp_tx, &reports, &client, &MppError::Other("dispatch failed".to_owned()));
-        assert!(matches!(resp_rx.try_recv(), Ok(Err(QueryResponseError::Source(message))) if message == "dispatch failed"));
+        send_error(
+            &resp_tx,
+            &reports,
+            &client,
+            &MppError::Other("dispatch failed".to_owned()),
+        );
+        assert!(
+            matches!(resp_rx.try_recv(), Ok(Err(QueryResponseError::Source(message))) if message == "dispatch failed")
+        );
         let sent = recorder.0.lock().unwrap().clone();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].store_addresses.len(), 2);
@@ -1595,12 +1775,19 @@ mod tests {
             });
             let mut root = tipb::DagRequest::default();
             super::set_mpp_encode_type(&ctx, &mut root, true);
-            let expected = if enabled { EncodeType::TypeChunk } else { EncodeType::TypeDefault };
+            let expected = if enabled {
+                EncodeType::TypeChunk
+            } else {
+                EncodeType::TypeDefault
+            };
             assert_eq!(root.encode_type, Some(expected as i32));
 
             let mut intermediate = tipb::DagRequest::default();
             super::set_mpp_encode_type(&ctx, &mut intermediate, false);
-            assert_eq!(intermediate.encode_type, Some(EncodeType::TypeChBlock as i32));
+            assert_eq!(
+                intermediate.encode_type,
+                Some(EncodeType::TypeChBlock as i32)
+            );
         }
     }
 
@@ -1651,7 +1838,11 @@ mod tests {
             exchange_receiver: Some(tipb::ExchangeReceiver::default()),
             ..tipb::Executor::default()
         };
-        assert!(!helper.try_quick_fill_with_uncertain_zones(&receiver, slots, &mut same_zone_flags));
+        assert!(!helper.try_quick_fill_with_uncertain_zones(
+            &receiver,
+            slots,
+            &mut same_zone_flags
+        ));
         assert!(same_zone_flags.is_empty());
     }
 
@@ -1677,7 +1868,10 @@ mod tests {
         let input = || tipb::Executor::decode(go["input"].as_slice()).unwrap();
         assert_eq!(input().encode_to_vec(), go["input"]);
         let mut stores = HashMap::new();
-        for (id, (address, zone)) in [("a:3930", "east"), ("b:3930", "west"), ("c:3930", "")].into_iter().enumerate() {
+        for (id, (address, zone)) in [("a:3930", "east"), ("b:3930", "west"), ("c:3930", "")]
+            .into_iter()
+            .enumerate()
+        {
             add_tiflash_store_info(
                 &mut stores,
                 &tikv_client::proto::metapb::Store {
@@ -1730,11 +1924,23 @@ mod tests {
         };
         let mut second = input();
         second.exchange_sender.as_mut().unwrap().encoded_task_meta = vec![meta("b:3930"); 5];
-        let tipb::Executor { join: Some(join), .. } = second.exchange_sender.as_mut().unwrap().child.as_deref_mut().unwrap()
+        let tipb::Executor {
+            join: Some(join), ..
+        } = second
+            .exchange_sender
+            .as_mut()
+            .unwrap()
+            .child
+            .as_deref_mut()
+            .unwrap()
         else {
             panic!("a join under the sender");
         };
-        join.children[1].exchange_receiver.as_mut().unwrap().encoded_task_meta = vec![meta("a:3930")];
+        join.children[1]
+            .exchange_receiver
+            .as_mut()
+            .unwrap()
+            .encoded_task_meta = vec![meta("a:3930")];
         helper.fill_same_zone_flag_for_exchange(&mut second);
         assert_eq!(second.encode_to_vec(), go["cached_second_task"]);
     }
@@ -1749,7 +1955,11 @@ mod tests {
         }
     }
 
-    fn report(task_id: i64, error: &str, summaries: Vec<tipb::ExecutorExecutionSummary>) -> ReportTaskStatusRequest {
+    fn report(
+        task_id: i64,
+        error: &str,
+        summaries: Vec<tipb::ExecutorExecutionSummary>,
+    ) -> ReportTaskStatusRequest {
         ReportTaskStatusRequest {
             meta: Some(TaskMeta {
                 task_id,
@@ -1770,7 +1980,10 @@ mod tests {
     fn reports_of(task_ids: &[i64]) -> Arc<CoordinatorReports> {
         let reports = Arc::new(CoordinatorReports::default());
         for task_id in task_ids {
-            reports.lock().req_map.insert(*task_id, MppRequestReport::default());
+            reports
+                .lock()
+                .req_map
+                .insert(*task_id, MppRequestReport::default());
         }
         reports
     }
@@ -1783,7 +1996,10 @@ mod tests {
             reports.report_status(&report(3, "", Vec::new())),
             Err("ReportMPPTaskStatus task not exists taskID: 3".to_owned())
         );
-        assert_eq!(reports.report_status(&report(1, "", vec![summary("TableFullScan_5", 7)])), Ok(()));
+        assert_eq!(
+            reports.report_status(&report(1, "", vec![summary("TableFullScan_5", 7)])),
+            Ok(())
+        );
         assert_eq!(
             reports.report_status(&report(1, "", Vec::new())),
             Err("ReportMPPTaskStatus task already received taskID: 1".to_owned())
@@ -1796,9 +2012,15 @@ mod tests {
             assert_eq!(state.reported_req_count, 1);
             assert!(!state.report_status_closed);
             assert!(!state.req_map[&2].received_report);
-            assert_eq!(state.req_map[&1].execution_summaries, vec![summary("TableFullScan_5", 7)]);
+            assert_eq!(
+                state.req_map[&1].execution_summaries,
+                vec![summary("TableFullScan_5", 7)]
+            );
         }
-        assert_eq!(reports.report_status(&report(2, "first", Vec::new())), Ok(()));
+        assert_eq!(
+            reports.report_status(&report(2, "first", Vec::new())),
+            Ok(())
+        );
         let state = reports.lock();
         assert_eq!(state.reported_req_count, 2);
         assert!(state.report_status_closed);
@@ -1816,8 +2038,12 @@ mod tests {
             mpp_stream_error(&reports, "exchange closed", &TaskMeta::default()),
             QueryResponseError::Source("other error for mpp stream: exchange closed".to_owned())
         );
-        reports.report_status(&report(1, "division by zero", Vec::new())).unwrap();
-        reports.report_status(&report(2, "cancelled", Vec::new())).unwrap();
+        reports
+            .report_status(&report(1, "division by zero", Vec::new()))
+            .unwrap();
+        reports
+            .report_status(&report(2, "cancelled", Vec::new()))
+            .unwrap();
         assert_eq!(
             mpp_stream_error(&reports, "exchange closed", &TaskMeta::default()),
             QueryResponseError::Source("other error for mpp stream: division by zero".to_owned())
@@ -1873,20 +2099,27 @@ mod tests {
         assert_eq!(coll.get_cop_count_and_rows(5), (1, 7));
 
         let coll = new_coll();
-        coordinator(reported(), false, &coll).handle_all_reports().unwrap();
+        coordinator(reported(), false, &coll)
+            .handle_all_reports()
+            .unwrap();
         assert!(!coll.exists_cop_stats(5));
 
         let coll = new_coll();
         let reports = reported();
         reports.dispatch_failed.store(true, Ordering::Release);
-        coordinator(reports, true, &coll).handle_all_reports().unwrap();
+        coordinator(reports, true, &coll)
+            .handle_all_reports()
+            .unwrap();
         assert!(!coll.exists_cop_stats(5));
 
         let coll = new_coll();
-        let not_received = tidb_metrics::executor::MPP_COORDINATOR_STATS.with_label_values(&["reportNotRcv"]);
+        let not_received =
+            tidb_metrics::executor::MPP_COORDINATOR_STATS.with_label_values(&["reportNotRcv"]);
         let before = not_received.get();
         let start = Instant::now();
-        coordinator(reports_of(&[1]), true, &coll).handle_all_reports().unwrap();
+        coordinator(reports_of(&[1]), true, &coll)
+            .handle_all_reports()
+            .unwrap();
         assert!(start.elapsed() >= RECEIVE_REPORT_TIMEOUT);
         assert!(!coll.exists_cop_stats(5));
         assert!(!coll.exists_cop_stats(6));
@@ -1917,7 +2150,8 @@ mod tests {
             let coll = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
             let reports = reports_of(&[1, 2]);
             let c = statement_ru_coordinator(Arc::clone(&reports), &coll);
-            let report_task = |task| reports.report_status(&report(task, "", vec![rows_only("TableScan_1", 7)]));
+            let report_task =
+                |task| reports.report_status(&report(task, "", vec![rows_only("TableScan_1", 7)]));
             assert!(report_task(1).is_ok());
             assert!(report_task(1).is_err());
             if all {
@@ -1930,7 +2164,11 @@ mod tests {
                 assert!(report_task(2).is_ok());
             }
             c.handle_all_reports().unwrap();
-            assert_eq!(coll.get_tiflash_execution_units(1), Some(units), "all={all}");
+            assert_eq!(
+                coll.get_tiflash_execution_units(1),
+                Some(units),
+                "all={all}"
+            );
         }
     }
 
@@ -1993,7 +2231,11 @@ mod tests {
         detail.ru_consumption = Some(consumption.encode_to_vec().into());
         let report_task = {
             let reports = Arc::clone(&reports);
-            move |task| reports.report_status(&report(task, "", vec![detail.clone()])).unwrap()
+            move |task| {
+                reports
+                    .report_status(&report(task, "", vec![detail.clone()]))
+                    .unwrap()
+            }
         };
         report_task(1);
         // The final report cannot arrive until the timeout branch has been
@@ -2029,7 +2271,10 @@ mod tests {
             let mut coord = coordinator(reports, true, &coll);
             let ru_details = Arc::new(tikv_client::RuDetails::new());
             coord.ru_details = Some(Arc::clone(&ru_details));
-            (tidb_kv::Response::close(&mut coord), ru_details.tiflash_ru())
+            (
+                tidb_kv::Response::close(&mut coord),
+                ru_details.tiflash_ru(),
+            )
         };
         let consumption = tikv_client::proto::resource_manager::Consumption {
             r_r_u: 2.5,
@@ -2038,7 +2283,10 @@ mod tests {
         assert_eq!(closed(consumption.encode_to_vec()), (Ok(()), 2.5));
         // A length-delimited field with no length.
         let (result, tiflash_ru) = closed(vec![0x0a]);
-        assert!(matches!(result, Err(QueryResponseError::Source(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(QueryResponseError::Source(_))),
+            "{result:?}"
+        );
         assert_eq!(tiflash_ru, 0.0);
     }
 
@@ -2095,7 +2343,17 @@ mod tests {
         update_executor_table_id(Some(&mut sender), true, &[42]).unwrap();
         let join = sender.exchange_sender.unwrap().child.unwrap().join.unwrap();
         let selection = join.children[0].selection.as_ref().unwrap();
-        assert_eq!(selection.child.as_ref().unwrap().tbl_scan.as_ref().unwrap().table_id, Some(42));
+        assert_eq!(
+            selection
+                .child
+                .as_ref()
+                .unwrap()
+                .tbl_scan
+                .as_ref()
+                .unwrap()
+                .table_id,
+            Some(42)
+        );
 
         let mut partition_scan = tipb::Executor {
             tp: Some(ExecType::TypePartitionTableScan as i32),
@@ -2103,7 +2361,10 @@ mod tests {
             ..tipb::Executor::default()
         };
         update_executor_table_id(Some(&mut partition_scan), true, &[7, 8]).unwrap();
-        assert_eq!(partition_scan.partition_table_scan.unwrap().partition_ids, vec![7, 8]);
+        assert_eq!(
+            partition_scan.partition_table_scan.unwrap().partition_ids,
+            vec![7, 8]
+        );
 
         let mut unknown = tipb::Executor {
             tp: Some(ExecType::TypeKill as i32),

@@ -27,7 +27,10 @@ use tidb_driver_error::ExecError;
 use tidb_goruntime::GoString;
 use tidb_set::{Float64SetWithMemoryUsage, Int64SetWithMemoryUsage, StringSetWithMemoryUsage};
 
-use crate::agg_func::{deserialize_partial_result_common, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult};
+use crate::agg_func::{
+    deserialize_partial_result_common, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc,
+    PartialResult,
+};
 use crate::spill_deserialize_helper::DeserializeHelper;
 use crate::spill_serialize_helper::SerializeHelper;
 
@@ -52,8 +55,15 @@ pub struct BaseCountDistinct {
 }
 
 impl BaseCountDistinct {
-    fn eval(&self, sctx: &AggFuncUpdateContext, index: usize, row: Row<'_>) -> Result<Datum, ExecError> {
-        self.base.args[index].eval(sctx, row).map_err(ExecError::Eval)
+    fn eval(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        index: usize,
+        row: Row<'_>,
+    ) -> Result<Datum, ExecError> {
+        self.base.args[index]
+            .eval(sctx, row)
+            .map_err(ExecError::Eval)
     }
 }
 
@@ -369,7 +379,11 @@ fn datum_int(datum: Datum) -> Result<Option<i64>, ExecError> {
         Datum::Int(value) => Some(value),
         // Go's `EvalInt` returns an unsigned column's bit pattern.
         Datum::UInt(value) => Some(value as i64),
-        _ => return Err(ExecError::internal("COUNT(DISTINCT) over an integer read a non-integer")),
+        _ => {
+            return Err(ExecError::internal(
+                "COUNT(DISTINCT) over an integer read a non-integer",
+            ))
+        }
     })
 }
 
@@ -463,20 +477,21 @@ impl BaseCountDistinct4String {
         for &row in rows_in_group {
             let datum;
             let text;
-            let bytes = if let Some(bytes) = column.and_then(|index| row.try_borrow_var_bytes(index)) {
-                bytes
-            } else {
-                datum = self.0.eval(sctx, 0, row)?;
-                match &datum {
-                    Datum::Null => continue,
-                    Datum::String(value) => value.bytes(),
-                    Datum::Bytes(value) => value.as_slice(),
-                    other => {
-                        text = crate::aggfuncs::group_concat_bytes(other)?;
-                        &text
+            let bytes =
+                if let Some(bytes) = column.and_then(|index| row.try_borrow_var_bytes(index)) {
+                    bytes
+                } else {
+                    datum = self.0.eval(sctx, 0, row)?;
+                    match &datum {
+                        Datum::Null => continue,
+                        Datum::String(value) => value.bytes(),
+                        Datum::Bytes(value) => value.as_slice(),
+                        other => {
+                            text = crate::aggfuncs::group_concat_bytes(other)?;
+                            &text
+                        }
                     }
-                }
-            };
+                };
             let key = collation.immutable_key(bytes);
             if !set.contains_bytes(&key) {
                 let size = key.len() as i64;
@@ -533,10 +548,20 @@ impl BaseApproxCountDistinct {
     /// Go `approxCountDistinctOriginal.UpdatePartialResult`: each row's
     /// `evalAndEncode` tuple, hashed into the sketch; a NULL argument skips
     /// the row.
-    fn update_original(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_original(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4ApproxCountDistinct>(pr);
         let mut mem_delta = 0;
-        let collators: Vec<_> = self.base.args.iter().map(crate::aggfuncs::expr_collation).collect();
+        let collators: Vec<_> = self
+            .base
+            .args
+            .iter()
+            .map(crate::aggfuncs::expr_collation)
+            .collect();
         let mut encoded_bytes = Vec::new();
         'rows: for row in rows_in_group {
             encoded_bytes.clear();
@@ -545,7 +570,10 @@ impl BaseApproxCountDistinct {
                 if value.is_null() {
                     continue 'rows;
                 }
-                encoded_bytes.extend(crate::aggfuncs::approx_count_distinct_encode(&value, collators[i])?);
+                encoded_bytes.extend(crate::aggfuncs::approx_count_distinct_encode(
+                    &value,
+                    collators[i],
+                )?);
             }
             let old_mem_usage = p.mem_usage();
             p.insert(&encoded_bytes);
@@ -556,15 +584,27 @@ impl BaseApproxCountDistinct {
 
     /// Go `approxCountDistinctPartial2.UpdatePartialResult`: each row is a
     /// serialized sketch to merge.
-    fn update_partial2(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_partial2(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4ApproxCountDistinct>(pr);
         let mut mem_delta = 0;
         for row in rows_in_group {
-            let input = match self.base.args[0].eval(sctx, *row).map_err(ExecError::Eval)? {
+            let input = match self.base.args[0]
+                .eval(sctx, *row)
+                .map_err(ExecError::Eval)?
+            {
                 Datum::Null => continue,
                 Datum::String(text) => text.into_bytes(),
                 Datum::Bytes(bytes) => bytes,
-                _ => return Err(ExecError::internal("APPROX_COUNT_DISTINCT read a non-string partial result")),
+                _ => {
+                    return Err(ExecError::internal(
+                        "APPROX_COUNT_DISTINCT read a non-string partial result",
+                    ))
+                }
             };
             let old_mem_usage = p.mem_usage();
             p.read_and_merge(&input).map_err(ExecError::internal)?;
@@ -584,24 +624,43 @@ macro_rules! approx_count_distinct {
 
         impl AggFunc for $name {
             fn alloc_partial_result(&self) -> (PartialResult, i64) {
-                (Box::new(PartialResult4ApproxCountDistinct::new()), DEF_PARTIAL_RESULT_4_APPROX_COUNT_DISTINCT_SIZE)
+                (
+                    Box::new(PartialResult4ApproxCountDistinct::new()),
+                    DEF_PARTIAL_RESULT_4_APPROX_COUNT_DISTINCT_SIZE,
+                )
             }
 
             fn reset_partial_result(&self, pr: &mut PartialResult) {
-                *partial::<PartialResult4ApproxCountDistinct>(pr) = PartialResult4ApproxCountDistinct::new();
+                *partial::<PartialResult4ApproxCountDistinct>(pr) =
+                    PartialResult4ApproxCountDistinct::new();
             }
 
-            fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+            fn update_partial_result(
+                &self,
+                sctx: &AggFuncUpdateContext,
+                rows_in_group: &[Row<'_>],
+                pr: &mut PartialResult,
+            ) -> Result<i64, ExecError> {
                 self.0.$update(sctx, rows_in_group, pr)
             }
 
-            fn merge_partial_result(&self, _sctx: &AggFuncUpdateContext, src: &mut PartialResult, dst: &mut PartialResult) -> Result<i64, ExecError> {
+            fn merge_partial_result(
+                &self,
+                _sctx: &AggFuncUpdateContext,
+                src: &mut PartialResult,
+                dst: &mut PartialResult,
+            ) -> Result<i64, ExecError> {
                 let p1 = partial::<PartialResult4ApproxCountDistinct>(src).clone();
                 partial::<PartialResult4ApproxCountDistinct>(dst).merge(&p1);
                 Ok(0)
             }
 
-            fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+            fn append_final_result_2_chunk(
+                &self,
+                _sctx: &AggFuncUpdateContext,
+                pr: &mut PartialResult,
+                chk: &mut Chunk,
+            ) -> Result<(), ExecError> {
                 let p = partial::<PartialResult4ApproxCountDistinct>(pr);
                 if $serialized {
                     chk.append_bytes(self.0.base.ordinal, &p.serialize());
@@ -613,7 +672,12 @@ macro_rules! approx_count_distinct {
 
             /// Go `baseApproxCountDistinct.SerializePartialResult`: the
             /// sketch's own `Serialize` encoding.
-            fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, _spill_helper: &mut SerializeHelper) {
+            fn serialize_partial_result(
+                &self,
+                pr: &mut PartialResult,
+                chk: &mut Chunk,
+                _spill_helper: &mut SerializeHelper,
+            ) {
                 let p = partial::<PartialResult4ApproxCountDistinct>(pr);
                 chk.append_bytes(self.0.base.ordinal, &p.serialize());
             }

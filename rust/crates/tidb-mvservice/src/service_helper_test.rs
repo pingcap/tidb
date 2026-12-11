@@ -26,8 +26,8 @@ use tidb_timer::go_time::{GoTime, MINUTE};
 
 use crate::server_maintainer::ServerInfo;
 use crate::service_helper::{
-    latest_server_infos_by_instance, need_analyze_mlog, MLogStats, MVServiceSessionContext, MVServiceSessionPool,
-    ServiceHelper, SystemSessionPool,
+    latest_server_infos_by_instance, need_analyze_mlog, MLogStats, MVServiceSessionContext,
+    MVServiceSessionPool, ServiceHelper, SystemSessionPool,
 };
 use crate::task_handler::{MVTaskHandler, MvsError};
 use crate::time_proxy::{mvs_unix, mvs_unix_milli, unix_milli};
@@ -90,14 +90,26 @@ fn sys_var_default(name: &str) -> Option<String> {
 impl RecordingSession {
     /// Go `ExecRestrictedSQL`: records the statement, its arguments and the
     /// watched variables, then answers from the canned rows.
-    fn exec_restricted(&mut self, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, MvsError> {
+    fn exec_restricted(
+        &mut self,
+        sql: &str,
+        args: &[SqlArg<'_>],
+    ) -> Result<Vec<Vec<Datum>>, MvsError> {
         self.executed_restricted_sql.push(sql.to_owned());
-        self.executed_restricted_args.push(args.iter().map(arg_text).collect());
-        let values = self.watched_vars.iter().map(|name| (name.clone(), self.system_vars.get(name).cloned())).collect();
+        self.executed_restricted_args
+            .push(args.iter().map(arg_text).collect());
+        let values = self
+            .watched_vars
+            .iter()
+            .map(|name| (name.clone(), self.system_vars.get(name).cloned()))
+            .collect();
         self.restricted_var_values.push(values);
         let affected = match self.restricted_affected_rows.get(sql).cloned() {
             Some(seq) => {
-                let pos = self.restricted_affected_pos.entry(sql.to_owned()).or_default();
+                let pos = self
+                    .restricted_affected_pos
+                    .entry(sql.to_owned())
+                    .or_default();
                 let value = seq.get(*pos).copied().unwrap_or(0);
                 *pos += 1;
                 value
@@ -115,7 +127,10 @@ impl RecordingSession {
     /// `variable.NewMockGlobalAccessor4Tests()`.
     fn global_system_var(&mut self, name: &str) -> Result<String, MvsError> {
         let calls = {
-            let calls = self.global_var_get_calls.entry(name.to_owned()).or_default();
+            let calls = self
+                .global_var_get_calls
+                .entry(name.to_owned())
+                .or_default();
             *calls += 1;
             *calls
         };
@@ -130,15 +145,27 @@ impl RecordingSession {
         } else if let Some(err) = self.global_var_errs.get(name) {
             return Err(err.clone());
         }
-        Ok(self.global_vars.get(name).cloned().or_else(|| sys_var_default(name)).unwrap_or_default())
+        Ok(self
+            .global_vars
+            .get(name)
+            .cloned()
+            .or_else(|| sys_var_default(name))
+            .unwrap_or_default())
     }
 
     fn system_var(&self, name: &str) -> Option<String> {
-        self.system_vars.get(name).cloned().or_else(|| sys_var_default(name))
+        self.system_vars
+            .get(name)
+            .cloned()
+            .or_else(|| sys_var_default(name))
     }
 
     fn set_system_var(&mut self, name: &str, value: &str) -> Result<(), MvsError> {
-        if self.invalid_system_var_values.iter().any(|(n, v)| n == name && v == value) {
+        if self
+            .invalid_system_var_values
+            .iter()
+            .any(|(n, v)| n == name && v == value)
+        {
             return Err(MvsError::Other(format!("invalid value {value} for {name}")));
         }
         self.system_vars.insert(name.to_owned(), value.to_owned());
@@ -160,7 +187,11 @@ impl MVServiceSessionContext for RecordingSessionContext {
         self
     }
 
-    fn exec_restricted_sql(&self, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, MvsError> {
+    fn exec_restricted_sql(
+        &self,
+        sql: &str,
+        args: &[SqlArg<'_>],
+    ) -> Result<Vec<Vec<Datum>>, MvsError> {
         self.0.lock().unwrap().exec_restricted(sql, args)
     }
 
@@ -175,7 +206,12 @@ impl MVServiceSessionContext for RecordingSessionContext {
     }
 
     fn table_info_by_id(&self, id: i64) -> Option<TableInfo> {
-        self.0.lock().unwrap().tables.get(&id).map(TableInfo::clone_like_go)
+        self.0
+            .lock()
+            .unwrap()
+            .tables
+            .get(&id)
+            .map(TableInfo::clone_like_go)
     }
 
     fn schema_name_by_id(&self, _id: i64) -> Option<String> {
@@ -237,7 +273,12 @@ impl tidb_sqlexec::RestrictedSqlExecutor for RecordingExecutor {
         sql: &str,
         args: &[SqlArg<'_>],
     ) -> tidb_sqlexec::Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
-        self.0.lock().unwrap().exec_restricted(sql, args).map(|rows| (rows, Vec::new())).map_err(exec_error)
+        self.0
+            .lock()
+            .unwrap()
+            .exec_restricted(sql, args)
+            .map(|rows| (rows, Vec::new()))
+            .map_err(exec_error)
     }
 }
 
@@ -259,7 +300,10 @@ impl tidb_sqlexec::SqlExecutor for RecordingExecutor {
     ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
         let mut s = self.0.lock().unwrap();
         s.executed_sql.push(sql.to_owned());
-        s.exec_errs.get(sql).cloned().map_or(Ok(None), |err| Err(exec_error(err)))
+        s.exec_errs
+            .get(sql)
+            .cloned()
+            .map_or(Ok(None), |err| Err(exec_error(err)))
     }
 
     fn execute_stmt(
@@ -313,7 +357,11 @@ impl RecordingSessionContext {
     }
 
     fn set_stats_var(&self, name: &str, value: impl Into<String>) {
-        self.0.lock().unwrap().system_vars.insert(name.to_owned(), value.into());
+        self.0
+            .lock()
+            .unwrap()
+            .system_vars
+            .insert(name.to_owned(), value.into());
     }
 }
 
@@ -321,15 +369,25 @@ impl RecordingSessionContext {
 /// the recorded session variables.
 impl tidb_stats_handle_util::StatsSessionContext for RecordingSessionContext {
     fn global_system_var(&self, name: &str) -> Result<String, tidb_sqlexec::SqlExecError> {
-        self.0.lock().unwrap().global_system_var(name).map_err(exec_error)
+        self.0
+            .lock()
+            .unwrap()
+            .global_system_var(name)
+            .map_err(exec_error)
     }
 
     fn set_analyze_partition_concurrency(&self, concurrency: i64) {
-        self.set_stats_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY, concurrency.to_string());
+        self.set_stats_var(
+            tidb_vardef::tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY,
+            concurrency.to_string(),
+        );
     }
 
     fn set_analyze_version(&self, version: i64) {
-        self.set_stats_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION, version.to_string());
+        self.set_stats_var(
+            tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION,
+            version.to_string(),
+        );
     }
 
     fn set_analyze_store_batch_size(&self, value: &str) -> Result<(), tidb_sqlexec::SqlExecError> {
@@ -346,7 +404,10 @@ impl tidb_stats_handle_util::StatsSessionContext for RecordingSessionContext {
     }
 
     fn set_enable_analyze_snapshot(&self, enabled: bool) {
-        self.set_stats_var(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT, ON_OFF[usize::from(enabled)]);
+        self.set_stats_var(
+            tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT,
+            ON_OFF[usize::from(enabled)],
+        );
     }
 
     fn set_analyze_skip_column_types(&self, value: std::collections::BTreeSet<String>) {
@@ -357,11 +418,17 @@ impl tidb_stats_handle_util::StatsSessionContext for RecordingSessionContext {
     }
 
     fn set_skip_missing_partition_stats(&self, enabled: bool) {
-        self.set_stats_var(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS, ON_OFF[usize::from(enabled)]);
+        self.set_stats_var(
+            tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS,
+            ON_OFF[usize::from(enabled)],
+        );
     }
 
     fn set_lock_wait_timeout(&self, milliseconds: i64) {
-        self.set_stats_var("innodb_lock_wait_timeout", (milliseconds / 1_000).to_string());
+        self.set_stats_var(
+            "innodb_lock_wait_timeout",
+            (milliseconds / 1_000).to_string(),
+        );
     }
 
     fn set_time_zone(&self, value: &str) -> Result<(), tidb_sqlexec::SqlExecError> {
@@ -392,27 +459,40 @@ impl tidb_stats_handle_util::StatsSessionContext for RecordingSessionContext {
     }
 
     fn enable_analyze_snapshot(&self) -> bool {
-        tidb_vardef::option_values::tidb_opt_on(&self.stats_var(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT))
+        tidb_vardef::option_values::tidb_opt_on(
+            &self.stats_var(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT),
+        )
     }
 
     fn skip_missing_partition_stats(&self) -> bool {
-        tidb_vardef::option_values::tidb_opt_on(&self.stats_var(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS))
+        tidb_vardef::option_values::tidb_opt_on(
+            &self.stats_var(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS),
+        )
     }
 
     fn analyze_partition_concurrency(&self) -> i64 {
-        self.stats_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY).parse().unwrap_or_default()
+        self.stats_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY)
+            .parse()
+            .unwrap_or_default()
     }
 
     fn analyze_version(&self) -> i64 {
-        self.stats_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION).parse().unwrap_or_default()
+        self.stats_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION)
+            .parse()
+            .unwrap_or_default()
     }
 
     fn analyze_store_batch_size(&self) -> i64 {
-        self.stats_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE).parse().unwrap_or_default()
+        self.stats_var(tidb_vardef::tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE)
+            .parse()
+            .unwrap_or_default()
     }
 
     fn lock_wait_timeout(&self) -> i64 {
-        self.stats_var("innodb_lock_wait_timeout").parse::<i64>().unwrap_or_default() * 1_000
+        self.stats_var("innodb_lock_wait_timeout")
+            .parse::<i64>()
+            .unwrap_or_default()
+            * 1_000
     }
 
     fn transaction_start_ts(&self, _active: bool) -> Result<u64, tidb_sqlexec::SqlExecError> {
@@ -443,10 +523,16 @@ impl tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext for Recording
 }
 
 /// Go `recordingSessionPool`: the one session, `onGet` called first.
-pub(crate) struct RecordingSessionPool(pub(crate) Arc<RecordingSessionContext>, pub(crate) Option<Box<dyn Fn() + Send + Sync>>);
+pub(crate) struct RecordingSessionPool(
+    pub(crate) Arc<RecordingSessionContext>,
+    pub(crate) Option<Box<dyn Fn() + Send + Sync>>,
+);
 
 impl MVServiceSessionPool for RecordingSessionPool {
-    fn with_session(&self, f: &mut dyn FnMut(&dyn MVServiceSessionContext) -> Result<(), MvsError>) -> Result<(), MvsError> {
+    fn with_session(
+        &self,
+        f: &mut dyn FnMut(&dyn MVServiceSessionContext) -> Result<(), MvsError>,
+    ) -> Result<(), MvsError> {
         if let Some(on_get) = &self.1 {
             on_get();
         }
@@ -456,12 +542,17 @@ impl MVServiceSessionPool for RecordingSessionPool {
 
 /// `newRecordingSessionContext()` and its pool, as `SessionPool`.
 fn new_recording_session() -> (Arc<RecordingSessionContext>, SystemSessionPool) {
-    let se = Arc::new(RecordingSessionContext(Arc::new(Mutex::new(RecordingSession {
-        // Go `mock.NewContext()`'s statement context zone.
-        statement_time_zone: "UTC".to_owned(),
-        ..RecordingSession::default()
-    }))));
-    (Arc::clone(&se), SystemSessionPool(Arc::new(RecordingSessionPool(Arc::clone(&se), None))))
+    let se = Arc::new(RecordingSessionContext(Arc::new(Mutex::new(
+        RecordingSession {
+            // Go `mock.NewContext()`'s statement context zone.
+            statement_time_zone: "UTC".to_owned(),
+            ..RecordingSession::default()
+        },
+    ))));
+    (
+        Arc::clone(&se),
+        SystemSessionPool(Arc::new(RecordingSessionPool(Arc::clone(&se), None))),
+    )
 }
 
 /// Go `&serviceHelper{}`.
@@ -470,7 +561,10 @@ fn service_helper() -> ServiceHelper {
 }
 
 fn ints(values: &[Option<i64>]) -> Vec<Datum> {
-    values.iter().map(|v| v.map_or(Datum::Null, Datum::Int)).collect()
+    values
+        .iter()
+        .map(|v| v.map_or(Datum::Null, Datum::Int))
+        .collect()
 }
 
 /// Go `withMockInfoSchema(t, tables...)`.
@@ -492,21 +586,29 @@ fn table(id: i64, name: &str) -> TableInfo {
 }
 
 /// Go `buildMockMVBaseAndMVLogTables`.
-fn build_mock_mv_base_and_mv_log_tables(base_table_id: i64, mlog_id: i64, mview_ids: &[i64]) -> (TableInfo, TableInfo) {
+fn build_mock_mv_base_and_mv_log_tables(
+    base_table_id: i64,
+    mlog_id: i64,
+    mview_ids: &[i64],
+) -> (TableInfo, TableInfo) {
     let mut base = table(base_table_id, "mv_base");
-    base.materialized_view_base = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewBaseInfo {
-        mlog_id,
-        mview_ids: mview_ids.to_vec().into(),
-        ..Default::default()
-    }));
+    base.materialized_view_base = Some(tidb_model::GoShared::new(
+        tidb_model::table::MaterializedViewBaseInfo {
+            mlog_id,
+            mview_ids: mview_ids.to_vec().into(),
+            ..Default::default()
+        },
+    ));
     let mut mlog = table(mlog_id, "mlog1");
-    mlog.materialized_view_log = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewLogInfo {
-        base_table_id,
-        purge_method: "TIME_WINDOW".to_owned(),
-        purge_start_with: "'2026-01-02 03:04:05'".to_owned(),
-        purge_next: "60".to_owned(),
-        ..Default::default()
-    }));
+    mlog.materialized_view_log = Some(tidb_model::GoShared::new(
+        tidb_model::table::MaterializedViewLogInfo {
+            base_table_id,
+            purge_method: "TIME_WINDOW".to_owned(),
+            purge_start_with: "'2026-01-02 03:04:05'".to_owned(),
+            purge_next: "60".to_owned(),
+            ..Default::default()
+        },
+    ));
     (base, mlog)
 }
 
@@ -525,14 +627,22 @@ fn test_server_helper_load_all_tidb_m_log_purge() {
             ints(&[None, Some(203)]),
         ],
     );
-    let got = service_helper().load_all_tidb_mv_log_purge(&Context::background(), &pool).unwrap();
-    assert_eq!(vec![TEST_SQL_FETCH_MV_LOG_PURGE.to_owned()], se.0.lock().unwrap().executed_restricted_sql);
+    let got = service_helper()
+        .load_all_tidb_mv_log_purge(&Context::background(), &pool)
+        .unwrap();
+    assert_eq!(
+        vec![TEST_SQL_FETCH_MV_LOG_PURGE.to_owned()],
+        se.0.lock().unwrap().executed_restricted_sql
+    );
     assert_eq!(got.len(), 2);
     for (id, sec) in [(201, 600), (202, 720)] {
         let l = &got[&id];
         let expect = mvs_unix(sec, 0);
         assert_eq!(expect, *l.next_purge.lock().unwrap());
-        assert_eq!(unix_milli(&expect), l.order_ts.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            unix_milli(&expect),
+            l.order_ts.load(std::sync::atomic::Ordering::SeqCst)
+        );
     }
 }
 
@@ -548,15 +658,23 @@ fn test_server_helper_load_all_tidb_mv_refresh() {
             ints(&[None, Some(103), Some(423_456_789)]),
         ],
     );
-    let got = service_helper().load_all_tidb_mv_refresh(&Context::background(), &pool).unwrap();
-    assert_eq!(vec![TEST_SQL_FETCH_MV_REFRESH.to_owned()], se.0.lock().unwrap().executed_restricted_sql);
+    let got = service_helper()
+        .load_all_tidb_mv_refresh(&Context::background(), &pool)
+        .unwrap();
+    assert_eq!(
+        vec![TEST_SQL_FETCH_MV_REFRESH.to_owned()],
+        se.0.lock().unwrap().executed_restricted_sql
+    );
     assert_eq!(got.len(), 2);
     for (id, sec, tso) in [(101, 900, 123_456_789u64), (102, 1200, 223_456_789)] {
         let m = &got[&id];
         let expect = mvs_unix(sec, 0);
         let state = m.state.lock().unwrap();
         assert_eq!(expect, state.next_refresh);
-        assert_eq!(unix_milli(&expect), m.order_ts.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            unix_milli(&expect),
+            m.order_ts.load(std::sync::atomic::Ordering::SeqCst)
+        );
         assert_eq!(tso, state.last_success_read_tso);
         // Go `mvsUnixMilli(oracle.ExtractPhysical(tso))`.
         assert_eq!(mvs_unix_milli((tso >> 18) as i64), state.last_success_time);
@@ -566,7 +684,9 @@ fn test_server_helper_load_all_tidb_mv_refresh() {
 #[test]
 fn test_server_helper_refresh_mv_deleted_when_meta_not_found() {
     let (se, pool) = new_recording_session();
-    let next_refresh = service_helper().refresh_mv(&Context::background(), &pool, 100).unwrap();
+    let next_refresh = service_helper()
+        .refresh_mv(&Context::background(), &pool, 100)
+        .unwrap();
     assert!(next_refresh.is_zero());
     let s = se.0.lock().unwrap();
     assert!(s.executed_sql.is_empty());
@@ -582,20 +702,32 @@ fn test_server_helper_refresh_mv_success() {
         vec![ints(&[Some(expected_next_refresh.unix())])],
     );
     with_mock_info_schema(&se, vec![table(101, "mv1")]);
-    let next_refresh = service_helper().refresh_mv(&Context::background(), &pool, 101).unwrap();
+    let next_refresh = service_helper()
+        .refresh_mv(&Context::background(), &pool, 101)
+        .unwrap();
     assert_eq!(expected_next_refresh.unix(), next_refresh.unix());
     let s = se.0.lock().unwrap();
     assert!(s.executed_sql.is_empty());
-    assert_eq!(vec![TEST_SQL_REFRESH_MV.to_owned(), TEST_SQL_FIND_MV_NEXT_TIME.to_owned()], s.executed_restricted_sql);
+    assert_eq!(
+        vec![
+            TEST_SQL_REFRESH_MV.to_owned(),
+            TEST_SQL_FIND_MV_NEXT_TIME.to_owned()
+        ],
+        s.executed_restricted_sql
+    );
 }
-
 
 /// Go `TestLatestServerInfosByInstanceKeepsNewestDDLID`.
 #[test]
 fn test_latest_server_infos_by_instance_keeps_newest_ddlid() {
     let server = |id: &str, ip: &str, start: i64| {
         (
-            ServerInfo { id: id.to_owned(), ip: ip.to_owned(), port: 4000, start_timestamp: start },
+            ServerInfo {
+                id: id.to_owned(),
+                ip: ip.to_owned(),
+                port: 4000,
+                start_timestamp: start,
+            },
             format!("{ip}:4000"),
         )
     };
@@ -629,15 +761,51 @@ fn test_need_analyze_m_log() {
         analyze_row_count: realtime_count as f64,
         ..MLogStats::default()
     };
-    let unanalyzed = |realtime_count| MLogStats { realtime_count, ..MLogStats::default() };
+    let unanalyzed = |realtime_count| MLogStats {
+        realtime_count,
+        ..MLogStats::default()
+    };
     let cases: [(&str, Option<MLogStats>, f64, bool, &str); 7] = [
         ("nil stats", None, 0.5, false, ""),
-        ("pseudo stats", Some(MLogStats { pseudo: true, ..unanalyzed(MIN + 1) }), 0.5, false, ""),
+        (
+            "pseudo stats",
+            Some(MLogStats {
+                pseudo: true,
+                ..unanalyzed(MIN + 1)
+            }),
+            0.5,
+            false,
+            "",
+        ),
         ("below min count", Some(unanalyzed(MIN - 1)), 0.0, false, ""),
-        ("unanalyzed reaches min count even when ratio disabled", Some(unanalyzed(MIN)), 0.0, true, "mlog unanalyzed"),
-        ("analyzed modify trigger disabled by zero ratio", Some(analyzed(1000, 2000)), 0.0, false, ""),
-        ("analyzed below ratio", Some(analyzed(1000, 200)), 0.5, false, ""),
-        ("analyzed above ratio", Some(analyzed(1000, 600)), 0.5, true, "too many mlog modifications"),
+        (
+            "unanalyzed reaches min count even when ratio disabled",
+            Some(unanalyzed(MIN)),
+            0.0,
+            true,
+            "mlog unanalyzed",
+        ),
+        (
+            "analyzed modify trigger disabled by zero ratio",
+            Some(analyzed(1000, 2000)),
+            0.0,
+            false,
+            "",
+        ),
+        (
+            "analyzed below ratio",
+            Some(analyzed(1000, 200)),
+            0.5,
+            false,
+            "",
+        ),
+        (
+            "analyzed above ratio",
+            Some(analyzed(1000, 600)),
+            0.5,
+            true,
+            "too many mlog modifications",
+        ),
     ];
     for (name, stats, ratio, need, reason) in cases {
         let (got_need, got_reason) = need_analyze_mlog(stats.as_ref(), ratio, MIN);
@@ -653,7 +821,8 @@ fn test_need_analyze_m_log() {
 #[test]
 fn test_build_resolved_mv_refresh_alert_sql() {
     use crate::service_helper::{
-        build_clear_disabled_mv_refresh_alert_level_sql, build_clear_resolved_mv_refresh_alert_level_sql,
+        build_clear_disabled_mv_refresh_alert_level_sql,
+        build_clear_resolved_mv_refresh_alert_level_sql,
         build_delete_resolved_mv_refresh_alert_sql,
     };
     let now = crate::time_proxy::mvs_unix(1_700_000_000, 0);
@@ -680,7 +849,10 @@ WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NULL AND a.ALERT_LEVEL IS NOT NULL"
 
 /// Go `setupPurgeMVLogMetaForTest`.
 fn setup_purge_mv_log_meta_for_test(se: &RecordingSessionContext, next_time_rows: Vec<Vec<Datum>>) {
-    se.0.lock().unwrap().restricted_rows.insert(TEST_SQL_FIND_PURGE_NEXT_TIME.to_owned(), next_time_rows);
+    se.0.lock()
+        .unwrap()
+        .restricted_rows
+        .insert(TEST_SQL_FIND_PURGE_NEXT_TIME.to_owned(), next_time_rows);
     let (mview_table, mvlog_table) = build_mock_mv_base_and_mv_log_tables(101, 201, &[101, 102]);
     with_mock_info_schema(se, vec![mview_table, mvlog_table]);
 }
@@ -692,29 +864,50 @@ fn canceled_manually() -> MvsError {
 #[test]
 fn test_server_helper_refresh_mv_manual_cancel_normalized() {
     let (se, pool) = new_recording_session();
-    se.0.lock().unwrap().restricted_errs.insert(TEST_SQL_REFRESH_MV.to_owned(), canceled_manually());
+    se.0.lock()
+        .unwrap()
+        .restricted_errs
+        .insert(TEST_SQL_REFRESH_MV.to_owned(), canceled_manually());
     with_mock_info_schema(&se, vec![table(101, "mv1")]);
-    let err = service_helper().refresh_mv(&Context::background(), &pool, 101).unwrap_err();
+    let err = service_helper()
+        .refresh_mv(&Context::background(), &pool, 101)
+        .unwrap_err();
     assert_eq!(crate::task_handler::err_mv_task_canceled_manually(), err);
-    assert_eq!(vec![TEST_SQL_REFRESH_MV.to_owned()], se.0.lock().unwrap().executed_restricted_sql);
+    assert_eq!(
+        vec![TEST_SQL_REFRESH_MV.to_owned()],
+        se.0.lock().unwrap().executed_restricted_sql
+    );
 }
 
 #[test]
 fn test_server_helper_refresh_mv_deleted_when_next_time_not_found() {
     let (se, pool) = new_recording_session();
     with_mock_info_schema(&se, vec![table(101, "mv1")]);
-    se.0.lock().unwrap().restricted_rows.insert(TEST_SQL_FIND_MV_NEXT_TIME.to_owned(), Vec::new());
-    let next_refresh = service_helper().refresh_mv(&Context::background(), &pool, 101).unwrap();
+    se.0.lock()
+        .unwrap()
+        .restricted_rows
+        .insert(TEST_SQL_FIND_MV_NEXT_TIME.to_owned(), Vec::new());
+    let next_refresh = service_helper()
+        .refresh_mv(&Context::background(), &pool, 101)
+        .unwrap();
     assert!(next_refresh.is_zero());
     let s = se.0.lock().unwrap();
     assert!(s.executed_sql.is_empty());
-    assert_eq!(vec![TEST_SQL_REFRESH_MV.to_owned(), TEST_SQL_FIND_MV_NEXT_TIME.to_owned()], s.executed_restricted_sql);
+    assert_eq!(
+        vec![
+            TEST_SQL_REFRESH_MV.to_owned(),
+            TEST_SQL_FIND_MV_NEXT_TIME.to_owned()
+        ],
+        s.executed_restricted_sql
+    );
 }
 
 #[test]
 fn test_server_helper_purge_mv_log_deleted_when_meta_not_found() {
     let (se, pool) = new_recording_session();
-    let next_purge = service_helper().purge_mv_log(&Context::background(), &pool, 200).unwrap();
+    let next_purge = service_helper()
+        .purge_mv_log(&Context::background(), &pool, 200)
+        .unwrap();
     assert!(next_purge.is_zero());
     let s = se.0.lock().unwrap();
     assert!(s.executed_sql.is_empty());
@@ -725,7 +918,13 @@ fn require_expected_purge_mv_log_sql(se: &RecordingSessionContext) {
     let s = se.0.lock().unwrap();
     assert!(s.executed_sql.is_empty());
     // Go `testExpectedPurgeMVLogSQL`.
-    assert_eq!(vec![TEST_SQL_PURGE_MV_LOG.to_owned(), TEST_SQL_FIND_PURGE_NEXT_TIME.to_owned()], s.executed_restricted_sql);
+    assert_eq!(
+        vec![
+            TEST_SQL_PURGE_MV_LOG.to_owned(),
+            TEST_SQL_FIND_PURGE_NEXT_TIME.to_owned()
+        ],
+        s.executed_restricted_sql
+    );
     assert_eq!(s.executed_restricted_args.len(), 2);
     assert_eq!(s.executed_restricted_args[0].len(), 2);
     assert_eq!("mv_base", s.executed_restricted_args[0][1]);
@@ -734,8 +933,13 @@ fn require_expected_purge_mv_log_sql(se: &RecordingSessionContext) {
 #[test]
 fn test_server_helper_purge_mv_log_success() {
     let (se, pool) = new_recording_session();
-    setup_purge_mv_log_meta_for_test(&se, vec![ints(&[Some(mvs_unix(1_700_000_000, 0).add(MINUTE).unix())])]);
-    let next_purge = service_helper().purge_mv_log(&Context::background(), &pool, 201).unwrap();
+    setup_purge_mv_log_meta_for_test(
+        &se,
+        vec![ints(&[Some(mvs_unix(1_700_000_000, 0).add(MINUTE).unix())])],
+    );
+    let next_purge = service_helper()
+        .purge_mv_log(&Context::background(), &pool, 201)
+        .unwrap();
     assert!(!next_purge.is_zero());
     assert!(next_purge.after(&mvs_unix(1_700_000_000, 0).add(-2 * tidb_timer::go_time::SECOND)));
     require_expected_purge_mv_log_sql(&se);
@@ -745,10 +949,18 @@ fn test_server_helper_purge_mv_log_success() {
 fn test_server_helper_purge_mv_log_manual_cancel_normalized() {
     let (se, pool) = new_recording_session();
     setup_purge_mv_log_meta_for_test(&se, Vec::new());
-    se.0.lock().unwrap().restricted_errs.insert(TEST_SQL_PURGE_MV_LOG.to_owned(), canceled_manually());
-    let err = service_helper().purge_mv_log(&Context::background(), &pool, 201).unwrap_err();
+    se.0.lock()
+        .unwrap()
+        .restricted_errs
+        .insert(TEST_SQL_PURGE_MV_LOG.to_owned(), canceled_manually());
+    let err = service_helper()
+        .purge_mv_log(&Context::background(), &pool, 201)
+        .unwrap_err();
     assert_eq!(crate::task_handler::err_mv_task_canceled_manually(), err);
-    assert_eq!(vec![TEST_SQL_PURGE_MV_LOG.to_owned()], se.0.lock().unwrap().executed_restricted_sql);
+    assert_eq!(
+        vec![TEST_SQL_PURGE_MV_LOG.to_owned()],
+        se.0.lock().unwrap().executed_restricted_sql
+    );
 }
 
 #[test]
@@ -756,12 +968,18 @@ fn test_purge_mv_log_skip_when_auto_purge() {
     let now = mvs_unix(1_700_000_000, 0);
     let cases: [(&str, Vec<Vec<Datum>>, GoTime); 2] = [
         ("next_time_null", vec![ints(&[None])], GoTime::zero()),
-        ("next_time_future", vec![ints(&[Some(now.add(MINUTE).unix())])], mvs_unix(now.add(MINUTE).unix(), 0)),
+        (
+            "next_time_future",
+            vec![ints(&[Some(now.add(MINUTE).unix())])],
+            mvs_unix(now.add(MINUTE).unix(), 0),
+        ),
     ];
     for (name, next_rows, expected) in cases {
         let (se, pool) = new_recording_session();
         setup_purge_mv_log_meta_for_test(&se, next_rows);
-        let next_purge = service_helper().purge_mv_log(&Context::background(), &pool, 201).unwrap();
+        let next_purge = service_helper()
+            .purge_mv_log(&Context::background(), &pool, 201)
+            .unwrap();
         assert_eq!(expected, next_purge, "{name}");
         require_expected_purge_mv_log_sql(&se);
     }
@@ -769,22 +987,31 @@ fn test_purge_mv_log_skip_when_auto_purge() {
 
 const TEST_SQL_LOCK_MV_NEXT_TIME: &str =
     "SELECT NEXT_REFRESH_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %? FOR UPDATE NOWAIT";
-const TEST_SQL_UPDATE_MV_NEXT_TIME: &str = "UPDATE mysql.tidb_mview_refresh_info SET NEXT_REFRESH_UNIX_SECONDS = %? WHERE MVIEW_ID = %?";
+const TEST_SQL_UPDATE_MV_NEXT_TIME: &str =
+    "UPDATE mysql.tidb_mview_refresh_info SET NEXT_REFRESH_UNIX_SECONDS = %? WHERE MVIEW_ID = %?";
 const TEST_SQL_FETCH_MV_LOG_ACCUMULATION: &str = "SELECT MLOG_ID FROM mysql.tidb_mlog_purge_info";
-const TEST_SQL_COUNT_MV_LOG_ROWS: &str = "SELECT /*+ read_from_storage(tiflash[%n.%n]) */ COUNT(*) FROM %n.%n";
+const TEST_SQL_COUNT_MV_LOG_ROWS: &str =
+    "SELECT /*+ read_from_storage(tiflash[%n.%n]) */ COUNT(*) FROM %n.%n";
 
 #[test]
 fn test_server_helper_get_current_tso() {
     let (se, pool) = new_recording_session();
     se.0.lock().unwrap().store_version = 123_456;
-    assert_eq!(123_456, service_helper().get_current_tso(&Context::background(), &pool).unwrap());
+    assert_eq!(
+        123_456,
+        service_helper()
+            .get_current_tso(&Context::background(), &pool)
+            .unwrap()
+    );
 }
 
 #[test]
 fn test_server_helper_get_current_tso_invalid_version() {
     let (se, pool) = new_recording_session();
     se.0.lock().unwrap().store_version = 0;
-    let err = service_helper().get_current_tso(&Context::background(), &pool).unwrap_err();
+    let err = service_helper()
+        .get_current_tso(&Context::background(), &pool)
+        .unwrap_err();
     assert!(err.to_string().contains("invalid version"), "{err}");
 }
 
@@ -811,13 +1038,28 @@ fn base_time() -> GoTime {
 }
 
 fn lock_row(se: &RecordingSessionContext, value: Option<i64>) {
-    se.0.lock().unwrap().restricted_rows.insert(TEST_SQL_LOCK_MV_NEXT_TIME.to_owned(), vec![ints(&[value])]);
+    se.0.lock()
+        .unwrap()
+        .restricted_rows
+        .insert(TEST_SQL_LOCK_MV_NEXT_TIME.to_owned(), vec![ints(&[value])]);
 }
 
 fn require_backoff_sql(se: &RecordingSessionContext, executed_sql: &[&str], restricted: &[&str]) {
     let s = se.0.lock().unwrap();
-    assert_eq!(executed_sql.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), s.executed_sql);
-    assert_eq!(restricted.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), s.executed_restricted_sql);
+    assert_eq!(
+        executed_sql
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>(),
+        s.executed_sql
+    );
+    assert_eq!(
+        restricted
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>(),
+        s.executed_restricted_sql
+    );
     assert_eq!(vec!["101".to_owned()], s.executed_restricted_args[0]);
 }
 
@@ -835,13 +1077,21 @@ fn test_server_helper_try_backoff_refresh_manual_cancel() {
     let (se, pool) = new_recording_session();
     lock_row(&se, Some(1));
     let expected_next = base_time().add(MANUAL_CANCEL_BACKOFF_DELAY);
-    let (applied, applied_next, err) =
-        backoff_with(&se, &pool, &expected_next, |_, _| Ok((Some(mvs_unix(1_700_000_000, 0).add(MINUTE)), false)));
+    let (applied, applied_next, err) = backoff_with(&se, &pool, &expected_next, |_, _| {
+        Ok((Some(mvs_unix(1_700_000_000, 0).add(MINUTE)), false))
+    });
     assert!(err.is_none());
     assert!(applied);
     assert_eq!(expected_next, applied_next);
-    require_backoff_sql(&se, &["BEGIN PESSIMISTIC", "COMMIT"], &[TEST_SQL_LOCK_MV_NEXT_TIME, TEST_SQL_UPDATE_MV_NEXT_TIME]);
-    assert_eq!(vec![expected_next.unix().to_string(), "101".to_owned()], update_args(&se));
+    require_backoff_sql(
+        &se,
+        &["BEGIN PESSIMISTIC", "COMMIT"],
+        &[TEST_SQL_LOCK_MV_NEXT_TIME, TEST_SQL_UPDATE_MV_NEXT_TIME],
+    );
+    assert_eq!(
+        vec![expected_next.unix().to_string(), "101".to_owned()],
+        update_args(&se)
+    );
 
     // "keep_later_next_time"
     let (se, pool) = new_recording_session();
@@ -849,22 +1099,40 @@ fn test_server_helper_try_backoff_refresh_manual_cancel() {
     let cooldown_next = base_time().add(MANUAL_CANCEL_BACKOFF_DELAY);
     let current_next = base_time().add(MANUAL_CANCEL_BACKOFF_DELAY + MINUTE);
     let (applied, applied_next, err) = backoff_with(&se, &pool, &cooldown_next, |_, _| {
-        Ok((Some(mvs_unix(1_700_000_000, 0).add(crate::service::MANUAL_CANCEL_BACKOFF_DELAY + MINUTE)), true))
+        Ok((
+            Some(
+                mvs_unix(1_700_000_000, 0)
+                    .add(crate::service::MANUAL_CANCEL_BACKOFF_DELAY + MINUTE),
+            ),
+            true,
+        ))
     });
     assert!(err.is_none());
     assert!(applied);
     assert_eq!(current_next, applied_next);
-    require_backoff_sql(&se, &["BEGIN PESSIMISTIC", "COMMIT"], &[TEST_SQL_LOCK_MV_NEXT_TIME, TEST_SQL_UPDATE_MV_NEXT_TIME]);
-    assert_eq!(vec![current_next.unix().to_string(), "101".to_owned()], update_args(&se));
+    require_backoff_sql(
+        &se,
+        &["BEGIN PESSIMISTIC", "COMMIT"],
+        &[TEST_SQL_LOCK_MV_NEXT_TIME, TEST_SQL_UPDATE_MV_NEXT_TIME],
+    );
+    assert_eq!(
+        vec![current_next.unix().to_string(), "101".to_owned()],
+        update_args(&se)
+    );
 
     // "no_next_schedule_clears_next_time"
     let (se, pool) = new_recording_session();
     lock_row(&se, Some(1));
-    let (applied, applied_next, err) = backoff_with(&se, &pool, &cooldown_next, |_, _| Ok((None, true)));
+    let (applied, applied_next, err) =
+        backoff_with(&se, &pool, &cooldown_next, |_, _| Ok((None, true)));
     assert!(err.is_none());
     assert!(applied);
     assert!(applied_next.is_zero());
-    require_backoff_sql(&se, &["BEGIN PESSIMISTIC", "COMMIT"], &[TEST_SQL_LOCK_MV_NEXT_TIME, TEST_SQL_UPDATE_MV_NEXT_TIME]);
+    require_backoff_sql(
+        &se,
+        &["BEGIN PESSIMISTIC", "COMMIT"],
+        &[TEST_SQL_LOCK_MV_NEXT_TIME, TEST_SQL_UPDATE_MV_NEXT_TIME],
+    );
     assert_eq!(vec!["Null".to_owned(), "101".to_owned()], update_args(&se));
 
     // "locked_next_time_null_keeps_unscheduled"
@@ -873,30 +1141,48 @@ fn test_server_helper_try_backoff_refresh_manual_cancel() {
     RESOLVER_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
     let (applied, applied_next, err) = backoff_with(&se, &pool, &cooldown_next, |_, _| {
         RESOLVER_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
-        Ok((Some(mvs_unix(1_700_000_000, 0).add(tidb_timer::go_time::HOUR)), true))
+        Ok((
+            Some(mvs_unix(1_700_000_000, 0).add(tidb_timer::go_time::HOUR)),
+            true,
+        ))
     });
     assert!(err.is_none());
     assert!(applied);
     assert!(applied_next.is_zero());
     assert!(!RESOLVER_CALLED.load(std::sync::atomic::Ordering::SeqCst));
-    require_backoff_sql(&se, &["BEGIN PESSIMISTIC", "COMMIT"], &[TEST_SQL_LOCK_MV_NEXT_TIME]);
+    require_backoff_sql(
+        &se,
+        &["BEGIN PESSIMISTIC", "COMMIT"],
+        &[TEST_SQL_LOCK_MV_NEXT_TIME],
+    );
 
     // "resolver_error_falls_back_to_cooldown"
     let (se, pool) = new_recording_session();
     lock_row(&se, Some(1));
-    let (applied, applied_next, err) =
-        backoff_with(&se, &pool, &cooldown_next, |_, _| Err(MvsError::Other("mock resolver error".to_owned())));
+    let (applied, applied_next, err) = backoff_with(&se, &pool, &cooldown_next, |_, _| {
+        Err(MvsError::Other("mock resolver error".to_owned()))
+    });
     assert!(err.is_none());
     assert!(applied);
     assert_eq!(cooldown_next, applied_next);
-    require_backoff_sql(&se, &["BEGIN PESSIMISTIC", "COMMIT"], &[TEST_SQL_LOCK_MV_NEXT_TIME, TEST_SQL_UPDATE_MV_NEXT_TIME]);
-    assert_eq!(vec![cooldown_next.unix().to_string(), "101".to_owned()], update_args(&se));
+    require_backoff_sql(
+        &se,
+        &["BEGIN PESSIMISTIC", "COMMIT"],
+        &[TEST_SQL_LOCK_MV_NEXT_TIME, TEST_SQL_UPDATE_MV_NEXT_TIME],
+    );
+    assert_eq!(
+        vec![cooldown_next.unix().to_string(), "101".to_owned()],
+        update_args(&se)
+    );
 
     // "lock_conflict"
     let (se, pool) = new_recording_session();
     se.0.lock().unwrap().restricted_errs.insert(
         TEST_SQL_LOCK_MV_NEXT_TIME.to_owned(),
-        MvsError::Sql { code: 3572, message: "lock acquire failed and no wait is set".to_owned() },
+        MvsError::Sql {
+            code: 3572,
+            message: "lock acquire failed and no wait is set".to_owned(),
+        },
     );
     let (applied, applied_next, err) = service_helper().try_backoff_refresh_manual_cancel(
         &Context::background(),
@@ -908,8 +1194,14 @@ fn test_server_helper_try_backoff_refresh_manual_cancel() {
     assert!(!applied);
     assert!(applied_next.is_zero());
     let s = se.0.lock().unwrap();
-    assert_eq!(vec!["BEGIN PESSIMISTIC".to_owned(), "ROLLBACK".to_owned()], s.executed_sql);
-    assert_eq!(vec![TEST_SQL_LOCK_MV_NEXT_TIME.to_owned()], s.executed_restricted_sql);
+    assert_eq!(
+        vec!["BEGIN PESSIMISTIC".to_owned(), "ROLLBACK".to_owned()],
+        s.executed_sql
+    );
+    assert_eq!(
+        vec![TEST_SQL_LOCK_MV_NEXT_TIME.to_owned()],
+        s.executed_restricted_sql
+    );
 }
 
 #[test]
@@ -919,19 +1211,43 @@ fn test_server_helper_load_all_tidb_mv_log_accumulation_tasks_skips_disabled_by_
         TEST_SQL_FETCH_MV_LOG_ACCUMULATION.to_owned(),
         vec![ints(&[Some(201)]), ints(&[Some(202)])],
     );
-    let (enabled_base_table, enabled_table) = build_mock_mv_base_and_mv_log_tables(101, 201, &[101]);
-    enabled_table.materialized_view_log.as_ref().unwrap().write().log_accumulation_alert_rows = Some(2048);
-    let (disabled_base_table, disabled_table) = build_mock_mv_base_and_mv_log_tables(102, 202, &[102]);
-    with_mock_info_schema(&se, vec![enabled_base_table, enabled_table, disabled_base_table, disabled_table]);
+    let (enabled_base_table, enabled_table) =
+        build_mock_mv_base_and_mv_log_tables(101, 201, &[101]);
+    enabled_table
+        .materialized_view_log
+        .as_ref()
+        .unwrap()
+        .write()
+        .log_accumulation_alert_rows = Some(2048);
+    let (disabled_base_table, disabled_table) =
+        build_mock_mv_base_and_mv_log_tables(102, 202, &[102]);
+    with_mock_info_schema(
+        &se,
+        vec![
+            enabled_base_table,
+            enabled_table,
+            disabled_base_table,
+            disabled_table,
+        ],
+    );
 
-    let got = service_helper().load_all_tidb_mv_log_accumulation_tasks(&Context::background(), &pool).unwrap();
+    let got = service_helper()
+        .load_all_tidb_mv_log_accumulation_tasks(&Context::background(), &pool)
+        .unwrap();
     let s = se.0.lock().unwrap();
-    assert_eq!(vec![TEST_SQL_FETCH_MV_LOG_ACCUMULATION.to_owned()], s.executed_restricted_sql);
+    assert_eq!(
+        vec![TEST_SQL_FETCH_MV_LOG_ACCUMULATION.to_owned()],
+        s.executed_restricted_sql
+    );
     assert_eq!(s.executed_restricted_args.len(), 1);
     assert!(s.executed_restricted_args[0].is_empty());
     assert_eq!(got.len(), 1);
     assert_eq!(
-        crate::task_handler::MlogAccumulationTask { schema_name: "test".to_owned(), mlog_name: "mlog1".to_owned(), alert_rows: 2048 },
+        crate::task_handler::MlogAccumulationTask {
+            schema_name: "test".to_owned(),
+            mlog_name: "mlog1".to_owned(),
+            alert_rows: 2048
+        },
         got[&201]
     );
 }
@@ -944,24 +1260,46 @@ fn test_server_helper_load_tidb_mv_log_accumulation_row_counts() {
         let mut s = se.0.lock().unwrap();
         s.system_vars.insert(concurrency.to_owned(), "7".to_owned());
         s.watched_vars = vec![concurrency.to_owned()];
-        s.restricted_rows.insert(TEST_SQL_COUNT_MV_LOG_ROWS.to_owned(), vec![ints(&[Some(50)])]);
+        s.restricted_rows.insert(
+            TEST_SQL_COUNT_MV_LOG_ROWS.to_owned(),
+            vec![ints(&[Some(50)])],
+        );
     }
     let tasks = HashMap::from([(
         201,
-        crate::task_handler::MlogAccumulationTask { schema_name: "test".to_owned(), mlog_name: "mlog1".to_owned(), alert_rows: 50 },
+        crate::task_handler::MlogAccumulationTask {
+            schema_name: "test".to_owned(),
+            mlog_name: "mlog1".to_owned(),
+            alert_rows: 50,
+        },
     )]);
-    let got = service_helper().load_tidb_mv_log_accumulation_row_counts(&Context::background(), &pool, &tasks).unwrap();
+    let got = service_helper()
+        .load_tidb_mv_log_accumulation_row_counts(&Context::background(), &pool, &tasks)
+        .unwrap();
     let s = se.0.lock().unwrap();
-    assert_eq!(vec![TEST_SQL_COUNT_MV_LOG_ROWS.to_owned()], s.executed_restricted_sql);
-    assert_eq!(vec!["test", "mlog1", "test", "mlog1"], s.executed_restricted_args[0]);
-    assert_eq!(Some("1".to_owned()), s.restricted_var_values[0][concurrency]);
-    assert_eq!(Some("7"), s.system_vars.get(concurrency).map(String::as_str));
+    assert_eq!(
+        vec![TEST_SQL_COUNT_MV_LOG_ROWS.to_owned()],
+        s.executed_restricted_sql
+    );
+    assert_eq!(
+        vec!["test", "mlog1", "test", "mlog1"],
+        s.executed_restricted_args[0]
+    );
+    assert_eq!(
+        Some("1".to_owned()),
+        s.restricted_var_values[0][concurrency]
+    );
+    assert_eq!(
+        Some("7"),
+        s.system_vars.get(concurrency).map(String::as_str)
+    );
     assert_eq!(HashMap::from([(201, 50)]), got);
 }
 
 const TEST_SQL_LOCK_PURGE_NEXT_TIME: &str =
     "SELECT NEXT_PURGE_UNIX_SECONDS FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID = %? FOR UPDATE NOWAIT";
-const TEST_SQL_UPDATE_PURGE_NEXT_TIME: &str = "UPDATE mysql.tidb_mlog_purge_info SET NEXT_PURGE_UNIX_SECONDS = %? WHERE MLOG_ID = %?";
+const TEST_SQL_UPDATE_PURGE_NEXT_TIME: &str =
+    "UPDATE mysql.tidb_mlog_purge_info SET NEXT_PURGE_UNIX_SECONDS = %? WHERE MLOG_ID = %?";
 
 /// Go `TestServerHelperTryBackoffPurgeManualCancel` (its subtests in order).
 #[test]
@@ -969,7 +1307,10 @@ fn test_server_helper_try_backoff_purge_manual_cancel() {
     use crate::service::MANUAL_CANCEL_BACKOFF_DELAY;
     let backoff = |pool: &SystemSessionPool,
                    next: &GoTime,
-                   resolve: fn(&dyn MVServiceSessionContext, i64) -> Result<(Option<GoTime>, bool), MvsError>| {
+                   resolve: fn(
+        &dyn MVServiceSessionContext,
+        i64,
+    ) -> Result<(Option<GoTime>, bool), MvsError>| {
         crate::service_helper::try_backoff_mv_task_manual_cancel(
             pool,
             TEST_SQL_LOCK_PURGE_NEXT_TIME,
@@ -980,27 +1321,48 @@ fn test_server_helper_try_backoff_purge_manual_cancel() {
         )
     };
     let lock = |se: &RecordingSessionContext, value: Option<i64>| {
-        se.0.lock().unwrap().restricted_rows.insert(TEST_SQL_LOCK_PURGE_NEXT_TIME.to_owned(), vec![ints(&[value])]);
+        se.0.lock().unwrap().restricted_rows.insert(
+            TEST_SQL_LOCK_PURGE_NEXT_TIME.to_owned(),
+            vec![ints(&[value])],
+        );
     };
     let check = |se: &RecordingSessionContext, restricted: &[&str], update: Option<Vec<String>>| {
         let s = se.0.lock().unwrap();
-        assert_eq!(vec!["BEGIN PESSIMISTIC".to_owned(), "COMMIT".to_owned()], s.executed_sql);
-        assert_eq!(restricted.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), s.executed_restricted_sql);
+        assert_eq!(
+            vec!["BEGIN PESSIMISTIC".to_owned(), "COMMIT".to_owned()],
+            s.executed_sql
+        );
+        assert_eq!(
+            restricted
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>(),
+            s.executed_restricted_sql
+        );
         assert_eq!(vec!["201".to_owned()], s.executed_restricted_args[0]);
         if let Some(update) = update {
             assert_eq!(update, s.executed_restricted_args[1]);
         }
     };
-    let both = [TEST_SQL_LOCK_PURGE_NEXT_TIME, TEST_SQL_UPDATE_PURGE_NEXT_TIME];
+    let both = [
+        TEST_SQL_LOCK_PURGE_NEXT_TIME,
+        TEST_SQL_UPDATE_PURGE_NEXT_TIME,
+    ];
 
     // "applied"
     let (se, pool) = new_recording_session();
     lock(&se, Some(1));
     let expected_next = base_time().add(MANUAL_CANCEL_BACKOFF_DELAY);
-    let (applied, applied_next, err) = backoff(&pool, &expected_next, |_, _| Ok((Some(mvs_unix(1_700_000_000, 0).add(MINUTE)), false)));
+    let (applied, applied_next, err) = backoff(&pool, &expected_next, |_, _| {
+        Ok((Some(mvs_unix(1_700_000_000, 0).add(MINUTE)), false))
+    });
     assert!(err.is_none() && applied);
     assert_eq!(expected_next, applied_next);
-    check(&se, &both, Some(vec![expected_next.unix().to_string(), "201".to_owned()]));
+    check(
+        &se,
+        &both,
+        Some(vec![expected_next.unix().to_string(), "201".to_owned()]),
+    );
 
     // "keep_later_next_time"
     let (se, pool) = new_recording_session();
@@ -1008,11 +1370,21 @@ fn test_server_helper_try_backoff_purge_manual_cancel() {
     let cooldown_next = base_time().add(MANUAL_CANCEL_BACKOFF_DELAY);
     let current_next = base_time().add(MANUAL_CANCEL_BACKOFF_DELAY + MINUTE);
     let (applied, applied_next, err) = backoff(&pool, &cooldown_next, |_, _| {
-        Ok((Some(mvs_unix(1_700_000_000, 0).add(crate::service::MANUAL_CANCEL_BACKOFF_DELAY + MINUTE)), true))
+        Ok((
+            Some(
+                mvs_unix(1_700_000_000, 0)
+                    .add(crate::service::MANUAL_CANCEL_BACKOFF_DELAY + MINUTE),
+            ),
+            true,
+        ))
     });
     assert!(err.is_none() && applied);
     assert_eq!(current_next, applied_next);
-    check(&se, &both, Some(vec![current_next.unix().to_string(), "201".to_owned()]));
+    check(
+        &se,
+        &both,
+        Some(vec![current_next.unix().to_string(), "201".to_owned()]),
+    );
 
     // "no_next_schedule_clears_next_time"
     let (se, pool) = new_recording_session();
@@ -1028,7 +1400,10 @@ fn test_server_helper_try_backoff_purge_manual_cancel() {
     RESOLVER_CALLED.store(false, std::sync::atomic::Ordering::SeqCst);
     let (applied, applied_next, err) = backoff(&pool, &cooldown_next, |_, _| {
         RESOLVER_CALLED.store(true, std::sync::atomic::Ordering::SeqCst);
-        Ok((Some(mvs_unix(1_700_000_000, 0).add(tidb_timer::go_time::HOUR)), true))
+        Ok((
+            Some(mvs_unix(1_700_000_000, 0).add(tidb_timer::go_time::HOUR)),
+            true,
+        ))
     });
     assert!(err.is_none() && applied);
     assert!(applied_next.is_zero());
@@ -1060,14 +1435,20 @@ fn refresh_session_var_names() -> Vec<&'static str> {
 fn set_session_vars(se: &RecordingSessionContext, vars: &[(&str, &str)]) {
     let mut s = se.0.lock().unwrap();
     for (name, value) in vars {
-        s.system_vars.insert((*name).to_owned(), (*value).to_owned());
+        s.system_vars
+            .insert((*name).to_owned(), (*value).to_owned());
     }
 }
 
 /// The values each restricted statement saw for `name` (Go's
 /// `restricted*` slices).
 fn sampled(se: &RecordingSessionContext, name: &str) -> Vec<String> {
-    se.0.lock().unwrap().restricted_var_values.iter().map(|values| values[name].clone().unwrap_or_default()).collect()
+    se.0.lock()
+        .unwrap()
+        .restricted_var_values
+        .iter()
+        .map(|values| values[name].clone().unwrap_or_default())
+        .collect()
 }
 
 fn refresh_mv_ready_session() -> (Arc<RecordingSessionContext>, SystemSessionPool, GoTime) {
@@ -1078,7 +1459,10 @@ fn refresh_mv_ready_session() -> (Arc<RecordingSessionContext>, SystemSessionPoo
         vec![ints(&[Some(expected_next_refresh.unix())])],
     );
     with_mock_info_schema(&se, vec![table(101, "mv1")]);
-    se.0.lock().unwrap().watched_vars = refresh_session_var_names().iter().map(|n| (*n).to_owned()).collect();
+    se.0.lock().unwrap().watched_vars = refresh_session_var_names()
+        .iter()
+        .map(|n| (*n).to_owned())
+        .collect();
     (se, pool, expected_next_refresh)
 }
 
@@ -1122,10 +1506,15 @@ fn test_server_helper_refresh_mv_uses_global_refresh_session_vars() {
     ];
     set_session_vars(&se, &session);
 
-    let next_refresh = service_helper().refresh_mv(&Context::background(), &pool, 101).unwrap();
+    let next_refresh = service_helper()
+        .refresh_mv(&Context::background(), &pool, 101)
+        .unwrap();
     assert_eq!(expected_next_refresh.unix(), next_refresh.unix());
     assert_eq!(
-        vec![TEST_SQL_REFRESH_MV.to_owned(), TEST_SQL_FIND_MV_NEXT_TIME.to_owned()],
+        vec![
+            TEST_SQL_REFRESH_MV.to_owned(),
+            TEST_SQL_FIND_MV_NEXT_TIME.to_owned()
+        ],
         se.0.lock().unwrap().executed_restricted_sql
     );
     for (name, value) in [
@@ -1142,16 +1531,29 @@ fn test_server_helper_refresh_mv_uses_global_refresh_session_vars() {
         (v::TIDB_MVIEW_MAINTAIN_IMPORT_THREADS, "12"),
         (v::TIDB_MVIEW_MAINTAIN_IMPORT_DISK_QUOTA, "64gib"),
     ] {
-        assert_eq!(vec![value.to_owned(), value.to_owned()], sampled(&se, name), "{name}");
+        assert_eq!(
+            vec![value.to_owned(), value.to_owned()],
+            sampled(&se, name),
+            "{name}"
+        );
     }
 
-    se.0.lock().unwrap().restricted_errs.insert(TEST_SQL_REFRESH_MV.to_owned(), MvsError::Other("mock refresh failure".to_owned()));
-    let err = service_helper().refresh_mv(&Context::background(), &pool, 101).unwrap_err();
+    se.0.lock().unwrap().restricted_errs.insert(
+        TEST_SQL_REFRESH_MV.to_owned(),
+        MvsError::Other("mock refresh failure".to_owned()),
+    );
+    let err = service_helper()
+        .refresh_mv(&Context::background(), &pool, 101)
+        .unwrap_err();
     assert_eq!(MvsError::Other("mock refresh failure".to_owned()), err);
     // The session's own values come back.
     let s = se.0.lock().unwrap();
     for (name, value) in session {
-        assert_eq!(Some(value), s.system_vars.get(name).map(String::as_str), "{name}");
+        assert_eq!(
+            Some(value),
+            s.system_vars.get(name).map(String::as_str),
+            "{name}"
+        );
     }
 }
 
@@ -1161,12 +1563,16 @@ fn test_server_helper_refresh_mv_best_effort_when_global_session_vars_unavailabl
     let (se, pool, expected_next_refresh) = refresh_mv_ready_session();
     {
         let mut s = se.0.lock().unwrap();
-        s.global_var_errs.insert(v::TIDB_MAX_TIFLASH_THREADS.to_owned(), MvsError::Other("mock global read failure".to_owned()));
+        s.global_var_errs.insert(
+            v::TIDB_MAX_TIFLASH_THREADS.to_owned(),
+            MvsError::Other("mock global read failure".to_owned()),
+        );
         s.global_var_errs.insert(
             v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES.to_owned(),
             MvsError::Other("mock global read failure".to_owned()),
         );
-        s.global_var_fail_after.insert(v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES.to_owned(), 1);
+        s.global_var_fail_after
+            .insert(v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES.to_owned(), 1);
         for (name, value) in [
             (v::TIDB_MVIEW_MAINTAIN_MEM_QUOTA, "536870912"),
             (v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES, "tidb"),
@@ -1184,8 +1590,14 @@ fn test_server_helper_refresh_mv_best_effort_when_global_session_vars_unavailabl
         }
         // Go's `SetSystemVar` refuses these values.
         s.invalid_system_var_values = vec![
-            (v::TIFLASH_QUERY_SPILL_RATIO.to_owned(), "not-a-float".to_owned()),
-            (v::TIDB_MVIEW_MAINTAIN_IMPORT_DISK_QUOTA.to_owned(), "bad-quota".to_owned()),
+            (
+                v::TIFLASH_QUERY_SPILL_RATIO.to_owned(),
+                "not-a-float".to_owned(),
+            ),
+            (
+                v::TIDB_MVIEW_MAINTAIN_IMPORT_DISK_QUOTA.to_owned(),
+                "bad-quota".to_owned(),
+            ),
         ];
     }
     let session = [
@@ -1204,10 +1616,15 @@ fn test_server_helper_refresh_mv_best_effort_when_global_session_vars_unavailabl
     ];
     set_session_vars(&se, &session);
 
-    let next_refresh = service_helper().refresh_mv(&Context::background(), &pool, 101).unwrap();
+    let next_refresh = service_helper()
+        .refresh_mv(&Context::background(), &pool, 101)
+        .unwrap();
     assert_eq!(expected_next_refresh.unix(), next_refresh.unix());
     assert_eq!(
-        vec![TEST_SQL_REFRESH_MV.to_owned(), TEST_SQL_FIND_MV_NEXT_TIME.to_owned()],
+        vec![
+            TEST_SQL_REFRESH_MV.to_owned(),
+            TEST_SQL_FIND_MV_NEXT_TIME.to_owned()
+        ],
         se.0.lock().unwrap().executed_restricted_sql
     );
     for (name, value) in [
@@ -1224,11 +1641,19 @@ fn test_server_helper_refresh_mv_best_effort_when_global_session_vars_unavailabl
         (v::TIDB_MVIEW_MAINTAIN_IMPORT_THREADS, "12"),
         (v::TIDB_MVIEW_MAINTAIN_IMPORT_DISK_QUOTA, "8gib"),
     ] {
-        assert_eq!(vec![value.to_owned(), value.to_owned()], sampled(&se, name), "{name}");
+        assert_eq!(
+            vec![value.to_owned(), value.to_owned()],
+            sampled(&se, name),
+            "{name}"
+        );
     }
     let s = se.0.lock().unwrap();
     for (name, value) in session {
-        assert_eq!(Some(value), s.system_vars.get(name).map(String::as_str), "{name}");
+        assert_eq!(
+            Some(value),
+            s.system_vars.get(name).map(String::as_str),
+            "{name}"
+        );
     }
 }
 
@@ -1252,10 +1677,16 @@ fn purge_session_var_names() -> Vec<&'static str> {
 
 fn purge_mv_log_ready_session() -> (Arc<RecordingSessionContext>, SystemSessionPool) {
     let (se, pool) = new_recording_session();
-    setup_purge_mv_log_meta_for_test(&se, vec![ints(&[Some(mvs_unix(1_700_000_000, 0).add(MINUTE).unix())])]);
+    setup_purge_mv_log_meta_for_test(
+        &se,
+        vec![ints(&[Some(mvs_unix(1_700_000_000, 0).add(MINUTE).unix())])],
+    );
     {
         let mut s = se.0.lock().unwrap();
-        s.watched_vars = purge_session_var_names().iter().map(|n| (*n).to_owned()).collect();
+        s.watched_vars = purge_session_var_names()
+            .iter()
+            .map(|n| (*n).to_owned())
+            .collect();
         s.system_vars.insert(
             tidb_vardef::tidb_vars::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES.to_owned(),
             DEFAULT_ISOLATION_READ_ENGINES.to_owned(),
@@ -1292,7 +1723,9 @@ fn test_server_helper_purge_mv_log_uses_global_maintain_mem_quota() {
     ];
     set_session_vars(&se, &session);
 
-    let next_purge = service_helper().purge_mv_log(&Context::background(), &pool, 201).unwrap();
+    let next_purge = service_helper()
+        .purge_mv_log(&Context::background(), &pool, 201)
+        .unwrap();
     assert!(!next_purge.is_zero());
     require_expected_purge_mv_log_sql(&se);
     for (name, value) in [
@@ -1303,15 +1736,28 @@ fn test_server_helper_purge_mv_log_uses_global_maintain_mem_quota() {
         (v::TIDB_MLOG_PURGE_RATE_BUDGET_RATIO, "0.75"),
         (v::TIDB_MLOG_PURGE_DELETE_TIFLASH_THREADS, "3"),
     ] {
-        assert_eq!(vec![value.to_owned(), value.to_owned()], sampled(&se, name), "{name}");
+        assert_eq!(
+            vec![value.to_owned(), value.to_owned()],
+            sampled(&se, name),
+            "{name}"
+        );
     }
 
-    se.0.lock().unwrap().restricted_errs.insert(TEST_SQL_PURGE_MV_LOG.to_owned(), MvsError::Other("mock purge failure".to_owned()));
-    let err = service_helper().purge_mv_log(&Context::background(), &pool, 201).unwrap_err();
+    se.0.lock().unwrap().restricted_errs.insert(
+        TEST_SQL_PURGE_MV_LOG.to_owned(),
+        MvsError::Other("mock purge failure".to_owned()),
+    );
+    let err = service_helper()
+        .purge_mv_log(&Context::background(), &pool, 201)
+        .unwrap_err();
     assert_eq!(MvsError::Other("mock purge failure".to_owned()), err);
     let s = se.0.lock().unwrap();
     for (name, value) in session {
-        assert_eq!(Some(value), s.system_vars.get(name).map(String::as_str), "{name}");
+        assert_eq!(
+            Some(value),
+            s.system_vars.get(name).map(String::as_str),
+            "{name}"
+        );
     }
 }
 
@@ -1322,10 +1768,17 @@ fn test_server_helper_purge_mv_log_best_effort_when_global_maintain_mem_quota_un
     {
         let mut s = se.0.lock().unwrap();
         for name in purge_session_var_names() {
-            s.global_var_errs.insert(name.to_owned(), MvsError::Other("mock global read failure".to_owned()));
+            s.global_var_errs.insert(
+                name.to_owned(),
+                MvsError::Other("mock global read failure".to_owned()),
+            );
         }
-        s.global_var_fail_after.insert(v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES.to_owned(), 1);
-        s.global_vars.insert(v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES.to_owned(), "tidb".to_owned());
+        s.global_var_fail_after
+            .insert(v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES.to_owned(), 1);
+        s.global_vars.insert(
+            v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES.to_owned(),
+            "tidb".to_owned(),
+        );
     }
     let session = [
         (v::TIDB_MVIEW_MAINTAIN_MEM_QUOTA, "268435456"),
@@ -1337,7 +1790,9 @@ fn test_server_helper_purge_mv_log_best_effort_when_global_maintain_mem_quota_un
     ];
     set_session_vars(&se, &session);
 
-    let next_purge = service_helper().purge_mv_log(&Context::background(), &pool, 201).unwrap();
+    let next_purge = service_helper()
+        .purge_mv_log(&Context::background(), &pool, 201)
+        .unwrap();
     assert!(!next_purge.is_zero());
     require_expected_purge_mv_log_sql(&se);
     for (name, value) in [
@@ -1348,24 +1803,37 @@ fn test_server_helper_purge_mv_log_best_effort_when_global_maintain_mem_quota_un
         (v::TIDB_MLOG_PURGE_RATE_BUDGET_RATIO, "0.35"),
         (v::TIDB_MLOG_PURGE_DELETE_TIFLASH_THREADS, "7"),
     ] {
-        assert_eq!(vec![value.to_owned(), value.to_owned()], sampled(&se, name), "{name}");
+        assert_eq!(
+            vec![value.to_owned(), value.to_owned()],
+            sampled(&se, name),
+            "{name}"
+        );
     }
     let s = se.0.lock().unwrap();
     for (name, value) in session {
-        assert_eq!(Some(value), s.system_vars.get(name).map(String::as_str), "{name}");
+        assert_eq!(
+            Some(value),
+            s.system_vars.get(name).map(String::as_str),
+            "{name}"
+        );
     }
     assert_eq!(
         Some(DEFAULT_ISOLATION_READ_ENGINES),
-        s.system_vars.get(v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES).map(String::as_str)
+        s.system_vars
+            .get(v::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES)
+            .map(String::as_str)
     );
 }
 
 use crate::service::DEFAULT_MV_HISTORY_GC_MAX_RECORDS;
 use crate::service_helper::{
-    build_delete_log_purge_history_by_count_limit_sql, build_delete_log_purge_history_by_cutoff_tso_sql,
-    build_delete_refresh_history_by_count_limit_sql, build_delete_refresh_history_by_cutoff_tso_sql,
-    build_mark_log_purge_history_running_rows_orphaned_sql, build_mark_refresh_history_running_rows_orphaned_sql,
-    COUNT_LOG_PURGE_HISTORY_SQL, COUNT_REFRESH_HISTORY_SQL, HISTORY_GC_DELETE_BATCH_SIZE,
+    build_delete_log_purge_history_by_count_limit_sql,
+    build_delete_log_purge_history_by_cutoff_tso_sql,
+    build_delete_refresh_history_by_count_limit_sql,
+    build_delete_refresh_history_by_cutoff_tso_sql,
+    build_mark_log_purge_history_running_rows_orphaned_sql,
+    build_mark_refresh_history_running_rows_orphaned_sql, COUNT_LOG_PURGE_HISTORY_SQL,
+    COUNT_REFRESH_HISTORY_SQL, HISTORY_GC_DELETE_BATCH_SIZE,
 };
 
 /// Go's `COUNT(*), MIN(job id)` row of the history count query.
@@ -1398,17 +1866,32 @@ struct PurgeMVHistoryCase {
 #[test]
 fn test_server_helper_purge_mv_history_before_tso() {
     const HOUR: i64 = tidb_timer::go_time::HOUR;
-    let build_expected_sql = |refresh_exec: usize, purge_exec: usize, refresh_caps: &[u64], purge_caps: &[u64]| {
-        let mut sqls = vec![build_mark_refresh_history_running_rows_orphaned_sql()];
-        sqls.extend(std::iter::repeat_n(build_delete_refresh_history_by_cutoff_tso_sql(), refresh_exec));
-        sqls.push(COUNT_REFRESH_HISTORY_SQL.to_owned());
-        sqls.extend(refresh_caps.iter().map(|&limit| build_delete_refresh_history_by_count_limit_sql(limit)));
-        sqls.push(build_mark_log_purge_history_running_rows_orphaned_sql());
-        sqls.extend(std::iter::repeat_n(build_delete_log_purge_history_by_cutoff_tso_sql(), purge_exec));
-        sqls.push(COUNT_LOG_PURGE_HISTORY_SQL.to_owned());
-        sqls.extend(purge_caps.iter().map(|&limit| build_delete_log_purge_history_by_count_limit_sql(limit)));
-        sqls
-    };
+    let build_expected_sql =
+        |refresh_exec: usize, purge_exec: usize, refresh_caps: &[u64], purge_caps: &[u64]| {
+            let mut sqls = vec![build_mark_refresh_history_running_rows_orphaned_sql()];
+            sqls.extend(std::iter::repeat_n(
+                build_delete_refresh_history_by_cutoff_tso_sql(),
+                refresh_exec,
+            ));
+            sqls.push(COUNT_REFRESH_HISTORY_SQL.to_owned());
+            sqls.extend(
+                refresh_caps
+                    .iter()
+                    .map(|&limit| build_delete_refresh_history_by_count_limit_sql(limit)),
+            );
+            sqls.push(build_mark_log_purge_history_running_rows_orphaned_sql());
+            sqls.extend(std::iter::repeat_n(
+                build_delete_log_purge_history_by_cutoff_tso_sql(),
+                purge_exec,
+            ));
+            sqls.push(COUNT_LOG_PURGE_HISTORY_SQL.to_owned());
+            sqls.extend(
+                purge_caps
+                    .iter()
+                    .map(|&limit| build_delete_log_purge_history_by_count_limit_sql(limit)),
+            );
+            sqls
+        };
     let cases = vec![
         PurgeMVHistoryCase {
             name: "zero_retention",
@@ -1431,7 +1914,11 @@ fn test_server_helper_purge_mv_history_before_tso() {
         PurgeMVHistoryCase {
             name: "batch_delete",
             current_tso: 987_654_321,
-            refresh_time_affected_rows: vec![HISTORY_GC_DELETE_BATCH_SIZE, HISTORY_GC_DELETE_BATCH_SIZE, 1],
+            refresh_time_affected_rows: vec![
+                HISTORY_GC_DELETE_BATCH_SIZE,
+                HISTORY_GC_DELETE_BATCH_SIZE,
+                1,
+            ],
             purge_time_affected_rows: vec![0],
             expect_refresh_exec: 3,
             expect_purge_exec: 1,
@@ -1451,7 +1938,10 @@ fn test_server_helper_purge_mv_history_before_tso() {
                 DEFAULT_MV_HISTORY_GC_MAX_RECORDS + HISTORY_GC_DELETE_BATCH_SIZE + 5,
                 500,
             )]),
-            purge_count_rows: Some(vec![count_cap_row(DEFAULT_MV_HISTORY_GC_MAX_RECORDS + 8, 900)]),
+            purge_count_rows: Some(vec![count_cap_row(
+                DEFAULT_MV_HISTORY_GC_MAX_RECORDS + 8,
+                900,
+            )]),
             refresh_time_affected_rows: vec![0],
             purge_time_affected_rows: vec![0],
             expect_refresh_exec: 1,
@@ -1468,7 +1958,10 @@ fn test_server_helper_purge_mv_history_before_tso() {
             refresh_time_affected_rows: vec![0],
             purge_time_affected_rows: vec![0],
             refresh_count_rows: Some(vec![count_cap_row(DEFAULT_MV_HISTORY_GC_MAX_RECORDS, 500)]),
-            purge_count_rows: Some(vec![count_cap_row(DEFAULT_MV_HISTORY_GC_MAX_RECORDS - 1, 900)]),
+            purge_count_rows: Some(vec![count_cap_row(
+                DEFAULT_MV_HISTORY_GC_MAX_RECORDS - 1,
+                900,
+            )]),
             expect_refresh_exec: 1,
             expect_purge_exec: 1,
             ..Default::default()
@@ -1480,7 +1973,10 @@ fn test_server_helper_purge_mv_history_before_tso() {
             purge_time_affected_rows: vec![0],
             expect_refresh_exec: 1,
             expect_purge_exec: 1,
-            expect_err_contains: vec!["purge mview refresh history by retention failed", "refresh retention gc failed"],
+            expect_err_contains: vec![
+                "purge mview refresh history by retention failed",
+                "refresh retention gc failed",
+            ],
             ..Default::default()
         },
     ];
@@ -1489,40 +1985,63 @@ fn test_server_helper_purge_mv_history_before_tso() {
         let (se, pool) = new_recording_session();
         {
             let mut s = se.0.lock().unwrap();
-            s.restricted_affected_rows.insert(build_mark_refresh_history_running_rows_orphaned_sql(), vec![0]);
-            s.restricted_affected_rows.insert(build_mark_log_purge_history_running_rows_orphaned_sql(), vec![0]);
+            s.restricted_affected_rows.insert(
+                build_mark_refresh_history_running_rows_orphaned_sql(),
+                vec![0],
+            );
+            s.restricted_affected_rows.insert(
+                build_mark_log_purge_history_running_rows_orphaned_sql(),
+                vec![0],
+            );
             if tc.name == "batch_delete_no_max_batches" {
                 const EXTRA_BATCHES: usize = 25;
                 let mut refresh_affected = vec![HISTORY_GC_DELETE_BATCH_SIZE; EXTRA_BATCHES];
                 refresh_affected.push(1);
-                s.restricted_affected_rows.insert(build_delete_refresh_history_by_cutoff_tso_sql(), refresh_affected);
-                s.restricted_affected_rows.insert(build_delete_log_purge_history_by_cutoff_tso_sql(), vec![0]);
+                s.restricted_affected_rows.insert(
+                    build_delete_refresh_history_by_cutoff_tso_sql(),
+                    refresh_affected,
+                );
+                s.restricted_affected_rows
+                    .insert(build_delete_log_purge_history_by_cutoff_tso_sql(), vec![0]);
             } else {
                 if !tc.refresh_time_affected_rows.is_empty() {
-                    s.restricted_affected_rows
-                        .insert(build_delete_refresh_history_by_cutoff_tso_sql(), tc.refresh_time_affected_rows.clone());
+                    s.restricted_affected_rows.insert(
+                        build_delete_refresh_history_by_cutoff_tso_sql(),
+                        tc.refresh_time_affected_rows.clone(),
+                    );
                 }
                 if !tc.purge_time_affected_rows.is_empty() {
-                    s.restricted_affected_rows
-                        .insert(build_delete_log_purge_history_by_cutoff_tso_sql(), tc.purge_time_affected_rows.clone());
+                    s.restricted_affected_rows.insert(
+                        build_delete_log_purge_history_by_cutoff_tso_sql(),
+                        tc.purge_time_affected_rows.clone(),
+                    );
                 }
             }
             for (i, &limit) in tc.expect_refresh_count_cap.iter().enumerate() {
-                s.restricted_affected_rows
-                    .insert(build_delete_refresh_history_by_count_limit_sql(limit), vec![tc.refresh_count_affected_rows[i]]);
+                s.restricted_affected_rows.insert(
+                    build_delete_refresh_history_by_count_limit_sql(limit),
+                    vec![tc.refresh_count_affected_rows[i]],
+                );
             }
             for (i, &limit) in tc.expect_purge_count_cap.iter().enumerate() {
-                s.restricted_affected_rows
-                    .insert(build_delete_log_purge_history_by_count_limit_sql(limit), vec![tc.purge_count_affected_rows[i]]);
+                s.restricted_affected_rows.insert(
+                    build_delete_log_purge_history_by_count_limit_sql(limit),
+                    vec![tc.purge_count_affected_rows[i]],
+                );
             }
             if let Some(rows) = &tc.refresh_count_rows {
-                s.restricted_rows.insert(COUNT_REFRESH_HISTORY_SQL.to_owned(), rows.clone());
+                s.restricted_rows
+                    .insert(COUNT_REFRESH_HISTORY_SQL.to_owned(), rows.clone());
             }
             if let Some(rows) = &tc.purge_count_rows {
-                s.restricted_rows.insert(COUNT_LOG_PURGE_HISTORY_SQL.to_owned(), rows.clone());
+                s.restricted_rows
+                    .insert(COUNT_LOG_PURGE_HISTORY_SQL.to_owned(), rows.clone());
             }
             if let Some(err) = &tc.refresh_time_err {
-                s.restricted_errs.insert(build_delete_refresh_history_by_cutoff_tso_sql(), err.clone());
+                s.restricted_errs.insert(
+                    build_delete_refresh_history_by_cutoff_tso_sql(),
+                    err.clone(),
+                );
             }
         }
 
@@ -1563,16 +2082,24 @@ fn test_server_helper_purge_mv_history_before_tso() {
             assert_eq!(1, args[0].len());
             assert_eq!(1, args[purge_orphan_arg_pos].len());
             assert_eq!(args[0][0], args[purge_orphan_arg_pos][0]);
-            assert_eq!(vec![tc.current_tso.to_string()], args[refresh_retention_arg_pos]);
+            assert_eq!(
+                vec![tc.current_tso.to_string()],
+                args[refresh_retention_arg_pos]
+            );
             assert_eq!(vec![tc.current_tso.to_string()], args[purge_time_arg_pos]);
         }
         if tc.assert_args_not_equal {
-            assert_ne!(args[refresh_retention_arg_pos][0], args[purge_time_arg_pos][0]);
+            assert_ne!(
+                args[refresh_retention_arg_pos][0],
+                args[purge_time_arg_pos][0]
+            );
         }
         assert!(args[tc.expect_refresh_exec + 1].is_empty());
         let arg_base = tc.expect_refresh_exec + 2;
         if let Some(rows) = &tc.refresh_count_rows {
-            let Datum::UInt(min_job_id) = rows[0][1] else { unreachable!() };
+            let Datum::UInt(min_job_id) = rows[0][1] else {
+                unreachable!()
+            };
             for i in 0..tc.expect_refresh_count_cap.len() {
                 assert_eq!(vec![min_job_id.to_string()], args[arg_base + i]);
             }
@@ -1580,7 +2107,9 @@ fn test_server_helper_purge_mv_history_before_tso() {
         let count_pos = purge_time_arg_pos + tc.expect_purge_exec;
         assert!(args[count_pos].is_empty());
         if let Some(rows) = &tc.purge_count_rows {
-            let Datum::UInt(min_job_id) = rows[0][1] else { unreachable!() };
+            let Datum::UInt(min_job_id) = rows[0][1] else {
+                unreachable!()
+            };
             for i in 0..tc.expect_purge_count_cap.len() {
                 assert_eq!(vec![min_job_id.to_string()], args[count_pos + 1 + i]);
             }
@@ -1593,19 +2122,37 @@ fn test_server_helper_purge_mv_history_before_tso_treats_null_status_as_deletabl
     let (se, pool) = new_recording_session();
     {
         let mut s = se.0.lock().unwrap();
-        s.restricted_affected_rows.insert(build_delete_refresh_history_by_cutoff_tso_sql(), vec![0]);
-        s.restricted_affected_rows.insert(build_delete_log_purge_history_by_cutoff_tso_sql(), vec![0]);
-        s.restricted_rows.insert(COUNT_REFRESH_HISTORY_SQL.to_owned(), vec![count_cap_row(DEFAULT_MV_HISTORY_GC_MAX_RECORDS, 500)]);
-        s.restricted_rows.insert(COUNT_LOG_PURGE_HISTORY_SQL.to_owned(), vec![count_cap_row(DEFAULT_MV_HISTORY_GC_MAX_RECORDS, 900)]);
+        s.restricted_affected_rows
+            .insert(build_delete_refresh_history_by_cutoff_tso_sql(), vec![0]);
+        s.restricted_affected_rows
+            .insert(build_delete_log_purge_history_by_cutoff_tso_sql(), vec![0]);
+        s.restricted_rows.insert(
+            COUNT_REFRESH_HISTORY_SQL.to_owned(),
+            vec![count_cap_row(DEFAULT_MV_HISTORY_GC_MAX_RECORDS, 500)],
+        );
+        s.restricted_rows.insert(
+            COUNT_LOG_PURGE_HISTORY_SQL.to_owned(),
+            vec![count_cap_row(DEFAULT_MV_HISTORY_GC_MAX_RECORDS, 900)],
+        );
     }
-    service_helper().purge_mv_history_before_tso(&Context::background(), &pool, 987_654_321, 0, 0).unwrap();
+    service_helper()
+        .purge_mv_history_before_tso(&Context::background(), &pool, 987_654_321, 0, 0)
+        .unwrap();
     let s = se.0.lock().unwrap();
-    assert!(s.executed_restricted_sql.contains(&build_delete_refresh_history_by_cutoff_tso_sql()));
-    assert!(s.executed_restricted_sql.contains(&build_delete_log_purge_history_by_cutoff_tso_sql()));
-    assert!(build_delete_refresh_history_by_cutoff_tso_sql().contains("REFRESH_STATUS IS NULL OR REFRESH_STATUS <> 'running'"));
-    assert!(build_delete_log_purge_history_by_cutoff_tso_sql().contains("PURGE_STATUS IS NULL OR PURGE_STATUS <> 'running'"));
-    assert!(build_delete_refresh_history_by_count_limit_sql(1).contains("REFRESH_STATUS IS NULL OR REFRESH_STATUS <> 'running'"));
-    assert!(build_delete_log_purge_history_by_count_limit_sql(1).contains("PURGE_STATUS IS NULL OR PURGE_STATUS <> 'running'"));
+    assert!(s
+        .executed_restricted_sql
+        .contains(&build_delete_refresh_history_by_cutoff_tso_sql()));
+    assert!(s
+        .executed_restricted_sql
+        .contains(&build_delete_log_purge_history_by_cutoff_tso_sql()));
+    assert!(build_delete_refresh_history_by_cutoff_tso_sql()
+        .contains("REFRESH_STATUS IS NULL OR REFRESH_STATUS <> 'running'"));
+    assert!(build_delete_log_purge_history_by_cutoff_tso_sql()
+        .contains("PURGE_STATUS IS NULL OR PURGE_STATUS <> 'running'"));
+    assert!(build_delete_refresh_history_by_count_limit_sql(1)
+        .contains("REFRESH_STATUS IS NULL OR REFRESH_STATUS <> 'running'"));
+    assert!(build_delete_log_purge_history_by_count_limit_sql(1)
+        .contains("PURGE_STATUS IS NULL OR PURGE_STATUS <> 'running'"));
 }
 
 #[test]
@@ -1613,19 +2160,37 @@ fn test_server_helper_purge_mv_history_before_tso_reconciles_stale_running_hist_
     const HOUR: i64 = tidb_timer::go_time::HOUR;
     let current_tso = ((36 * HOUR / 1_000_000) as u64) << 18;
     // Go `oracle.GetTimeFromTS(oracle.ComposeTS(12h in ms, 0))`.
-    let expected_cutoff_time = arg_text(&crate::service_helper::time_arg(&mvs_unix_milli(12 * HOUR / 1_000_000)));
+    let expected_cutoff_time = arg_text(&crate::service_helper::time_arg(&mvs_unix_milli(
+        12 * HOUR / 1_000_000,
+    )));
 
     let (se, pool) = new_recording_session();
     {
         let mut s = se.0.lock().unwrap();
-        s.restricted_affected_rows.insert(build_mark_refresh_history_running_rows_orphaned_sql(), vec![2]);
-        s.restricted_affected_rows.insert(build_mark_log_purge_history_running_rows_orphaned_sql(), vec![1]);
-        s.restricted_affected_rows.insert(build_delete_refresh_history_by_cutoff_tso_sql(), vec![0]);
-        s.restricted_affected_rows.insert(build_delete_log_purge_history_by_cutoff_tso_sql(), vec![0]);
-        s.restricted_rows.insert(COUNT_REFRESH_HISTORY_SQL.to_owned(), vec![count_cap_row(DEFAULT_MV_HISTORY_GC_MAX_RECORDS, 500)]);
-        s.restricted_rows.insert(COUNT_LOG_PURGE_HISTORY_SQL.to_owned(), vec![count_cap_row(DEFAULT_MV_HISTORY_GC_MAX_RECORDS, 900)]);
+        s.restricted_affected_rows.insert(
+            build_mark_refresh_history_running_rows_orphaned_sql(),
+            vec![2],
+        );
+        s.restricted_affected_rows.insert(
+            build_mark_log_purge_history_running_rows_orphaned_sql(),
+            vec![1],
+        );
+        s.restricted_affected_rows
+            .insert(build_delete_refresh_history_by_cutoff_tso_sql(), vec![0]);
+        s.restricted_affected_rows
+            .insert(build_delete_log_purge_history_by_cutoff_tso_sql(), vec![0]);
+        s.restricted_rows.insert(
+            COUNT_REFRESH_HISTORY_SQL.to_owned(),
+            vec![count_cap_row(DEFAULT_MV_HISTORY_GC_MAX_RECORDS, 500)],
+        );
+        s.restricted_rows.insert(
+            COUNT_LOG_PURGE_HISTORY_SQL.to_owned(),
+            vec![count_cap_row(DEFAULT_MV_HISTORY_GC_MAX_RECORDS, 900)],
+        );
     }
-    service_helper().purge_mv_history_before_tso(&Context::background(), &pool, current_tso, 0, 0).unwrap();
+    service_helper()
+        .purge_mv_history_before_tso(&Context::background(), &pool, current_tso, 0, 0)
+        .unwrap();
     let s = se.0.lock().unwrap();
     assert_eq!(
         vec![
@@ -1638,7 +2203,10 @@ fn test_server_helper_purge_mv_history_before_tso_reconciles_stale_running_hist_
         ],
         s.executed_restricted_sql
     );
-    assert_eq!(vec![expected_cutoff_time.clone()], s.executed_restricted_args[0]);
+    assert_eq!(
+        vec![expected_cutoff_time.clone()],
+        s.executed_restricted_args[0]
+    );
     assert_eq!(vec![current_tso.to_string()], s.executed_restricted_args[1]);
     assert_eq!(vec![expected_cutoff_time], s.executed_restricted_args[3]);
     assert_eq!(vec![current_tso.to_string()], s.executed_restricted_args[4]);
@@ -1646,16 +2214,20 @@ fn test_server_helper_purge_mv_history_before_tso_reconciles_stale_running_hist_
 
 #[test]
 fn test_server_helper_purge_mv_history_before_tso_uses_status_index_hints() {
-    assert!(build_mark_refresh_history_running_rows_orphaned_sql().contains("FORCE INDEX (idx_refresh_status_start_time)"));
-    assert!(build_mark_log_purge_history_running_rows_orphaned_sql().contains("FORCE INDEX (idx_purge_status_start_time)"));
+    assert!(build_mark_refresh_history_running_rows_orphaned_sql()
+        .contains("FORCE INDEX (idx_refresh_status_start_time)"));
+    assert!(build_mark_log_purge_history_running_rows_orphaned_sql()
+        .contains("FORCE INDEX (idx_purge_status_start_time)"));
 }
 
 #[test]
 fn test_server_helper_sync_mv_refresh_alert_states() {
-    use crate::service::{RefreshAlertTask, MV_REFRESH_ALERT_LEVEL_OVERDUE, MV_REFRESH_ALERT_LEVEL_WARNING};
+    use crate::service::{
+        RefreshAlertTask, MV_REFRESH_ALERT_LEVEL_OVERDUE, MV_REFRESH_ALERT_LEVEL_WARNING,
+    };
     use crate::service_helper::{
-        build_clear_resolved_mv_refresh_alert_level_sql, build_delete_resolved_mv_refresh_alert_sql,
-        build_upsert_mv_refresh_alert_sql,
+        build_clear_resolved_mv_refresh_alert_level_sql,
+        build_delete_resolved_mv_refresh_alert_sql, build_upsert_mv_refresh_alert_sql,
     };
     let now = mvs_unix(1_700_000_000, 0);
     let (se, pool) = new_recording_session();
@@ -1676,9 +2248,19 @@ fn test_server_helper_sync_mv_refresh_alert_states() {
             alert_level: MV_REFRESH_ALERT_LEVEL_OVERDUE.to_owned(),
             ..Default::default()
         },
-        RefreshAlertTask { mview_id: 103, ..Default::default() },
-        RefreshAlertTask { mview_id: 104, metadata_unresolved: true, ..Default::default() },
-        RefreshAlertTask { mview_id: 0, ..Default::default() },
+        RefreshAlertTask {
+            mview_id: 103,
+            ..Default::default()
+        },
+        RefreshAlertTask {
+            mview_id: 104,
+            metadata_unresolved: true,
+            ..Default::default()
+        },
+        RefreshAlertTask {
+            mview_id: 0,
+            ..Default::default()
+        },
         RefreshAlertTask {
             mview_id: 105,
             schema_name: "test".to_owned(),
@@ -1688,9 +2270,13 @@ fn test_server_helper_sync_mv_refresh_alert_states() {
         },
     ];
 
-    service_helper().sync_mv_refresh_alert_states(&Context::background(), &pool, &now, &states).unwrap();
-    let upsert_sql =
-        build_upsert_mv_refresh_alert_sql(&now, &[states[0].clone(), states[1].clone(), states[5].clone()]);
+    service_helper()
+        .sync_mv_refresh_alert_states(&Context::background(), &pool, &now, &states)
+        .unwrap();
+    let upsert_sql = build_upsert_mv_refresh_alert_sql(
+        &now,
+        &[states[0].clone(), states[1].clone(), states[5].clone()],
+    );
     let s = se.0.lock().unwrap();
     assert_eq!(
         vec![
@@ -1701,15 +2287,22 @@ fn test_server_helper_sync_mv_refresh_alert_states() {
         s.executed_restricted_sql
     );
     assert_eq!(3, s.executed_restricted_args.len());
-    assert!(upsert_sql.contains("'mv_no_success', 'warning', NULL,"), "{upsert_sql}");
+    assert!(
+        upsert_sql.contains("'mv_no_success', 'warning', NULL,"),
+        "{upsert_sql}"
+    );
     assert!(s.executed_restricted_args.iter().all(Vec::is_empty));
 }
 
 #[test]
 fn test_server_helper_cleanup_stale_mv_refresh_alerts() {
-    use crate::service_helper::{build_cleanup_stale_mv_refresh_alert_sql, build_clear_disabled_mv_refresh_alert_level_sql};
+    use crate::service_helper::{
+        build_cleanup_stale_mv_refresh_alert_sql, build_clear_disabled_mv_refresh_alert_level_sql,
+    };
     let (se, pool) = new_recording_session();
-    service_helper().cleanup_stale_mv_refresh_alerts(&Context::background(), &pool).unwrap();
+    service_helper()
+        .cleanup_stale_mv_refresh_alerts(&Context::background(), &pool)
+        .unwrap();
     let s = se.0.lock().unwrap();
     assert_eq!(
         vec![
@@ -1742,7 +2335,10 @@ impl crate::service_helper::MVServiceStatsHandle for RecordingStatsHandle {
 
 /// Go `&recordingSysProcTracker{}`.
 fn recording_sys_proc_tracker() -> crate::service_helper::SysProcTracker {
-    crate::service_helper::SysProcTracker { track: Arc::new(|_, _| Ok(())), untrack: Arc::new(|_| {}) }
+    crate::service_helper::SysProcTracker {
+        track: Arc::new(|_, _| Ok(())),
+        untrack: Arc::new(|_| {}),
+    }
 }
 
 /// Go `newServiceHelper(statsHandleGetter, &recordingSysProcTracker{})`.
@@ -1760,13 +2356,27 @@ fn auto_analyze_min_cnt() -> i64 {
 }
 
 /// Go `newMLogAnalyzeHelperForTest`.
-pub(crate) fn new_m_log_analyze_helper_for_test() -> (ServiceHelper, Arc<RecordingStatsHandle>, Arc<RecordingSessionContext>, SystemSessionPool) {
+pub(crate) fn new_m_log_analyze_helper_for_test() -> (
+    ServiceHelper,
+    Arc<RecordingStatsHandle>,
+    Arc<RecordingSessionContext>,
+    SystemSessionPool,
+) {
     let (se, pool) = new_recording_session();
     let (_, mlog_table) = build_mock_mv_base_and_mv_log_tables(101, 201, &[101]);
     with_mock_info_schema(&se, vec![mlog_table]);
-    se.0.lock().unwrap().restricted_rows.insert(TEST_SQL_FETCH_MV_LOG_ACCUMULATION.to_owned(), vec![ints(&[Some(201)])]);
+    se.0.lock().unwrap().restricted_rows.insert(
+        TEST_SQL_FETCH_MV_LOG_ACCUMULATION.to_owned(),
+        vec![ints(&[Some(201)])],
+    );
     let handle = Arc::new(RecordingStatsHandle::default());
-    handle.0.lock().unwrap().insert(201, MLogStats { realtime_count: auto_analyze_min_cnt() + 1, ..MLogStats::default() });
+    handle.0.lock().unwrap().insert(
+        201,
+        MLogStats {
+            realtime_count: auto_analyze_min_cnt() + 1,
+            ..MLogStats::default()
+        },
+    );
     (service_helper_with_stats(&handle), handle, se, pool)
 }
 
@@ -1777,7 +2387,11 @@ const TEST_SQL_STATS_TABLE_LOCKED: &str = "SELECT table_id FROM mysql.stats_tabl
 
 /// Go `containsAnalyzeSQL`.
 pub(crate) fn contains_analyze_sql(se: &RecordingSessionContext) -> bool {
-    se.0.lock().unwrap().executed_restricted_sql.iter().any(|sql| sql == "ANALYZE TABLE %n.%n")
+    se.0.lock()
+        .unwrap()
+        .executed_restricted_sql
+        .iter()
+        .any(|sql| sql == "ANALYZE TABLE %n.%n")
 }
 
 /// Go `vardef.RunAutoAnalyze.Store(enabled)`, restored on drop (Go `t.Cleanup`).
@@ -1825,25 +2439,48 @@ fn test_server_helper_analyze_mv_log_temporarily_updates_stats_session_vars() {
         }
     }
     let handle = Arc::new(RecordingStatsHandle::default());
-    handle
-        .0
-        .lock()
-        .unwrap()
-        .insert(201, MLogStats { stats_ver: 2, realtime_count: auto_analyze_min_cnt() + 1, ..MLogStats::default() });
+    handle.0.lock().unwrap().insert(
+        201,
+        MLogStats {
+            stats_ver: 2,
+            realtime_count: auto_analyze_min_cnt() + 1,
+            ..MLogStats::default()
+        },
+    );
     let helper = service_helper_with_stats(&handle);
 
-    helper.analyze_mv_log(&Context::background(), &pool, 201).unwrap();
+    helper
+        .analyze_mv_log(&Context::background(), &pool, 201)
+        .unwrap();
     let s = se.0.lock().unwrap();
     assert!(!s.executed_restricted_sql.is_empty());
     let analyze_idx = s.executed_restricted_sql.len() - 1;
-    assert_eq!("ANALYZE TABLE %n.%n", s.executed_restricted_sql[analyze_idx]);
-    assert_eq!(vec!["test".to_owned(), "mlog1".to_owned()], s.executed_restricted_args[analyze_idx]);
-    assert_eq!(Some("3"), s.restricted_var_values[analyze_idx][v::TIDB_ANALYZE_PARTITION_CONCURRENCY].as_deref());
+    assert_eq!(
+        "ANALYZE TABLE %n.%n",
+        s.executed_restricted_sql[analyze_idx]
+    );
+    assert_eq!(
+        vec!["test".to_owned(), "mlog1".to_owned()],
+        s.executed_restricted_args[analyze_idx]
+    );
+    assert_eq!(
+        Some("3"),
+        s.restricted_var_values[analyze_idx][v::TIDB_ANALYZE_PARTITION_CONCURRENCY].as_deref()
+    );
     drop(s);
-    assert_eq!(0, tidb_stats_handle_util::StatsSessionContext::analyze_partition_concurrency(se.as_ref()));
-    assert_eq!(1, tidb_stats_handle_util::StatsSessionContext::analyze_version(se.as_ref()));
+    assert_eq!(
+        0,
+        tidb_stats_handle_util::StatsSessionContext::analyze_partition_concurrency(se.as_ref())
+    );
+    assert_eq!(
+        1,
+        tidb_stats_handle_util::StatsSessionContext::analyze_version(se.as_ref())
+    );
     assert!(!tidb_stats_handle_util::StatsSessionContext::enable_analyze_snapshot(se.as_ref()));
-    assert_eq!("static", tidb_stats_handle_util::StatsSessionContext::partition_prune_mode(se.as_ref()));
+    assert_eq!(
+        "static",
+        tidb_stats_handle_util::StatsSessionContext::partition_prune_mode(se.as_ref())
+    );
     assert_eq!(
         std::collections::BTreeSet::from(["json".to_owned()]),
         tidb_stats_handle_util::StatsSessionContext::analyze_skip_column_types(se.as_ref())
@@ -1855,8 +2492,12 @@ fn test_server_helper_m_log_analyze_rechecks_eligibility() {
     let _serial = crate::test_helpers_test::serial();
     let _run = RunAutoAnalyzeGuard::set(true);
     let row_count = auto_analyze_min_cnt() + 1;
-    let analyzed_stats =
-        |modify_count: i64| MLogStats { realtime_count: row_count, modify_count, analyzed: true, ..MLogStats::default() };
+    let analyzed_stats = |modify_count: i64| MLogStats {
+        realtime_count: row_count,
+        modify_count,
+        analyzed: true,
+        ..MLogStats::default()
+    };
     let ratio_var = tidb_vardef::tidb_vars::TIDB_MLOG_AUTO_ANALYZE_RATIO;
     for (name, ratio, stats, want_analyze) in [
         ("ratio raised", "2", analyzed_stats(row_count), false),
@@ -1865,22 +2506,39 @@ fn test_server_helper_m_log_analyze_rechecks_eligibility() {
         (
             "initial analysis with raised ratio",
             "2",
-            MLogStats { realtime_count: row_count, ..MLogStats::default() },
+            MLogStats {
+                realtime_count: row_count,
+                ..MLogStats::default()
+            },
             true,
         ),
     ] {
         let (helper, handle, se, pool) = new_m_log_analyze_helper_for_test();
         if stats.analyzed {
-            handle.0.lock().unwrap().insert(201, analyzed_stats(row_count));
+            handle
+                .0
+                .lock()
+                .unwrap()
+                .insert(201, analyzed_stats(row_count));
         }
-        se.0.lock().unwrap().global_vars.insert(ratio_var.to_owned(), "0.5".to_owned());
-        let tasks = helper.load_all_tidb_mv_log_analyze_tasks(&Context::background(), &pool).unwrap();
+        se.0.lock()
+            .unwrap()
+            .global_vars
+            .insert(ratio_var.to_owned(), "0.5".to_owned());
+        let tasks = helper
+            .load_all_tidb_mv_log_analyze_tasks(&Context::background(), &pool)
+            .unwrap();
         assert!(tasks.contains_key(&201), "{name}");
 
         // Change the configuration or cached statistics after the task was selected.
-        se.0.lock().unwrap().global_vars.insert(ratio_var.to_owned(), ratio.to_owned());
+        se.0.lock()
+            .unwrap()
+            .global_vars
+            .insert(ratio_var.to_owned(), ratio.to_owned());
         handle.0.lock().unwrap().insert(201, stats);
-        helper.analyze_mv_log(&Context::background(), &pool, 201).unwrap();
+        helper
+            .analyze_mv_log(&Context::background(), &pool, 201)
+            .unwrap();
         assert_eq!(want_analyze, contains_analyze_sql(&se), "{name}");
     }
 }
@@ -1892,28 +2550,46 @@ fn test_server_helper_m_log_analyze_locked_stats() {
     for phase in ["scan", "execute"] {
         // "lock query error"
         let (helper, _, se, pool) = new_m_log_analyze_helper_for_test();
-        se.0.lock()
-            .unwrap()
-            .restricted_errs
-            .insert(TEST_SQL_STATS_TABLE_LOCKED.to_owned(), MvsError::Other("lock query failed".to_owned()));
+        se.0.lock().unwrap().restricted_errs.insert(
+            TEST_SQL_STATS_TABLE_LOCKED.to_owned(),
+            MvsError::Other("lock query failed".to_owned()),
+        );
         let err = if phase == "scan" {
-            helper.load_all_tidb_mv_log_analyze_tasks(&Context::background(), &pool).unwrap_err()
+            helper
+                .load_all_tidb_mv_log_analyze_tasks(&Context::background(), &pool)
+                .unwrap_err()
         } else {
-            helper.analyze_mv_log(&Context::background(), &pool, 201).unwrap_err()
+            helper
+                .analyze_mv_log(&Context::background(), &pool, 201)
+                .unwrap_err()
         };
-        assert!(err.to_string().contains("lock query failed"), "{phase}: {err}");
+        assert!(
+            err.to_string().contains("lock query failed"),
+            "{phase}: {err}"
+        );
         assert!(!contains_analyze_sql(&se), "{phase}");
         for locked in [false, true] {
             let (helper, _, se, pool) = new_m_log_analyze_helper_for_test();
             if locked {
-                se.0.lock().unwrap().restricted_rows.insert(TEST_SQL_STATS_TABLE_LOCKED.to_owned(), vec![ints(&[Some(201)])]);
+                se.0.lock().unwrap().restricted_rows.insert(
+                    TEST_SQL_STATS_TABLE_LOCKED.to_owned(),
+                    vec![ints(&[Some(201)])],
+                );
             }
             if phase == "scan" {
-                let tasks = helper.load_all_tidb_mv_log_analyze_tasks(&Context::background(), &pool).unwrap();
+                let tasks = helper
+                    .load_all_tidb_mv_log_analyze_tasks(&Context::background(), &pool)
+                    .unwrap();
                 assert_eq!(!locked, tasks.len() == 1, "{phase} locked={locked}");
             } else {
-                helper.analyze_mv_log(&Context::background(), &pool, 201).unwrap();
-                assert_eq!(!locked, contains_analyze_sql(&se), "{phase} locked={locked}");
+                helper
+                    .analyze_mv_log(&Context::background(), &pool, 201)
+                    .unwrap();
+                assert_eq!(
+                    !locked,
+                    contains_analyze_sql(&se),
+                    "{phase} locked={locked}"
+                );
             }
         }
     }
@@ -1947,7 +2623,9 @@ fn test_server_helper_m_log_analyze_stops_queued_tasks() {
     assert!(executor.submit(
         "queued analyze",
         Box::new(move || {
-            queued_helper.analyze_mv_log(&Context::background(), &*queued_pool, 201).map_err(|err| err.to_string())
+            queued_helper
+                .analyze_mv_log(&Context::background(), &*queued_pool, 201)
+                .map_err(|err| err.to_string())
         })
     ));
     stopped.store(true, SeqCst);
@@ -1967,7 +2645,9 @@ fn test_server_helper_m_log_analyze_stops_queued_tasks() {
         Arc::clone(&se),
         Some(Box::new(move || on_get_stopped.store(true, SeqCst))),
     )));
-    helper.analyze_mv_log(&Context::background(), &pool, 201).unwrap();
+    helper
+        .analyze_mv_log(&Context::background(), &pool, 201)
+        .unwrap();
     assert!(!contains_analyze_sql(&se));
 }
 
@@ -1987,10 +2667,10 @@ fn test_mv_service_m_log_analyze_logs_owned_candidates() {
         let owned_stats = stats[&201];
         stats.insert(301, owned_stats);
     }
-    se.0.lock()
-        .unwrap()
-        .restricted_rows
-        .insert(TEST_SQL_FETCH_MV_LOG_ACCUMULATION.to_owned(), vec![ints(&[Some(201)]), ints(&[Some(301)])]);
+    se.0.lock().unwrap().restricted_rows.insert(
+        TEST_SQL_FETCH_MV_LOG_ACCUMULATION.to_owned(),
+        vec![ints(&[Some(201)]), ints(&[Some(301)])],
+    );
     let svc = crate::service_settings::new_mv_service(
         Context::background(),
         Arc::new(pool),
@@ -2005,7 +2685,10 @@ fn test_mv_service_m_log_analyze_logs_owned_candidates() {
     assert_eq!(1, entries.len());
     let context: HashMap<_, _> = entries[0].context.iter().cloned().collect();
     assert_eq!(Some("201"), context.get("mvlog_id").map(String::as_str));
-    assert_eq!(Some("mlog unanalyzed"), context.get("reason").map(String::as_str));
+    assert_eq!(
+        Some("mlog unanalyzed"),
+        context.get("reason").map(String::as_str)
+    );
 }
 
 #[test]
@@ -2037,7 +2720,10 @@ fn test_register_mv_service_bootstrap_and_ddl_handler() {
     {
         let _serial = crate::test_helpers_test::serial();
         let _run = RunAutoAnalyzeGuard::set(true);
-        let tasks = svc.mh.load_all_tidb_mv_log_analyze_tasks(&Context::background(), &crate::mvservice_test::MockSessionPool);
+        let tasks = svc.mh.load_all_tidb_mv_log_analyze_tasks(
+            &Context::background(),
+            &crate::mvservice_test::MockSessionPool,
+        );
         assert!(tasks.unwrap().is_empty());
     }
     assert!(svc.ddl_dirty.load(SeqCst));
@@ -2054,7 +2740,12 @@ fn test_register_mv_service_bootstrap_and_ddl_handler() {
     );
     assert!(svc.refresh_executor.backpressure.read().unwrap().is_some());
     assert!(svc.purge_executor.backpressure.read().unwrap().is_some());
-    assert!(svc.mlog_analyze_executor.backpressure.read().unwrap().is_some());
+    assert!(svc
+        .mlog_analyze_executor
+        .backpressure
+        .read()
+        .unwrap()
+        .is_some());
 
     let handle = |event: tidb_ddl_notifier::SchemaChangeEvent| {
         let mut session = NoNotifierSession;
@@ -2062,30 +2753,74 @@ fn test_register_mv_service_bootstrap_and_ddl_handler() {
         called.load(SeqCst)
     };
     let typed = |action: ActionType| {
-        serde_json::from_str::<tidb_ddl_notifier::SchemaChangeEvent>(&format!(r#"{{"type":{}}}"#, action.0)).unwrap()
+        serde_json::from_str::<tidb_ddl_notifier::SchemaChangeEvent>(&format!(
+            r#"{{"type":{}}}"#,
+            action.0
+        ))
+        .unwrap()
     };
-    assert_eq!(0, handle(tidb_ddl_notifier::SchemaChangeEvent::create_table(table(1, "t"))));
+    assert_eq!(
+        0,
+        handle(tidb_ddl_notifier::SchemaChangeEvent::create_table(table(
+            1, "t"
+        )))
+    );
     let mut mlog = table(2, "mlog");
-    mlog.materialized_view_log = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewLogInfo {
-        base_table_id: 1,
-        ..Default::default()
-    }));
-    assert_eq!(1, handle(tidb_ddl_notifier::SchemaChangeEvent::create_table(mlog)));
+    mlog.materialized_view_log = Some(tidb_model::GoShared::new(
+        tidb_model::table::MaterializedViewLogInfo {
+            base_table_id: 1,
+            ..Default::default()
+        },
+    ));
+    assert_eq!(
+        1,
+        handle(tidb_ddl_notifier::SchemaChangeEvent::create_table(mlog))
+    );
     let mut mv = table(3, "mv");
-    mv.materialized_view = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewInfo {
-        base_table_ids: vec![1].into(),
-        ..Default::default()
-    }));
-    assert_eq!(2, handle(tidb_ddl_notifier::SchemaChangeEvent::create_table(mv.clone_like_go())));
-    assert_eq!(2, handle(typed(ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG)));
-    assert_eq!(2, handle(typed(ActionType::ACTION_CREATE_MATERIALIZED_VIEW)));
-    assert_eq!(3, handle(typed(ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH)));
-    assert_eq!(4, handle(typed(ActionType::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE)));
-    assert_eq!(5, handle(typed(ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER)));
-    assert_eq!(5, handle(tidb_ddl_notifier::SchemaChangeEvent::drop_table(table(4, "t4"))));
+    mv.materialized_view = Some(tidb_model::GoShared::new(
+        tidb_model::table::MaterializedViewInfo {
+            base_table_ids: vec![1].into(),
+            ..Default::default()
+        },
+    ));
+    assert_eq!(
+        2,
+        handle(tidb_ddl_notifier::SchemaChangeEvent::create_table(
+            mv.clone_like_go()
+        ))
+    );
+    assert_eq!(
+        2,
+        handle(typed(ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG))
+    );
+    assert_eq!(
+        2,
+        handle(typed(ActionType::ACTION_CREATE_MATERIALIZED_VIEW))
+    );
+    assert_eq!(
+        3,
+        handle(typed(ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH))
+    );
+    assert_eq!(
+        4,
+        handle(typed(ActionType::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE))
+    );
+    assert_eq!(
+        5,
+        handle(typed(ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER))
+    );
+    assert_eq!(
+        5,
+        handle(tidb_ddl_notifier::SchemaChangeEvent::drop_table(table(
+            4, "t4"
+        )))
+    );
     let mut drop_mv = table(5, "mv5");
     drop_mv.materialized_view = mv.materialized_view.clone();
-    assert_eq!(6, handle(tidb_ddl_notifier::SchemaChangeEvent::drop_table(drop_mv)));
+    assert_eq!(
+        6,
+        handle(tidb_ddl_notifier::SchemaChangeEvent::drop_table(drop_mv))
+    );
 }
 
 /// Go's `nil` session the MV handler ignores.

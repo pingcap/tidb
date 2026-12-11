@@ -15,8 +15,8 @@
 //! default), with both binary and source-registered collation matching.
 //! Called directly from `crate::eval_in`'s `Expr::Like` arm.
 
-use tidb_datatype::CollationCollator;
 use tidb_charset::Collation;
+use tidb_datatype::CollationCollator;
 use tidb_stringutil::{lower_one_string, lower_one_string_excluding_escape_char};
 
 /// Go `collate.WildcardPattern`, retained by `builtinLikeSig.patternCache`.

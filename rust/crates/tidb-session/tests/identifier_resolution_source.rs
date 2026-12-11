@@ -15,15 +15,22 @@ fn identifiers_resolve_case_insensitively() {
         .unwrap();
 
     // Every case spelling of the DML resolves to the same objects.
-    session.run("insert into mixedcase (cola) values (7)").unwrap();
-    session.run("INSERT INTO MIXEDCASE (COLA) VALUES (8)").unwrap();
+    session
+        .run("insert into mixedcase (cola) values (7)")
+        .unwrap();
+    session
+        .run("INSERT INTO MIXEDCASE (COLA) VALUES (8)")
+        .unwrap();
 
     assert_eq!(
         rows(&mut session, "select cola from mixedcase order by cola"),
         "7;8"
     );
     assert_eq!(
-        rows(&mut session, "select `ColA` from `MixedCase` order by `ColA`"),
+        rows(
+            &mut session,
+            "select `ColA` from `MixedCase` order by `ColA`"
+        ),
         "7;8"
     );
     assert_eq!(

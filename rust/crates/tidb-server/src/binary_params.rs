@@ -25,24 +25,14 @@
 
 use std::borrow::Cow;
 
-use tidb_server_internal_util::parse_length_encoded_int;
 use tidb_param::BinaryParam;
+use tidb_server_internal_util::parse_length_encoded_int;
 
 use tidb_charset::find_encoding_take_utf8_as_noop;
 use tidb_charset::Encoding;
 use tidb_charset::TransformOp;
 use tidb_errno::errcode;
 
-use tidb_server_internal_column::TYPE_BIT;
-use tidb_server_internal_column::TYPE_BLOB;
-use tidb_server_internal_column::TYPE_ENUM;
-use tidb_server_internal_column::TYPE_LONG_BLOB;
-use tidb_server_internal_column::TYPE_MEDIUM_BLOB;
-use tidb_server_internal_column::TYPE_SET;
-use tidb_server_internal_column::TYPE_STRING;
-use tidb_server_internal_column::TYPE_TINY_BLOB;
-use tidb_server_internal_column::TYPE_VARCHAR;
-use tidb_server_internal_column::TYPE_VAR_STRING;
 use tidb_format_textrow::TYPE_DATE;
 use tidb_format_textrow::TYPE_DATETIME;
 use tidb_format_textrow::TYPE_DOUBLE;
@@ -57,6 +47,16 @@ use tidb_format_textrow::TYPE_SHORT;
 use tidb_format_textrow::TYPE_TIMESTAMP;
 use tidb_format_textrow::TYPE_TINY;
 use tidb_format_textrow::TYPE_YEAR;
+use tidb_server_internal_column::TYPE_BIT;
+use tidb_server_internal_column::TYPE_BLOB;
+use tidb_server_internal_column::TYPE_ENUM;
+use tidb_server_internal_column::TYPE_LONG_BLOB;
+use tidb_server_internal_column::TYPE_MEDIUM_BLOB;
+use tidb_server_internal_column::TYPE_SET;
+use tidb_server_internal_column::TYPE_STRING;
+use tidb_server_internal_column::TYPE_TINY_BLOB;
+use tidb_server_internal_column::TYPE_VARCHAR;
+use tidb_server_internal_column::TYPE_VAR_STRING;
 
 /// MySQL `TypeNull` — a NULL parameter that carries no value bytes.
 pub const TYPE_NULL: u8 = 6;
@@ -65,7 +65,6 @@ pub const TYPE_UNSPECIFIED: u8 = 0;
 
 /// The MySQL binary-protocol unsigned flag bit in a parameter's type pair.
 const UNSIGNED_FLAG: u8 = 0x80;
-
 
 /// A rejection from [`parse_binary_params`], mirroring Go's two error returns.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -307,7 +306,11 @@ pub(crate) fn split_binary_params<'a, B>(
 
         let (raw, next_pos) = take_binary_param_value(param_values, pos, length)?;
         let raw = Cow::Borrowed(raw);
-        let val = if decode_with_decoder { decode_string_input(raw, encoding) } else { raw };
+        let val = if decode_with_decoder {
+            decode_string_input(raw, encoding)
+        } else {
+            raw
+        };
         params.push(BinaryParam {
             tp,
             is_unsigned,

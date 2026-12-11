@@ -144,7 +144,10 @@ pub fn get_gc_safe_point<C: Context>(ctx: &mut C) -> Result<u64, Error<C::Error>
         return Err(Error::MissingSafePoint);
     }
     // Go `rows[0].GetString(0)`.
-    let value = rows[0].first().and_then(|datum| datum.sql_string().ok()).unwrap_or_default();
+    let value = rows[0]
+        .first()
+        .and_then(|datum| datum.sql_string().ok())
+        .unwrap_or_default();
     // client-go `util.CompatibleParseGCTime`.
     tikv_client::util::compatible_parse_gc_time(&value)
         .map(go_time_to_ts)
@@ -168,9 +171,7 @@ fn format_tso_in_process_location(tso: u64) -> String {
 #[cfg(test)]
 mod snapshot_validation_tests {
 
-    use crate::{
-        check_gc_enable, validate_snapshot, Context, Error,
-    };
+    use crate::{check_gc_enable, validate_snapshot, Context, Error};
 
     /// A mock session context answering the mysql.tidb rows the GC utility reads.
     struct MockContext {
@@ -217,7 +218,10 @@ mod snapshot_validation_tests {
             _context: &dyn tidb_sqlexec::ExecutionContext,
             _statement: &tidb_ast::Stmt,
             _options: &[tidb_sqlexec::OptionFuncAlias],
-        ) -> tidb_sqlexec::Result<(Vec<Vec<tidb_datatype::Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
+        ) -> tidb_sqlexec::Result<(
+            Vec<Vec<tidb_datatype::Datum>>,
+            Vec<tidb_resolve::ResultFieldRef>,
+        )> {
             unreachable!("gcutil runs ExecRestrictedSQL")
         }
 
@@ -227,7 +231,10 @@ mod snapshot_validation_tests {
             _options: &[tidb_sqlexec::OptionFuncAlias],
             _sql: &str,
             arguments: &[tidb_sqlescape::SqlArg<'_>],
-        ) -> tidb_sqlexec::Result<(Vec<Vec<tidb_datatype::Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
+        ) -> tidb_sqlexec::Result<(
+            Vec<Vec<tidb_datatype::Datum>>,
+            Vec<tidb_resolve::ResultFieldRef>,
+        )> {
             if self.fail_reads {
                 return Err("read refused".into());
             }
@@ -319,7 +326,8 @@ mod snapshot_validation_tests {
             Err(Error::SnapshotTooOld { .. })
         ));
         // A value matching neither layout, with or without its last field.
-        ctx.tidb_table.insert("tikv_gc_safe_point".to_owned(), "not a time".to_owned());
+        ctx.tidb_table
+            .insert("tikv_gc_safe_point".to_owned(), "not a time".to_owned());
         assert!(matches!(
             crate::get_gc_safe_point(&mut ctx),
             Err(Error::InvalidGcTime { .. })

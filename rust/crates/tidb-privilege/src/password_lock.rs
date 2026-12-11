@@ -162,8 +162,7 @@ impl LoginPolicyAction {
             || before.auto_locked_last_changed != after.auto_locked_last_changed
         {
             fields["auto_locked_last_changed"] =
-                crate::account_policy::locking_epoch_text(after.auto_locked_last_changed)
-                    .into();
+                crate::account_policy::locking_epoch_text(after.auto_locked_last_changed).into();
         }
         serde_json::json!({"Password_locking": fields})
     }

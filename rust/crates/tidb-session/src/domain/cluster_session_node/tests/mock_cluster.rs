@@ -10,9 +10,7 @@
 //! failure is only visible as a count: a leaked read handle, a second
 //! publication, a snapshot taken twice.
 
-use super::super::transactions::{
-    PendingClusterSnapshot, PendingClusterTransaction,
-};
+use super::super::transactions::{PendingClusterSnapshot, PendingClusterTransaction};
 use super::super::*;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -32,10 +30,17 @@ fn on_committed(
             start_ts,
             commit_ts: *result.as_ref().unwrap_or(&0),
             txn_commit_mode: "2pc".to_owned(),
-            err_msg: result.as_ref().err().map(ToString::to_string).unwrap_or_default(),
+            err_msg: result
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
             ..Default::default()
         };
-        (hook.0)(info.marshal(), result.as_ref().err().map(ToString::to_string));
+        (hook.0)(
+            info.marshal(),
+            result.as_ref().err().map(ToString::to_string),
+        );
     }
     result.map_err(commit_error)
 }
@@ -149,16 +154,20 @@ impl MockCluster {
     /// The one-shot region failures a commit is told to report, whichever
     /// transaction commits.
     fn injected_commit_failure(&self) -> Option<SqlQueryError> {
-        let error: tikv_client::Error = if self.fail_next_region_commit.swap(false, Ordering::AcqRel) {
-            // client-go's backoffer returns `BoRegionMiss`'s sentinel.
-            tikv_client::Error::Static(tikv_client::error::StaticError::RegionUnavailable)
-        } else if self.fail_next_generic_region_commit.swap(false, Ordering::AcqRel) {
-            tikv_client::Error::StringError(
-                "TiKV returned terminal region error: FlashbackInProgress region=42".to_owned(),
-            )
-        } else {
-            return None;
-        };
+        let error: tikv_client::Error =
+            if self.fail_next_region_commit.swap(false, Ordering::AcqRel) {
+                // client-go's backoffer returns `BoRegionMiss`'s sentinel.
+                tikv_client::Error::Static(tikv_client::error::StaticError::RegionUnavailable)
+            } else if self
+                .fail_next_generic_region_commit
+                .swap(false, Ordering::AcqRel)
+            {
+                tikv_client::Error::StringError(
+                    "TiKV returned terminal region error: FlashbackInProgress region=42".to_owned(),
+                )
+            } else {
+                return None;
+            };
         Some(commit_error(Box::new(error)))
     }
 
@@ -210,7 +219,10 @@ impl MockCluster {
     /// at or after the last one.
     pub(super) fn rows_at(&self, start_ts: u64) -> BTreeMap<Vec<u8>, Vec<u8>> {
         let history = self.history.lock().expect("history");
-        match history.iter().rposition(|(commit_ts, _)| *commit_ts <= start_ts) {
+        match history
+            .iter()
+            .rposition(|(commit_ts, _)| *commit_ts <= start_ts)
+        {
             Some(at) if at + 1 < history.len() => history[at].1.clone(),
             _ => self.snapshot(),
         }
@@ -249,17 +261,19 @@ impl MockCluster {
                 // TiKV's conflict fields, rendered as Go's
                 // `newWriteConflictError` renders them; the first staged key
                 // stands in for the primary.
-                return Err(Box::new(tidb_store_driver_txn::txn_error::TransactionError::write_conflict(
-                    tidb_kv::driver::transaction_error::WriteConflict {
-                        start_ts,
-                        conflict_ts: 0,
-                        conflict_commit_ts: *last,
-                        key: key.as_bytes().to_vec(),
-                        primary: staged[0].0.as_bytes().to_vec(),
-                        reason: "Optimistic".to_owned(),
-                    },
-                    tidb_kv::driver::transaction_error::Redaction::Disabled,
-                )));
+                return Err(Box::new(
+                    tidb_store_driver_txn::txn_error::TransactionError::write_conflict(
+                        tidb_kv::driver::transaction_error::WriteConflict {
+                            start_ts,
+                            conflict_ts: 0,
+                            conflict_commit_ts: *last,
+                            key: key.as_bytes().to_vec(),
+                            primary: staged[0].0.as_bytes().to_vec(),
+                            reason: "Optimistic".to_owned(),
+                        },
+                        tidb_kv::driver::transaction_error::Redaction::Disabled,
+                    ),
+                ));
             }
         }
         let commit_ts = self.timestamp();
@@ -338,7 +352,11 @@ impl ClusterSnapshot for MockSnapshot {
         _keys: &[Key],
     ) -> Result<(), StorageError> {
         use tidb_store_driver_txn::cluster_table_storage::StatementLockFailure;
-        self.cluster.lock_waits.lock().unwrap().push(lock_ctx.lock_wait_time());
+        self.cluster
+            .lock_waits
+            .lock()
+            .unwrap()
+            .push(lock_ctx.lock_wait_time());
         let failure = if let Some(failure) = self.cluster.fail_next_lock.lock().unwrap().take() {
             StatementLockFailure::Statement(
                 tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(
@@ -354,7 +372,19 @@ impl ClusterSnapshot for MockSnapshot {
             .is_ok()
         {
             StatementLockFailure::Retry {
-                lock_error: tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(&tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[0u64.into(), 0u64.into(), 1u64.into(), "<unknown>".into(), "".into(), " primary=<unknown>".into(), "".into(), "LockedWithConflict".into()])),
+                lock_error:
+                    tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(
+                        &tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[
+                            0u64.into(),
+                            0u64.into(),
+                            1u64.into(),
+                            "<unknown>".into(),
+                            "".into(),
+                            " primary=<unknown>".into(),
+                            "".into(),
+                            "LockedWithConflict".into(),
+                        ]),
+                    ),
             }
         } else {
             return Ok(());
@@ -455,7 +485,9 @@ impl MockTransactions {
 }
 
 impl ClusterTransactions for MockTransactions {
-    fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {panic!("unexpected mock Store call")}
+    fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {
+        panic!("unexpected mock Store call")
+    }
     /// A current read is at a fresh timestamp.
     fn fresh_timestamp(&self) -> Result<u64, String> {
         Ok(self.0.timestamp())
@@ -573,9 +605,16 @@ impl ClusterTransactions for MockTransactions {
         resource_group: &str,
         options: SessionTransactionOptions,
     ) -> Result<(), SqlQueryError> {
-        let buffer = tidb_store_driver_txn::cluster_table_storage::mutation_buffer_from_mutations(mutations)
-            .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
-        self.publish(&buffer, Some(read_ts), resource_group, options.commit_hook.as_ref()).map(|_| ())
+        let buffer =
+            tidb_store_driver_txn::cluster_table_storage::mutation_buffer_from_mutations(mutations)
+                .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
+        self.publish(
+            &buffer,
+            Some(read_ts),
+            resource_group,
+            options.commit_hook.as_ref(),
+        )
+        .map(|_| ())
     }
 
     fn begin(
@@ -664,10 +703,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
         }))
     }
 
-    fn commit(
-        self: Box<Self>,
-        buffer: &MutationBuffer,
-    ) -> Result<u64, SqlQueryError> {
+    fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, SqlQueryError> {
         let staged = buffer.snapshot();
         if staged.is_empty() {
             return Ok(0);
@@ -687,8 +723,11 @@ impl OpenClusterTransaction for MockSessionTransaction {
                 ));
             }
         }
-        let commit_ts =
-            on_committed(self.commit_hook.as_ref(), self.start_ts, self.cluster.publish(staged, self.start_ts))?;
+        let commit_ts = on_committed(
+            self.commit_hook.as_ref(),
+            self.start_ts,
+            self.cluster.publish(staged, self.start_ts),
+        )?;
         buffer.reset();
         Ok(commit_ts)
     }
@@ -747,7 +786,11 @@ impl OpenClusterTransaction for MockSessionTransaction {
         _keys: Vec<Vec<u8>>,
         _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Result<LockKeysOutcome, String> {
-        self.cluster.lock_waits.lock().unwrap().push(lock_ctx.lock_wait_time());
+        self.cluster
+            .lock_waits
+            .lock()
+            .unwrap()
+            .push(lock_ctx.lock_wait_time());
         if !self.pessimistic {
             return Err("only a pessimistic transaction locks statement keys".to_owned());
         }
@@ -767,7 +810,19 @@ impl OpenClusterTransaction for MockSessionTransaction {
             .is_ok()
         {
             return Ok(LockKeysOutcome::RetryStatement {
-                lock_error: tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(&tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[0u64.into(), 0u64.into(), 1u64.into(), "<unknown>".into(), "".into(), " primary=<unknown>".into(), "".into(), "LockedWithConflict".into()])),
+                lock_error:
+                    tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(
+                        &tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[
+                            0u64.into(),
+                            0u64.into(),
+                            1u64.into(),
+                            "<unknown>".into(),
+                            "".into(),
+                            " primary=<unknown>".into(),
+                            "".into(),
+                            "LockedWithConflict".into(),
+                        ]),
+                    ),
             });
         }
         Ok(LockKeysOutcome::Locked {

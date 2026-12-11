@@ -17,7 +17,9 @@
 //! CREATE/ALTER USER arm. The plan-level writes (CTE, table lookups, index
 //! merge, compact partitions) are in the builders that build those plans.
 
-use tidb_ast::{AlterPartitionAction, AlterTableAction, CreateUserPasswordOption, DdlStmt, PartitionType, Stmt};
+use tidb_ast::{
+    AlterPartitionAction, AlterTableAction, CreateUserPasswordOption, DdlStmt, PartitionType, Stmt,
+};
 use tidb_sessionctx::telemetry_info::TelemetryInfo;
 
 /// Go `setTelemetryInfo` for a DDL and the account-lock count for
@@ -27,7 +29,9 @@ pub fn set_telemetry_info(ti: &mut TelemetryInfo, stmt: &Stmt) {
         Stmt::Ddl(ddl) => set_ddl_telemetry_info(ti, ddl),
         Stmt::Admin(admin) => {
             let lock_options = match &**admin {
-                tidb_ast::AdminStmt::CreateUser { password_options, .. } => password_options,
+                tidb_ast::AdminStmt::CreateUser {
+                    password_options, ..
+                } => password_options,
                 tidb_ast::AdminStmt::AlterUser(alter) => &alter.password_options,
                 _ => return,
             };
@@ -84,7 +88,8 @@ fn set_ddl_telemetry_info(ti: &mut TelemetryInfo, ddl: &DdlStmt) {
                 return;
             };
             let telemetry = ti.partition_telemetry();
-            telemetry.table_partition_max_partitions_num = p.method.count.max(p.definitions.len() as u64);
+            telemetry.table_partition_max_partitions_num =
+                p.method.count.max(p.definitions.len() as u64);
             telemetry.use_table_partition = true;
             let columns = p.method.columns.len();
             match p.method.kind {

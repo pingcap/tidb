@@ -119,25 +119,25 @@ use tidb_exprctx::Columns;
 
 use crate::expression_rewriter::{extract_cor_columns_by_schema_4_logical_plan, ClauseCode};
 use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::apply::LogicalApply;
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
 use tidb_planner_core_operator_logicalop::lock::{LogicalLock, SelectLockType};
 use tidb_planner_core_operator_logicalop::mem_table::{LogicalMemTable, MemTableColumn};
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
-use tidb_planner_core_rule::flags;
 use tidb_planner_core_operator_logicalop::selection::LogicalSelection;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_core_base::PlanError;
+use tidb_planner_core_rule::flags;
 
-use tidb_infoschema::table_source::TableSource;
-use tidb_infoschema::table_source::SourceView;
-use tidb_infoschema::table_source::SourceTable;
 use super::handle_col_helper::HandleCols;
 use super::marker::MarkerKind;
 use super::{
     lower_name_matches, snapshot_schema_and_names, PlanBuilder, EXTRA_COMMIT_TS_NAME,
     EXTRA_HANDLE_NAME,
 };
+use tidb_infoschema::table_source::SourceTable;
+use tidb_infoschema::table_source::SourceView;
+use tidb_infoschema::table_source::TableSource;
 
 /// Go `model.ExtraPhysTblIDName` (`meta/model/table.go:95`), which
 /// [`PlanBuilder::coalesce_common_columns`] excludes from `NATURAL`/`USING`
@@ -159,13 +159,17 @@ pub fn set_preferred_join_type_and_order(
 ) {
     use tidb_hint::join_hint_flags as f;
 
-    let lhs = tidb_planner_util::misc::extract_table_alias(left_names).map(|alias| tidb_planner_util::misc::HintedTable {
-        select_offset: hints.alias_select_offset(left_offset),
-        ..alias
+    let lhs = tidb_planner_util::misc::extract_table_alias(left_names).map(|alias| {
+        tidb_planner_util::misc::HintedTable {
+            select_offset: hints.alias_select_offset(left_offset),
+            ..alias
+        }
     });
-    let rhs = tidb_planner_util::misc::extract_table_alias(right_names).map(|alias| tidb_planner_util::misc::HintedTable {
-        select_offset: hints.alias_select_offset(right_offset),
-        ..alias
+    let rhs = tidb_planner_util::misc::extract_table_alias(right_names).map(|alias| {
+        tidb_planner_util::misc::HintedTable {
+            select_offset: hints.alias_select_offset(right_offset),
+            ..alias
+        }
     });
     // Every arm is Go's: the symmetric hints set the same bit on the join and
     // on the side that named it; the index-join hints set the bit naming the
@@ -276,10 +280,8 @@ pub fn set_preferred_join_type_and_order(
             .collect::<Vec<_>>();
         let candidates = aliases.iter().map(Some).collect::<Vec<_>>();
         let mut canonical = canonical.write().unwrap();
-        join.prefer_join_order = tidb_hint::PlanHints::match_table_name(
-            &candidates,
-            &mut canonical.leading_join_order,
-        );
+        join.prefer_join_order =
+            tidb_hint::PlanHints::match_table_name(&candidates, &mut canonical.leading_join_order);
     }
     if join.prefer_join_type != 0 || join.prefer_join_order {
         join.hint_info = Some(Arc::clone(hints));
@@ -306,10 +308,16 @@ fn contain_different_join_types(prefer_join_type: u32) -> bool {
     if ones_count > 1 || (ones_count == 1 && prefer_join_type & mask > 0) {
         return true;
     }
-    [inl_mask, inlhj_mask, inlmj_mask, hj_left_build_mask, hj_right_build_mask]
-        .into_iter()
-        .filter(|side_mask| prefer_join_type & side_mask > 0)
-        .count()
+    [
+        inl_mask,
+        inlhj_mask,
+        inlmj_mask,
+        hj_left_build_mask,
+        hj_right_build_mask,
+    ]
+    .into_iter()
+    .filter(|side_mask| prefer_join_type & side_mask > 0)
+    .count()
         > 1
 }
 
@@ -469,8 +477,7 @@ pub fn is_table_alias_duplicate(
             existing
         };
         return Err(PlanError::from(
-            tidb_plannererrors::ERR_NON_UNIQ_TABLE
-                .gen_with_stack_by_args(&[existing.into()]),
+            tidb_plannererrors::ERR_NON_UNIQ_TABLE.gen_with_stack_by_args(&[existing.into()]),
         ));
     }
     table_aliases.insert(key, display.to_owned());
@@ -659,7 +666,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // records its alias, which join-hint aliases read.
         if let Some(first) = names.first() {
             self.select_block_as_names
-                .write().unwrap()
+                .write()
+                .unwrap()
                 .insert(plan.query_block_offset(), first.names.table.lower.clone());
         }
 
@@ -728,7 +736,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // turn it into an inner apply."
         if join_node.tp == JoinType::Full {
             let not_supported = |what: &str| {
-                PlanError::from(tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&[what.to_owned().into()]))
+                PlanError::from(
+                    tidb_plannererrors::ERR_NOT_SUPPORTED_YET
+                        .gen_with_stack_by_args(&[what.to_owned().into()]),
+                )
             };
             if !self.enable_full_outer_join {
                 return Err(not_supported("FULL OUTER JOIN"));
@@ -736,7 +747,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             if self.enable_cascades_planner {
                 return Err(not_supported("FULL OUTER JOIN with cascades planner"));
             }
-            if join_node.natural || !join_node.using.is_empty() || join_node.on.is_none() || is_lateral {
+            if join_node.natural
+                || !join_node.using.is_empty()
+                || join_node.on.is_none()
+                || is_lateral
+            {
                 return Err(not_supported("FULL OUTER JOIN"));
             }
         }
@@ -834,7 +849,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             JoinType::Left => {
                 self.opt_flag |= flags::ELIMINATE_OUTER_JOIN | flags::OUTER_JOIN_TO_SEMI_JOIN;
                 join_plan.join_type = LogicalJoinType::LeftOuter;
-                tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, left_len, schema_len);
+                tidb_planner_util::null_misc::reset_not_null_flag(
+                    &mut schema,
+                    left_len,
+                    schema_len,
+                );
             }
             JoinType::Right => {
                 self.opt_flag |= flags::ELIMINATE_OUTER_JOIN | flags::OUTER_JOIN_TO_SEMI_JOIN;
@@ -872,7 +891,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             merge_schema(Some(&l_full_schema), Some(&r_full_schema)).unwrap_or_default();
         if matches!(join_node.tp, JoinType::Left | JoinType::Right) {
             let full_len = full_schema.columns.len();
-            tidb_planner_util::null_misc::reset_not_null_flag(&mut full_schema, l_full_len, full_len);
+            tidb_planner_util::null_misc::reset_not_null_flag(
+                &mut full_schema,
+                l_full_len,
+                full_len,
+            );
         } else if join_node.tp == JoinType::Full {
             let full_len = full_schema.columns.len();
             tidb_planner_util::null_misc::reset_not_null_flag(&mut full_schema, 0, full_len);
@@ -889,7 +912,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let join_hints = self.join_hints.clone();
         let child_offset =
             |index: usize, plan: &LogicalJoin| plan.base.children()[index].query_block_offset();
-        let (left_offset, right_offset) = (child_offset(0, &join_plan), child_offset(1, &join_plan));
+        let (left_offset, right_offset) =
+            (child_offset(0, &join_plan), child_offset(1, &join_plan));
         set_preferred_join_type_and_order(
             &mut join_plan,
             &join_hints,
@@ -972,16 +996,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // LATERAL derived tables."
         if join_node.natural {
             return Err(PlanError::from(
-                tidb_plannererrors::ERR_INVALID_LATERAL_JOIN.gen_with_stack_by_args(&[
-                    "NATURAL JOIN is not supported with LATERAL".into(),
-                ]),
+                tidb_plannererrors::ERR_INVALID_LATERAL_JOIN
+                    .gen_with_stack_by_args(&["NATURAL JOIN is not supported with LATERAL".into()]),
             ));
         }
         if !join_node.using.is_empty() {
             return Err(PlanError::from(
-                tidb_plannererrors::ERR_INVALID_LATERAL_JOIN.gen_with_stack_by_args(&[
-                    "USING clause is not supported with LATERAL".into(),
-                ]),
+                tidb_plannererrors::ERR_INVALID_LATERAL_JOIN
+                    .gen_with_stack_by_args(&["USING clause is not supported with LATERAL".into()]),
             ));
         }
         // "Supports INNER JOIN, comma syntax (which the parser represents as
@@ -996,16 +1018,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
             JoinType::Right => {
                 return Err(PlanError::from(
-                    tidb_plannererrors::ERR_INVALID_LATERAL_JOIN
-                        .gen_with_stack_by_args(&[
-                            "RIGHT JOIN is not supported with LATERAL".into()
-                        ]),
+                    tidb_plannererrors::ERR_INVALID_LATERAL_JOIN.gen_with_stack_by_args(&[
+                        "RIGHT JOIN is not supported with LATERAL".into(),
+                    ]),
                 ))
             }
             // Comma syntax and an explicit `INNER JOIN` are the same node.
             JoinType::Cross => LogicalJoinType::Inner,
             // `buildJoin` refuses a LATERAL full outer join first.
-            JoinType::Full => unreachable!("FULL OUTER JOIN with LATERAL is refused before the apply"),
+            JoinType::Full => {
+                unreachable!("FULL OUTER JOIN with LATERAL is refused before the apply")
+            }
         };
 
         let outer_schema = match find_join_full_schema(&left_plan) {
@@ -1037,7 +1060,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut schema = merge_schema(Some(&left_schema), Some(&right_schema)).unwrap_or_default();
         if join_type == LogicalJoinType::LeftOuter {
             let schema_len = schema.len();
-            tidb_planner_util::null_misc::reset_not_null_flag(&mut schema, left_schema.len(), schema_len);
+            tidb_planner_util::null_misc::reset_not_null_flag(
+                &mut schema,
+                left_schema.len(),
+                schema_len,
+            );
         }
         apply.join.base.base.set_schema(Some(schema));
         // `:1017` The names are CLONED and the `DBName` is deliberately NOT
@@ -1059,7 +1086,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             merge_schema(Some(&l_full_schema), Some(&r_full_schema)).unwrap_or_default();
         if join_type == LogicalJoinType::LeftOuter {
             let full_len = full_schema.len();
-            tidb_planner_util::null_misc::reset_not_null_flag(&mut full_schema, l_full_schema.len(), full_len);
+            tidb_planner_util::null_misc::reset_not_null_flag(
+                &mut full_schema,
+                l_full_schema.len(),
+                full_len,
+            );
         }
         apply.join.full_schema = Some(full_schema);
         apply.join.full_names = l_full_names
@@ -1306,9 +1337,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             if !filter.is_empty() && filter.len() != common_len {
                 if let Some((column, _)) = filter.iter().find(|(_, not_exist)| **not_exist) {
                     return Err(PlanError::from(
-                        tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(
-                            &[tidb_hack::go_to_lower(column).into(), "from clause".into()],
-                        ),
+                        tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                            tidb_hack::go_to_lower(column).into(),
+                            "from clause".into(),
+                        ]),
                     ));
                 }
             }
@@ -1434,9 +1466,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 },
                 ..FieldName::default()
             });
-            let mut column = Column::new(self.column_ids.alloc(), source_column.read().field_type.clone());
+            let mut column = Column::new(
+                self.column_ids.alloc(),
+                source_column.read().field_type.clone(),
+            );
             column.id = source_column.read().id;
-            if table.pk_is_handle() && source_column.read().field_type.has_flag(FieldTypeFlags::PRI_KEY) {
+            if table.pk_is_handle()
+                && source_column
+                    .read()
+                    .field_type
+                    .has_flag(FieldTypeFlags::PRI_KEY)
+            {
                 handle_cols = self.plan_handle_cols(table, std::slice::from_ref(&column), true);
             }
             schema_columns.push(column);
@@ -1471,14 +1511,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         );
         mem_table.columns = columns;
         // Some memory tables can receive some predicates.
-        mem_table.extractor =
-            crate::memtable_predicate_extractor::MemTableExtractor::for_table(
-                db_name,
-                &table.table_name(),
-            )
-            .map(|extractor| {
-                Box::new(extractor) as Box<dyn tidb_planner_core_base::MemTablePredicateExtractor>
-            });
+        mem_table.extractor = crate::memtable_predicate_extractor::MemTableExtractor::for_table(
+            db_name,
+            &table.table_name(),
+        )
+        .map(|extractor| {
+            Box::new(extractor) as Box<dyn tidb_planner_core_base::MemTablePredicateExtractor>
+        });
         // Go sets the summary tables' `QueryTimeRange` with their extractors.
         if db_name.eq_ignore_ascii_case("information_schema")
             && matches!(
@@ -1606,8 +1645,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     tidb_mysql::SelectPriv,
                 ) {
                     return Err(PlanError::from(
-                        tidb_plannererrors::ERR_VIEW_NO_EXPLAIN
-                            .gen_with_stack_by_args(&[]),
+                        tidb_plannererrors::ERR_VIEW_NO_EXPLAIN.gen_with_stack_by_args(&[]),
                     ));
                 }
             }
@@ -1624,11 +1662,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         visit.privilege,
                     ) {
                         return Err(PlanError::from(
-                            tidb_plannererrors::ERR_VIEW_INVALID
-                                .gen_with_stack_by_args(&[
-                                    (&view.db_name).into(),
-                                    (&view.view_name).into(),
-                                ]),
+                            tidb_plannererrors::ERR_VIEW_INVALID.gen_with_stack_by_args(&[
+                                (&view.db_name).into(),
+                                (&view.view_name).into(),
+                            ]),
                         ));
                     }
                 }
@@ -1769,27 +1806,31 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // "In the old version of VIEW implementation, TableInfo.View.Cols is
         // used to store the origin columns' names of the underlying SelectStmt
         // used when creating the view."
-        let (columns, underlying_names): (Vec<Column>, Vec<FieldName>) =
-            if view.view_cols.is_empty() {
-                (schema.columns.clone(), names.to_vec())
-            } else {
-                let mut columns = Vec::with_capacity(view.columns.len());
-                let mut underlying = Vec::with_capacity(view.columns.len());
-                for info in &view.columns {
-                    // Go `expression.FindFieldNameIdxByColName(names, info.Name.L)`.
-                    let index = names
-                        .iter()
-                        .position(|name| lower_name_matches(&name.names.column.lower, info.read().name.original()))
-                        .ok_or_else(|| view_invalid(&view.db_name, &view.view_name))?;
-                    let (Some(column), Some(name)) = (schema.columns.get(index), names.get(index))
-                    else {
-                        return Err(view_invalid(&view.db_name, &view.view_name));
-                    };
-                    columns.push(column.clone());
-                    underlying.push(name.clone());
-                }
-                (columns, underlying)
-            };
+        let (columns, underlying_names): (Vec<Column>, Vec<FieldName>) = if view
+            .view_cols
+            .is_empty()
+        {
+            (schema.columns.clone(), names.to_vec())
+        } else {
+            let mut columns = Vec::with_capacity(view.columns.len());
+            let mut underlying = Vec::with_capacity(view.columns.len());
+            for info in &view.columns {
+                // Go `expression.FindFieldNameIdxByColName(names, info.Name.L)`.
+                let index = names
+                    .iter()
+                    .position(|name| {
+                        lower_name_matches(&name.names.column.lower, info.read().name.original())
+                    })
+                    .ok_or_else(|| view_invalid(&view.db_name, &view.view_name))?;
+                let (Some(column), Some(name)) = (schema.columns.get(index), names.get(index))
+                else {
+                    return Err(view_invalid(&view.db_name, &view.view_name));
+                };
+                columns.push(column.clone());
+                underlying.push(name.clone());
+            }
+            (columns, underlying)
+        };
 
         let mut proj_schema = Vec::with_capacity(view.columns.len());
         let mut proj_exprs = Vec::with_capacity(view.columns.len());
@@ -1867,7 +1908,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             column.id = tidb_model::column::EXTRA_PHYS_TBL_ID;
             column.orig_name = format!(
                 "{}.{}.{}",
-                source.db_name, source.table_name(), EXTRA_PHYS_TBL_ID_NAME
+                source.db_name,
+                source.table_name(),
+                EXTRA_PHYS_TBL_ID_NAME
             );
             let name = self.table_field_name(
                 &source.db_name,
@@ -1880,11 +1923,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 false,
                 false,
             );
-            source
-                .columns
-                .push(tidb_model::GoShared::new(
-                    tidb_model::ColumnInfo::new_extra_phys_tbl_id_col_info(),
-                ));
+            source.columns.push(tidb_model::GoShared::new(
+                tidb_model::ColumnInfo::new_extra_phys_tbl_id_col_info(),
+            ));
             let mut schema = source.base.base.schema().cloned().unwrap_or_default();
             schema.append([column.clone()]);
             source.base.base.set_schema(Some(schema));

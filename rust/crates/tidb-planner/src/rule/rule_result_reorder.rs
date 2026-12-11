@@ -51,12 +51,12 @@
 //! level's schema to still CONTAIN the column, because an inlined projection
 //! may have dropped it.
 
-use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
+use tidb_expression_aggregation::ByItems;
 
-use tidb_planner_core_operator_logicalop::base_arms;
 use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::base_arms;
 
 use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewrite};
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};

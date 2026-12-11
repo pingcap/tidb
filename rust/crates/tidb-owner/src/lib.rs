@@ -515,7 +515,8 @@ impl Manager for OwnerManager {
             return Err("owner session is not initialized".to_owned());
         };
         let value = join_owner_values(owner_id, op);
-        if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/owner/MockDelOwnerKey") {
+        if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/owner/MockDelOwnerKey")
+        {
             mock_del_owner_key(&val.string(), &owner.key, self)?;
         }
         if self.inner.store.compare_and_put_with_lease(
@@ -663,7 +664,10 @@ fn campaign_loop(manager: &OwnerManager, ttl: i64, stop: &AtomicBool) {
         };
         let key = campaign_key(&manager.inner.key, lease);
         // Go `campaignAndWatch`, with the session's lease for `m.etcdSes`.
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/owner/beforeElectionCampaign", &mut { lease });
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/owner/beforeElectionCampaign",
+            &mut { lease },
+        );
         if manager
             .inner
             .store
@@ -1048,17 +1052,23 @@ pub fn acquire_distributed_lock(
     let lease = store.lease_grant(ttl_seconds)?;
     let lock_key = campaign_key(key, lease);
     let max_retry_cnt = 10;
-    let mut err = tidb_util::misc::run_with_retry(max_retry_cnt, tidb_util::misc::RETRY_INTERVAL, || {
-        // Go `mu.Lock`: a lock whose wait fails releases its key.
-        let locked = store.create_with_lease(lock_key.as_bytes(), b"", lease).and_then(|_| {
-            wait_until_first(context, store.as_ref(), key, &lock_key).inspect_err(|_| {
-                let _ = store.delete(lock_key.as_bytes());
-            })
-        });
-        (locked.is_err(), locked)
-    })
-    .err();
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/owner/mockAcquireDistLockFailed", &mut err);
+    let mut err =
+        tidb_util::misc::run_with_retry(max_retry_cnt, tidb_util::misc::RETRY_INTERVAL, || {
+            // Go `mu.Lock`: a lock whose wait fails releases its key.
+            let locked = store
+                .create_with_lease(lock_key.as_bytes(), b"", lease)
+                .and_then(|_| {
+                    wait_until_first(context, store.as_ref(), key, &lock_key).inspect_err(|_| {
+                        let _ = store.delete(lock_key.as_bytes());
+                    })
+                });
+            (locked.is_err(), locked)
+        })
+        .err();
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/owner/mockAcquireDistLockFailed",
+        &mut err,
+    );
     if let Some(error) = err {
         // Go `se.Close()`.
         let _ = store.lease_revoke(lease);

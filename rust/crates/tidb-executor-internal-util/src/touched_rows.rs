@@ -69,25 +69,41 @@ pub fn mark_touched_rows_by_column(
         // literals. NULL values occupy no data bytes in that layout, so an int64
         // slice would address the wrong rows. Fixed-length projection columns
         // keep the integer path.
-        EvalType::Int if field_type.code() == FieldTypeCode::Bit && (!old_col.is_fixed() || !new_col.is_fixed()) => {
+        EvalType::Int
+            if field_type.code() == FieldTypeCode::Bit
+                && (!old_col.is_fixed() || !new_col.is_fixed()) =>
+        {
             Box::new(|row| old_col.get_raw(row).as_ref() != new_col.get_raw(row).as_ref())
         }
-        EvalType::Int if unsigned => Box::new(|row| old_col.get_uint64(row) != new_col.get_uint64(row)),
+        EvalType::Int if unsigned => {
+            Box::new(|row| old_col.get_uint64(row) != new_col.get_uint64(row))
+        }
         EvalType::Int => Box::new(|row| old_col.get_int64(row) != new_col.get_int64(row)),
         EvalType::Real if field_type.code() == FieldTypeCode::Float => {
             Box::new(|row| old_col.get_float32(row) != new_col.get_float32(row))
         }
         EvalType::Real => Box::new(|row| old_col.get_float64(row) != new_col.get_float64(row)),
         EvalType::Decimal => Box::new(|row| {
-            old_col.get_my_decimal(row).compare(&new_col.get_my_decimal(row)) != std::cmp::Ordering::Equal
+            old_col
+                .get_my_decimal(row)
+                .compare(&new_col.get_my_decimal(row))
+                != std::cmp::Ordering::Equal
         }),
         // Go `collate.GetBinaryCollator().Compare`: the bytes.
         EvalType::String => match field_type.code() {
-            FieldTypeCode::Enum => Box::new(|row| old_col.get_enum(row).name_bytes() != new_col.get_enum(row).name_bytes()),
-            FieldTypeCode::Set => Box::new(|row| old_col.get_set(row).name_bytes() != new_col.get_set(row).name_bytes()),
-            _ => Box::new(|row| old_col.get_string(row).as_bytes() != new_col.get_string(row).as_bytes()),
+            FieldTypeCode::Enum => Box::new(|row| {
+                old_col.get_enum(row).name_bytes() != new_col.get_enum(row).name_bytes()
+            }),
+            FieldTypeCode::Set => Box::new(|row| {
+                old_col.get_set(row).name_bytes() != new_col.get_set(row).name_bytes()
+            }),
+            _ => Box::new(|row| {
+                old_col.get_string(row).as_bytes() != new_col.get_string(row).as_bytes()
+            }),
         },
-        EvalType::Datetime | EvalType::Timestamp => Box::new(|row| old_col.get_time(row) != new_col.get_time(row)),
+        EvalType::Datetime | EvalType::Timestamp => {
+            Box::new(|row| old_col.get_time(row) != new_col.get_time(row))
+        }
         // Go `GoDurations()`: the stored nanosecond counts.
         EvalType::Duration => Box::new(|row| old_col.get_int64(row) != new_col.get_int64(row)),
         EvalType::Json | EvalType::VectorFloat32 => {

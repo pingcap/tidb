@@ -15,10 +15,10 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+use tidb_errno::errname;
 use tidb_goruntime::go_hex;
 use tidb_mysql::errors::{errcode, FormatArg, SqlError};
 use tidb_terror::{TerrorClass, TerrorCode, TerrorError};
-use tidb_errno::errname;
 
 use crate::{ConversionContext, TruncationPolicy};
 
@@ -538,7 +538,9 @@ pub fn parse_bit_str(input: &str) -> Result<BinaryLiteral, BinaryLiteralParseErr
         let invalid_bits = (word & !LOW_BITS) ^ ASCII_ZEROES;
         if invalid_bits != 0 {
             let first_invalid = invalid_bits.trailing_zeros() as usize / 8;
-            return Err(BinaryLiteralParseError::InvalidBitDigit(digits[first_invalid]));
+            return Err(BinaryLiteralParseError::InvalidBitDigit(
+                digits[first_invalid],
+            ));
         }
         // Multiplying gathers each byte's low bit into the high byte,
         // with the first input digit becoming the most significant bit.

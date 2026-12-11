@@ -362,8 +362,10 @@ impl<'sql> Parser<'sql> {
             self.parse_expr(prec::PREDICATE + 1)?
         } else {
             let token = self.peek();
-            let literal = matches!(token.kind, TokenKind::IntLit | TokenKind::FloatLit | TokenKind::DecLit)
-                || (token.kind == TokenKind::Op && token.text == "?");
+            let literal = matches!(
+                token.kind,
+                TokenKind::IntLit | TokenKind::FloatLit | TokenKind::DecLit
+            ) || (token.kind == TokenKind::Op && token.text == "?");
             if !literal {
                 return Err(self.err_here("expected a frame bound"));
             }

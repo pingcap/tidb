@@ -52,20 +52,18 @@
 //! transform is already the identity -- which is why `latin1` never appears
 //! in the wrap decision below.
 
-use tidb_datatype::{Datum, FieldType};
 use tidb_charset::find_encoding;
 use tidb_charset::Charset;
 use tidb_charset::Collation;
 use tidb_charset::TransformOp;
+use tidb_datatype::{Datum, FieldType};
 
-use crate::EvalError;
-use crate::builtin::{
-    new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass,
-};
+use crate::builtin::{new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass};
 use crate::expression::Expression;
 use crate::scalar_function::ScalarFunction;
-use tidb_datatype::{EvalType, FieldTypeCode};
+use crate::EvalError;
 use tidb_ast::CiString;
+use tidb_datatype::{EvalType, FieldTypeCode};
 use tidb_proto::tipb::ScalarFuncSig;
 
 /// Go `funcProp`: how a function's arguments meet the charset boundary.
@@ -319,19 +317,20 @@ pub fn from_binary(
     if error.is_none() {
         return Ok(retag(decoded, target_charset));
     }
-    let error = tidb_dbterror::ErrClass(tidb_terror::TerrorClass::Expression).new_std(3854)
-    .fast_gen(
-        tidb_errno::errname::ErrCannotConvertString.raw,
-        &[
-            tidb_mysql::errors::FormatArg::from(fmt_non_ascii_printable_char_to_hex(
-                &bytes,
-                MAX_BYTES_TO_SHOW,
-                false,
-            )),
-            tidb_mysql::errors::FormatArg::from("binary"),
-            tidb_mysql::errors::FormatArg::from(target_charset),
-        ],
-    );
+    let error = tidb_dbterror::ErrClass(tidb_terror::TerrorClass::Expression)
+        .new_std(3854)
+        .fast_gen(
+            tidb_errno::errname::ErrCannotConvertString.raw,
+            &[
+                tidb_mysql::errors::FormatArg::from(fmt_non_ascii_printable_char_to_hex(
+                    &bytes,
+                    MAX_BYTES_TO_SHOW,
+                    false,
+                )),
+                tidb_mysql::errors::FormatArg::from("binary"),
+                tidb_mysql::errors::FormatArg::from(target_charset),
+            ],
+        );
     if !cannot_convert_string_as_warning {
         return Err(EvalError::Conversion(error));
     }

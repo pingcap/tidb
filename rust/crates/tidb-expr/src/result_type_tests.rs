@@ -13,8 +13,8 @@
 // limitations under the License.
 
 use super::*;
-use crate::wrap_cast::MAX_BLOB_WIDTH;
 use crate::constant::Constant;
+use crate::wrap_cast::MAX_BLOB_WIDTH;
 
 // `adjustRetFtForCastString` sizes an unspecified CHAR target from the
 // source family (LongLong -> 20), but Go's NUL padding is gated on the
@@ -38,7 +38,10 @@ fn cast_binary_padding_gates_on_the_fixed_type_string_code() {
         ft
     }));
 
-    let adjusted_var_string = crate::builtin_cast::cast_function_for_test(constant.clone(), binary_target(FieldTypeCode::VarString));
+    let adjusted_var_string = crate::builtin_cast::cast_function_for_test(
+        constant.clone(),
+        binary_target(FieldTypeCode::VarString),
+    );
     let int_field = FieldType::new(FieldTypeCode::LongLong);
     let mut chunk = tidb_chunk::chunk::Chunk::new(std::slice::from_ref(&int_field), 1, 1);
     chunk.append_int64(0, 0);
@@ -51,8 +54,12 @@ fn cast_binary_padding_gates_on_the_fixed_type_string_code() {
     };
     assert_eq!(unpadded, b"1", "the adjusted flen must not NUL-pad");
 
-    let fixed_string = crate::builtin_cast::cast_function_for_test(constant, binary_target(FieldTypeCode::String));
-    let Datum::Bytes(padded) = fixed_string.eval(&tidb_exprctx::context::NoColumns, row).unwrap() else {
+    let fixed_string =
+        crate::builtin_cast::cast_function_for_test(constant, binary_target(FieldTypeCode::String));
+    let Datum::Bytes(padded) = fixed_string
+        .eval(&tidb_exprctx::context::NoColumns, row)
+        .unwrap()
+    else {
         panic!("expected bytes")
     };
     assert_eq!(padded.len(), 20, "BINARY(20) pads with NUL bytes");
@@ -230,7 +237,10 @@ mod round_truncate_type_source_tests {
                 name,
                 result,
                 vec![value.clone(), scale.clone()],
-            ).unwrap().into_scalar_function().unwrap();
+            )
+            .unwrap()
+            .into_scalar_function()
+            .unwrap();
             let Datum::Decimal(answer) = function
                 .eval(&tidb_exprctx::context::NoColumns, chunk.get_row(0))
                 .unwrap()
@@ -309,10 +319,17 @@ mod ceil_floor_type_source_tests {
                     0,
                     &Datum::Decimal(tidb_datatype::Decimal::from_literal("-1.23")),
                 );
-                let result =
-                    crate::new_function::new_function_base(&crate::NoColumns, name, result_type, vec![argument]).unwrap().into_scalar_function().unwrap()
-                        .eval(&tidb_exprctx::context::NoColumns, chunk.get_row(0))
-                        .unwrap();
+                let result = crate::new_function::new_function_base(
+                    &crate::NoColumns,
+                    name,
+                    result_type,
+                    vec![argument],
+                )
+                .unwrap()
+                .into_scalar_function()
+                .unwrap()
+                .eval(&tidb_exprctx::context::NoColumns, chunk.get_row(0))
+                .unwrap();
                 let expected = if name == "floor" { -2 } else { -1 };
                 if expect_decimal {
                     let Datum::Decimal(result) = result else {
@@ -454,7 +471,10 @@ mod info_source_tests {
 
     impl LastInsertColumns {
         fn new(previous: u64) -> Self {
-            Self(crate::test_identity::TestSession { prev_last_insert_id: previous, ..Default::default() })
+            Self(crate::test_identity::TestSession {
+                prev_last_insert_id: previous,
+                ..Default::default()
+            })
         }
 
         fn published(&self) -> Option<u64> {

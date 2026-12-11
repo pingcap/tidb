@@ -20,9 +20,9 @@
 //! answers for a constant that cannot be a key: a value outside the column's
 //! domain, or one longer than its capacity, matches no stored row.
 
-use tidb_datatype::{Datum, FieldType};
 use crate::point_get_value::check_can_convert_in_point_get;
 pub use crate::point_get_value::point_get_value;
+use tidb_datatype::{Datum, FieldType};
 
 /// Whether a constant cannot be represented in its column's domain.
 ///

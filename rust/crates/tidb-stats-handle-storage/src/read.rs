@@ -22,7 +22,7 @@ use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::SqlExecError;
 use tidb_stats::histogram::Histogram;
 use tidb_stats::{
-    decode_cmsketch_and_topn, decode_fm_sketch, decode_topn_rows, ColAndIdxExistenceMap, CmsSketch,
+    decode_cmsketch_and_topn, decode_fm_sketch, decode_topn_rows, CmsSketch, ColAndIdxExistenceMap,
     Column, CopyIntent, FmSketch, HistColl, Index, StatsLoadedStatus, Table, TopN,
 };
 use tidb_stats_handle_util::{exec_rows, StatsSessionContext};
@@ -132,7 +132,11 @@ pub fn stats_meta_by_table_id_from_storage<C: StatsSessionContext + ?Sized>(
     let Some(row) = rows.first() else {
         return Ok((0, 0, 0));
     };
-    Ok((datum_u64(row.first()), datum_i64(row.get(1)), datum_i64(row.get(2))))
+    Ok((
+        datum_u64(row.first()),
+        datum_i64(row.get(1)),
+        datum_i64(row.get(2)),
+    ))
 }
 
 /// Go `HistogramFromStorageWithPriority`.
@@ -236,10 +240,19 @@ fn histogram_from_storage_with_params<C: StatsSessionContext + ?Sized>(
             {
                 tp = FieldType::new(FieldTypeCode::Blob);
             }
-            (convert_bound_from_blob(lower, &tp)?, convert_bound_from_blob(upper, &tp)?)
+            (
+                convert_bound_from_blob(lower, &tp)?,
+                convert_bound_from_blob(upper, &tp)?,
+            )
         };
         total_count += count;
-        hg.append_bucket_with_ndv(lower_bound, upper_bound, total_count, repeats, datum_i64(row.get(4)));
+        hg.append_bucket_with_ndv(
+            lower_bound,
+            upper_bound,
+            total_count,
+            repeats,
+            datum_i64(row.get(4)),
+        );
     }
     hg.pre_calculate_scalar();
     Ok(hg)
@@ -256,7 +269,15 @@ pub fn hist_meta_from_storage_with_high_priority<C: StatsSessionContext + ?Sized
     hist_id: i64,
     column_type: Option<&FieldType>,
 ) -> Result<Option<(Histogram, i64)>, SqlExecError> {
-    hist_meta_from_storage(sctx, table_id, is_index, hist_id, column_type, 0, Priority::High)
+    hist_meta_from_storage(
+        sctx,
+        table_id,
+        is_index,
+        hist_id,
+        column_type,
+        0,
+        Priority::High,
+    )
 }
 
 /// Go `histMetaFromStorage`.
@@ -270,7 +291,11 @@ fn hist_meta_from_storage<C: StatsSessionContext + ?Sized>(
     priority: Priority,
 ) -> Result<Option<(Histogram, i64)>, SqlExecError> {
     let blob = FieldType::new(FieldTypeCode::Blob);
-    let tp = if is_index { &blob } else { column_type.unwrap_or(&blob) };
+    let tp = if is_index {
+        &blob
+    } else {
+        column_type.unwrap_or(&blob)
+    };
     let sql = format!(
         "{}distinct_count, version, null_count, tot_col_size, stats_ver, correlation from mysql.stats_histograms where table_id = %? and hist_id = %? and is_index = %?",
         stats_select_prefix(priority)
@@ -312,7 +337,11 @@ pub fn read_column_distribution_stats<C: StatsSessionContext + ?Sized>(
     let snapshot = sctx.current_ts()?;
     let (col_id, tp, name) = {
         let info = col_info.read();
-        (info.id, info.field_type.clone(), info.name.original().to_owned())
+        (
+            info.id,
+            info.field_type.clone(),
+            info.name.original().to_owned(),
+        )
     };
     let Some((hist_meta, stats_ver)) = hist_meta_from_storage(
         sctx,
@@ -417,7 +446,8 @@ pub fn cm_sketch_from_storage<C: StatsSessionContext + ?Sized>(
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    tidb_stats::cmsketch::decode_cmsketch(datum_bytes(row.first()).unwrap_or_default()).map_err(boxed)
+    tidb_stats::cmsketch::decode_cmsketch(datum_bytes(row.first()).unwrap_or_default())
+        .map_err(boxed)
 }
 
 /// Go `LoadHistogram`: one item's histogram with its buckets, `None` when it
@@ -757,8 +787,8 @@ fn column_stats_from_storage<C: StatsSessionContext + ?Sized>(
                 );
         }
         let field_type = col_info.read().field_type.clone();
-        let is_handle = table_info.pk_is_handle
-            && field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY);
+        let is_handle =
+            table_info.pk_is_handle && field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY);
         // We will not load buckets, topn and cmsketch if:
         // 1. lease > 0, and:
         // 2. this column is not handle or lite-init-stats is true, and:
@@ -958,7 +988,9 @@ fn convert_bound_from_blob(blob: Vec<u8>, tp: &FieldType) -> Result<Datum, SqlEx
     if tp.code() == FieldTypeCode::Bit {
         let Ok(mut uint_value) = String::from_utf8_lossy(&blob).parse::<u64>() else {
             // Fail to parse, return the original blob as BIT directly.
-            return Ok(Datum::BinaryLiteral(tidb_datatype::BinaryLiteral::from(blob)));
+            return Ok(Datum::BinaryLiteral(tidb_datatype::BinaryLiteral::from(
+                blob,
+            )));
         };
         let flen = tp.flen();
         let mut too_long = None;
@@ -1011,8 +1043,9 @@ mod tests {
     /// encoding: `id BIGINT` bucket bounds "11", "12".
     #[test]
     fn a_column_bound_is_the_values_text_form() {
-        let bound = convert_bound_from_blob(b"11".to_vec(), &FieldType::new(FieldTypeCode::LongLong))
-            .expect("the bound converts");
+        let bound =
+            convert_bound_from_blob(b"11".to_vec(), &FieldType::new(FieldTypeCode::LongLong))
+                .expect("the bound converts");
         assert_eq!(bound, Datum::Int(11));
     }
 
@@ -1020,7 +1053,10 @@ mod tests {
     /// does not convert under `UTCWithAllowInvalidDateCtx` fails the load.
     #[test]
     fn a_bound_that_does_not_convert_is_an_error() {
-        assert!(convert_bound_from_blob(b"12x".to_vec(), &FieldType::new(FieldTypeCode::LongLong)).is_err());
+        assert!(
+            convert_bound_from_blob(b"12x".to_vec(), &FieldType::new(FieldTypeCode::LongLong))
+                .is_err()
+        );
     }
 
     /// `c DECIMAL(10,2)` keeps its stored scale; `d DATETIME` parses back
@@ -1030,7 +1066,8 @@ mod tests {
         let mut decimal = FieldType::new(FieldTypeCode::NewDecimal);
         decimal.set_flen(10);
         decimal.set_decimal(2);
-        let bound = convert_bound_from_blob(b"11.00".to_vec(), &decimal).expect("the bound converts");
+        let bound =
+            convert_bound_from_blob(b"11.00".to_vec(), &decimal).expect("the bound converts");
         assert_eq!(bound.sql_string().unwrap(), "11.00");
         let bound = convert_bound_from_blob(
             b"2024-05-05 05:05:05".to_vec(),
@@ -1053,8 +1090,10 @@ mod tests {
         for (flen, lower, expected_lower, upper, expected_upper) in cases {
             let mut bit = FieldType::new(FieldTypeCode::Bit);
             bit.set_flen(flen);
-            let lower = convert_bound_from_blob(lower.to_vec(), &bit).expect("lower BIT bound converts");
-            let upper = convert_bound_from_blob(upper.to_vec(), &bit).expect("upper BIT bound converts");
+            let lower =
+                convert_bound_from_blob(lower.to_vec(), &bit).expect("lower BIT bound converts");
+            let upper =
+                convert_bound_from_blob(upper.to_vec(), &bit).expect("upper BIT bound converts");
             assert_eq!(lower, Datum::Bit(BinaryLiteral::from(vec![expected_lower])));
             assert_eq!(upper, Datum::Bit(BinaryLiteral::from(vec![expected_upper])));
         }

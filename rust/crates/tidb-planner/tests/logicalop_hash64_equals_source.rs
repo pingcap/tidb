@@ -41,7 +41,10 @@ fn projection_hash64_equals_tracks_exprs_flags_and_schema() {
     let column = |unique_id: i64| Column::new(unique_id, FieldType::new(FieldTypeCode::LongLong));
     let output = Schema::new(vec![column(1)]);
     let projection = |expr_unique_id: i64| {
-        LogicalProjection::new(BaseLogicalPlan::default(), vec![Expression::Column(column(expr_unique_id))])
+        LogicalProjection::new(
+            BaseLogicalPlan::default(),
+            vec![Expression::Column(column(expr_unique_id))],
+        )
     };
 
     let p1 = projection(2);
@@ -102,7 +105,10 @@ fn schema_producer_hash64_equals_over_real_schema_columns() {
         schema_producer::schema_hash64(Some(&d1_left)),
         schema_producer::schema_hash64(Some(&d1_right))
     );
-    assert!(schema_producer::schema_equals(Some(&d1_left), Some(&d1_right)));
+    assert!(schema_producer::schema_equals(
+        Some(&d1_left),
+        Some(&d1_right)
+    ));
 
     let d2 = Schema::new(vec![column(2)]);
     assert_ne!(

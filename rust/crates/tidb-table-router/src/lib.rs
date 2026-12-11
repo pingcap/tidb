@@ -23,13 +23,13 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use tidb_table_rule_selector::{InsertType, Selector, TrieSelector};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 use tidb_mysql::{to_lowercase as go_simple_lowercase, to_lowercase_cow};
+use tidb_table_rule_selector::{InsertType, Selector, TrieSelector};
 
 /// An error returned by table-rule validation or routing.
 #[derive(Debug)]
@@ -349,8 +349,16 @@ impl Table {
         let (target_schema, target_table) = selected
             .map(|rule| (rule.target_schema.as_str(), rule.target_table.as_str()))
             .unwrap_or_default();
-        let target_schema = if target_schema.is_empty() { schema } else { target_schema };
-        let target_table = if target_table.is_empty() { table } else { target_table };
+        let target_schema = if target_schema.is_empty() {
+            schema
+        } else {
+            target_schema
+        };
+        let target_table = if target_table.is_empty() {
+            table
+        } else {
+            target_table
+        };
         Ok((target_schema.to_owned(), target_table.to_owned()))
     }
 

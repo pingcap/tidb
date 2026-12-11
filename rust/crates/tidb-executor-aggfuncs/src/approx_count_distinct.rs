@@ -272,9 +272,9 @@ impl PartialResult4ApproxCountDistinct {
     /// Go `readAndMerge`: folds a [`Self::serialize`]d partial result into
     /// `self`, as a Partial2/Final aggregate does with its string input.
     pub fn read_and_merge(&mut self, bytes: &[u8]) -> Result<(), String> {
-        let (&rhs_skip_degree, rest) = bytes
-            .split_first()
-            .ok_or_else(|| "Cannot read partialResult4ApproxCountDistinct: empty input".to_owned())?;
+        let (&rhs_skip_degree, rest) = bytes.split_first().ok_or_else(|| {
+            "Cannot read partialResult4ApproxCountDistinct: empty input".to_owned()
+        })?;
         if rhs_skip_degree > self.skip_degree {
             self.skip_degree = rhs_skip_degree;
             self.rehash();
@@ -287,8 +287,8 @@ impl PartialResult4ApproxCountDistinct {
             );
         }
         if u64::from(self.buf_size()) < rhs_size {
-            let new_size_degree = UNIQUES_HASH_SET_INITIAL_SIZE_DEGREE
-                .max(((rhs_size - 1) as f64).log2() as u8 + 2);
+            let new_size_degree =
+                UNIQUES_HASH_SET_INITIAL_SIZE_DEGREE.max(((rhs_size - 1) as f64).log2() as u8 + 2);
             self.resize(new_size_degree);
         }
         for _ in 0..rhs_size {

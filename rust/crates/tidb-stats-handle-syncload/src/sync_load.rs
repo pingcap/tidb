@@ -215,19 +215,24 @@ impl SyncLoadService {
         timeout: Duration,
         load_start_time: Instant,
     ) -> Result<(), &'static str> {
-        use tidb_stats_handle_metrics::{SYNC_LOAD_HISTOGRAM, SYNC_LOAD_TIMEOUT_TOTAL, SYNC_LOAD_TOTAL};
+        use tidb_stats_handle_metrics::{
+            SYNC_LOAD_HISTOGRAM, SYNC_LOAD_TIMEOUT_TOTAL, SYNC_LOAD_TOTAL,
+        };
 
         if needed_items.is_empty() {
             return Ok(());
         }
         let mut error_msgs = Vec::new();
-        let mut result_check_map =
-            needed_items.iter().map(|item| item.table_item_id).collect::<std::collections::HashSet<_>>();
+        let mut result_check_map = needed_items
+            .iter()
+            .map(|item| item.table_item_id)
+            .collect::<std::collections::HashSet<_>>();
         let now = Instant::now();
         let deadline = now.checked_add(timeout).unwrap_or(now);
         let mut result = Ok(());
         for result_ch in result_ch {
-            let received = result_ch.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            let received =
+                result_ch.recv_timeout(deadline.saturating_duration_since(Instant::now()));
             SYNC_LOAD_TOTAL.inc();
             match received {
                 // This error is from `SendLoadRequests`, which hands the
@@ -256,7 +261,9 @@ impl SyncLoadService {
                 "SyncWaitStatsLoad meets error",
                 &[tidb_log::Field::new(
                     "errors",
-                    tidb_log::Value::Array(error_msgs.into_iter().map(tidb_log::Value::Str).collect()),
+                    tidb_log::Value::Array(
+                        error_msgs.into_iter().map(tidb_log::Value::Str).collect(),
+                    ),
                 )],
             );
         }
@@ -277,7 +284,8 @@ impl SyncLoadService {
             if result_check_map.contains(&needed.table_item_id) {
                 let mut item = needed.table_item_id;
                 item.is_sync_load_failed = true;
-                tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS.insert(item, needed.full_load);
+                tidb_stats_asyncload::ASYNC_LOAD_HISTOGRAM_NEEDED_ITEMS
+                    .insert(item, needed.full_load);
             }
         }
         result
@@ -315,11 +323,7 @@ impl SyncLoadService {
         listener_rx
     }
 
-    fn run_flight(
-        &self,
-        item: tidb_model::StatsLoadItem,
-        timeout: Duration,
-    ) -> SyncLoadOutcome {
+    fn run_flight(&self, item: tidb_model::StatsLoadItem, timeout: Duration) -> SyncLoadOutcome {
         let now = Instant::now();
         let deadline = now.checked_add(timeout).unwrap_or(now);
         let (result_tx, result_rx) = mpsc::sync_channel(1);
@@ -422,8 +426,7 @@ fn handle_task(task: NeededItemTask, retry_backoff: Duration) {
     let mut error = None;
     for retry in 0..=RETRY_COUNT {
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            task.loader
-                .load_items(std::slice::from_ref(&task.item))
+            task.loader.load_items(std::slice::from_ref(&task.item))
         }))
         .unwrap_or_else(|panic| {
             let message = panic.downcast_ref::<&str>().map_or_else(
@@ -566,8 +569,13 @@ mod tests {
 
     fn service(loader: Arc<TestLoader>) -> (Arc<TestCache>, Arc<SyncLoadService>) {
         let cache = Arc::new(TestCache::default());
-        let service =
-            SyncLoadService::with_settings(loader, Arc::downgrade(&cache) as Weak<dyn StatsCache>, 1, 8, Duration::ZERO);
+        let service = SyncLoadService::with_settings(
+            loader,
+            Arc::downgrade(&cache) as Weak<dyn StatsCache>,
+            1,
+            8,
+            Duration::ZERO,
+        );
         (cache, service)
     }
 
@@ -586,7 +594,7 @@ mod tests {
         pool.needed_items
             .send(NeededItemTask {
                 item: item(100, true),
-                    to_timeout: Instant::now() + Duration::from_secs(1),
+                to_timeout: Instant::now() + Duration::from_secs(1),
                 result,
                 loader,
                 cache: Weak::<TestCache>::new(),
@@ -622,8 +630,13 @@ mod tests {
             finished: Arc::new(AtomicBool::new(false)),
         });
         let cache = Arc::new(TestCache::default());
-        let service =
-            SyncLoadService::with_settings(loader, Arc::downgrade(&cache) as Weak<dyn StatsCache>, 1, 8, Duration::ZERO);
+        let service = SyncLoadService::with_settings(
+            loader,
+            Arc::downgrade(&cache) as Weak<dyn StatsCache>,
+            1,
+            8,
+            Duration::ZERO,
+        );
         let first = service.request(&[item(101, true)], Duration::from_secs(1));
         started_rx
             .recv_timeout(Duration::from_secs(1))
@@ -686,8 +699,13 @@ mod tests {
     fn full_needed_queue_times_out_admission() {
         let loader = Arc::new(TestLoader::default());
         let cache = Arc::new(TestCache::default());
-        let service =
-            SyncLoadService::with_settings(loader, Arc::downgrade(&cache) as Weak<dyn StatsCache>, 0, 1, Duration::ZERO);
+        let service = SyncLoadService::with_settings(
+            loader,
+            Arc::downgrade(&cache) as Weak<dyn StatsCache>,
+            0,
+            1,
+            Duration::ZERO,
+        );
         service
             .pool
             .needed_items

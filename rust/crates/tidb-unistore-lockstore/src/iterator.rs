@@ -139,8 +139,8 @@ impl Iterator<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Hint, MemStore};
     use crate::testutil::num_to_key;
+    use crate::{Hint, MemStore};
 
     /// Builds the list Go's `TestIterator` builds: keys `ls…10` through
     /// `ls…990` in steps of 10, each value the key repeated ten times.

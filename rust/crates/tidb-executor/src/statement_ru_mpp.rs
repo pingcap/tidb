@@ -30,13 +30,18 @@ use tidb_planner::flat_plan::{FlatOperator, FlatPlanTree};
 use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 
-use crate::statement_ru_plan_walk::{add_statement_ru_hash_state_rows, add_statement_ru_scan_bytes, collect_statement_ru_hash_state_rows};
+use crate::statement_ru_plan_walk::{
+    add_statement_ru_hash_state_rows, add_statement_ru_scan_bytes,
+    collect_statement_ru_hash_state_rows,
+};
 use crate::statement_ru_reporting::{StatementRuEngine, StatementRuOperatorState};
 use crate::statement_ru_result::StatementRuCalculator;
 
 /// Go `statementRUOperatorRunsAtMPP`.
 pub(crate) fn statement_ru_operator_runs_at_mpp(operator: &FlatOperator<'_>) -> bool {
-    !operator.is_root && operator.store_type == StoreType::TiFlash && operator.req_type == ReadReqType::Mpp
+    !operator.is_root
+        && operator.store_type == StoreType::TiFlash
+        && operator.req_type == ReadReqType::Mpp
 }
 
 /// Go `collectStatementRUOperatorHashStateRows`.
@@ -52,7 +57,9 @@ pub(crate) fn collect_statement_ru_operator_hash_state_rows(
     let Some(stats) = stats else {
         return StatementRuOperatorState::Complete;
     };
-    let units = stats.get_tiflash_execution_units(i64::from(operator.origin.id())).unwrap_or_default();
+    let units = stats
+        .get_tiflash_execution_units(i64::from(operator.origin.id()))
+        .unwrap_or_default();
     // HashJoin and HashAgg use reported hash-table sizes, not output rows:
     // Join V1 reports distinct build keys, V2 build rows, and Agg group-map
     // entries; the model sums producer sizes across implementations.
@@ -82,11 +89,14 @@ pub(crate) fn collect_statement_ru_mpp_scan_bytes(
         return StatementRuOperatorState::Unsupported;
     }
     if let (Some(PhysicalPlan::TableScan(_)), Some(stats)) = (operator.origin.plan(), stats) {
-        let units = stats.get_tiflash_execution_units(i64::from(operator.origin.id())).unwrap_or_default();
+        let units = stats
+            .get_tiflash_execution_units(i64::from(operator.origin.id()))
+            .unwrap_or_default();
         if units.invalid || !add_statement_ru_scan_bytes(calculator, units.user_read_bytes as f64) {
             return StatementRuOperatorState::Invalid;
         }
-        calculator.compute[StatementRuEngine::TiFlash as usize].scan_bytes += units.user_read_bytes as f64;
+        calculator.compute[StatementRuEngine::TiFlash as usize].scan_bytes +=
+            units.user_read_bytes as f64;
     }
     for &child in &operator.children_idx {
         let state = collect_statement_ru_mpp_scan_bytes(tree, child, stats, calculator);
@@ -110,11 +120,14 @@ pub(crate) fn collect_statement_ru_mpp_network(
     let Some(stats) = stats else {
         return true;
     };
-    let units = stats.get_tiflash_execution_units(i64::from(plan_id)).unwrap_or_default();
+    let units = stats
+        .get_tiflash_execution_units(i64::from(plan_id))
+        .unwrap_or_default();
     if units.invalid {
         return false;
     }
-    calculator.units.net_bytes += units.inner_zone_send_bytes as f64 + units.inter_zone_send_bytes as f64;
+    calculator.units.net_bytes +=
+        units.inner_zone_send_bytes as f64 + units.inter_zone_send_bytes as f64;
     calculator.units.cross_az_net_bytes += units.inter_zone_send_bytes as f64;
     calculator.units.net_bytes.is_finite() && calculator.units.cross_az_net_bytes.is_finite()
 }

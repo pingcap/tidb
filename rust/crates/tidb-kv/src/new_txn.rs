@@ -17,8 +17,7 @@
 use std::error::Error;
 
 use crate::{
-    is_txn_retryable_error, InnerTxnStartTsBox, OptionKey,
-    RequestSource, GLOBAL_INNER_TXN_START_TS,
+    is_txn_retryable_error, InnerTxnStartTsBox, OptionKey, RequestSource, GLOBAL_INNER_TXN_START_TS,
 };
 
 /// Source maximum number of attempts.
@@ -92,7 +91,10 @@ impl NewTxnError for tidb_terror::TerrorError {
     }
 
     fn new_error(message: &str) -> Self {
-        tidb_terror::TerrorError::compatible(tidb_terror::TerrorCode::new(isize::from(tidb_errno::errcode::ErrUnknown as i16)), message)
+        tidb_terror::TerrorError::compatible(
+            tidb_terror::TerrorCode::new(isize::from(tidb_errno::errcode::ErrUnknown as i16)),
+            message,
+        )
     }
 }
 
@@ -178,13 +180,14 @@ where
         }
 
         let mut injected = None;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/kv/mockCommitErrorInNewTxn", |val| {
-            match val.string().as_str() {
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/kv/mockCommitErrorInNewTxn",
+            |val| match val.string().as_str() {
                 "retry_once" if attempt == 0 => injected = Some(Err(S::Error::txn_retryable())),
                 "no_retry" => injected = Some(Ok(S::Error::new_error("mock commit error"))),
                 _ => {}
-            }
-        });
+            },
+        );
         let committed = match injected {
             Some(Ok(error)) => return Err(error),
             Some(Err(error)) => Err(error),
@@ -240,9 +243,13 @@ fn set_request_source<T: NewTxnTransaction>(context: &RunInNewTxnContext, transa
 /// Go `kv.SetTxnResourceGroup`.
 pub fn set_txn_resource_group<T: TxnResourceGroup>(transaction: &mut T, name: &str) {
     transaction.set_resource_group_name(name);
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/kv/TxnResourceGroupChecker", |value| {
-        transaction.add_rpc_interceptor(std::sync::Arc::new(ResourceGroupChecker(value.string())));
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/kv/TxnResourceGroupChecker",
+        |value| {
+            transaction
+                .add_rpc_interceptor(std::sync::Arc::new(ResourceGroupChecker(value.string())));
+        },
+    );
 }
 
 /// Go `TxnResourceGroupChecker`'s `test-validate-rg-name` interceptor: a
@@ -267,8 +274,14 @@ impl tikv_client::RpcInterceptor for ResourceGroupChecker {
         let context = any
             .downcast_ref::<kvrpcpb::PrewriteRequest>()
             .map(|r| r.context.as_ref())
-            .or_else(|| any.downcast_ref::<kvrpcpb::CommitRequest>().map(|r| r.context.as_ref()))
-            .or_else(|| any.downcast_ref::<kvrpcpb::PessimisticLockRequest>().map(|r| r.context.as_ref()));
+            .or_else(|| {
+                any.downcast_ref::<kvrpcpb::CommitRequest>()
+                    .map(|r| r.context.as_ref())
+            })
+            .or_else(|| {
+                any.downcast_ref::<kvrpcpb::PessimisticLockRequest>()
+                    .map(|r| r.context.as_ref())
+            });
         if let Some(context) = context {
             let actual = context
                 .and_then(|context| context.resource_control_context.as_ref())
@@ -283,7 +296,6 @@ impl tikv_client::RpcInterceptor for ResourceGroupChecker {
         next()
     }
 }
-
 
 #[cfg(test)]
 mod tests {

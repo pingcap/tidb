@@ -33,10 +33,10 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use tidb_layered_io::{CloseWrite, ReadAt};
-use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage};
 use tidb_checksum as checksum;
 use tidb_encrypt as encrypt;
+use tidb_layered_io::{CloseWrite, ReadAt};
+use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage};
 
 /// Go `msgErrSelNotNil`: a bulk copy refuses chunks carrying a selection
 /// vector, because the copy walks physical rows.
@@ -576,18 +576,16 @@ mod tests {
         }
 
         let selected = [false, true, true, false];
-        assert!(
-            copy_selected_join_rows_with_same_outer_rows(
-                &source,
-                0,
-                1,
-                1,
-                1,
-                &selected,
-                &mut destination,
-            )
-            .unwrap()
-        );
+        assert!(copy_selected_join_rows_with_same_outer_rows(
+            &source,
+            0,
+            1,
+            1,
+            1,
+            &selected,
+            &mut destination,
+        )
+        .unwrap());
         assert_eq!(destination.num_rows(), 6);
         assert_eq!(source.get_row(4).get_int64(0), 8);
         assert_eq!(source.get_row(5).get_int64(0), 9);

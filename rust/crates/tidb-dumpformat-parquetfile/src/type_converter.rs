@@ -36,11 +36,23 @@ pub(crate) enum LogicalType {
     Map,
     List,
     Enum,
-    Decimal { precision: i32, scale: i32 },
+    Decimal {
+        precision: i32,
+        scale: i32,
+    },
     Date,
-    Time { adjusted_to_utc: bool, unit: TimeUnit },
-    Timestamp { adjusted_to_utc: bool, unit: TimeUnit },
-    Int { bit_width: i8, signed: bool },
+    Time {
+        adjusted_to_utc: bool,
+        unit: TimeUnit,
+    },
+    Timestamp {
+        adjusted_to_utc: bool,
+        unit: TimeUnit,
+    },
+    Int {
+        bit_width: i8,
+        signed: bool,
+    },
     /// Go `NullLogicalType` (Thrift `UNKNOWN`).
     Null,
     Json,
@@ -62,15 +74,28 @@ impl LogicalType {
             Self::Map => "Map".into(),
             Self::List => "List".into(),
             Self::Enum => "Enum".into(),
-            Self::Decimal { precision, scale } => format!("Decimal(precision={precision}, scale={scale})"),
-            Self::Date => "Date".into(),
-            Self::Time { adjusted_to_utc, unit } => {
-                format!("Time(isAdjustedToUTC={adjusted_to_utc}, timeUnit={})", unit_name(*unit))
+            Self::Decimal { precision, scale } => {
+                format!("Decimal(precision={precision}, scale={scale})")
             }
-            Self::Timestamp { adjusted_to_utc, unit } => {
+            Self::Date => "Date".into(),
+            Self::Time {
+                adjusted_to_utc,
+                unit,
+            } => {
+                format!(
+                    "Time(isAdjustedToUTC={adjusted_to_utc}, timeUnit={})",
+                    unit_name(*unit)
+                )
+            }
+            Self::Timestamp {
+                adjusted_to_utc,
+                unit,
+            } => {
                 format!("Timestamp(isAdjustedToUTC={adjusted_to_utc}, timeUnit={}, is_from_converted_type=false, force_set_converted_type=false)", unit_name(*unit))
             }
-            Self::Int { bit_width, signed } => format!("Int(bitWidth={bit_width}, isSigned={signed})"),
+            Self::Int { bit_width, signed } => {
+                format!("Int(bitWidth={bit_width}, isSigned={signed})")
+            }
             Self::Null => "Null".into(),
             Self::Json => "JSON".into(),
             Self::Bson => "BSON".into(),
@@ -99,7 +124,10 @@ pub(crate) struct ParquetColumnType {
 }
 
 fn unsupported(logical_type: &LogicalType) -> String {
-    format!("unsupported parquet logical type {}", logical_type.go_string())
+    format!(
+        "unsupported parquet logical type {}",
+        logical_type.go_string()
+    )
 }
 
 /// Go `types.FromGoTime` then `types.NewTime(t, tp, fsp)`: the local wall
@@ -115,17 +143,24 @@ fn time_datum<TZ: TimeZone>(t: DateTime<TZ>, kind: TimeType, fsp: i64) -> Result
         t.second() as u8,
         t.nanosecond() % 1_000_000_000 / 1000,
     );
-    Time::new(core, kind, fsp).map(Datum::Time).map_err(|e| format!("{e:?}"))
+    Time::new(core, kind, fsp)
+        .map(Datum::Time)
+        .map_err(|e| format!("{e:?}"))
 }
 
 fn unix_utc(seconds: i64, nanos: i64) -> Result<DateTime<Utc>, String> {
     let secs = seconds + nanos.div_euclid(1_000_000_000);
     let nanos = nanos.rem_euclid(1_000_000_000) as u32;
-    DateTime::from_timestamp(secs, nanos).ok_or_else(|| "parquet time value out of range".to_owned())
+    DateTime::from_timestamp(secs, nanos)
+        .ok_or_else(|| "parquet time value out of range".to_owned())
 }
 
 /// Go `setTimestampDatum`.
-fn set_timestamp_datum(t: DateTime<Utc>, loc: &SessionTimeZone, adjusted_to_utc: bool) -> Result<Datum, String> {
+fn set_timestamp_datum(
+    t: DateTime<Utc>,
+    loc: &SessionTimeZone,
+    adjusted_to_utc: bool,
+) -> Result<Datum, String> {
     if adjusted_to_utc {
         time_datum(t.with_timezone(loc), TimeType::Timestamp, 6)
     } else {
@@ -134,7 +169,12 @@ fn set_timestamp_datum(t: DateTime<Utc>, loc: &SessionTimeZone, adjusted_to_utc:
 }
 
 /// Go `setTimeAsDuration`.
-fn set_time_as_duration(val: i64, unit: TimeUnit, loc: &SessionTimeZone, adjusted_to_utc: bool) -> Result<Datum, String> {
+fn set_time_as_duration(
+    val: i64,
+    unit: TimeUnit,
+    loc: &SessionTimeZone,
+    adjusted_to_utc: bool,
+) -> Result<Datum, String> {
     let (units_per_day, mut nanos) = match unit {
         TimeUnit::Millis => (86_400_000, val.saturating_mul(1_000_000)),
         TimeUnit::Micros => (86_400_000_000, val.saturating_mul(1000)),
@@ -155,7 +195,9 @@ fn set_time_as_duration(val: i64, unit: TimeUnit, loc: &SessionTimeZone, adjuste
     }
     // Go `Duration.Round(time.Microsecond)`: halves away from zero.
     let nanos = (nanos + 500) / 1000 * 1000;
-    MySqlDuration::from_nanoseconds(nanos, 6).map(Datum::new_duration).map_err(|e| format!("{e:?}"))
+    MySqlDuration::from_nanoseconds(nanos, 6)
+        .map(Datum::new_duration)
+        .map_err(|e| format!("{e:?}"))
 }
 
 /// Go `setParquetDecimalFromInt64`.
@@ -183,7 +225,9 @@ fn decimal_from_bytes(val: &[u8], scale: i32) -> Result<Datum, String> {
     let start = start.saturating_sub(1);
     let mut val = val[start..].to_vec();
     if val.len() >= MAXIMUM_DECIMAL_BYTES || scale > 81 {
-        return Ok(Datum::new_string_datum(get_string_from_parquet_byte(&mut val, scale)));
+        return Ok(Datum::new_string_datum(get_string_from_parquet_byte(
+            &mut val, scale,
+        )));
     }
     let (dec, warning) = Decimal::from_parquet_array(&mut val, scale);
     if warning.is_some() {
@@ -265,7 +309,11 @@ pub(crate) fn bool_datum(val: bool) -> Datum {
 }
 
 /// Go `getInt32Setter`.
-pub(crate) fn int32_datum(col: &ParquetColumnType, loc: &SessionTimeZone, val: i32) -> Result<Datum, String> {
+pub(crate) fn int32_datum(
+    col: &ParquetColumnType,
+    loc: &SessionTimeZone,
+    val: i32,
+) -> Result<Datum, String> {
     match &col.logical_type {
         LogicalType::Decimal { scale, .. } => decimal_from_int64(i64::from(val), *scale),
         LogicalType::Date => {
@@ -275,15 +323,26 @@ pub(crate) fn int32_datum(col: &ParquetColumnType, loc: &SessionTimeZone, val: i
             }
             date_datum(days)
         }
-        LogicalType::Time { adjusted_to_utc, unit } => set_time_as_duration(i64::from(val), *unit, loc, *adjusted_to_utc),
-        LogicalType::Int { signed, .. } => Ok(if *signed { Datum::Int(i64::from(val)) } else { Datum::UInt(u64::from(val as u32)) }),
+        LogicalType::Time {
+            adjusted_to_utc,
+            unit,
+        } => set_time_as_duration(i64::from(val), *unit, loc, *adjusted_to_utc),
+        LogicalType::Int { signed, .. } => Ok(if *signed {
+            Datum::Int(i64::from(val))
+        } else {
+            Datum::UInt(u64::from(val as u32))
+        }),
         LogicalType::None => Ok(Datum::Int(i64::from(val))),
         other => Err(unsupported(other)),
     }
 }
 
 /// Go `rebaseTimestampValue`.
-fn rebase_timestamp_value(val: i64, unit: TimeUnit, lookup: &SparkRebaseMicrosLookup) -> Result<i64, String> {
+fn rebase_timestamp_value(
+    val: i64,
+    unit: TimeUnit,
+    lookup: &SparkRebaseMicrosLookup,
+) -> Result<i64, String> {
     match unit {
         TimeUnit::Millis => lookup.rebase(val * 1000).map(|v| v / 1000),
         TimeUnit::Micros => lookup.rebase(val),
@@ -292,22 +351,42 @@ fn rebase_timestamp_value(val: i64, unit: TimeUnit, lookup: &SparkRebaseMicrosLo
 }
 
 /// Go `getInt64Setter`.
-pub(crate) fn int64_datum(col: &ParquetColumnType, loc: &SessionTimeZone, val: i64) -> Result<Datum, String> {
+pub(crate) fn int64_datum(
+    col: &ParquetColumnType,
+    loc: &SessionTimeZone,
+    val: i64,
+) -> Result<Datum, String> {
     match &col.logical_type {
-        LogicalType::Int { signed, .. } => Ok(if *signed { Datum::Int(val) } else { Datum::UInt(val as u64) }),
+        LogicalType::Int { signed, .. } => Ok(if *signed {
+            Datum::Int(val)
+        } else {
+            Datum::UInt(val as u64)
+        }),
         LogicalType::None => Ok(Datum::Int(val)),
-        LogicalType::Time { adjusted_to_utc, unit } => match unit {
-            TimeUnit::Micros | TimeUnit::Nanos => set_time_as_duration(val, *unit, loc, *adjusted_to_utc),
+        LogicalType::Time {
+            adjusted_to_utc,
+            unit,
+        } => match unit {
+            TimeUnit::Micros | TimeUnit::Nanos => {
+                set_time_as_duration(val, *unit, loc, *adjusted_to_utc)
+            }
             TimeUnit::Millis => Err(unsupported(&col.logical_type)),
         },
-        LogicalType::Timestamp { adjusted_to_utc, unit } => {
+        LogicalType::Timestamp {
+            adjusted_to_utc,
+            unit,
+        } => {
             let mut val = val;
             if !col.spark_rebase_micros.time_zone_id.is_empty() {
                 val = rebase_timestamp_value(val, *unit, &col.spark_rebase_micros)?;
             }
             let t = match unit {
-                TimeUnit::Millis => unix_utc(val.div_euclid(1000), val.rem_euclid(1000) * 1_000_000)?,
-                TimeUnit::Micros => unix_utc(val.div_euclid(1_000_000), val.rem_euclid(1_000_000) * 1000)?,
+                TimeUnit::Millis => {
+                    unix_utc(val.div_euclid(1000), val.rem_euclid(1000) * 1_000_000)?
+                }
+                TimeUnit::Micros => {
+                    unix_utc(val.div_euclid(1_000_000), val.rem_euclid(1_000_000) * 1000)?
+                }
                 TimeUnit::Nanos => unix_utc(0, val)?,
             };
             set_timestamp_datum(t, loc, *adjusted_to_utc)
@@ -318,16 +397,24 @@ pub(crate) fn int64_datum(col: &ParquetColumnType, loc: &SessionTimeZone, val: i
 }
 
 /// Go `int96ToUnixMicros` / `int96ToGoTime` and `setInt96Data`.
-pub(crate) fn int96_datum(col: &ParquetColumnType, loc: &SessionTimeZone, words: [u32; 3]) -> Result<Datum, String> {
+pub(crate) fn int96_datum(
+    col: &ParquetColumnType,
+    loc: &SessionTimeZone,
+    words: [u32; 3],
+) -> Result<Datum, String> {
     let nanos_of_day = (u64::from(words[1]) << 32 | u64::from(words[0])) as i64;
     let julian_day = i64::from(words[2]);
     let t = if col.spark_rebase_micros.time_zone_id.is_empty() {
-        let seconds = (julian_day - JULIAN_DAY_OF_UNIX_EPOCH) * 86_400 + nanos_of_day / 1_000_000_000;
+        let seconds =
+            (julian_day - JULIAN_DAY_OF_UNIX_EPOCH) * 86_400 + nanos_of_day / 1_000_000_000;
         unix_utc(seconds, nanos_of_day % 1_000_000_000)?
     } else {
         let micros = (julian_day - JULIAN_DAY_OF_UNIX_EPOCH) * MICROS_PER_DAY + nanos_of_day / 1000;
         let rebased = col.spark_rebase_micros.rebase(micros)?;
-        unix_utc(rebased.div_euclid(1_000_000), rebased.rem_euclid(1_000_000) * 1000)?
+        unix_utc(
+            rebased.div_euclid(1_000_000),
+            rebased.rem_euclid(1_000_000) * 1000,
+        )?
     };
     set_timestamp_datum(t, loc, true)
 }
@@ -345,16 +432,22 @@ pub(crate) fn float64_datum(val: f64) -> Datum {
 /// Go `getByteArraySetter`.
 pub(crate) fn byte_array_datum(col: &ParquetColumnType, val: &[u8]) -> Result<Datum, String> {
     match &col.logical_type {
-        LogicalType::None | LogicalType::Unknown(_) | LogicalType::Bson | LogicalType::Json | LogicalType::String | LogicalType::Enum => {
-            Ok(Datum::new_string_datum(val.to_vec()))
-        }
+        LogicalType::None
+        | LogicalType::Unknown(_)
+        | LogicalType::Bson
+        | LogicalType::Json
+        | LogicalType::String
+        | LogicalType::Enum => Ok(Datum::new_string_datum(val.to_vec())),
         LogicalType::Decimal { scale, .. } => decimal_from_bytes(val, *scale),
         other => Err(unsupported(other)),
     }
 }
 
 /// Go `getFixedLenByteArraySetter`.
-pub(crate) fn fixed_len_byte_array_datum(col: &ParquetColumnType, val: &[u8]) -> Result<Datum, String> {
+pub(crate) fn fixed_len_byte_array_datum(
+    col: &ParquetColumnType,
+    val: &[u8],
+) -> Result<Datum, String> {
     match &col.logical_type {
         LogicalType::None
         | LogicalType::Unknown(_)
@@ -382,7 +475,11 @@ mod tests {
             (vec![0x30, 0x39], 2, "123.45"),
         ] {
             let mut b = bytes.clone();
-            assert_eq!(String::from_utf8(get_string_from_parquet_byte(&mut b, scale)).unwrap(), want, "{bytes:?}");
+            assert_eq!(
+                String::from_utf8(get_string_from_parquet_byte(&mut b, scale)).unwrap(),
+                want,
+                "{bytes:?}"
+            );
         }
     }
 }

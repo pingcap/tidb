@@ -55,7 +55,8 @@ fn populated_index(version: i64) -> Index {
                 ndv: 2,
                 lower_bound: Datum::Bytes(b"a".to_vec()),
                 upper_bound: Datum::Bytes(b"z".to_vec()),
-            }].into(),
+            }]
+            .into(),
             ..Histogram::default()
         },
         stats_loaded_status: StatsLoadedStatus::full_load(),
@@ -70,10 +71,16 @@ fn source_copy_nil_and_deep_boundaries_match() {
     let source = populated_index(2);
     let mut copied = copy_index(Some(&source)).unwrap();
     copied.histogram.buckets[0].count = 100;
-    copied.info.as_mut().unwrap().write().columns.push_go(tidb_model::IndexColumn {
-        name: tidb_ast::CiString::new("b"),
-        ..tidb_model::IndexColumn::default()
-    });
+    copied
+        .info
+        .as_mut()
+        .unwrap()
+        .write()
+        .columns
+        .push_go(tidb_model::IndexColumn {
+            name: tidb_ast::CiString::new("b"),
+            ..tidb_model::IndexColumn::default()
+        });
     copied.cmsketch.as_mut().unwrap().insert_bytes(b"new");
     assert_eq!(source.histogram.buckets[0].count, 6);
     let names = source
@@ -176,7 +183,8 @@ fn stats_ndv_batch_schema_unique_admission_and_local_partition_bounds() {
         }
     };
     let not_null_flag = tidb_mysql::types::NotNullFlag;
-    let column = |id: i64, not_null: bool| column_with(id, if not_null { not_null_flag } else { 0 });
+    let column =
+        |id: i64, not_null: bool| column_with(id, if not_null { not_null_flag } else { 0 });
     let key = |offsets: &[usize]| IndexInfo {
         id: 9,
         unique: true,
@@ -212,7 +220,8 @@ fn stats_ndv_batch_schema_unique_admission_and_local_partition_bounds() {
         table.indices.get(0).unwrap().write().global = false;
     }
     // Go `isUniqueKey`: public, unique or primary, no prefix, no condition.
-    let unique_index = |index: &IndexInfo| unique_by_schema(&table_of(index, vec![column(3, false)]), true, 9);
+    let unique_index =
+        |index: &IndexInfo| unique_by_schema(&table_of(index, vec![column(3, false)]), true, 9);
     index.unique = false;
     index.primary = true;
     assert!(unique_index(&index));
@@ -240,7 +249,11 @@ fn stats_ndv_batch_schema_unique_admission_and_local_partition_bounds() {
     assert!(!unique_by_schema(&not_null, false, 3));
     // The integer handle has no index entry but is distinct.
     let mut handle = TableInfo {
-        columns: vec![column_with(3, not_null_flag | tidb_mysql::types::PriKeyFlag)].into(),
+        columns: vec![column_with(
+            3,
+            not_null_flag | tidb_mysql::types::PriKeyFlag,
+        )]
+        .into(),
         pk_is_handle: true,
         ..TableInfo::default()
     };

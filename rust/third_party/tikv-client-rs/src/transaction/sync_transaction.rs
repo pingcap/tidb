@@ -253,7 +253,12 @@ impl<PdC: PdClient> SyncKvSnapshot<PdC> {
     }
 
     /// client-go `KVSnapshot.Iter` / `IterReverse` drained to `limit`.
-    pub fn scan(&self, range: impl Into<BoundRange>, limit: u32, reverse: bool) -> Result<Vec<KvPair>> {
+    pub fn scan(
+        &self,
+        range: impl Into<BoundRange>,
+        limit: u32,
+        reverse: bool,
+    ) -> Result<Vec<KvPair>> {
         safe_block_on(&self.runtime, self.snapshot.scan(range, limit, reverse))
     }
 }
@@ -297,7 +302,10 @@ impl<PdC: PdClient> SyncUnionStore<PdC> {
 
     /// Runs one read of the store to completion on this wrapper's runtime,
     /// for a caller that wraps the future (a trace span, a ctx).
-    pub fn block_on<'a, F, T>(&'a self, operation: impl FnOnce(&'a crate::UnionStore<PdC>) -> F) -> Result<T>
+    pub fn block_on<'a, F, T>(
+        &'a self,
+        operation: impl FnOnce(&'a crate::UnionStore<PdC>) -> F,
+    ) -> Result<T>
     where
         F: std::future::Future<Output = Result<T>> + 'a,
     {
@@ -315,7 +323,12 @@ impl<PdC: PdClient> SyncUnionStore<PdC> {
     }
 
     /// client-go `KVUnionStore.Iter` / `IterReverse` drained to `limit`.
-    pub fn scan(&self, range: impl Into<BoundRange>, limit: u32, reverse: bool) -> Result<Vec<KvPair>> {
+    pub fn scan(
+        &self,
+        range: impl Into<BoundRange>,
+        limit: u32,
+        reverse: bool,
+    ) -> Result<Vec<KvPair>> {
         safe_block_on(&self.runtime, self.store.scan(range, limit, reverse))
     }
 }

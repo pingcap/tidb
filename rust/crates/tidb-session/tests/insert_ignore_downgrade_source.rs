@@ -20,7 +20,8 @@ fn insert_ignore_strict_too_long_stores_truncated() {
     // to a warning and stores 'abc'.
     tk.must_exec("insert ignore into t values (2, 'abcdef', 8)");
     // The ignored row IS stored, truncated.
-    tk.must_query("select a, b from t order by a").check(["1 abc", "2 abc"]);
+    tk.must_query("select a, b from t order by a")
+        .check(["1 abc", "2 abc"]);
 }
 
 #[test]

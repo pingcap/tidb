@@ -14,8 +14,8 @@
 //! IndexMerge path, with `generateNormalIndexPartialPath` and
 //! `accessPathsForConds` of `indexmerge_path.go`.
 
-use tidb_expr::expression::Expression;
 use tidb_expr::expr_util::normal_form::{flatten_dnf_conditions, split_cnf_items};
+use tidb_expr::expression::Expression;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::DataSource;
 use tidb_planner_util::path::AccessPath;
@@ -90,7 +90,9 @@ type UnfinishedAccessPathList<'a> = Vec<Option<UnfinishedAccessPath<'a>>>;
 
 /// Go `isMVIndexPath`.
 fn is_mv_index_path(path: &AccessPath) -> bool {
-    path.index.as_ref().is_some_and(|index| index.read().mv_index)
+    path.index
+        .as_ref()
+        .is_some_and(|index| index.read().mv_index)
 }
 
 /// Go `genUnfinishedPathFromORList`.
@@ -153,7 +155,8 @@ fn init_unfinished_path_from_expr<'a>(
     };
     // case 1: try to use the previous logic to handle non-mv index
     if !is_mv_index_path(path) {
-        let (partial_path, need_selection) = generate_normal_index_partial_path(ds, ctx, expr, path);
+        let (partial_path, need_selection) =
+            generate_normal_index_partial_path(ds, ctx, expr, path);
         if partial_path.is_some() {
             ret.inited_with_valid_range = true;
             ret.need_keep_filter = need_selection;
@@ -183,8 +186,12 @@ fn init_unfinished_path_from_expr<'a>(
 
     // case 2: try to use the previous logic to handle mv index
     if is_mv_index_path(path) {
-        let (access_filters, remaining_filters, tp) =
-            collect_filters_4_mv_index(ctx.expression_evaluator, &cnf_items, &idx_cols, Some(&super::mv_index::declared_lengths(index)));
+        let (access_filters, remaining_filters, tp) = collect_filters_4_mv_index(
+            ctx.expression_evaluator,
+            &cnf_items,
+            &idx_cols,
+            Some(&super::mv_index::declared_lengths(index)),
+        );
         if !access_filters.is_empty()
             && matches!(
                 tp,
@@ -329,7 +336,10 @@ fn build_into_access_path(
                 .expect("a candidate's unfinished path holds the candidate");
             let (mut one_alternative, mut need_selection) = if is_mv_index_path(path) {
                 // case 1: mv index
-                let index = path.index.as_ref().expect("an MV index path reads its index");
+                let index = path
+                    .index
+                    .as_ref()
+                    .expect("an MV index path reads its index");
                 let Some(alternative) = build_mv_alternative(
                     ds,
                     ctx,
@@ -391,7 +401,13 @@ fn build_into_access_path(
         if p.is_table_path() {
             possible_idx_ids.insert(-1);
         } else {
-            possible_idx_ids.insert(p.index.as_ref().expect("an index path reads its index").read().id);
+            possible_idx_ids.insert(
+                p.index
+                    .as_ref()
+                    .expect("an index path reads its index")
+                    .read()
+                    .id,
+            );
         }
         contain_mv_path |= is_mv_index_path(p);
     }

@@ -115,9 +115,19 @@ pub trait SessionPool: Send + Sync {
 #[allow(clippy::missing_errors_doc)]
 pub trait MVTaskHandler: Send + Sync {
     /// Go `RefreshMV`.
-    fn refresh_mv(&self, ctx: &Context, pool: &dyn SessionPool, mview_id: i64) -> Result<GoTime, MvsError>;
+    fn refresh_mv(
+        &self,
+        ctx: &Context,
+        pool: &dyn SessionPool,
+        mview_id: i64,
+    ) -> Result<GoTime, MvsError>;
     /// Go `PurgeMVLog`.
-    fn purge_mv_log(&self, ctx: &Context, pool: &dyn SessionPool, mlog_id: i64) -> Result<GoTime, MvsError>;
+    fn purge_mv_log(
+        &self,
+        ctx: &Context,
+        pool: &dyn SessionPool,
+        mlog_id: i64,
+    ) -> Result<GoTime, MvsError>;
     /// Go `TryBackoffRefreshManualCancel`.
     fn try_backoff_refresh_manual_cancel(
         &self,
@@ -143,7 +153,11 @@ pub trait MVTaskHandler: Send + Sync {
         states: &[RefreshAlertTask],
     ) -> Result<(), MvsError>;
     /// Go `CleanupStaleMVRefreshAlerts`.
-    fn cleanup_stale_mv_refresh_alerts(&self, ctx: &Context, pool: &dyn SessionPool) -> Result<(), MvsError>;
+    fn cleanup_stale_mv_refresh_alerts(
+        &self,
+        ctx: &Context,
+        pool: &dyn SessionPool,
+    ) -> Result<(), MvsError>;
     /// Go `LoadAllTiDBMVLogPurge`.
     fn load_all_tidb_mv_log_purge(
         &self,
@@ -170,7 +184,12 @@ pub trait MVTaskHandler: Send + Sync {
         pool: &dyn SessionPool,
     ) -> Result<HashMap<i64, MlogAnalyzeTask>, MvsError>;
     /// Go `AnalyzeMVLog`.
-    fn analyze_mv_log(&self, ctx: &Context, pool: &dyn SessionPool, mlog_id: i64) -> Result<(), MvsError>;
+    fn analyze_mv_log(
+        &self,
+        ctx: &Context,
+        pool: &dyn SessionPool,
+        mlog_id: i64,
+    ) -> Result<(), MvsError>;
     /// Go `LoadAllTiDBMVRefresh`.
     fn load_all_tidb_mv_refresh(
         &self,

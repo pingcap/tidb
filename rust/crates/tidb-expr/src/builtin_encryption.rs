@@ -15,9 +15,7 @@
 //! `pkg/expression/builtin_encryption.go`: the encryption function
 //! classes.
 
-use crate::builtin::{
-    new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass,
-};
+use crate::builtin::{new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass};
 use crate::builtin_miscellaneous::{function_class, set_connection_charset};
 use crate::expression::Expression;
 use crate::wrap_cast::{set_bin_chs_cln_flag, type_of, MAX_BLOB_WIDTH};

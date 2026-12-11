@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use tidb_datatype::{FieldType, SessionTimeZone};
 use tidb_expr::column_resolver::ColumnResolver;
 use tidb_expr::constant_fold::ConstantFoldMode;
 use tidb_expr::expression::Expression;
-use tidb_datatype::{FieldType, SessionTimeZone};
 
 /// A child-scope resolver carrying Go's expression-rewriter fold counters.
 pub(crate) struct FoldModeResolver<'a> {

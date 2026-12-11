@@ -13,11 +13,17 @@ fn stored_and_virtual_generated_show_create() {
         .run("create table st (a int primary key, b int as (a * 3) stored)")
         .unwrap();
     let stored = strings(&mut session, "show create table st");
-    assert!(stored.contains("GENERATED ALWAYS AS (`a` * 3) STORED"), "{stored}");
+    assert!(
+        stored.contains("GENERATED ALWAYS AS (`a` * 3) STORED"),
+        "{stored}"
+    );
 
     session
         .run("create table vt (a int primary key, b int as (a * 3) virtual)")
         .unwrap();
     let virt = strings(&mut session, "show create table vt");
-    assert!(virt.contains("GENERATED ALWAYS AS (`a` * 3) VIRTUAL"), "{virt}");
+    assert!(
+        virt.contains("GENERATED ALWAYS AS (`a` * 3) VIRTUAL"),
+        "{virt}"
+    );
 }

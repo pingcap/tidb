@@ -17,8 +17,7 @@
 
 use crate::{
     AdminBindingControlKind, AdminCheckStmt, AdminDdlJobControlKind, AdminReloadKind, AdminStmt,
-    BrieKind, DdlStmt, DmlStmt, QueryStmt, ServerControlStmt, SessionStmt,
-    Stmt,
+    BrieKind, DdlStmt, DmlStmt, QueryStmt, ServerControlStmt, SessionStmt, Stmt,
 };
 
 impl Stmt {
@@ -234,8 +233,12 @@ impl AdminStmt {
             Self::CancelDistributionJob(_) => "CANCEL DISTRIBUTION JOB",
             Self::PurgeMaterializedViewLog(_) => "PURGE MATERIALIZED VIEW LOG",
             Self::CancelMaterializedViewJob(cancel) => match cancel.tp {
-                crate::CancelMaterializedViewJobType::Refresh => "CANCEL MATERIALIZED VIEW REFRESH JOB",
-                crate::CancelMaterializedViewJobType::LogPurge => "CANCEL MATERIALIZED VIEW LOG PURGE JOB",
+                crate::CancelMaterializedViewJobType::Refresh => {
+                    "CANCEL MATERIALIZED VIEW REFRESH JOB"
+                }
+                crate::CancelMaterializedViewJobType::LogPurge => {
+                    "CANCEL MATERIALIZED VIEW LOG PURGE JOB"
+                }
             },
             // Go: the internal statement answers the user-facing command.
             Self::RefreshMaterializedView(_) | Self::RefreshMaterializedViewImplement(_) => {
@@ -362,8 +365,14 @@ mod tests {
             show(crate::ShowStmtType::MasterStatus).sem_command(),
             "SHOW MASTER STATUS"
         );
-        assert_eq!(show(crate::ShowStmtType::Privileges).sem_command(), "SHOW PRIVILEGES");
-        assert_eq!(show(crate::ShowStmtType::Builtins).sem_command(), "SHOW BUILTINS");
+        assert_eq!(
+            show(crate::ShowStmtType::Privileges).sem_command(),
+            "SHOW PRIVILEGES"
+        );
+        assert_eq!(
+            show(crate::ShowStmtType::Builtins).sem_command(),
+            "SHOW BUILTINS"
+        );
     }
 
     /// Transcreates `TestAdminCommand` from `pkg/parser/ast/sem_test.go`.

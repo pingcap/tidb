@@ -15,9 +15,9 @@
 //! Key-collation rows from `pkg/util/codec/collation_test.go` plus the default
 //! `utf8mb4_bin` padding behavior owned by `pkg/util/collate/bin.go`.
 
+use tidb_charset::Collation;
 use tidb_codec::{encode_key, Encoder};
 use tidb_datatype::Datum;
-use tidb_charset::Collation;
 
 #[test]
 fn default_utf8mb4_bin_key_ignores_trailing_spaces() {
@@ -28,14 +28,18 @@ fn default_utf8mb4_bin_key_ignores_trailing_spaces() {
     let enabled = Encoder::new(true);
     assert!(enabled.use_new_collation());
     assert_eq!(
-        enabled.encode_key(&[Datum::new_string_datum("abc ")]).unwrap(),
+        enabled
+            .encode_key(&[Datum::new_string_datum("abc ")])
+            .unwrap(),
         plain
     );
 
     let disabled = Encoder::new(false);
     assert!(!disabled.use_new_collation());
     assert_ne!(
-        disabled.encode_key(&[Datum::new_string_datum("abc ")]).unwrap(),
+        disabled
+            .encode_key(&[Datum::new_string_datum("abc ")])
+            .unwrap(),
         plain
     );
 

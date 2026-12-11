@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/executor/aggfuncs/func_percentile.go`: `APPROX_PERCENTILE`,
 //! the value at ordinal rank `ceil(N * percent / 100)` of the group's
 //! values, found by Go's introselect.
@@ -23,7 +22,10 @@ use tidb_datatype::{Datum, MyDecimal, MySqlDuration, Time};
 use tidb_driver_error::ExecError;
 use tidb_selection::Selectable;
 
-use crate::agg_func::{deserialize_partial_result_common, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult};
+use crate::agg_func::{
+    deserialize_partial_result_common, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc,
+    PartialResult,
+};
 use crate::spill_serialize_helper::SerializeHelper;
 
 /// Go `serializePartialResult4PercentileX` / `deserializePartialResult4PercentileX`'s
@@ -132,30 +134,55 @@ impl AggFunc for PercentileNull {
 
     fn reset_partial_result(&self, _pr: &mut PartialResult) {}
 
-    fn update_partial_result(&self, _sctx: &AggFuncUpdateContext, _rows_in_group: &[Row<'_>], _pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_partial_result(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        _rows_in_group: &[Row<'_>],
+        _pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         Ok(0)
     }
 
-    fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, _pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+    fn append_final_result_2_chunk(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        _pr: &mut PartialResult,
+        chk: &mut Chunk,
+    ) -> Result<(), ExecError> {
         chk.append_null(self.0.base.ordinal);
         Ok(())
     }
 
     /// Go `basePercentile.MergePartialResult`.
-    fn merge_partial_result(&self, _sctx: &AggFuncUpdateContext, _src: &mut PartialResult, _dst: &mut PartialResult) -> Result<i64, ExecError> {
+    fn merge_partial_result(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        _src: &mut PartialResult,
+        _dst: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         Ok(0)
     }
 
     /// Go `basePercentile.SerializePartialResult`: unsupported input types
     /// always produce NULL and have no partial state; a NULL cell preserves
     /// the row count needed by spill restoration.
-    fn serialize_partial_result(&self, _pr: &mut PartialResult, chk: &mut Chunk, _spill_helper: &mut SerializeHelper) {
+    fn serialize_partial_result(
+        &self,
+        _pr: &mut PartialResult,
+        chk: &mut Chunk,
+        _spill_helper: &mut SerializeHelper,
+    ) {
         chk.append_null(self.0.base.ordinal);
     }
 
     /// Go `basePercentile.DeserializePartialResult`.
     fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
-        ((0..src.num_rows()).map(|_| Box::new(()) as PartialResult).collect(), 0)
+        (
+            (0..src.num_rows())
+                .map(|_| Box::new(()) as PartialResult)
+                .collect(),
+            0,
+        )
     }
 }
 
@@ -182,11 +209,18 @@ macro_rules! percentile_original {
                 *partial::<Vec<$val>>(pr) = Vec::new();
             }
 
-            fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+            fn update_partial_result(
+                &self,
+                sctx: &AggFuncUpdateContext,
+                rows_in_group: &[Row<'_>],
+                pr: &mut PartialResult,
+            ) -> Result<i64, ExecError> {
                 let p = partial::<Vec<$val>>(pr);
                 let start_mem = Self::mem_size(p);
                 for row in rows_in_group {
-                    let $d = self.0.base.args[0].eval(sctx, *row).map_err(ExecError::Eval)?;
+                    let $d = self.0.base.args[0]
+                        .eval(sctx, *row)
+                        .map_err(ExecError::Eval)?;
                     if $d.is_null() {
                         continue;
                     }
@@ -195,26 +229,47 @@ macro_rules! percentile_original {
                 Ok(Self::mem_size(p) - start_mem)
             }
 
-            fn merge_partial_result(&self, _sctx: &AggFuncUpdateContext, src: &mut PartialResult, dst: &mut PartialResult) -> Result<i64, ExecError> {
+            fn merge_partial_result(
+                &self,
+                _sctx: &AggFuncUpdateContext,
+                src: &mut PartialResult,
+                dst: &mut PartialResult,
+            ) -> Result<i64, ExecError> {
                 let p1 = std::mem::take(partial::<Vec<$val>>(src));
                 partial::<Vec<$val>>(dst).extend(p1);
                 Ok(0)
             }
 
-            fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+            fn append_final_result_2_chunk(
+                &self,
+                _sctx: &AggFuncUpdateContext,
+                pr: &mut PartialResult,
+                chk: &mut Chunk,
+            ) -> Result<(), ExecError> {
                 let p = partial::<Vec<$val>>(pr);
                 if p.is_empty() {
                     chk.append_null(self.0.base.ordinal);
                     return Ok(());
                 }
-                let index = percentile(&mut PercentileData { values: p, less: $less }, self.0.percent);
+                let index = percentile(
+                    &mut PercentileData {
+                        values: p,
+                        less: $less,
+                    },
+                    self.0.percent,
+                );
                 let ($chk, $ordinal, $v) = (chk, self.0.base.ordinal, &p[index]);
                 $append;
                 Ok(())
             }
 
             /// Go `SerializePartialResult`: the count, then each value.
-            fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+            fn serialize_partial_result(
+                &self,
+                pr: &mut PartialResult,
+                chk: &mut Chunk,
+                spill_helper: &mut SerializeHelper,
+            ) {
                 let p = partial::<Vec<$val>>(pr);
                 let buf = spill_helper.encode(|buf| {
                     tidb_serialization::serialize_int(p.len() as isize, buf);
@@ -232,7 +287,9 @@ macro_rules! percentile_original {
                     let (mut pr, mem_delta) = self.alloc_partial_result();
                     let values = helper.read_row(|pab| {
                         let n = pab.read_int();
-                        (0..n).map(|_| <$val as PercentileSpill>::read(pab)).collect::<Vec<$val>>()
+                        (0..n)
+                            .map(|_| <$val as PercentileSpill>::read(pab))
+                            .collect::<Vec<$val>>()
                     })?;
                     let data_mem_delta = values.len() as i64 * $elem;
                     *partial::<Vec<$val>>(&mut pr) = values;

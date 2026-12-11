@@ -23,8 +23,8 @@ use std::fmt;
 use sha1::{Digest, Sha1};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq;
-use tidb_parser_format::{RestoreCtx, RestoreWriter};
 use tidb_mysql::{AuthCachingSha2Password, AuthTiDBSM3Password};
+use tidb_parser_format::{RestoreCtx, RestoreWriter};
 
 /// Maximum username length accepted by the parser contract.
 pub const USER_NAME_MAX_LENGTH: usize = 32;

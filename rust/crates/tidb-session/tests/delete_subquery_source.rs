@@ -24,5 +24,6 @@ fn in_and_exists_subqueries_drive_deletes() {
     tk.must_exec("delete from t where a not in (select k from s)");
     // Row 1 is the only one missing from the subquery.
     assert_eq!(tk.affected_rows(), 1);
-    tk.must_query("select a from t order by a").check(Vec::<&str>::new());
+    tk.must_query("select a from t order by a")
+        .check(Vec::<&str>::new());
 }

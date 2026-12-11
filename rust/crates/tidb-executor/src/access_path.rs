@@ -87,7 +87,10 @@ impl PointLock {
         only_if_exists: bool,
     ) -> Result<(), ExecError> {
         // Go `doLockKeys`: "Skip the temporary table keys."
-        let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(&self.temporary_tables, keys.to_vec());
+        let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(
+            &self.temporary_tables,
+            keys.to_vec(),
+        );
         let keys = keys.as_slice();
         if keys.is_empty() {
             return Ok(());
@@ -100,8 +103,12 @@ impl PointLock {
         let locked = store
             .stmt_for_update_ts()
             .and_then(|for_update_ts| {
-                let mut lock_ctx =
-                    crate::select_lock::new_lock_ctx(for_update_ts, self.kv_context.as_ref(), self.wait, false);
+                let mut lock_ctx = crate::select_lock::new_lock_ctx(
+                    for_update_ts,
+                    self.kv_context.as_ref(),
+                    self.wait,
+                    false,
+                );
                 lock_ctx.init_return_values(keys.len());
                 lock_ctx.lock_only_if_exists = only_if_exists;
                 store.lock_keys(&mut lock_ctx, keys)
@@ -113,7 +120,6 @@ impl PointLock {
         locked.map_err(ExecError::from)
     }
 }
-
 
 /// What a statement's AST tells the session about its read before planning:
 /// a locking read, or an autocommit write whose timestamped transaction can
@@ -206,8 +212,6 @@ mod statement_read_shape_tests {
     }
 }
 
-
-
 /// Go `rebuildIndexRanges` / `PhysicalTableScan.ResolveCorrelatedColumns`:
 /// recomputes a scan's ranges from access conditions over correlated columns
 /// each time an Apply reopens it for a new outer row.
@@ -226,7 +230,6 @@ pub enum HandleOutputColumn {
 
 pub(crate) type RangeRebuilder =
     std::sync::Arc<dyn Fn() -> Result<Vec<Range>, ExecError> + Send + Sync>;
-
 
 pub(crate) fn calculate_lookup_batch_size_with_cap(
     estimated_rows: Option<f64>,

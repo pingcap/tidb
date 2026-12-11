@@ -162,9 +162,11 @@ impl SharedVectorBytes {
                 return;
             }
             if let Some(history) = &mut self.retained {
-                if let Some(frame) = history.frames.iter_mut().flatten().find(|frame| {
-                    (frame.bytes.as_ptr().addr(), frame.bytes.len()) == next_range
-                }) {
+                if let Some(frame) =
+                    history.frames.iter_mut().flatten().find(|frame| {
+                        (frame.bytes.as_ptr().addr(), frame.bytes.len()) == next_range
+                    })
+                {
                     std::mem::swap(&mut frame.bytes, &mut self.bytes);
                     std::mem::swap(&mut frame.aligned, &mut self.aligned);
                     history.misses = 0;
@@ -271,7 +273,9 @@ impl SharedVectorBytes {
             AlignedVectorElements::First(cell) if cell.payload == payload => &cell.elements,
             AlignedVectorElements::First(cell) => {
                 // Keep the first cell's address stable if another cell is read.
-                &cell.whole.get_or_init(|| self.align_elements(&self.bytes, true))[indices]
+                &cell
+                    .whole
+                    .get_or_init(|| self.align_elements(&self.bytes, true))[indices]
             }
         }
     }
@@ -1149,7 +1153,10 @@ fn skip_vector_space(input: &str) -> &str {
 fn valid_vector_tail(tail: &str) -> bool {
     // jsoniter's trailing Skip consumes one unexpected byte. Go's TrimSpace
     // also treats vertical tab and form feed as whitespace.
-    matches!(skip_vector_space(tail).as_bytes(), [] | [b'\x0b' | b'\x0c', ..])
+    matches!(
+        skip_vector_space(tail).as_bytes(),
+        [] | [b'\x0b' | b'\x0c', ..]
+    )
 }
 
 #[inline]
@@ -1199,7 +1206,10 @@ fn read_vector_number(input: &str) -> Option<(f64, &str)> {
             return None;
         }
     }
-    if !matches!(bytes.get(len), Some(b',' | b']' | b'}' | b' ' | b'\t' | b'\n' | b'\r')) {
+    if !matches!(
+        bytes.get(len),
+        Some(b',' | b']' | b'}' | b' ' | b'\t' | b'\n' | b'\r')
+    ) {
         return read_vector_number_slow(magnitude, negative, len, scale != 0);
     }
     let value = if scale == 0 {
@@ -1218,19 +1228,25 @@ fn read_vector_number_slow(
     checked_fraction: bool,
 ) -> Option<(f64, &str)> {
     let rest = &magnitude.as_bytes()[checked..];
-    let len = checked + rest
-        .iter()
-        .position(|byte| !matches!(byte, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'))?;
+    let len = checked
+        + rest
+            .iter()
+            .position(|byte| !matches!(byte, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'))?;
     let number = &magnitude[..len];
     if (checked == 0 && number.starts_with('-'))
-        || (!checked_fraction && number[checked..].split_once('.').is_some_and(|(_, fraction)| {
-            !fraction.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        }))
+        || (!checked_fraction
+            && number[checked..]
+                .split_once('.')
+                .is_some_and(|(_, fraction)| {
+                    !fraction.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                }))
     {
         return None;
     }
     let value = number.parse::<f64>().ok()?;
-    value.is_finite().then(|| (if negative { -value } else { value }, &magnitude[len..]))
+    value
+        .is_finite()
+        .then(|| (if negative { -value } else { value }, &magnitude[len..]))
 }
 
 fn format_go_exponent(value: f64) -> String {
@@ -1592,8 +1608,7 @@ mod tests {
         let frame = |seed| {
             let mut bytes = vec![0];
             for row in 0..8 {
-                VectorFloat32::must_create(vec![(seed + row) as f32; 16])
-                    .serialize_to(&mut bytes);
+                VectorFloat32::must_create(vec![(seed + row) as f32; 16]).serialize_to(&mut bytes);
             }
             Bytes::from(bytes).slice(1..)
         };

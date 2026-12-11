@@ -71,4 +71,3 @@ pub fn run_set_opr_stmt(
 ) -> Result<SelectMeta, DriverError> {
     super::run_physical_set_opr_stmt(stmt, catalog, current_db, ctx)
 }
-

@@ -174,9 +174,7 @@ fn test_p4_lost_update() {
 
 /// Go `txntest.TestP4CLostUpdate` (isolation_test.go).
 #[test]
-fn test_p4_c_lost_update() {
-
-}
+fn test_p4_c_lost_update() {}
 
 /// Go `txntest.TestA3Phantom` (isolation_test.go).
 #[test]
@@ -524,14 +522,20 @@ fn test_duplicate_error_message() {
     tk.must_exec("insert into t values (1, 1)");
     tk2.must_exec("insert into t values (1, 1)");
     tk2.must_exec("insert into t2 values (1, 2)");
-    tk.must_contain_err_msg("update t set v = v + 1 where c = 1", "Duplicate entry '1' for key 't.PRIMARY'");
+    tk.must_contain_err_msg(
+        "update t set v = v + 1 where c = 1",
+        "Duplicate entry '1' for key 't.PRIMARY'",
+    );
     tk.must_exec("create table t3 (c int, v int, unique key i1(v))");
     tk.must_exec("create table t4 (c int, v int, unique key i1(v))");
     tk.must_exec("begin pessimistic");
     tk.must_exec("insert into t3 values (1, 1)");
     tk2.must_exec("insert into t3 values (1, 1)");
     tk2.must_exec("insert into t4 values (1, 2)");
-    tk.must_contain_err_msg("update t3 set c = c + 1 where v = 1", "Duplicate entry '1' for key 't3.i1'");
+    tk.must_contain_err_msg(
+        "update t3 set c = c + 1 where v = 1",
+        "Duplicate entry '1' for key 't3.i1'",
+    );
 }
 
 /// Go `txntest.TestAssertionWhenPessimisticLockLost` (txn_test.go).
@@ -587,14 +591,14 @@ fn test_p0_dirty_write() {
     session1.must_exec("begin;");
     session1.must_exec("update x set c = c+1 where id = 1;");
     session2.must_exec("begin;");
-    
+
     std::thread::scope(|scope| {
-let worker = scope.spawn(|| {
-    session2.must_exec("update x set c = c+1 where id = 1;");
+        let worker = scope.spawn(|| {
+            session2.must_exec("update x set c = c+1 where id = 1;");
+        });
+        session1.must_exec("commit;");
+        worker.join().unwrap();
     });
-    session1.must_exec("commit;");
-    worker.join().unwrap();
-});
     session2.must_exec("commit;");
     session1.must_exec("set tx_isolation = 'READ-COMMITTED'");
     session2.must_exec("set tx_isolation = 'READ-COMMITTED'");
@@ -605,15 +609,14 @@ let worker = scope.spawn(|| {
     session1.must_exec("update x set c = c+1 where id = 1;");
     session2.must_exec("begin;");
     std::thread::scope(|scope| {
-let worker = scope.spawn(|| {
-    session2.must_exec("update x set c = c+1 where id = 1;");
+        let worker = scope.spawn(|| {
+            session2.must_exec("update x set c = c+1 where id = 1;");
+        });
+        session1.must_exec("commit;");
+        worker.join().unwrap();
     });
-    session1.must_exec("commit;");
-    worker.join().unwrap();
-});
     session2.must_exec("commit;");
     session2.check("select * from x", &["1 3"]);
-
 }
 
 /// Go `txntest.TestP3Phantom` (isolation_test.go).
@@ -625,7 +628,7 @@ fn test_p3_phantom() {
     let db_name = format!("test_p3_phantom_{}", std::process::id());
     session1.must_exec(&format!("drop database if exists {db_name}"));
     session1.must_exec(&format!("create database {db_name}"));
-    
+
     session1.must_exec(&format!("use {db_name}"));
     session2.must_exec(&format!("use {db_name}"));
     session1.must_exec("set tidb_txn_mode = 'optimistic'");
@@ -699,10 +702,9 @@ fn test_select_for_update_write_conflict() {
     tk2.must_exec("update t set val = 200 where id = 1");
     tk1.must_exec("commit");
     let t2err = tk2.exec_to_err("commit");
-    
+
     assert!(t2err.contains("Write conflict"), "{t2err}");
     tk1.check("select * from t where id = 1", &["1 100"]);
-
 }
 
 /// Go `txntest.TestInTxnPSProtoPointGet`.
@@ -718,17 +720,26 @@ fn test_in_txn_ps_proto_point_get() {
     let params = [tidb_param::PreparedValue::SignedLongLong(1)];
     for _ in 0..2 {
         for stmt in [&id, &id_for_update] {
-            assert_eq!(tk.execute_prepared(stmt, &params).unwrap(), vec![vec!["1", "10"]]);
+            assert_eq!(
+                tk.execute_prepared(stmt, &params).unwrap(),
+                vec![vec!["1", "10"]]
+            );
         }
     }
     tk.must_exec("start transaction");
     for stmt in [&id, &id_for_update] {
-        assert_eq!(tk.execute_prepared(stmt, &params).unwrap(), vec![vec!["1", "10"]]);
+        assert_eq!(
+            tk.execute_prepared(stmt, &params).unwrap(),
+            vec![vec!["1", "10"]]
+        );
         assert!(tk.session().in_transaction());
     }
     tk.must_exec("update t1 set c2 = c2 + 1");
     for stmt in [&id, &id_for_update] {
-        assert_eq!(tk.execute_prepared(stmt, &params).unwrap(), vec![vec!["1", "11"]]);
+        assert_eq!(
+            tk.execute_prepared(stmt, &params).unwrap(),
+            vec![vec!["1", "11"]]
+        );
     }
     assert!(tk.session().in_transaction());
     tk.must_exec("commit");
@@ -736,7 +747,6 @@ fn test_in_txn_ps_proto_point_get() {
 /// Go `txntest.TestForeignKeySharedLockOptimisticReverseReferenceOrder` (shared_lock_test.go).
 #[test]
 fn test_foreign_key_shared_lock_optimistic_reverse_reference_order() {
-    
     let store = realtikv!();
     let mut tk1 = store.new_tk();
     let mut tk2 = store.new_tk();
@@ -755,13 +765,11 @@ fn test_foreign_key_shared_lock_optimistic_reverse_reference_order() {
     let err = tk2.exec_to_err("commit");
     assert!(err.contains("Write conflict"), "{err:?}");
     tk1.check("select * from child order by id", &["1 1", "2 2"]);
-
 }
 
 /// Go `txntest.TestForeignKeySharedLockPessimisticReverseReferenceOrder` (shared_lock_test.go).
 #[test]
 fn test_foreign_key_shared_lock_pessimistic_reverse_reference_order() {
-    
     let store = realtikv!();
     let mut tk1 = store.new_tk();
     let mut tk2 = store.new_tk();
@@ -780,15 +788,19 @@ fn test_foreign_key_shared_lock_pessimistic_reverse_reference_order() {
     tk2.must_exec("insert into child values (4, 1)");
     tk1.must_exec("commit");
     tk2.must_exec("commit");
-    tk1.check("select * from child order by id", &["1 1", "2 2", "3 2", "4 1"]);
-
+    tk1.check(
+        "select * from child order by id",
+        &["1 1", "2 2", "3 2", "4 1"],
+    );
 }
 
 /// Go `txntest.prepareForeignKeyTables`.
 fn prepare_foreign_key_tables(tk: &mut crate::realtikvtest::Tk) {
     tk.must_exec("drop table if exists child, parent");
     tk.must_exec("create table parent (id int primary key)");
-    tk.must_exec("create table child (id int primary key, pid int, foreign key (pid) references parent(id))");
+    tk.must_exec(
+        "create table child (id int primary key, pid int, foreign key (pid) references parent(id))",
+    );
     tk.must_exec("insert into parent values (1), (2)");
 }
 
@@ -805,10 +817,18 @@ fn test_shared_lock_blocked_by_exclusive_lock() {
         tk.must_exec("set @@tidb_pessimistic_txn_fair_locking = 0");
     }
     prepare_foreign_key_tables(&mut tk1);
-    for tk in [&mut tk1, &mut tk2, &mut tk3] { tk.must_exec("begin pessimistic"); }
+    for tk in [&mut tk1, &mut tk2, &mut tk3] {
+        tk.must_exec("begin pessimistic");
+    }
     tk1.must_exec("select * from parent where id=1 for update");
-    let tk2_done = std::thread::spawn(move || { tk2.must_exec("insert into child values(1, 1)"); tk2 });
-    let tk3_done = std::thread::spawn(move || { tk3.must_exec("insert into child values(2, 1)"); tk3 });
+    let tk2_done = std::thread::spawn(move || {
+        tk2.must_exec("insert into child values(1, 1)");
+        tk2
+    });
+    let tk3_done = std::thread::spawn(move || {
+        tk3.must_exec("insert into child values(2, 1)");
+        tk3
+    });
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert!(!tk2_done.is_finished(), "tk2 should be blocked");
     assert!(!tk3_done.is_finished(), "tk3 should be blocked");
@@ -837,10 +857,15 @@ fn test_shared_lock_block_exclusive_lock() {
         tk.must_exec("set @@tidb_pessimistic_txn_fair_locking = 0");
     }
     prepare_foreign_key_tables(&mut tk1);
-    for tk in [&mut tk1, &mut tk2, &mut tk3] { tk.must_exec("begin pessimistic"); }
+    for tk in [&mut tk1, &mut tk2, &mut tk3] {
+        tk.must_exec("begin pessimistic");
+    }
     tk2.must_exec("insert into child values(1, 1)");
     tk3.must_exec("insert into child values(2, 1)");
-    let tk1_done = std::thread::spawn(move || { tk1.must_exec("select * from parent where id=1 for update"); tk1 });
+    let tk1_done = std::thread::spawn(move || {
+        tk1.must_exec("select * from parent where id=1 for update");
+        tk1
+    });
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert!(!tk1_done.is_finished(), "tk1 should be blocked");
     tk2.must_exec("commit");
@@ -865,7 +890,9 @@ fn test_shared_lock_cascade_update_explicit_pessimistic_txn() {
         tk.must_exec("set @@global.tidb_enable_foreign_key=1");
         tk.must_exec("set @@foreign_key_checks=1");
         tk.must_exec("set @@tidb_foreign_key_check_in_shared_lock=ON");
-        tk.must_exec(&format!("set @@tidb_constraint_check_in_place_pessimistic={constraint_check_in_place}"));
+        tk.must_exec(&format!(
+            "set @@tidb_constraint_check_in_place_pessimistic={constraint_check_in_place}"
+        ));
         tk.must_exec("drop table if exists c, p");
         tk.must_exec("create table p(id int primary key)");
         tk.must_exec("create table c(pid int, foreign key(pid) references p(id) on delete cascade on update cascade)");
@@ -910,7 +937,9 @@ fn test_stale_prepare() {
     tk.must_exec("drop table if exists t");
     tk.must_exec("create table t (id int)");
     std::thread::sleep(std::time::Duration::from_millis(200));
-    let stmt = tk.prepare("select * from t as of timestamp now(3) - interval 100000 microsecond order by id asc");
+    let stmt = tk.prepare(
+        "select * from t as of timestamp now(3) - interval 100000 microsecond order by id asc",
+    );
     tk.must_exec("prepare stmt from \"select * from t as of timestamp now(3) - interval 100000 microsecond order by id asc\"");
     let mut expected = Vec::<Vec<String>>::new();
     for i in 0..20 {
@@ -937,14 +966,23 @@ fn test_plan_cache_with_stale_read_by_binary_proto() {
     tk.must_exec("update t1 set v=100 where id=1");
     let stmt1 = tk.prepare("select * from t1 as of timestamp @a where id=1");
     for _ in 0..3 {
-        assert_eq!(tk.execute_prepared(&stmt1, &[]).unwrap(), vec![vec!["1", "10"]]);
+        assert_eq!(
+            tk.execute_prepared(&stmt1, &[]).unwrap(),
+            vec![vec!["1", "10"]]
+        );
     }
     let stmt2 = tk.prepare("select * from t1 where id=1");
     for _ in 0..2 {
-        assert_eq!(tk.execute_prepared(&stmt2, &[]).unwrap(), vec![vec!["1", "100"]]);
+        assert_eq!(
+            tk.execute_prepared(&stmt2, &[]).unwrap(),
+            vec![vec!["1", "100"]]
+        );
     }
     tk.must_exec("set @@tx_read_ts=@a");
-    assert_eq!(tk.execute_prepared(&stmt2, &[]).unwrap(), vec![vec!["1", "10"]]);
+    assert_eq!(
+        tk.execute_prepared(&stmt2, &[]).unwrap(),
+        vec![vec!["1", "10"]]
+    );
 }
 
 /// Go `txntest.TestAsOfTimestampCompatibility`.
@@ -956,9 +994,18 @@ fn test_as_of_timestamp_compatibility() {
     tk.must_exec("use test");
     tk.must_exec("create table t5(id int)");
     std::thread::sleep(std::time::Duration::from_secs(1));
-    let time1 = (chrono::Local::now() - chrono::Duration::milliseconds(500)).format("%Y-%m-%d %H:%M:%S%.3f").to_string();
-    for sql in [format!("SET TRANSACTION READ ONLY AS OF TIMESTAMP '{time1}'"), format!("select * from t5 as of timestamp '{time1}'")] {
-        for begin in [format!("START TRANSACTION READ ONLY AS OF TIMESTAMP '{time1}'"), "begin".into(), "start transaction".into()] {
+    let time1 = (chrono::Local::now() - chrono::Duration::milliseconds(500))
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string();
+    for sql in [
+        format!("SET TRANSACTION READ ONLY AS OF TIMESTAMP '{time1}'"),
+        format!("select * from t5 as of timestamp '{time1}'"),
+    ] {
+        for begin in [
+            format!("START TRANSACTION READ ONLY AS OF TIMESTAMP '{time1}'"),
+            "begin".into(),
+            "start transaction".into(),
+        ] {
             tk.must_exec(&begin);
             let err = tk.exec_to_err(&sql);
             assert!(err.contains("as of timestamp can't be set in transaction") || err.contains("Transaction characteristics can't be changed while a transaction is in progress"), "{err}");
@@ -967,8 +1014,12 @@ fn test_as_of_timestamp_compatibility() {
     }
     tk.must_exec("create table test.table1 (id int primary key, a int)");
     std::thread::sleep(std::time::Duration::from_secs(1));
-    let time1 = (chrono::Local::now() - chrono::Duration::milliseconds(500)).format("%Y-%m-%d %H:%M:%S%.3f").to_string();
-    tk.must_exec(&format!("explain analyze select * from test.table1 as of timestamp '{time1}' where id = 1"));
+    let time1 = (chrono::Local::now() - chrono::Duration::milliseconds(500))
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string();
+    tk.must_exec(&format!(
+        "explain analyze select * from test.table1 as of timestamp '{time1}' where id = 1"
+    ));
     tk.must_exec("drop table if exists test.table1");
     tk.must_exec("drop table if exists t5");
 }
@@ -995,8 +1046,14 @@ fn test_entries_count_and_size() {
 }
 
 /// Go `session.TxnInfo`, read through the session manager's same live transaction entry.
-fn txn_info(processes: &tidb_sessmgr::ProcessRegistry, id: u64) -> Option<tidb_sessmgr::TransactionRow> {
-    processes.transaction_snapshot().into_iter().find(|row| row.session_id == id)
+fn txn_info(
+    processes: &tidb_sessmgr::ProcessRegistry,
+    id: u64,
+) -> Option<tidb_sessmgr::TransactionRow> {
+    processes
+        .transaction_snapshot()
+        .into_iter()
+        .find(|row| row.session_id == id)
 }
 
 /// Go `txntest.TestRunning`.
@@ -1010,7 +1067,10 @@ fn test_running() {
     tk.must_exec("create table t(a int)");
     tk.must_exec("insert into t(a) values (1)");
     tk.must_exec("begin pessimistic");
-    let slow = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/mockStmtSlow", "return(200)");
+    let slow = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/session/mockStmtSlow",
+        "return(200)",
+    );
     let worker = std::thread::spawn(move || {
         tk.must_exec("select * from t for update /* sleep */;");
         tk.must_exec("commit");
@@ -1066,7 +1126,10 @@ fn test_committing() {
     tk2.must_exec("begin pessimistic");
     assert!(txn_info(&processes, id).is_some());
     tk2.must_exec("select * from t where a = 2 for update");
-    let slow = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/mockSlowCommit", "pause");
+    let slow = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/session/mockSlowCommit",
+        "pause",
+    );
     let worker = std::thread::spawn(move || tk2.must_exec("commit"));
     std::thread::sleep(std::time::Duration::from_millis(100));
     let info = txn_info(&processes, id);
@@ -1088,7 +1151,10 @@ fn test_rollback_txn_state() {
     tk.must_exec("insert into t(a) values (1), (2)");
     tk.must_exec("begin pessimistic");
     tk.must_exec("insert into t(a) values (3)");
-    let slow = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/mockSlowRollback", "pause");
+    let slow = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/session/mockSlowRollback",
+        "pause",
+    );
     let worker = std::thread::spawn(move || tk.must_exec("rollback"));
     std::thread::sleep(std::time::Duration::from_millis(100));
     // Capture before releasing the pause to avoid Go's race with txn.reset.
@@ -1109,22 +1175,21 @@ fn test_lock_keys_in_dml() {
     tk.must_exec("BEGIN");
     tk.must_exec("INSERT INTO t2 VALUES (1)");
     let start = std::time::Instant::now();
-let mut tk2 = store.new_tk();
-let worker = std::thread::spawn(move || {
-    tk2.must_exec("use test");
-    tk2.must_exec("BEGIN");
-    tk2.exec_to_err("UPDATE t1 SET id = 2 WHERE id = 1");
-    tk2.must_exec("COMMIT");
-    std::time::Instant::now()
-});
+    let mut tk2 = store.new_tk();
+    let worker = std::thread::spawn(move || {
+        tk2.must_exec("use test");
+        tk2.must_exec("BEGIN");
+        tk2.exec_to_err("UPDATE t1 SET id = 2 WHERE id = 1");
+        tk2.must_exec("COMMIT");
+        std::time::Instant::now()
+    });
     let sleep_duration = std::time::Duration::from_millis(500);
-std::thread::sleep(sleep_duration);
+    std::thread::sleep(sleep_duration);
     tk.must_exec("COMMIT");
     let committed = worker.join().unwrap();
-assert!(committed.duration_since(start) > sleep_duration);
+    assert!(committed.duration_since(start) > sleep_duration);
     tk.check("SELECT * FROM t1", &["1"]);
     tk.check("SELECT * FROM t2", &["1"]);
-
 }
 
 /// Go `txntest.TestSelectLockForPartitionTable`.
@@ -1134,7 +1199,9 @@ fn test_select_lock_for_partition_table() {
     let mut tk1 = store.new_tk();
     let mut tk2 = store.new_tk();
     tk1.must_exec("use test");
-    tk1.must_exec("create table t(a int, b int, c int, key idx(a, b, c)) PARTITION BY HASH (c) PARTITIONS 10");
+    tk1.must_exec(
+        "create table t(a int, b int, c int, key idx(a, b, c)) PARTITION BY HASH (c) PARTITIONS 10",
+    );
     tk1.must_exec("insert into t values (1, 1, 1), (2, 2, 2), (3, 3, 3)");
     tk1.must_exec("analyze table t");
     tk1.must_exec("begin");
@@ -1151,7 +1218,10 @@ fn test_select_lock_for_partition_table() {
     });
     assert!(!rx.recv().unwrap());
     std::thread::sleep(std::time::Duration::from_millis(10));
-    assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
     tk1.must_exec("commit");
     assert!(rx.recv().unwrap());
     worker.join().unwrap();
@@ -1240,32 +1310,67 @@ fn test_txn_entry_size_limit() {
     tk1.must_exec("use test");
     tk2.must_exec("use test");
     tk1.must_exec("create table t (a int, b longtext)");
-    tk1.must_contain_err_msg("insert into t values (1, repeat('a', 7340032))", "[kv:8025]entry too large, the max entry size is 6291456");
+    tk1.must_contain_err_msg(
+        "insert into t values (1, repeat('a', 7340032))",
+        "[kv:8025]entry too large, the max entry size is 6291456",
+    );
     tk1.must_exec("set session tidb_txn_entry_size_limit=8388608");
     tk1.must_exec("insert into t values (1, repeat('a', 7340032))");
-    tk1.must_contain_err_msg("insert into t values (1, repeat('a', 9427968))", "[kv:8025]entry too large, the max entry size is 8388608");
-    tk2.must_contain_err_msg("insert into t values (1, repeat('a', 7340032))", "[kv:8025]entry too large, the max entry size is 6291456");
+    tk1.must_contain_err_msg(
+        "insert into t values (1, repeat('a', 9427968))",
+        "[kv:8025]entry too large, the max entry size is 8388608",
+    );
+    tk2.must_contain_err_msg(
+        "insert into t values (1, repeat('a', 7340032))",
+        "[kv:8025]entry too large, the max entry size is 6291456",
+    );
     let mut tk3 = store.new_tk();
     tk3.must_exec("use test");
-    tk3.must_contain_err_msg("insert into t values (1, repeat('a', 7340032))", "[kv:8025]entry too large, the max entry size is 6291456");
-    tk1.must_contain_err_msg("alter table t modify column a varchar(255)", "[kv:8025]entry too large, the max entry size is 6291456");
+    tk3.must_contain_err_msg(
+        "insert into t values (1, repeat('a', 7340032))",
+        "[kv:8025]entry too large, the max entry size is 6291456",
+    );
+    tk1.must_contain_err_msg(
+        "alter table t modify column a varchar(255)",
+        "[kv:8025]entry too large, the max entry size is 6291456",
+    );
     tk1.must_exec("set global tidb_txn_entry_size_limit=8388608");
     tk1.must_exec("alter table t modify column a varchar(255)");
     tk2.must_exec("alter table t modify column a int");
-    tk2.must_contain_err_msg("insert into t values (1, repeat('a', 7340032))", "[kv:8025]entry too large, the max entry size is 6291456");
-    tk3.must_contain_err_msg("insert into t values (1, repeat('a', 7340032))", "[kv:8025]entry too large, the max entry size is 6291456");
+    tk2.must_contain_err_msg(
+        "insert into t values (1, repeat('a', 7340032))",
+        "[kv:8025]entry too large, the max entry size is 6291456",
+    );
+    tk3.must_contain_err_msg(
+        "insert into t values (1, repeat('a', 7340032))",
+        "[kv:8025]entry too large, the max entry size is 6291456",
+    );
     let mut tk4 = store.new_tk();
     tk4.must_exec("use test");
     tk4.must_exec("insert into t values (2, repeat('b', 7340032))");
     tk1.must_exec("set global tidb_txn_entry_size_limit=0");
-    tk1.must_contain_err_msg("alter table t modify column a varchar(255)", "[kv:8025]entry too large, the max entry size is 6291456");
-    tk2.must_contain_err_msg("alter table t modify column a varchar(255)", "[kv:8025]entry too large, the max entry size is 6291456");
-    tk3.must_contain_err_msg("alter table t modify column a varchar(255)", "[kv:8025]entry too large, the max entry size is 6291456");
-    tk4.must_contain_err_msg("alter table t modify column a varchar(255)", "[kv:8025]entry too large, the max entry size is 6291456");
+    tk1.must_contain_err_msg(
+        "alter table t modify column a varchar(255)",
+        "[kv:8025]entry too large, the max entry size is 6291456",
+    );
+    tk2.must_contain_err_msg(
+        "alter table t modify column a varchar(255)",
+        "[kv:8025]entry too large, the max entry size is 6291456",
+    );
+    tk3.must_contain_err_msg(
+        "alter table t modify column a varchar(255)",
+        "[kv:8025]entry too large, the max entry size is 6291456",
+    );
+    tk4.must_contain_err_msg(
+        "alter table t modify column a varchar(255)",
+        "[kv:8025]entry too large, the max entry size is 6291456",
+    );
     tk1.must_exec("insert into t values (3, repeat('c', 7340032))");
     tk1.must_exec("set session tidb_txn_entry_size_limit=0");
-    tk1.must_contain_err_msg("insert into t values (1, repeat('a', 7340032))", "[kv:8025]entry too large, the max entry size is 6291456");
-
+    tk1.must_contain_err_msg(
+        "insert into t values (1, repeat('a', 7340032))",
+        "[kv:8025]entry too large, the max entry size is 6291456",
+    );
 }
 
 /// Go `txntest.TestStaleSelect` (stale_read_test.go).
@@ -1280,15 +1385,19 @@ fn test_stale_select() {
     std::thread::sleep(tolerance);
     tk.must_exec("insert into t values (1)");
     std::thread::sleep(tolerance);
-    let time1 = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    let time1 = chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string();
     std::thread::sleep(tolerance);
     tk.must_exec("insert into t values (2)");
     std::thread::sleep(tolerance);
-    let time2 = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    let time2 = chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string();
     std::thread::sleep(tolerance);
     tk.must_exec("insert into t values (3)");
     std::thread::sleep(tolerance);
-    
+
     let stale_sql = format!("select * from t as of timestamp '{time1}'");
     tk.check(&stale_sql, &["1"]);
     tk.must_exec("begin");
@@ -1299,7 +1408,9 @@ fn test_stale_select() {
     tk.must_exec("begin");
     tk.exec_to_err(&stale_sql);
     tk.must_exec("commit");
-    tk.must_exec(&format!("start transaction read only as of timestamp '{time2}'"));
+    tk.must_exec(&format!(
+        "start transaction read only as of timestamp '{time2}'"
+    ));
     tk.exec_to_err(&stale_sql);
     tk.must_exec("commit");
     tk.must_exec("alter table t add column c int");
@@ -1310,15 +1421,18 @@ fn test_stale_select() {
     tk.must_exec("alter table t add column d int");
     tk.must_exec("insert into t values (4, 4, 4)");
     std::thread::sleep(tolerance);
-    let time6 = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    let time6 = chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string();
     std::thread::sleep(tolerance);
     tk.must_exec("insert into t values (5, 5, 5)");
     std::thread::sleep(tolerance);
-    tk.check(&format!("select * from t as of timestamp '{time6}' where c=5"), &["4 5 <nil>"]);
+    tk.check(
+        &format!("select * from t as of timestamp '{time6}' where c=5"),
+        &["4 5 <nil>"],
+    );
     tk.must_exec("drop table if exists t");
-
 }
-
 
 /// Go `txntest.TestSharedLockChildTableConflict` (shared_lock_test.go).
 #[test]
@@ -1355,13 +1469,16 @@ fn test_shared_lock_child_table_conflict() {
     tk3.must_exec("begin pessimistic");
     tk1.must_exec("select * from parent where id in (1, 2) for update");
     let (tx, rx) = std::sync::mpsc::channel();
-    let workers: Vec<_> = [(tk2, 1), (tk3, 2)].into_iter().map(|(mut tk, parent)| {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let result = tk.exec(&format!("insert into child values(1, {parent})"));
-            tx.send((tk, parent, result)).unwrap();
+    let workers: Vec<_> = [(tk2, 1), (tk3, 2)]
+        .into_iter()
+        .map(|(mut tk, parent)| {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let result = tk.exec(&format!("insert into child values(1, {parent})"));
+                tx.send((tk, parent, result)).unwrap();
+            })
         })
-    }).collect();
+        .collect();
     std::thread::sleep(std::time::Duration::from_millis(500));
     let blocked = workers.iter().all(|worker| !worker.is_finished());
     tk1.must_exec("commit");
@@ -1371,7 +1488,9 @@ fn test_shared_lock_child_table_conflict() {
     let (mut loser, _, result) = rx.recv().unwrap();
     assert!(result.is_err());
     loser.must_exec("commit");
-    for worker in workers { worker.join().unwrap(); }
+    for worker in workers {
+        worker.join().unwrap();
+    }
     assert!(blocked, "both child inserts should be blocked");
     tk1.check("select * from child", &[&format!("1 {parent}")]);
     tk1.must_exec("admin check table parent");
@@ -1386,11 +1505,15 @@ fn test_mem_db_tracker() {
     tk.must_exec("use test");
     tk.must_exec("create table t (id int)");
     tk.must_exec("begin");
-    for _ in 0..1 << 10 { tk.must_exec("insert t (id) values (1)"); }
+    for _ in 0..1 << 10 {
+        tk.must_exec("insert t (id) values (1)");
+    }
     let footprint = tk.session().mem_db_footprint().unwrap();
     assert!(footprint.bytes_consumed() > 1 << 14);
     assert!(footprint.bytes_consumed() < 1 << 18);
-    for _ in 0..1 << 14 { tk.must_exec("insert t (id) values (1)"); }
+    for _ in 0..1 << 14 {
+        tk.must_exec("insert t (id) values (1)");
+    }
     assert!(footprint.bytes_consumed() > 1 << 18);
 }
 /// Go `txntest.TestStalenessTransactionSchemaVer` (stale_read_test.go).
@@ -1403,32 +1526,38 @@ fn test_staleness_transaction_schema_ver() {
     tk.must_exec("create table t (id int primary key);");
     std::thread::sleep(std::time::Duration::from_millis(200));
     let schema_ver1 = tk.session().info_schema_version().unwrap();
-    let time1 = (chrono::Local::now() - chrono::Duration::milliseconds(100)).format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    let time1 = (chrono::Local::now() - chrono::Duration::milliseconds(100))
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string();
     tk.must_exec("alter table t add c int");
     let schema_ver2 = tk.session().info_schema_version().unwrap();
     assert!(schema_ver1 < schema_ver2);
-    tk.must_exec(&format!("START TRANSACTION READ ONLY AS OF TIMESTAMP '{time1}'"));
+    tk.must_exec(&format!(
+        "START TRANSACTION READ ONLY AS OF TIMESTAMP '{time1}'"
+    ));
     assert_eq!(tk.session().txn_info_schema_version().unwrap(), schema_ver1);
     tk.must_exec("commit");
     assert_eq!(tk.session().txn_info_schema_version().unwrap(), schema_ver2);
     tk.must_exec(&format!("SELECT * from t AS OF TIMESTAMP '{time1}'"));
     assert_eq!(tk.session().txn_info_schema_version().unwrap(), schema_ver2);
     tk.must_exec("drop table if exists t");
-
 }
-
 
 /// Go `TestStalenessAndHistoryRead.getCurrentTS` / `TestStaleReadCompatibility.getCurrentTime`.
 fn current_ts(tk: &mut super::realtikvtest::Tk) -> u64 {
     tk.must_exec("begin");
-    let ts = tk.must_query("select @@tidb_current_ts")[0][0].parse().unwrap();
+    let ts = tk.must_query("select @@tidb_current_ts")[0][0]
+        .parse()
+        .unwrap();
     tk.must_exec("rollback");
     ts
 }
 
 /// Go `oracle.GetTimeFromTS` followed by `Time.Format` in the local timezone.
 fn ts_time(ts: u64) -> chrono::DateTime<chrono::Local> {
-    chrono::DateTime::from_timestamp_millis((ts >> 18) as i64).unwrap().with_timezone(&chrono::Local)
+    chrono::DateTime::from_timestamp_millis((ts >> 18) as i64)
+        .unwrap()
+        .with_timezone(&chrono::Local)
 }
 
 /// Go `txntest.TestSetTransactionInfoSchema` / `testSetTransactionInfoSchema`.
@@ -1438,27 +1567,37 @@ fn test_set_transaction_info_schema() {
     let mut tk = store.new_tk();
     set_safe_point(&mut tk);
     for cache_size in [1 << 30, 0] {
-        tk.must_exec(&format!("set @@global.tidb_schema_cache_size = {cache_size}"));
+        tk.must_exec(&format!(
+            "set @@global.tidb_schema_cache_size = {cache_size}"
+        ));
         tk.must_exec("use test");
         tk.must_exec("drop table if exists t");
         tk.must_exec("create table t (id int primary key)");
         let interval = std::time::Duration::from_millis(60);
         let schema1 = tk.session().txn_info_schema_version().unwrap();
         std::thread::sleep(interval);
-        let time1 = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+        let time1 = chrono::Local::now()
+            .format("%Y-%m-%d %H:%M:%S%.3f")
+            .to_string();
         std::thread::sleep(interval);
         tk.must_exec("alter table t add c int");
         let schema2 = tk.session().txn_info_schema_version().unwrap();
-        let time2 = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+        let time2 = chrono::Local::now()
+            .format("%Y-%m-%d %H:%M:%S%.3f")
+            .to_string();
         std::thread::sleep(interval);
         assert!(schema1 < schema2);
-        tk.must_exec(&format!("SET TRANSACTION READ ONLY AS OF TIMESTAMP '{time1}'"));
+        tk.must_exec(&format!(
+            "SET TRANSACTION READ ONLY AS OF TIMESTAMP '{time1}'"
+        ));
         assert_eq!(tk.session().info_schema_version().unwrap(), schema1);
         tk.must_exec("select * from t");
         tk.must_exec("alter table t add d int");
         let schema3 = tk.session().txn_info_schema_version().unwrap();
         for (time, schema) in [(time1, schema1), (time2, schema2)] {
-            tk.must_exec(&format!("SET TRANSACTION READ ONLY AS OF TIMESTAMP '{time}'"));
+            tk.must_exec(&format!(
+                "SET TRANSACTION READ ONLY AS OF TIMESTAMP '{time}'"
+            ));
             tk.must_exec("begin");
             assert_eq!(tk.session().txn_info_schema_version().unwrap(), schema);
             tk.must_exec("commit");
@@ -1477,16 +1616,30 @@ fn test_stale_tso() {
     tk.must_exec("drop table if exists t");
     tk.must_exec("create table t (id int)");
     tk.must_exec("insert into t values(1)");
-    let ts1: u64 = tk.must_query("select json_extract(@@tidb_last_txn_info, '$.commit_ts')")[0][0].parse().unwrap();
+    let ts1: u64 = tk.must_query("select json_extract(@@tidb_last_txn_info, '$.commit_ts')")[0][0]
+        .parse()
+        .unwrap();
     let ts = loop {
         let ts = current_ts(&mut tk);
-        if (ts >> 18) > (ts1 >> 18) + 1000 { break ts; }
+        if (ts >> 18) > (ts1 >> 18) + 1000 {
+            break ts;
+        }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
     let next_tso = ts + (10_000 << 18);
-    let _stale = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/sessiontxn/staleread/mockStaleReadTSO", &format!("return({next_tso})"));
-    for expr in ["now(3) - interval 10 second", "current_time() - interval 10 second", "curtime() - interval 10 second"] {
-        tk.check(&format!("select * from t as of timestamp {expr} order by id asc"), &["1"]);
+    let _stale = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/sessiontxn/staleread/mockStaleReadTSO",
+        &format!("return({next_tso})"),
+    );
+    for expr in [
+        "now(3) - interval 10 second",
+        "current_time() - interval 10 second",
+        "curtime() - interval 10 second",
+    ] {
+        tk.check(
+            &format!("select * from t as of timestamp {expr} order by id asc"),
+            &["1"],
+        );
     }
     tk.must_exec("drop table if exists t");
 }
@@ -1501,16 +1654,36 @@ fn test_time_bounded_staleness_txn() {
     tk.must_exec("create table t (id int primary key)");
     let now = chrono::Local::now().timestamp_millis() as u64;
     for (expr, seconds, order) in [
-        ("tidb_bounded_staleness(NOW() - INTERVAL 20 SECOND, NOW())", 10, std::cmp::Ordering::Equal),
-        ("tidb_bounded_staleness(NOW() - INTERVAL 10 SECOND, NOW())", 20, std::cmp::Ordering::Greater),
-        ("tidb_bounded_staleness(NOW() - INTERVAL 20 SECOND, NOW() - INTERVAL 10 SECOND)", 5, std::cmp::Ordering::Less),
+        (
+            "tidb_bounded_staleness(NOW() - INTERVAL 20 SECOND, NOW())",
+            10,
+            std::cmp::Ordering::Equal,
+        ),
+        (
+            "tidb_bounded_staleness(NOW() - INTERVAL 10 SECOND, NOW())",
+            20,
+            std::cmp::Ordering::Greater,
+        ),
+        (
+            "tidb_bounded_staleness(NOW() - INTERVAL 20 SECOND, NOW() - INTERVAL 10 SECOND)",
+            5,
+            std::cmp::Ordering::Less,
+        ),
         ("NOW() - INTERVAL 5 SECOND", 10, std::cmp::Ordering::Greater),
         ("NOW() - INTERVAL 10 SECOND", 5, std::cmp::Ordering::Less),
     ] {
         let safe_ts = (now - seconds * 1000) << 18;
-        let _safe = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/expression/injectSafeTS", &format!("return({safe_ts})"));
-        tk.must_exec(&format!("START TRANSACTION READ ONLY AS OF TIMESTAMP {expr}"));
-        assert_eq!((tk.session().current_tso().value() as u64).cmp(&safe_ts), order);
+        let _safe = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/expression/injectSafeTS",
+            &format!("return({safe_ts})"),
+        );
+        tk.must_exec(&format!(
+            "START TRANSACTION READ ONLY AS OF TIMESTAMP {expr}"
+        ));
+        assert_eq!(
+            (tk.session().current_tso().value() as u64).cmp(&safe_ts),
+            order
+        );
         tk.must_exec("commit");
     }
     tk.must_exec("drop table if exists t");
@@ -1528,37 +1701,60 @@ fn test_staleness_and_history_read() {
     tk.must_exec("drop table if exists t");
     tk.must_exec("create table t (id int primary key);");
     tk.must_exec("drop table if exists t");
-    let last_commit_ts: u64 = tk.must_query("select json_extract(@@tidb_last_txn_info, '$.commit_ts')")[0][0].parse().unwrap();
+    let last_commit_ts: u64 = tk
+        .must_query("select json_extract(@@tidb_last_txn_info, '$.commit_ts')")[0][0]
+        .parse()
+        .unwrap();
     let time2 = loop {
- let now = ts_time(current_ts(&mut tk));
- if now > ts_time(last_commit_ts) { break now; }
- std::thread::sleep(std::time::Duration::from_millis(10));
-};
+        let now = ts_time(current_ts(&mut tk));
+        if now > ts_time(last_commit_ts) {
+            break now;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
     let time2_ts = (time2.timestamp_millis() as u64) << 18;
     let schema_ver2 = tk.session().info_schema_version().unwrap();
-    tk.must_exec(&format!("set @@tidb_snapshot=\"{}\"", time1.format("%Y-%m-%d %H:%M:%S%.3f")));
+    tk.must_exec(&format!(
+        "set @@tidb_snapshot=\"{}\"",
+        time1.format("%Y-%m-%d %H:%M:%S%.3f")
+    ));
     assert_eq!(tk.session().vars().snapshot_ts(), time1_ts);
     assert!(tk.session().has_snapshot_info_schema());
     assert_eq!(tk.session().info_schema_version().unwrap(), schema_ver1);
-    tk.must_exec(&format!("SET TRANSACTION READ ONLY AS OF TIMESTAMP '{}'", time2.format("%Y-%m-%d %H:%M:%S%.3f")));
+    tk.must_exec(&format!(
+        "SET TRANSACTION READ ONLY AS OF TIMESTAMP '{}'",
+        time2.format("%Y-%m-%d %H:%M:%S%.3f")
+    ));
     assert_eq!(tk.session().vars().snapshot_ts(), 0);
     assert!(tk.session().has_snapshot_info_schema());
     assert_eq!(tk.session().vars().txn_read_ts(), time2_ts);
     assert_eq!(tk.session().info_schema_version().unwrap(), schema_ver2);
-    tk.must_exec(&format!("SET TRANSACTION READ ONLY AS OF TIMESTAMP '{}'", time1.format("%Y-%m-%d %H:%M:%S%.3f")));
+    tk.must_exec(&format!(
+        "SET TRANSACTION READ ONLY AS OF TIMESTAMP '{}'",
+        time1.format("%Y-%m-%d %H:%M:%S%.3f")
+    ));
     assert_eq!(tk.session().vars().txn_read_ts(), time1_ts);
     assert!(tk.session().has_snapshot_info_schema());
     assert_eq!(tk.session().info_schema_version().unwrap(), schema_ver1);
-    tk.must_exec(&format!("set @@tidb_snapshot=\"{}\"", time2.format("%Y-%m-%d %H:%M:%S%.3f")));
+    tk.must_exec(&format!(
+        "set @@tidb_snapshot=\"{}\"",
+        time2.format("%Y-%m-%d %H:%M:%S%.3f")
+    ));
     assert_eq!(tk.session().vars().txn_read_ts(), 0);
     assert_eq!(tk.session().vars().snapshot_ts(), time2_ts);
     assert!(tk.session().has_snapshot_info_schema());
     assert_eq!(tk.session().info_schema_version().unwrap(), schema_ver2);
-    tk.must_exec(&format!("set @@tidb_snapshot=\"{}\"", time1.format("%Y-%m-%d %H:%M:%S%.3f")));
+    tk.must_exec(&format!(
+        "set @@tidb_snapshot=\"{}\"",
+        time1.format("%Y-%m-%d %H:%M:%S%.3f")
+    ));
     assert_eq!(tk.session().vars().snapshot_ts(), time1_ts);
     assert!(tk.session().has_snapshot_info_schema());
     assert_eq!(tk.session().info_schema_version().unwrap(), schema_ver1);
-    tk.must_exec(&format!("START TRANSACTION READ ONLY AS OF TIMESTAMP '{}'", time2.format("%Y-%m-%d %H:%M:%S%.3f")));
+    tk.must_exec(&format!(
+        "START TRANSACTION READ ONLY AS OF TIMESTAMP '{}'",
+        time2.format("%Y-%m-%d %H:%M:%S%.3f")
+    ));
     assert_eq!(tk.session().vars().snapshot_ts(), 0);
     assert_eq!(tk.session().current_tso().value() as u64, time2_ts);
     assert!(!tk.session().has_snapshot_info_schema());
@@ -1567,25 +1763,30 @@ fn test_staleness_and_history_read() {
     assert_eq!(tk.session().vars().snapshot_ts(), 0);
     assert!(!tk.session().has_snapshot_info_schema());
     assert_eq!(tk.session().info_schema_version().unwrap(), schema_ver2);
-    tk.must_exec(&format!("START TRANSACTION READ ONLY AS OF TIMESTAMP '{}'", time2.format("%Y-%m-%d %H:%M:%S%.3f")));
+    tk.must_exec(&format!(
+        "START TRANSACTION READ ONLY AS OF TIMESTAMP '{}'",
+        time2.format("%Y-%m-%d %H:%M:%S%.3f")
+    ));
     assert_eq!(tk.session().vars().snapshot_ts(), 0);
     assert_eq!(tk.session().current_tso().value() as u64, time2_ts);
     assert!(!tk.session().has_snapshot_info_schema());
     assert_eq!(tk.session().info_schema_version().unwrap(), schema_ver2);
     let err = tk.exec_to_err("set @@tidb_snapshot=\"2020-10-08 16:45:26\";");
-    assert!(err.contains("Transaction characteristics can't be changed while a transaction is in progress"));
+    assert!(err.contains(
+        "Transaction characteristics can't be changed while a transaction is in progress"
+    ));
     assert_eq!(tk.session().vars().snapshot_ts(), 0);
     assert!(!tk.session().has_snapshot_info_schema());
     tk.must_exec("commit");
     tk.must_exec("START TRANSACTION");
     assert_eq!(tk.session().vars().txn_read_ts(), 0);
     let err = tk.exec_to_err("SET TRANSACTION READ ONLY AS OF TIMESTAMP '2020-10-08 16:46:26'");
-    assert!(err.contains("Transaction characteristics can't be changed while a transaction is in progress"));
+    assert!(err.contains(
+        "Transaction characteristics can't be changed while a transaction is in progress"
+    ));
     assert_eq!(tk.session().vars().txn_read_ts(), 0);
     tk.must_exec("commit");
-
 }
-
 
 /// Go `txntest.TestSetTransactionReadOnlyAsOf`.
 #[test]
@@ -1594,8 +1795,16 @@ fn test_set_transaction_read_only_as_of() {
     let store = realtikv!();
     let mut tk = store.new_tk();
     set_safe_point(&mut tk);
-    let exact = (chrono::Local.with_ymd_and_hms(2021, 4, 21, 0, 42, 12).unwrap().timestamp_millis() as u64) << 18;
-    let bounded = (chrono::Utc.with_ymd_and_hms(2016, 9, 21, 9, 53, 4).unwrap().timestamp_millis() as u64) << 18;
+    let exact = (chrono::Local
+        .with_ymd_and_hms(2021, 4, 21, 0, 42, 12)
+        .unwrap()
+        .timestamp_millis() as u64)
+        << 18;
+    let bounded = (chrono::Utc
+        .with_ymd_and_hms(2016, 9, 21, 9, 53, 4)
+        .unwrap()
+        .timestamp_millis() as u64)
+        << 18;
     for (sql, expected, inject) in [
         ("SET TRANSACTION READ ONLY as of timestamp '2021-04-21 00:42:12'", exact, false),
         ("SET TRANSACTION READ ONLY as of timestamp tidb_bounded_staleness('2015-09-21 00:07:01', '2021-04-27 11:26:13')", bounded, true),
@@ -1611,12 +1820,18 @@ fn test_set_transaction_read_only_as_of() {
         assert_ne!(tk.session().current_tso().value() as u64, expected);
         tk.must_exec("commit");
     }
-    tk.exec_to_err("SET TRANSACTION READ ONLY as of timestamp tidb_bounded_staleness(invalid1, invalid2')");
+    tk.exec_to_err(
+        "SET TRANSACTION READ ONLY as of timestamp tidb_bounded_staleness(invalid1, invalid2')",
+    );
     assert_eq!(tk.session().vars().txn_read_ts(), 0);
     for _ in 0..2 {
         tk.must_exec("SET TRANSACTION READ ONLY as of timestamp '2021-04-21 00:42:12'");
-        let error = tk.exec_to_err("START TRANSACTION READ ONLY AS OF TIMESTAMP '2020-09-06 00:00:00'");
-        assert_eq!(error, "start transaction read only as of is forbidden after set transaction read only as of");
+        let error =
+            tk.exec_to_err("START TRANSACTION READ ONLY AS OF TIMESTAMP '2020-09-06 00:00:00'");
+        assert_eq!(
+            error,
+            "start transaction read only as of is forbidden after set transaction read only as of"
+        );
     }
     tk.must_exec("begin");
     assert_eq!(tk.session().vars().txn_read_ts(), exact);
@@ -1634,7 +1849,12 @@ fn test_stale_read_no_extra_tso_request() {
     tk.must_exec("drop table if exists t");
     tk.must_exec("create table t (id int)");
     std::thread::sleep(std::time::Duration::from_secs(3));
-    let no_tso = || tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/assertTSONotRequest", "return(true)");
+    let no_tso = || {
+        tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/session/assertTSONotRequest",
+            "return(true)",
+        )
+    };
     {
         let _guard = no_tso();
         tk.must_exec("select * from t as of timestamp NOW() - INTERVAL 2 SECOND");
@@ -1681,8 +1901,14 @@ fn test_stale_session_query() {
             tk.must_exec("commit");
             tk.must_exec("insert into t10(id) values (3)");
         }
-        let _now = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/expression/injectNow", &format!("return({now})"));
-        let _assert = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/assertStaleTSO", &format!("return({})", now - 1));
+        let _now = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/expression/injectNow",
+            &format!("return({now})"),
+        );
+        let _assert = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/assertStaleTSO",
+            &format!("return({})", now - 1),
+        );
         assert_eq!(tk.must_query("select * from t10").len(), 1);
     }
     tk.must_exec("set @@tidb_read_staleness=''");
@@ -1706,7 +1932,9 @@ fn test_basic_txn_state() {
     tk.must_exec("insert into t(a) values (1)");
     assert!(txn_info(&processes, id).is_none());
     tk.must_exec("begin pessimistic");
-    let start_ts: u64 = tk.must_query("select @@tidb_current_ts")[0][0].parse().unwrap();
+    let start_ts: u64 = tk.must_query("select @@tidb_current_ts")[0][0]
+        .parse()
+        .unwrap();
     let pause = tidb_failpoint::enable_for_test("tikvclient/beforePessimisticLock", "pause");
     let worker = std::thread::spawn(move || {
         tk.must_exec("select * from t for update");
@@ -1718,7 +1946,10 @@ fn test_basic_txn_state() {
     let mut tk = worker.join().unwrap();
     let locking = locking.unwrap();
     let select_digest = sql_digest("select * from t for update");
-    assert_eq!(locking.current_sql_digest.as_deref(), Some(select_digest.as_str()));
+    assert_eq!(
+        locking.current_sql_digest.as_deref(),
+        Some(select_digest.as_str())
+    );
     assert_eq!(locking.state, "LockWaiting");
     assert!(locking.waiting_start.is_some());
     assert_eq!(locking.start_ts, start_ts);
@@ -1727,21 +1958,31 @@ fn test_basic_txn_state() {
     assert_eq!(idle.state, "Idle");
     assert!(idle.waiting_start.is_none());
     assert_eq!(idle.start_ts, start_ts);
-    let mut digests = vec![sql_digest("begin pessimistic"), sql_digest("select @@tidb_current_ts"), select_digest];
+    let mut digests = vec![
+        sql_digest("begin pessimistic"),
+        sql_digest("select @@tidb_current_ts"),
+        select_digest,
+    ];
     assert_eq!(idle.all_sql_digests, digests);
     assert_eq!(idle.session_id, id);
     // The production-domain harness authenticates its testkit as root.
     assert_eq!(idle.user, "root");
     assert_eq!(idle.db, "test");
     let pause = tidb_failpoint::enable_for_test("tikvclient/beforePrewrite", "pause");
-    let worker = std::thread::spawn(move || { tk.must_exec("commit"); tk });
+    let worker = std::thread::spawn(move || {
+        tk.must_exec("commit");
+        tk
+    });
     std::thread::sleep(std::time::Duration::from_millis(100));
     let committing = txn_info(&processes, id);
     drop(pause);
     let mut tk = worker.join().unwrap();
     let committing = committing.unwrap();
     let commit_digest = sql_digest("commit");
-    assert_eq!(committing.current_sql_digest.as_deref(), Some(commit_digest.as_str()));
+    assert_eq!(
+        committing.current_sql_digest.as_deref(),
+        Some(commit_digest.as_str())
+    );
     assert_eq!(committing.state, "Committing");
     digests.push(commit_digest);
     assert_eq!(committing.all_sql_digests, digests);
@@ -1757,7 +1998,10 @@ fn test_basic_txn_state() {
     assert_eq!(committing.state, "Committing");
     assert!(committing.waiting_start.is_none());
     assert!(committing.start_ts > start_ts);
-    assert_eq!(committing.current_sql_digest.as_deref(), Some(insert_digest.as_str()));
+    assert_eq!(
+        committing.current_sql_digest.as_deref(),
+        Some(insert_digest.as_str())
+    );
     assert_eq!(committing.all_sql_digests, [insert_digest]);
     assert!(txn_info(&processes, id).is_none());
 }
@@ -1775,16 +2019,25 @@ fn test_txn_info_with_prepared_stmt() {
     tk.must_exec("set @v = 1");
     tk.must_exec("begin pessimistic");
     let pause = tidb_failpoint::enable_for_test("tikvclient/beforePessimisticLock", "pause");
-    let worker = std::thread::spawn(move || { tk.must_exec("execute s1 using @v"); tk });
+    let worker = std::thread::spawn(move || {
+        tk.must_exec("execute s1 using @v");
+        tk
+    });
     std::thread::sleep(std::time::Duration::from_millis(100));
     let info = txn_info(&processes, id);
     drop(pause);
     let mut tk = worker.join().unwrap();
     let digest = sql_digest("insert into t values (?)");
-    assert_eq!(info.unwrap().current_sql_digest.as_deref(), Some(digest.as_str()));
+    assert_eq!(
+        info.unwrap().current_sql_digest.as_deref(),
+        Some(digest.as_str())
+    );
     let info = txn_info(&processes, id).unwrap();
     assert!(info.current_sql_digest.is_none());
-    assert_eq!(info.all_sql_digests, [sql_digest("begin pessimistic"), digest]);
+    assert_eq!(
+        info.all_sql_digests,
+        [sql_digest("begin pessimistic"), digest]
+    );
     tk.must_exec("rollback");
 }
 
@@ -1810,10 +2063,21 @@ fn test_txn_info_with_scalar_subquery() {
     let info = txn_info(&processes, id);
     drop(pause);
     let mut tk = worker.join().unwrap();
-    let update_digest = sql_digest("update t set b = b + 1 where a = (select b from t where a = 1)");
+    let update_digest =
+        sql_digest("update t set b = b + 1 where a = (select b from t where a = 1)");
     let info = info.unwrap();
-    assert_eq!(info.current_sql_digest.as_deref(), Some(update_digest.as_str()));
-    assert_eq!(info.all_sql_digests, [sql_digest("begin pessimistic"), sql_digest(select), update_digest]);
+    assert_eq!(
+        info.current_sql_digest.as_deref(),
+        Some(update_digest.as_str())
+    );
+    assert_eq!(
+        info.all_sql_digests,
+        [
+            sql_digest("begin pessimistic"),
+            sql_digest(select),
+            update_digest
+        ]
+    );
     tk.must_exec("rollback");
 }
 
@@ -1829,7 +2093,8 @@ fn test_txn_info_with_ps_protocol() {
     let insert = tk.prepare("insert into t values (?)");
     let pause = tidb_failpoint::enable_for_test("tikvclient/beforePrewrite", "pause");
     let worker = std::thread::spawn(move || {
-        tk.execute_prepared(&insert, &[tidb_param::PreparedValue::SignedLongLong(1)]).unwrap();
+        tk.execute_prepared(&insert, &[tidb_param::PreparedValue::SignedLongLong(1)])
+            .unwrap();
         tk
     });
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1848,10 +2113,12 @@ fn test_txn_info_with_ps_protocol() {
     let select = tk.prepare(select_sql);
     let update = tk.prepare(update_sql);
     tk.must_exec("begin pessimistic");
-    tk.execute_prepared(&select, &[tidb_param::PreparedValue::SignedLongLong(1)]).unwrap();
+    tk.execute_prepared(&select, &[tidb_param::PreparedValue::SignedLongLong(1)])
+        .unwrap();
     let pause = tidb_failpoint::enable_for_test("tikvclient/beforePessimisticLock", "pause");
     let worker = std::thread::spawn(move || {
-        tk.execute_prepared(&update, &[tidb_param::PreparedValue::SignedLongLong(1)]).unwrap();
+        tk.execute_prepared(&update, &[tidb_param::PreparedValue::SignedLongLong(1)])
+            .unwrap();
         tk
     });
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1864,7 +2131,14 @@ fn test_txn_info_with_ps_protocol() {
     assert_eq!(info.current_sql_digest.as_deref(), Some(digest.as_str()));
     assert_eq!(info.state, "LockWaiting");
     assert!(info.waiting_start.is_some());
-    assert_eq!(info.all_sql_digests, [sql_digest("begin pessimistic"), sql_digest(select_sql), digest]);
+    assert_eq!(
+        info.all_sql_digests,
+        [
+            sql_digest("begin pessimistic"),
+            sql_digest(select_sql),
+            digest
+        ]
+    );
     tk.must_exec("rollback");
 }
 
@@ -1885,16 +2159,32 @@ fn test_stale_read_compatibility() {
     tk.must_exec("insert into t(id) values (3)");
     let t1_str = t1.format("%Y-%m-%d %H:%M:%S").to_string();
     let t2_str = t2.format("%Y-%m-%d %H:%M:%S").to_string();
-    tk.must_exec(&format!("set transaction read only as of timestamp '{t1_str}'"));
-    tk.must_contain_err_msg(&format!("select * from t as of timestamp '{t1_str}'"), "invalid as of timestamp: can't use select as of while already set transaction as of");
+    tk.must_exec(&format!(
+        "set transaction read only as of timestamp '{t1_str}'"
+    ));
+    tk.must_contain_err_msg(
+        &format!("select * from t as of timestamp '{t1_str}'"),
+        "invalid as of timestamp: can't use select as of while already set transaction as of",
+    );
     assert_eq!(tk.must_query("select * from t").len(), 3);
     tk.must_exec("set @@tidb_read_staleness='-1'");
-    let _now = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/expression/injectNow", &format!("return({})", t1.timestamp()));
+    let _now = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/expression/injectNow",
+        &format!("return({})", t1.timestamp()),
+    );
     tk.check("select * from t order by id", &["1"]);
-    assert_eq!(tk.must_query(&format!("select * from t as of timestamp '{t2_str}'")).len(), 2);
-    tk.must_exec(&format!("set transaction read only as of timestamp '{t2_str}'"));
+    assert_eq!(
+        tk.must_query(&format!("select * from t as of timestamp '{t2_str}'"))
+            .len(),
+        2
+    );
+    tk.must_exec(&format!(
+        "set transaction read only as of timestamp '{t2_str}'"
+    ));
     assert_eq!(tk.must_query("select * from t").len(), 2);
-    tk.must_exec(&format!("start transaction read only as of timestamp '{t2_str}'"));
+    tk.must_exec(&format!(
+        "start transaction read only as of timestamp '{t2_str}'"
+    ));
     assert_eq!(tk.must_query("select * from t").len(), 2);
     tk.must_exec("commit");
     tk.check("select * from t order by id", &["1"]);
@@ -1918,12 +2208,18 @@ fn test_pessimistic_lock_data_lock_waits_from_storage_wait_table() {
 
 /// Go `txntest.TestPessimisticLockLockView` and its storage-wait-table variant.
 fn pessimistic_lock_view(store: &super::realtikvtest::RealTiKV, storage_wait_table: bool) {
-    let _fp = storage_wait_table.then(|| tidb_failpoint::enable_for_test(
-        "github.com/pingcap/tidb/pkg/executor/dataLockWaitsSkipResolvingLocks", "return(true)"));
+    let _fp = storage_wait_table.then(|| {
+        tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/dataLockWaitsSkipResolvingLocks",
+            "return(true)",
+        )
+    });
     let mut tk1 = store.new_tk();
     let mut tk2 = store.new_tk();
     let mut test_tk = store.new_tk();
-    for tk in [&mut tk1, &mut tk2, &mut test_tk] { tk.must_exec("use test"); }
+    for tk in [&mut tk1, &mut tk2, &mut test_tk] {
+        tk.must_exec("use test");
+    }
     tk1.must_exec("create table ordinary_lock_view (id int primary key, v int)");
     tk1.must_exec("insert into ordinary_lock_view values (1, 10)");
     let conn2 = tk2.must_query("select connection_id()")[0][0].clone();
@@ -1933,29 +2229,45 @@ fn pessimistic_lock_view(store: &super::realtikvtest::RealTiKV, storage_wait_tab
     let txn = tk2.session().current_tso().value();
     let (tx, rx) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
-        let result = tk2.exec("select * from ordinary_lock_view where id=1 for update")
+        let result = tk2
+            .exec("select * from ordinary_lock_view where id=1 for update")
             .and_then(|_| tk2.exec("commit"));
         tx.send(result).unwrap();
     });
     let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
-                "SELECT FOR UPDATE finished before the lock wait was observed");
+            assert!(
+                matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+                "SELECT FOR UPDATE finished before the lock wait was observed"
+            );
             let rows = test_tk.must_query(&format!("select TRX_ID, SESSION_ID from INFORMATION_SCHEMA.DATA_LOCK_WAITS as l left join INFORMATION_SCHEMA.TIDB_TRX as trx on l.trx_id = trx.id where l.trx_id = {txn} and trx.session_id = {conn2}"));
             if !rows.is_empty() {
                 assert_eq!(rows, vec![vec![txn.to_string(), conn2.clone()]]);
                 break;
             }
-            assert!(std::time::Instant::now() < deadline, "lock wait was not published");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "lock wait was not published"
+            );
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }));
     // Go's cleanup releases the blocker even when an assertion fails.
-    tk1.must_exec(if observed.is_ok() { "commit" } else { "rollback" });
-    if observed.is_ok() { rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap().unwrap(); }
+    tk1.must_exec(if observed.is_ok() {
+        "commit"
+    } else {
+        "rollback"
+    });
+    if observed.is_ok() {
+        rx.recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap()
+            .unwrap();
+    }
     worker.join().unwrap();
-    if let Err(panic) = observed { std::panic::resume_unwind(panic); }
+    if let Err(panic) = observed {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 /// Go `txntest.TestSharedLockLockView` (shared_lock_test.go).
@@ -1974,12 +2286,18 @@ fn test_shared_lock_data_lock_waits_from_storage_wait_table() {
 
 /// Go `txntest.TestSharedLockLockView` and its storage-wait-table variant.
 fn shared_lock_view(store: &super::realtikvtest::RealTiKV, storage_wait_table: bool) {
-    let _fp = storage_wait_table.then(|| tidb_failpoint::enable_for_test(
-        "github.com/pingcap/tidb/pkg/executor/dataLockWaitsSkipResolvingLocks", "return(true)"));
+    let _fp = storage_wait_table.then(|| {
+        tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/dataLockWaitsSkipResolvingLocks",
+            "return(true)",
+        )
+    });
     let mut tk1 = store.new_tk();
     let mut tk2 = store.new_tk();
     let mut test_tk = store.new_tk();
-    for tk in [&mut tk1, &mut tk2, &mut test_tk] { tk.must_exec("use test"); }
+    for tk in [&mut tk1, &mut tk2, &mut test_tk] {
+        tk.must_exec("use test");
+    }
     for tk in [&mut tk1, &mut tk2] {
         tk.must_exec("set @@tidb_foreign_key_check_in_shared_lock = ON");
         tk.must_exec("set @@tidb_pessimistic_txn_fair_locking = 0");
@@ -1987,16 +2305,25 @@ fn shared_lock_view(store: &super::realtikvtest::RealTiKV, storage_wait_table: b
     prepare_foreign_key_tables(&mut tk1);
     let conn2 = tk2.must_query("select connection_id()")[0][0].clone();
     for shared_waiter in [true, false] {
-        if storage_wait_table && !shared_waiter { break; }
+        if storage_wait_table && !shared_waiter {
+            break;
+        }
         tk1.must_exec("begin pessimistic");
-        tk1.must_exec(if shared_waiter { "select * from parent where id=1 for update" }
-            else { "insert into child values (2, 1)" });
+        tk1.must_exec(if shared_waiter {
+            "select * from parent where id=1 for update"
+        } else {
+            "insert into child values (2, 1)"
+        });
         tk2.must_exec("begin pessimistic");
         let txn = tk2.session().current_tso().value();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let result = tk2.exec(if shared_waiter { "insert into child values (1, 1)" }
-                else { "select * from parent where id=1 for update" })
+            let result = tk2
+                .exec(if shared_waiter {
+                    "insert into child values (1, 1)"
+                } else {
+                    "select * from parent where id=1 for update"
+                })
                 .and_then(|_| tk2.exec("commit"));
             tx.send(result).unwrap();
             tk2
@@ -2005,38 +2332,73 @@ fn shared_lock_view(store: &super::realtikvtest::RealTiKV, storage_wait_table: b
             if storage_wait_table {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 loop {
-                    assert!(matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "insert finished early");
+                    assert!(
+                        matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+                        "insert finished early"
+                    );
                     let rows = test_tk.must_query(&format!("select TRX_ID, SESSION_ID from INFORMATION_SCHEMA.DATA_LOCK_WAITS as l left join INFORMATION_SCHEMA.TIDB_TRX as trx on l.trx_id = trx.id where l.trx_id = {txn} and trx.session_id = {conn2}"));
                     if !rows.is_empty() {
                         assert_eq!(rows, vec![vec![txn.to_string(), conn2.clone()]]);
                         break;
                     }
-                    assert!(std::time::Instant::now() < deadline, "lock wait was not published");
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "lock wait was not published"
+                    );
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
             } else {
-                assert!(matches!(rx.recv_timeout(std::time::Duration::from_millis(500)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "lock acquisition finished early");
+                assert!(
+                    matches!(
+                        rx.recv_timeout(std::time::Duration::from_millis(500)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ),
+                    "lock acquisition finished early"
+                );
                 let waits = test_tk.must_query("select `key`, count(*) as `count` from INFORMATION_SCHEMA.DATA_LOCK_WAITS group by `key` order by `count` desc;");
-                if shared_waiter { assert_eq!(waits.len(), 1); assert_eq!(waits[0][1], "1"); }
-                else { assert!(!waits.is_empty()); }
+                if shared_waiter {
+                    assert_eq!(waits.len(), 1);
+                    assert_eq!(waits[0][1], "1");
+                } else {
+                    assert!(!waits.is_empty());
+                }
                 let key = &waits[0][0];
                 let rows = test_tk.must_query(&format!("select TRX_ID, SESSION_ID from INFORMATION_SCHEMA.DATA_LOCK_WAITS as l left join INFORMATION_SCHEMA.TIDB_TRX as trx on l.trx_id = trx.id where l.key = \"{key}\""));
-                if shared_waiter { assert_eq!(rows.len(), 1); } else { assert!(!rows.is_empty()); }
+                if shared_waiter {
+                    assert_eq!(rows.len(), 1);
+                } else {
+                    assert!(!rows.is_empty());
+                }
                 assert_eq!(rows[0], vec![txn.to_string(), conn2.clone()]);
             }
         }));
-        tk1.must_exec(if observed.is_ok() { "commit" } else { "rollback" });
-        if observed.is_ok() { rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap().unwrap(); }
+        tk1.must_exec(if observed.is_ok() {
+            "commit"
+        } else {
+            "rollback"
+        });
+        if observed.is_ok() {
+            rx.recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap()
+                .unwrap();
+        }
         tk2 = worker.join().unwrap();
-        if let Err(panic) = observed { std::panic::resume_unwind(panic); }
-        if shared_waiter { tk1.check("select * from child", &["1 1"]); }
+        if let Err(panic) = observed {
+            std::panic::resume_unwind(panic);
+        }
+        if shared_waiter {
+            tk1.check("select * from child", &["1 1"]);
+        }
     }
 }
 /// Go `txntest.TestReplicaReadEffectScope` (replica_read_test.go).
 #[test]
 fn test_replica_read_effect_scope() {
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
-    use tikv_client::proto::{kvrpcpb, coprocessor};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tikv_client::proto::{coprocessor, kvrpcpb};
     let _config = super::realtikv_pessimistictest::ConfigRestore::new();
     let store = realtikv!();
     let mut tk = store.new_tk();
@@ -2088,7 +2450,10 @@ fn test_replica_read_effect_scope() {
 /// Go `txntest.TestSetTransactionIsolationOneSho` (txn_test.go).
 #[test]
 fn test_set_transaction_isolation_one_sho() {
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
     let store = realtikv!();
     let mut tk = store.new_tk();
     tk.must_exec("use test");
@@ -2104,18 +2469,28 @@ fn test_set_transaction_isolation_one_sho() {
     for _ in 0..2 {
         let seen = Arc::new(AtomicUsize::new(0));
         let observed = seen.clone();
-        let interceptor = tikv_client::new_rpc_interceptor("CheckSelectRequestHook", move |_, req, next| {
-            if let Some(req) = req.as_any().downcast_ref::<tikv_client::proto::coprocessor::Request>() {
-                assert_eq!(req.context.as_ref().unwrap().isolation_level, tikv_client::proto::kvrpcpb::IsolationLevel::Si as i32);
-                observed.fetch_add(1, Ordering::SeqCst);
-            }
-            Box::pin(async move { next().await })
-        });
-        tk.exec_with_interceptor(interceptor, "select * from t where k = 1").unwrap();
+        let interceptor =
+            tikv_client::new_rpc_interceptor("CheckSelectRequestHook", move |_, req, next| {
+                if let Some(req) = req
+                    .as_any()
+                    .downcast_ref::<tikv_client::proto::coprocessor::Request>()
+                {
+                    assert_eq!(
+                        req.context.as_ref().unwrap().isolation_level,
+                        tikv_client::proto::kvrpcpb::IsolationLevel::Si as i32
+                    );
+                    observed.fetch_add(1, Ordering::SeqCst);
+                }
+                Box::pin(async move { next().await })
+            });
+        tk.exec_with_interceptor(interceptor, "select * from t where k = 1")
+            .unwrap();
         assert!(seen.load(Ordering::SeqCst) > 0);
     }
     tk.must_exec("begin");
-    assert!(tk.exec("set transaction isolation level read committed").is_err());
+    assert!(tk
+        .exec("set transaction isolation level read committed")
+        .is_err());
 }
 /// Go `txntest.TestExactStalenessTransaction` (stale_read_test.go).
 #[test]
@@ -2128,18 +2503,42 @@ fn test_exact_staleness_transaction() {
     let exact = "START TRANSACTION READ ONLY AS OF TIMESTAMP '2020-09-06 00:00:00';";
     let bounded = "START TRANSACTION READ ONLY AS OF TIMESTAMP tidb_bounded_staleness('2015-09-21 00:07:01', NOW());";
     for (pre, sql, stale, physical, zone) in [
-        ("begin", exact, true, chrono::Local.with_ymd_and_hms(2020, 9, 6, 0, 0, 0).unwrap().timestamp_millis(), "sh"),
+        (
+            "begin",
+            exact,
+            true,
+            chrono::Local
+                .with_ymd_and_hms(2020, 9, 6, 0, 0, 0)
+                .unwrap()
+                .timestamp_millis(),
+            "sh",
+        ),
         (exact, "begin", false, 0, ""),
-        ("begin", bounded, true, chrono::Local.with_ymd_and_hms(2015, 9, 21, 0, 7, 1).unwrap().timestamp_millis(), "bj"),
+        (
+            "begin",
+            bounded,
+            true,
+            chrono::Local
+                .with_ymd_and_hms(2015, 9, 21, 0, 7, 1)
+                .unwrap()
+                .timestamp_millis(),
+            "bj",
+        ),
         (bounded, "begin", false, 0, ""),
     ] {
-        let _scope = tidb_failpoint::enable_for_test("tikvclient/injectTxnScope", &format!("return(\"{zone}\")"));
+        let _scope = tidb_failpoint::enable_for_test(
+            "tikvclient/injectTxnScope",
+            &format!("return(\"{zone}\")"),
+        );
         tk.must_exec(pre);
         tk.must_exec(sql);
         assert_eq!(tk.session().txn_is_staleness(), stale);
         let start = tk.session().current_tso().value() >> 18;
-        if physical > 0 { assert_eq!(start, physical); }
-        else { assert!((chrono::Local::now().timestamp_millis() - start).abs() < 1000); }
+        if physical > 0 {
+            assert_eq!(start, physical);
+        } else {
+            assert!((chrono::Local::now().timestamp_millis() - start).abs() < 1000);
+        }
         tk.must_exec("commit");
     }
 }
@@ -2157,21 +2556,50 @@ fn test_select_as_of() {
     tk.must_exec("create table b (pid int primary key)");
     std::thread::sleep(std::time::Duration::from_secs(3));
     let now = chrono::Local::now();
-    while (store.tikv_store().get_timestamp_async().wait().unwrap() >> 18) as i64 <= now.timestamp_millis() {
+    while (store.tikv_store().get_timestamp_async().wait().unwrap() >> 18) as i64
+        <= now.timestamp_millis()
+    {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let now_str = now.format("%Y-%m-%d %H:%M:%S");
     for (set_txn, sql, error) in [
         (true, "select * from t;".to_owned(), ""),
-        (true, format!("select * from t as of timestamp '{now_str}';"), "can't use select as of while already set transaction as of"),
-        (false, format!("select * from t as of timestamp '{now_str}';"), ""),
-        (false, format!("select * from t as of timestamp TIMESTAMP('{now_str}');"), ""),
+        (
+            true,
+            format!("select * from t as of timestamp '{now_str}';"),
+            "can't use select as of while already set transaction as of",
+        ),
+        (
+            false,
+            format!("select * from t as of timestamp '{now_str}';"),
+            "",
+        ),
+        (
+            false,
+            format!("select * from t as of timestamp TIMESTAMP('{now_str}');"),
+            "",
+        ),
     ] {
-        if set_txn { tk.must_exec(&format!("set transaction read only as of timestamp '{now_str}';")); }
-        let _assert = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/assertStaleTSO", &format!("return({})", if error.is_empty() { now.timestamp() } else { 0 }));
-        if !error.is_empty() { tk.must_contain_err_msg(&sql, error); continue; }
+        if set_txn {
+            tk.must_exec(&format!(
+                "set transaction read only as of timestamp '{now_str}';"
+            ));
+        }
+        let _assert = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/assertStaleTSO",
+            &format!(
+                "return({})",
+                if error.is_empty() { now.timestamp() } else { 0 }
+            ),
+        );
+        if !error.is_empty() {
+            tk.must_contain_err_msg(&sql, error);
+            continue;
+        }
         tk.must_exec(&sql);
-        if set_txn { assert_eq!(tk.session().vars().txn_read_ts(), 0); }
+        if set_txn {
+            assert_eq!(tk.session().vars().txn_read_ts(), 0);
+        }
     }
     for (sql, previous_seconds, error) in [
         ("select * from t as of timestamp NOW() - INTERVAL 2 SECOND;", 2, ""),
@@ -2195,13 +2623,19 @@ fn test_select_as_of() {
 /// Go `txntest.TestStaleReadNoBackoff` (stale_read_test.go).
 #[test]
 fn test_stale_read_no_backoff() {
-    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
-    use tikv_client::proto::{kvrpcpb, errorpb};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tikv_client::proto::{errorpb, kvrpcpb};
     let _config = super::realtikv_pessimistictest::ConfigRestore::new();
     let mut config = (*tidb_config::config_tree::config::get_global_config()).clone();
     config.labels = std::collections::HashMap::from([("zone".into(), "us-east-1a".into())]);
     tidb_config::config_tree::config::store_global_config(Arc::new(config));
-    assert_eq!(tidb_config::config_tree::config::get_txn_scope_from_config(), "us-east-1a");
+    assert_eq!(
+        tidb_config::config_tree::config::get_txn_scope_from_config(),
+        "us-east-1a"
+    );
     let store = realtikv!();
     let mut tk = store.new_tk();
     tk.must_exec("use test");
@@ -2214,26 +2648,48 @@ fn test_stale_read_no_backoff() {
     let seen = Arc::new(AtomicUsize::new(0));
     let observed = seen.clone();
     let interceptor = tikv_client::new_rpc_interceptor("fail-stale-read", move |_, req, next| {
-        if req.as_any().downcast_ref::<kvrpcpb::GetRequest>().and_then(|req| req.context.as_ref())
-            .is_some_and(|ctx| ctx.stale_read && !ctx.is_retry_request) {
+        if req
+            .as_any()
+            .downcast_ref::<kvrpcpb::GetRequest>()
+            .and_then(|req| req.context.as_ref())
+            .is_some_and(|ctx| ctx.stale_read && !ctx.is_retry_request)
+        {
             observed.fetch_add(1, Ordering::SeqCst);
-            return Box::pin(async { Ok(Box::new(kvrpcpb::GetResponse {
-                region_error: Some(Box::new(errorpb::Error { data_is_not_ready: Some(errorpb::DataIsNotReady::default()), ..Default::default() })),
-                ..Default::default()
-            }) as Box<dyn std::any::Any>) });
+            return Box::pin(async {
+                Ok(Box::new(kvrpcpb::GetResponse {
+                    region_error: Some(Box::new(errorpb::Error {
+                        data_is_not_ready: Some(errorpb::DataIsNotReady::default()),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }) as Box<dyn std::any::Any>)
+            });
         }
         Box::pin(async move { next().await })
     });
-    let rows = tk.exec_with_interceptor(interceptor, "explain analyze select * from t where id = 1").unwrap();
-    let explain = rows.iter().flatten().cloned().collect::<Vec<_>>().join("\t");
+    let rows = tk
+        .exec_with_interceptor(interceptor, "explain analyze select * from t where id = 1")
+        .unwrap();
+    let explain = rows
+        .iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\t");
     assert_eq!(seen.load(Ordering::SeqCst), 1);
-    assert!(explain.contains("rpc_errors:{data_is_not_ready:1"), "{explain}");
+    assert!(
+        explain.contains("rpc_errors:{data_is_not_ready:1"),
+        "{explain}"
+    );
     assert!(!explain.contains("dataNotReady_backoff"), "{explain}");
 }
 /// Go `txntest.TestDMLWithAddForeignKey` (txn_test.go).
 #[test]
 fn test_dml_with_add_foreign_key() {
-    let _config = super::realtikv_pessimistictest::AsyncCommitConfig::set(std::time::Duration::from_secs(10), std::time::Duration::from_millis(500));
+    let _config = super::realtikv_pessimistictest::AsyncCommitConfig::set(
+        std::time::Duration::from_secs(10),
+        std::time::Duration::from_millis(500),
+    );
     let store = realtikv!();
     let mut tk = store.new_tk();
     tk.must_exec("set global tidb_enable_1pc='OFF'");
@@ -2246,13 +2702,17 @@ fn test_dml_with_add_foreign_key() {
     tk_ddl.must_exec("create table parent (id int primary key, val int, index(val));");
     tk_ddl.must_exec("create table child (id int primary key, val int, index(val));");
     let _before = tidb_failpoint::enable_for_test("tikvclient/beforePrewrite", "pause");
-    let _after = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterCheckForeignKeyConstrain", |_| {
-        tidb_failpoint::disable("tikvclient/beforePrewrite");
-    });
+    let _after = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterCheckForeignKeyConstrain",
+        |_| {
+            tidb_failpoint::disable("tikvclient/beforePrewrite");
+        },
+    );
     let _commit = tidb_failpoint::enable_for_test("tikvclient/asyncCommitDoNothing", "pause");
     let dml = std::thread::spawn(move || tk_dml.exec("insert into child values (1, 1)"));
     let ddl = std::thread::spawn(move || {
-        let result = tk_ddl.exec("alter table child add foreign key fk(val) references parent (val);");
+        let result =
+            tk_ddl.exec("alter table child add foreign key fk(val) references parent (val);");
         tidb_failpoint::disable("tikvclient/asyncCommitDoNothing");
         result
     });
@@ -2268,14 +2728,26 @@ fn test_txn_go_string() {
     tk.must_exec("use test");
     tk.must_exec("drop table if exists gostr");
     tk.must_exec("create table gostr (id int)");
-    assert_eq!(tk.session().node_conn().txn_go_string(), "Txn{state=invalid}");
+    assert_eq!(
+        tk.session().node_conn().txn_go_string(),
+        "Txn{state=invalid}"
+    );
     tk.must_exec("begin");
     let ts = tk.session().current_tso().value();
-    assert_eq!(tk.session().node_conn().txn_go_string(), format!("Txn{{state=valid, txnStartTS={ts}}}"));
+    assert_eq!(
+        tk.session().node_conn().txn_go_string(),
+        format!("Txn{{state=valid, txnStartTS={ts}}}")
+    );
     tk.must_exec("insert into gostr values (1)");
-    assert_eq!(tk.session().node_conn().txn_go_string(), format!("Txn{{state=valid, txnStartTS={ts}}}"));
+    assert_eq!(
+        tk.session().node_conn().txn_go_string(),
+        format!("Txn{{state=valid, txnStartTS={ts}}}")
+    );
     tk.must_exec("rollback");
-    assert_eq!(tk.session().node_conn().txn_go_string(), "Txn{state=invalid}");
+    assert_eq!(
+        tk.session().node_conn().txn_go_string(),
+        "Txn{state=invalid}"
+    );
 }
 
 /// Go `txntest.TestIssue62775` (txn_test.go).
@@ -2283,7 +2755,8 @@ fn test_txn_go_string() {
 fn test_issue62775() {
     let _config = super::realtikv_pessimistictest::ConfigRestore::new();
     let mut config = (*tidb_config::config_tree::config::get_global_config()).clone();
-    config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(true);
+    config.pessimistic_txn.pessimistic_auto_commit =
+        tidb_config::config_tree::AtomicBool::new(true);
     tidb_config::config_tree::config::store_global_config(std::sync::Arc::new(config));
     let store = realtikv!();
     let mut tk = store.new_tk();
@@ -2291,17 +2764,39 @@ fn test_issue62775() {
     for parentheses in [false, true] {
         let column = if parentheses { "(v)" } else { "v" };
         for (create, prepare, condition, expected) in [
-            ("create table t (id int primary key, v int)", "insert into t values (1, 10)", " where id = 1", vec![vec!["10".to_owned()]]),
-            ("create table t (id varchar(64) primary key clustered, v int)", "insert into t values (\"a\", 10)", " where id = \"a\"", vec![vec!["10".to_owned()]]),
-            ("create table t (id varchar(64) primary key nonclustered, v int)", "insert into t values (\"a\", 10)", " where id = \"a\"", vec![vec!["10".to_owned()]]),
-            ("create table t (id int primary key, v int)", "insert into t values (1, 10), (2, 20)", "", vec![vec!["10".to_owned()], vec!["20".to_owned()]]),
+            (
+                "create table t (id int primary key, v int)",
+                "insert into t values (1, 10)",
+                " where id = 1",
+                vec![vec!["10".to_owned()]],
+            ),
+            (
+                "create table t (id varchar(64) primary key clustered, v int)",
+                "insert into t values (\"a\", 10)",
+                " where id = \"a\"",
+                vec![vec!["10".to_owned()]],
+            ),
+            (
+                "create table t (id varchar(64) primary key nonclustered, v int)",
+                "insert into t values (\"a\", 10)",
+                " where id = \"a\"",
+                vec![vec!["10".to_owned()]],
+            ),
+            (
+                "create table t (id int primary key, v int)",
+                "insert into t values (1, 10), (2, 20)",
+                "",
+                vec![vec!["10".to_owned()], vec!["20".to_owned()]],
+            ),
         ] {
             tk.must_exec(create);
             tk.must_exec(prepare);
             let mut internal = store.new_tk();
             internal.session().set_restricted_sql(true);
             internal.session().set_connection_id(0);
-            internal.session().set_internal_request_source(tidb_kv::INTERNAL_TXN_GC);
+            internal
+                .session()
+                .set_internal_request_source(tidb_kv::INTERNAL_TXN_GC);
             internal.must_exec("use test");
             assert_eq!(internal.session().vars().last_commit_ts, 0);
             let sql = format!("select {column} from t{condition} for update");
@@ -2316,7 +2811,10 @@ fn test_issue62775() {
 /// Go `config.UpdateGlobal` for the stale-read tests' Labels.
 fn set_labels(labels: &[(&str, &str)]) {
     tidb_config::config_tree::config::update_global(|conf| {
-        conf.labels = labels.iter().map(|(key, value)| ((*key).into(), (*value).into())).collect();
+        conf.labels = labels
+            .iter()
+            .map(|(key, value)| ((*key).into(), (*value).into()))
+            .collect();
     });
 }
 
@@ -2354,21 +2852,34 @@ fn test_stale_read_prepare() {
     let tso = (time1.timestamp() as u64 * 1000) << 18;
     let stamp = time1.format("%Y-%m-%d %H:%M:%S");
     std::thread::sleep(std::time::Duration::from_millis(200));
-    let assertion = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/assertExecutePrepareStatementStalenessOption", &format!("return(\"{tso}_sh\")"));
-    tk.must_exec(&format!("prepare p1 from \"select * from t as of timestamp '{stamp}'\""));
+    let assertion = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/assertExecutePrepareStatementStalenessOption",
+        &format!("return(\"{tso}_sh\")"),
+    );
+    tk.must_exec(&format!(
+        "prepare p1 from \"select * from t as of timestamp '{stamp}'\""
+    ));
     tk.must_exec("execute p1");
     tk.must_exec("prepare p2 from \"select * from t\"");
-    tk.must_exec(&format!("start transaction read only as of timestamp '{stamp}'"));
+    tk.must_exec(&format!(
+        "start transaction read only as of timestamp '{stamp}'"
+    ));
     tk.must_exec("execute p2");
     tk.must_exec("commit");
-    tk.must_exec(&format!("set transaction read only as of timestamp '{stamp}'"));
+    tk.must_exec(&format!(
+        "set transaction read only as of timestamp '{stamp}'"
+    ));
     tk.must_exec("execute p2");
     drop(assertion);
     let stamp = time1.format("%Y-%m-%d %H:%M:%S%.3f");
-    tk.must_exec(&format!("start transaction read only as of timestamp '{stamp}'"));
+    tk.must_exec(&format!(
+        "start transaction read only as of timestamp '{stamp}'"
+    ));
     assert!(tk.exec("execute p1").is_err());
     tk.must_exec("commit");
-    tk.must_exec(&format!("set transaction read only as of timestamp '{stamp}'"));
+    tk.must_exec(&format!(
+        "set transaction read only as of timestamp '{stamp}'"
+    ));
     assert!(tk.exec("execute p1").is_err());
     tk.must_exec("execute p2");
     tk.must_exec("create table t1 (id int, v int)");
@@ -2392,7 +2903,9 @@ fn test_stale_read_kv_request() {
     let mut tk = store.new_tk();
     tk.must_exec("INSERT INTO mysql.tidb VALUES ('tikv_gc_safe_point', '20160102-15:04:05 -0700', 'All versions after safe point can be accessed. (DO NOT EDIT)') ON DUPLICATE KEY UPDATE variable_value = '20160102-15:04:05 -0700', comment = 'All versions after safe point can be accessed. (DO NOT EDIT)'");
     tk.must_exec("use test");
-    for table in ["t", "t1", "t2"] { tk.must_exec(&format!("drop table if exists {table}")); }
+    for table in ["t", "t1", "t2"] {
+        tk.must_exec(&format!("drop table if exists {table}"));
+    }
     tk.must_exec("create table t (id int primary key)");
     tk.must_exec("create table t1 (c int primary key, d int,e int,index idx_d(d),index idx_e(e))");
     std::thread::sleep(std::time::Duration::from_secs(2));
@@ -2401,24 +2914,44 @@ fn test_stale_read_kv_request() {
     tk.must_exec("set @@tidb_replica_read='closest-replicas'");
     for mode in 0..3 {
         for (sql, assertion) in [
-            ("select * from t", "github.com/pingcap/tidb/pkg/distsql/assertRequestBuilderReplicaOption"),
-            ("select * from t where id = 1", "github.com/pingcap/tidb/pkg/executor/assertPointReplicaOption"),
-            ("select * from t where id in (1,2,3)", "github.com/pingcap/tidb/pkg/executor/assertBatchPointReplicaOption"),
+            (
+                "select * from t",
+                "github.com/pingcap/tidb/pkg/distsql/assertRequestBuilderReplicaOption",
+            ),
+            (
+                "select * from t where id = 1",
+                "github.com/pingcap/tidb/pkg/executor/assertPointReplicaOption",
+            ),
+            (
+                "select * from t where id in (1,2,3)",
+                "github.com/pingcap/tidb/pkg/executor/assertBatchPointReplicaOption",
+            ),
         ] {
             let _assertion = tidb_failpoint::enable_for_test(assertion, "return(\"sh\")");
             match mode {
-                0 => tk.must_exec("START TRANSACTION READ ONLY AS OF TIMESTAMP NOW() - INTERVAL 1 SECOND"),
-                1 => { tk.must_exec("SET TRANSACTION READ ONLY AS OF TIMESTAMP NOW() - INTERVAL 1 SECOND"); tk.must_exec("begin"); }
-                _ => {},
+                0 => tk.must_exec(
+                    "START TRANSACTION READ ONLY AS OF TIMESTAMP NOW() - INTERVAL 1 SECOND",
+                ),
+                1 => {
+                    tk.must_exec(
+                        "SET TRANSACTION READ ONLY AS OF TIMESTAMP NOW() - INTERVAL 1 SECOND",
+                    );
+                    tk.must_exec("begin");
+                }
+                _ => {}
             }
             tk.must_query(sql);
-            if mode < 2 { tk.must_exec("commit"); }
+            if mode < 2 {
+                tk.must_exec("commit");
+            }
         }
     }
     tk.must_exec("insert into t1 (c,d,e) values (1,1,1)");
     tk.must_exec("insert into t1 (c,d,e) values (2,3,5)");
     std::thread::sleep(std::time::Duration::from_secs(2));
-    let tsv = (chrono::Local::now() - chrono::Duration::seconds(1)).format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    let tsv = (chrono::Local::now() - chrono::Duration::seconds(1))
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string();
     tk.must_exec("insert into t1 (c,d,e) values (3,3,7)");
     tk.must_exec("insert into t1 (c,d,e) values (4,0,5)");
     tk.must_exec("insert into t1 (c,d,e) values (5,0,5)");
@@ -2446,23 +2979,32 @@ fn test_stale_read_all_combinations() {
     tk.must_exec("create table t (id int primary key, v int)");
     tk.must_exec("insert into t values (1, 10)");
     std::thread::sleep(std::time::Duration::from_secs(3));
-    let first_time = ts_time(store.tikv_store().get_timestamp_async().wait().unwrap()) - chrono::Duration::milliseconds(1500);
+    let first_time = ts_time(store.tikv_store().get_timestamp_async().wait().unwrap())
+        - chrono::Duration::milliseconds(1500);
     let mut external_ts = store.tikv_store().get_timestamp_async().wait().unwrap();
     std::thread::sleep(std::time::Duration::from_secs(3));
     tk.must_exec("insert into t values (2, 20)");
     let row2_created = ts_time(store.tikv_store().get_timestamp_async().wait().unwrap());
     std::thread::sleep(std::time::Duration::from_secs(3));
-    let second_time = ts_time(store.tikv_store().get_timestamp_async().wait().unwrap()) - chrono::Duration::milliseconds(1500);
+    let second_time = ts_time(store.tikv_store().get_timestamp_async().wait().unwrap())
+        - chrono::Duration::milliseconds(1500);
     let first = first_time.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
     let second = second_time.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
-    let labels: &[&[(&str, &str)]] = &[&[], &[("zone", "bj")], &[("dc", "dc1")], &[("rack", "rack1")], &[("zone", "bj"), ("dc", "dc1"), ("rack", "rack1")]];
+    let labels: &[&[(&str, &str)]] = &[
+        &[],
+        &[("zone", "bj")],
+        &[("dc", "dc1")],
+        &[("rack", "rack1")],
+        &[("zone", "bj"), ("dc", "dc1"), ("rack", "rack1")],
+    ];
     let replicas = ["leader", "follower", "closest-replicas", "closest-adaptive"];
     // Go runs all relative-time cases first, so later cases cannot consume their timing buffer.
     for label in labels {
         set_labels(label);
         for replica in replicas {
             tk.must_exec(&format!("set @@tidb_replica_read='{replica}'"));
-            let elapsed = ts_time(store.tikv_store().get_timestamp_async().wait().unwrap()) - row2_created;
+            let elapsed =
+                ts_time(store.tikv_store().get_timestamp_async().wait().unwrap()) - row2_created;
             let staleness = elapsed.num_seconds() + 2;
             tk.must_exec(&format!("set @@tidb_read_staleness='-{staleness}'"));
             tk.check("select * from t", &["1 10"]);
@@ -2473,9 +3015,17 @@ fn test_stale_read_all_combinations() {
         set_labels(label);
         for replica in replicas {
             tk.must_exec(&format!("set @@tidb_replica_read='{replica}'"));
-            tk.check(&format!("SELECT * FROM t AS OF TIMESTAMP '{first}'"), &["1 10"]);
-            tk.check(&format!("SELECT * FROM t AS OF TIMESTAMP '{second}'"), &["1 10", "2 20"]);
-            tk.must_exec(&format!("SET TRANSACTION READ ONLY AS OF TIMESTAMP '{first}'"));
+            tk.check(
+                &format!("SELECT * FROM t AS OF TIMESTAMP '{first}'"),
+                &["1 10"],
+            );
+            tk.check(
+                &format!("SELECT * FROM t AS OF TIMESTAMP '{second}'"),
+                &["1 10", "2 20"],
+            );
+            tk.must_exec(&format!(
+                "SET TRANSACTION READ ONLY AS OF TIMESTAMP '{first}'"
+            ));
             tk.check("select * from t", &["1 10"]);
             tk.must_exec("set @@tidb_enable_external_ts_read=1");
             tk.must_exec(&format!("set @@global.tidb_external_ts={external_ts}"));
@@ -2487,8 +3037,13 @@ fn test_stale_read_all_combinations() {
             tk.must_exec("set @@tidb_snapshot=''");
             for set_then_begin in [false, true] {
                 tk.must_exec(&format!("set @@tidb_replica_read='{replica}'"));
-                tk.must_exec(&format!("{} TRANSACTION READ ONLY AS OF TIMESTAMP '{first}'", if set_then_begin { "SET" } else { "START" }));
-                if set_then_begin { tk.must_exec("BEGIN"); }
+                tk.must_exec(&format!(
+                    "{} TRANSACTION READ ONLY AS OF TIMESTAMP '{first}'",
+                    if set_then_begin { "SET" } else { "START" }
+                ));
+                if set_then_begin {
+                    tk.must_exec("BEGIN");
+                }
                 tk.check("select * from t", &["1 10"]);
                 tk.must_exec("commit");
             }
@@ -2504,26 +3059,43 @@ fn test_stmt_ctx_stale_flag() {
     tk.must_exec("drop table if exists t");
     tk.must_exec("create table t (id int)");
     std::thread::sleep(std::time::Duration::from_secs(2));
-    let time1 = ts_time(store.tikv_store().get_timestamp_async().wait().unwrap()).format("%Y-%m-%d %H:%M:%S").to_string();
+    let time1 = ts_time(store.tikv_store().get_timestamp_async().wait().unwrap())
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
     for (sql, has_stale_flag) in [
         (format!("select * from t as of timestamp '{time1}'"), true),
         ("select * from t".into(), false),
-        (format!("start transaction read only as of timestamp '{time1}'"), false),
+        (
+            format!("start transaction read only as of timestamp '{time1}'"),
+            false,
+        ),
         ("select * from t".into(), true),
         ("commit".into(), false),
-        (format!("set transaction read only as of timestamp '{time1}'"), false),
+        (
+            format!("set transaction read only as of timestamp '{time1}'"),
+            false,
+        ),
         ("select * from t".into(), true),
         ("select * from t".into(), false),
-        (format!("prepare p from 'select * from t as of timestamp \"{time1}\"'"), false),
+        (
+            format!("prepare p from 'select * from t as of timestamp \"{time1}\"'"),
+            false,
+        ),
         ("execute p".into(), true),
         ("prepare p1 from 'select * from t'".into(), false),
         ("execute p1".into(), false),
-        (format!("start transaction read only as of timestamp '{time1}'"), false),
+        (
+            format!("start transaction read only as of timestamp '{time1}'"),
+            false,
+        ),
         ("execute p1".into(), true),
         ("commit".into(), false),
     ] {
         // Preserve Go's literal path (its typo makes this particular hook inert in Go too).
-        let _assertion = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/exector/assertStmtCtxIsStaleness", &format!("return({has_stale_flag})"));
+        let _assertion = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/exector/assertStmtCtxIsStaleness",
+            &format!("return({has_stale_flag})"),
+        );
         tk.must_exec(&sql);
         assert!(!tk.session().is_stmt_staleness(), "{sql}");
     }
@@ -2533,9 +3105,17 @@ fn test_stmt_ctx_stale_flag() {
 /// Go `txntest.TestGetCachedStore` (isolation_test.go).
 #[test]
 fn test_get_cached_store() {
-    let Ok(pd) = std::env::var("TIDB_REALTIKV_PD") else { return; };
-    let first = tidb_kv::driver::tikv_store::TikvStore::connect(vec![pd.clone()], tikv_client::Config::default()).unwrap();
-    let second = tidb_kv::driver::tikv_store::TikvStore::connect(vec![pd], tikv_client::Config::default()).unwrap();
+    let Ok(pd) = std::env::var("TIDB_REALTIKV_PD") else {
+        return;
+    };
+    let first = tidb_kv::driver::tikv_store::TikvStore::connect(
+        vec![pd.clone()],
+        tikv_client::Config::default(),
+    )
+    .unwrap();
+    let second =
+        tidb_kv::driver::tikv_store::TikvStore::connect(vec![pd], tikv_client::Config::default())
+            .unwrap();
     assert_eq!(first.authority_id(), second.authority_id());
     first.close().unwrap();
     assert!(second.store().is_closed());
@@ -2544,16 +3124,24 @@ fn test_get_cached_store() {
 /// Go `txntest.TestCheckTxnStatusOnOptimisticTxnBreakConsistency` (txn_test.go).
 #[test]
 fn test_check_txn_status_on_optimistic_txn_break_consistency() {
-    use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
     use std::time::Duration;
     use tikv_client::proto::kvrpcpb;
-    let _config = super::realtikv_pessimistictest::AsyncCommitConfig::set(Duration::from_millis(500), Duration::ZERO);
+    let _config = super::realtikv_pessimistictest::AsyncCommitConfig::set(
+        Duration::from_millis(500),
+        Duration::ZERO,
+    );
     let store = realtikv!();
     let mut prepare1 = store.new_tk();
     let mut prepare2 = store.new_tk();
     let mut tk1 = store.new_tk();
     let mut tk2 = store.new_tk();
-    for tk in [&mut prepare1, &mut prepare2, &mut tk1, &mut tk2] { tk.must_exec("use test"); }
+    for tk in [&mut prepare1, &mut prepare2, &mut tk1, &mut tk2] {
+        tk.must_exec("use test");
+    }
     tk1.must_exec("create table t (id int primary key, v int)");
     tk1.must_exec("insert into t values (1, 10), (2, 20)");
     tk1.must_exec("create table t2 (id int primary key, v int unique)");
@@ -2573,14 +3161,27 @@ fn test_check_txn_status_on_optimistic_txn_break_consistency() {
         prepare2.check("select * from t where id = 1", &["1 10"]);
         tk1.must_exec("begin optimistic");
         drop(pause);
-        prepare1 = recv.recv_timeout(Duration::from_secs(1)).expect("prewrite did not resume");
+        prepare1 = recv
+            .recv_timeout(Duration::from_secs(1))
+            .expect("prewrite did not resume");
         worker.join().unwrap();
-        last_commit_ts = prepare1.must_query("select json_extract(@@tidb_last_txn_info, '$.commit_ts')")[0][0].parse().unwrap();
-        let current_start_ts: u64 = tk1.must_query("select @@tidb_current_ts")[0][0].parse().unwrap();
-        if current_start_ts == last_commit_ts { collision = true; break; }
+        last_commit_ts = prepare1
+            .must_query("select json_extract(@@tidb_last_txn_info, '$.commit_ts')")[0][0]
+            .parse()
+            .unwrap();
+        let current_start_ts: u64 = tk1.must_query("select @@tidb_current_ts")[0][0]
+            .parse()
+            .unwrap();
+        if current_start_ts == last_commit_ts {
+            collision = true;
+            break;
+        }
         tk1.must_exec("rollback");
     }
-    assert!(collision, "failed to construct the ts collision situation of async commit transaction");
+    assert!(
+        collision,
+        "failed to construct the ts collision situation of async commit transaction"
+    );
     tk1.must_exec("update t set v = v + 100 where id = 1");
     tk1.must_exec("update t set v = v + 100 where id = 2");
     tk1.must_exec("update t2 set v = v + 1 where id = 1");
@@ -2592,44 +3193,74 @@ fn test_check_txn_status_on_optimistic_txn_break_consistency() {
     let released = release.clone();
     let primary_count = Arc::new(AtomicUsize::new(0));
     let count = primary_count.clone();
-    let interceptor = tikv_client::new_rpc_interceptor("onRPCFinishedHook", move |_, request, next| {
-        let primary = if let Some(req) = request.as_any().downcast_ref::<kvrpcpb::PrewriteRequest>() {
-            assert_eq!(req.mutations.len(), 1, "twoPCRequestBatchSizeLimit must take effect");
-            req.start_version == last_commit_ts && req.mutations[0].key == req.primary_lock
-        } else { false };
-        let count = count.clone();
-        let released = released.clone();
-        Box::pin(async move {
-            // The response (not `Send`) leaves scope before the wait below.
-            {
-                let response = next().await;
-                let handled = response.as_ref().ok().and_then(|response| response.downcast_ref::<kvrpcpb::PrewriteResponse>()).is_some_and(|response| response.region_error.is_none());
-                if !(primary && handled && count.fetch_add(1, Ordering::SeqCst) == 0) {
-                    return response;
+    let interceptor =
+        tikv_client::new_rpc_interceptor("onRPCFinishedHook", move |_, request, next| {
+            let primary =
+                if let Some(req) = request.as_any().downcast_ref::<kvrpcpb::PrewriteRequest>() {
+                    assert_eq!(
+                        req.mutations.len(),
+                        1,
+                        "twoPCRequestBatchSizeLimit must take effect"
+                    );
+                    req.start_version == last_commit_ts && req.mutations[0].key == req.primary_lock
+                } else {
+                    false
+                };
+            let count = count.clone();
+            let released = released.clone();
+            Box::pin(async move {
+                // The response (not `Send`) leaves scope before the wait below.
+                {
+                    let response = next().await;
+                    let handled = response
+                        .as_ref()
+                        .ok()
+                        .and_then(|response| response.downcast_ref::<kvrpcpb::PrewriteResponse>())
+                        .is_some_and(|response| response.region_error.is_none());
+                    if !(primary && handled && count.fetch_add(1, Ordering::SeqCst) == 0) {
+                        return response;
+                    }
                 }
-            }
-            let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            while !released.load(Ordering::SeqCst) {
-                assert!(std::time::Instant::now() < deadline, "test did not release primary prewrite");
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            // Go's hook returns `errors.New(...)` as the send's error; the
-            // Rust client's send errors are gRPC statuses.
-            Err(tikv_client::Error::GrpcAPI(tonic::Status::unavailable("injected rpc error in onRPCFinishedHook")))
-        })
-    });
+                let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                while !released.load(Ordering::SeqCst) {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "test did not release primary prewrite"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                // Go's hook returns `errors.New(...)` as the send's error; the
+                // Rust client's send errors are gRPC statuses.
+                Err(tikv_client::Error::GrpcAPI(tonic::Status::unavailable(
+                    "injected rpc error in onRPCFinishedHook",
+                )))
+            })
+        });
     let (send, recv) = std::sync::mpsc::channel();
-    let worker = std::thread::spawn(move || { send.send(tk1.exec_with_interceptor(interceptor, "commit")).unwrap(); });
+    let worker = std::thread::spawn(move || {
+        send.send(tk1.exec_with_interceptor(interceptor, "commit"))
+            .unwrap();
+    });
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        assert!(matches!(recv.recv_timeout(Duration::from_millis(50)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        assert!(matches!(
+            recv.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
         tk2.must_exec("update t set v = v + 1 where id = 2");
         tk2.must_exec("insert into t2 values (2, 11)");
-        assert!(matches!(recv.recv_timeout(Duration::from_millis(50)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        assert!(matches!(
+            recv.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
     }));
     release.store(true, Ordering::SeqCst);
-    let outcome = recv.recv_timeout(Duration::from_secs(1)).expect("commit did not resume");
+    let outcome = recv
+        .recv_timeout(Duration::from_secs(1))
+        .expect("commit did not resume");
     worker.join().unwrap();
-    if let Err(panic) = result { std::panic::resume_unwind(panic); }
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
     let error = outcome.expect_err("commit must conflict after lock resolution");
     assert!(error.contains("[kv:9007]"), "{error}");
     assert!(primary_count.load(Ordering::SeqCst) > 0);

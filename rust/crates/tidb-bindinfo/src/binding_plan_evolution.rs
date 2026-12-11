@@ -85,7 +85,8 @@ impl PlanPerfPredictor for RuleBasedPlanPerfPredictor {
         // Rule 2.
         if plans[0].scan_rows_per_return_row < plans[1].scan_rows_per_return_row / 2.0 {
             scores[0] = 1.0;
-            explanations[0] = "Plan's scan_rows_per_returned_row is 50% better than others'".to_owned();
+            explanations[0] =
+                "Plan's scan_rows_per_returned_row is 50% better than others'".to_owned();
             return Ok((scores, explanations));
         }
 
@@ -178,13 +179,25 @@ mod tests {
         let mut p2 = plan(POINT_PLAN);
         let (scores, explanations) = predict(&p1, &p2);
         assert_eq!(scores, vec![0.0, 1.0]);
-        assert_eq!(explanations, vec!["".to_owned(), "Simple PointGet or BatchPointGet is the best plan".to_owned()]);
+        assert_eq!(
+            explanations,
+            vec![
+                "".to_owned(),
+                "Simple PointGet or BatchPointGet is the best plan".to_owned()
+            ]
+        );
 
         p1.plan = BATCH_POINT_PLAN.to_owned();
         p2.plan = NON_POINT_PLAN.to_owned();
         let (scores, explanations) = predict(&p1, &p2);
         assert_eq!(scores, vec![1.0, 0.0]);
-        assert_eq!(explanations, vec!["Simple PointGet or BatchPointGet is the best plan".to_owned(), "".to_owned()]);
+        assert_eq!(
+            explanations,
+            vec![
+                "Simple PointGet or BatchPointGet is the best plan".to_owned(),
+                "".to_owned()
+            ]
+        );
 
         // Rule 2.
         p1.plan = NON_POINT_PLAN.to_owned();
@@ -192,7 +205,13 @@ mod tests {
         p2.scan_rows_per_return_row = 30.0;
         let (scores, explanations) = predict(&p1, &p2);
         assert_eq!(scores, vec![1.0, 0.0]);
-        assert_eq!(explanations, vec!["Plan's scan_rows_per_returned_row is 50% better than others'".to_owned(), "".to_owned()]);
+        assert_eq!(
+            explanations,
+            vec![
+                "Plan's scan_rows_per_returned_row is 50% better than others'".to_owned(),
+                "".to_owned()
+            ]
+        );
         p2.scan_rows_per_return_row = 100.0;
 
         // Rule 3.

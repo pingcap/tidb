@@ -34,7 +34,9 @@ fn validate_count_column(count_col: &Column, num_rows: usize) -> Result<(), Exec
         return Err(err("sum count dependency contains null"));
     }
     if let Some(neg) = first_negative_count_value(count_col, num_rows) {
-        return Err(err(format!("sum count dependency becomes negative ({neg})")));
+        return Err(err(format!(
+            "sum count dependency becomes negative ({neg})"
+        )));
     }
     Ok(())
 }
@@ -48,7 +50,9 @@ fn validate_sum_value_types(output_tp: &FieldType, delta_tp: &FieldType) -> Resu
             "SUM mapping type mismatch: output eval type {output_eval_tp} differs from delta eval type {delta_eval_tp}"
         )));
     }
-    if output_eval_tp == EvalType::Int && tidb_mysql::types::has_unsigned_flag(delta_tp.flags() as usize) {
+    if output_eval_tp == EvalType::Int
+        && tidb_mysql::types::has_unsigned_flag(delta_tp.flags() as usize)
+    {
         return Err(err("SUM int merge requires signed delta dependency"));
     }
     Ok(())
@@ -76,7 +80,12 @@ fn resolve_sum_merge_columns<'a>(
     } else {
         None
     };
-    Ok(SumMergeColumns { old_col, delta_col, count_col, num_rows: input.num_rows() })
+    Ok(SumMergeColumns {
+        old_col,
+        delta_col,
+        count_col,
+        num_rows: input.num_rows(),
+    })
 }
 
 /// Go's per-eval-type SUM mergers (`sumIntMerger`, `sumUintMerger`,
@@ -108,16 +117,30 @@ impl Exec<'_> {
         child_types: &[FieldType],
     ) -> Result<Box<dyn AggMerger>, ExecError> {
         if mapping.col_id.len() != 1 {
-            return Err(err(format!("SUM mapping expects exactly 1 output column, got {}", mapping.col_id.len())));
+            return Err(err(format!(
+                "SUM mapping expects exactly 1 output column, got {}",
+                mapping.col_id.len()
+            )));
         }
         if mapping.dependency_col_id.is_empty() || mapping.dependency_col_id.len() > 2 {
-            return Err(err(format!("SUM mapping expects 1 or 2 dependencies, got {}", mapping.dependency_col_id.len())));
+            return Err(err(format!(
+                "SUM mapping expects 1 or 2 dependencies, got {}",
+                mapping.dependency_col_id.len()
+            )));
         }
         let output_col_id = mapping.col_id[0];
-        let delta_ref = resolve_dep_ref(mapping.dependency_col_id[0], col_id_to_computed_idx, self.delta_agg_col_count)?;
+        let delta_ref = resolve_dep_ref(
+            mapping.dependency_col_id[0],
+            col_id_to_computed_idx,
+            self.delta_agg_col_count,
+        )?;
         let delta_col_id = mapping.dependency_col_id[0];
-        validate_dep_ref_source(delta_ref, DepRefSource::FromInput)
-            .map_err(|e| annotate(e, format!("SUM mapping delta dependency col {delta_col_id}")))?;
+        validate_dep_ref_source(delta_ref, DepRefSource::FromInput).map_err(|e| {
+            annotate(
+                e,
+                format!("SUM mapping delta dependency col {delta_col_id}"),
+            )
+        })?;
         let delta_tp = resolve_field_type_by_col_id(delta_col_id, child_types)
             .map_err(|e| annotate(e, format!("SUM mapping dependency col {delta_col_id}")))?;
         let ret_tp = resolve_field_type_by_col_id(output_col_id, child_types)
@@ -127,14 +150,31 @@ impl Exec<'_> {
 
         let mut count_ref = DepRef::default();
         if is_nullable_sum {
-            count_ref = resolve_dep_ref(mapping.dependency_col_id[1], col_id_to_computed_idx, self.delta_agg_col_count)?;
+            count_ref = resolve_dep_ref(
+                mapping.dependency_col_id[1],
+                col_id_to_computed_idx,
+                self.delta_agg_col_count,
+            )?;
             let count_col_id = mapping.dependency_col_id[1];
-            validate_dep_ref_source(count_ref, DepRefSource::FromComputed)
-                .map_err(|e| annotate(e, format!("SUM mapping final-count dependency col {count_col_id}")))?;
-            let count_tp = resolve_field_type_by_col_id(count_col_id, child_types)
-                .map_err(|e| annotate(e, format!("SUM mapping count dependency col {count_col_id}")))?;
-            validate_signed_int_type(count_tp)
-                .map_err(|e| annotate(e, format!("SUM mapping count dependency col {count_col_id}")))?;
+            validate_dep_ref_source(count_ref, DepRefSource::FromComputed).map_err(|e| {
+                annotate(
+                    e,
+                    format!("SUM mapping final-count dependency col {count_col_id}"),
+                )
+            })?;
+            let count_tp =
+                resolve_field_type_by_col_id(count_col_id, child_types).map_err(|e| {
+                    annotate(
+                        e,
+                        format!("SUM mapping count dependency col {count_col_id}"),
+                    )
+                })?;
+            validate_signed_int_type(count_tp).map_err(|e| {
+                annotate(
+                    e,
+                    format!("SUM mapping count dependency col {count_col_id}"),
+                )
+            })?;
         }
 
         let kind = match ret_tp.eval_type() {
@@ -181,8 +221,8 @@ fn overflow(error: tidb_datatype::OverflowError) -> ExecError {
 
 /// Go `types.DecimalAdd`.
 fn decimal_add(old: &MyDecimal, delta: &MyDecimal) -> Result<MyDecimal, ExecError> {
-    let (sum, warning) =
-        tidb_datatype::Decimal::from_my_decimal(old).add_mysql(&tidb_datatype::Decimal::from_my_decimal(delta));
+    let (sum, warning) = tidb_datatype::Decimal::from_my_decimal(old)
+        .add_mysql(&tidb_datatype::Decimal::from_my_decimal(delta));
     if let Some(warning) = warning {
         return Err(err(format!("{warning:?}")));
     }
@@ -194,16 +234,22 @@ impl SumMerger {
     fn add(&self, cols: &SumMergeColumns<'_>, row_idx: usize) -> Result<SumValue, ExecError> {
         Ok(match self.kind {
             SumKind::Int => SumValue::Int(
-                tidb_datatype::add_int64(cols.old_col.get_int64(row_idx), cols.delta_col.get_int64(row_idx))
-                    .map_err(overflow)?,
+                tidb_datatype::add_int64(
+                    cols.old_col.get_int64(row_idx),
+                    cols.delta_col.get_int64(row_idx),
+                )
+                .map_err(overflow)?,
             ),
             SumKind::Uint => SumValue::Uint(
-                tidb_datatype::add_integer(cols.old_col.get_uint64(row_idx), cols.delta_col.get_int64(row_idx))
-                    .map_err(overflow)?,
+                tidb_datatype::add_integer(
+                    cols.old_col.get_uint64(row_idx),
+                    cols.delta_col.get_int64(row_idx),
+                )
+                .map_err(overflow)?,
             ),
-            SumKind::Float64 => {
-                SumValue::Float64(cols.old_col.get_float64(row_idx) + cols.delta_col.get_float64(row_idx))
-            }
+            SumKind::Float64 => SumValue::Float64(
+                cols.old_col.get_float64(row_idx) + cols.delta_col.get_float64(row_idx),
+            ),
             SumKind::Decimal => SumValue::Decimal(decimal_add(
                 &cols.old_col.get_my_decimal(row_idx),
                 &cols.delta_col.get_my_decimal(row_idx),
@@ -212,13 +258,18 @@ impl SumMerger {
     }
 
     /// The delta value alone (the old value is NULL).
-    fn delta_only(&self, cols: &SumMergeColumns<'_>, row_idx: usize) -> Result<SumValue, ExecError> {
+    fn delta_only(
+        &self,
+        cols: &SumMergeColumns<'_>,
+        row_idx: usize,
+    ) -> Result<SumValue, ExecError> {
         Ok(match self.kind {
             SumKind::Int => SumValue::Int(cols.delta_col.get_int64(row_idx)),
             // Go `types.AddInteger(0, delta)`.
-            SumKind::Uint => {
-                SumValue::Uint(tidb_datatype::add_integer(0, cols.delta_col.get_int64(row_idx)).map_err(overflow)?)
-            }
+            SumKind::Uint => SumValue::Uint(
+                tidb_datatype::add_integer(0, cols.delta_col.get_int64(row_idx))
+                    .map_err(overflow)?,
+            ),
             SumKind::Float64 => SumValue::Float64(cols.delta_col.get_float64(row_idx)),
             SumKind::Decimal => SumValue::Decimal(cols.delta_col.get_my_decimal(row_idx)),
         })

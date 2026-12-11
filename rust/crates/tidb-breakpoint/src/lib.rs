@@ -35,13 +35,16 @@ fn inject_value(value: Option<&(dyn Any + Send + Sync)>, name: &str) {
     {
         // Go's `failpoint.Inject(name, ...)` in this package: failpoint-ctl
         // names it under the package path.
-        tidb_failpoint::inject(&format!("github.com/pingcap/tidb/pkg/util/breakpoint/{name}"), |_| {
-            if let Some(callback) =
-                value.and_then(|value| value.downcast_ref::<NotifyBreakPointFunc>())
-            {
-                callback(name.to_owned());
-            }
-        });
+        tidb_failpoint::inject(
+            &format!("github.com/pingcap/tidb/pkg/util/breakpoint/{name}"),
+            |_| {
+                if let Some(callback) =
+                    value.and_then(|value| value.downcast_ref::<NotifyBreakPointFunc>())
+                {
+                    callback(name.to_owned());
+                }
+            },
+        );
     }
     #[cfg(not(feature = "failpoints"))]
     let _ = (value, name);

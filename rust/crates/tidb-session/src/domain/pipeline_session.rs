@@ -19,7 +19,9 @@
 
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, UNSPECIFIED_LENGTH};
-use tidb_executor::adapter::{col_names_to_result_fields, ResultFieldMetadata, ResultFieldTypeMetadata};
+use tidb_executor::adapter::{
+    col_names_to_result_fields, ResultFieldMetadata, ResultFieldTypeMetadata,
+};
 
 use crate::SessionRecordSet;
 
@@ -37,15 +39,11 @@ use crate::domain::resultset_source::{ResultSetSource, StatementStatus};
 /// binary-collation comparison against a `utf8mb4` column, which this tier
 /// evaluates locally after fetching the whole scanned range instead of
 /// pushing it to the coprocessor (TPC-C ORDER_STATUS by customer name).
-pub fn prepared_parameters(
-    values: &[tidb_param::PreparedValue],
-) -> Vec<tidb_datatype::Datum> {
+pub fn prepared_parameters(values: &[tidb_param::PreparedValue]) -> Vec<tidb_datatype::Datum> {
     values
         .iter()
         .map(|value| match value {
-            tidb_param::PreparedValue::SignedLongLong(value) => {
-                tidb_datatype::Datum::Int(*value)
-            }
+            tidb_param::PreparedValue::SignedLongLong(value) => tidb_datatype::Datum::Int(*value),
             tidb_param::PreparedValue::UnsignedLongLong(value) => {
                 tidb_datatype::Datum::UInt(*value)
             }
@@ -202,10 +200,7 @@ impl ResultSetSource for PreparedRecordSet<'_> {
             .map_err(|error| error.to_mysql_error())
     }
 
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+    fn next_batch(&mut self, max_rows: usize) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
         let mut chunk = self.state.new_chunk();
         chunk.set_required_rows(max_rows as isize, max_rows);
         self.next_chunk(&mut chunk)?;
@@ -232,7 +227,6 @@ impl ResultSetSource for PreparedRecordSet<'_> {
     fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration) {
         self.state.add_write_sql_resp_duration(duration);
     }
-
 }
 
 /// A fully materialized result-set source: the pipeline returns complete row
@@ -296,10 +290,7 @@ impl ResultSetSource for MaterializedResultSetSource {
         &self.field_types
     }
 
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+    fn next_batch(&mut self, max_rows: usize) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
         Ok(self.rows.by_ref().take(max_rows.max(1)).collect())
     }
 

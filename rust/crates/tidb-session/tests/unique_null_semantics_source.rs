@@ -12,7 +12,9 @@ fn multiple_nulls_pass_a_real_duplicate_fails() {
     session
         .run("create table t (a int primary key, b int unique)")
         .unwrap();
-    session.run("insert into t values (1, NULL), (2, NULL)").unwrap();
+    session
+        .run("insert into t values (1, NULL), (2, NULL)")
+        .unwrap();
     assert_eq!(
         rows(&mut session, "select a, b from t order by a"),
         "1|NULL;2|NULL",
@@ -24,7 +26,9 @@ fn multiple_nulls_pass_a_real_duplicate_fails() {
         .run("insert into t values (4, 1)")
         .expect_err("the second b=1 is a real duplicate");
     assert!(
-        error.to_string().contains("Duplicate entry '1' for key 't.b'"),
+        error
+            .to_string()
+            .contains("Duplicate entry '1' for key 't.b'"),
         "{error}"
     );
     assert_eq!(

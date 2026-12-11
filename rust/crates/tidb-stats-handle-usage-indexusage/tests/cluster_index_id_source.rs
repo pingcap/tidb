@@ -17,7 +17,9 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-use tidb_stats_handle_usage_indexusage::cluster_index_id::{cluster_index_id, ClusterIndexTableInfo, IndexInfo};
+use tidb_stats_handle_usage_indexusage::cluster_index_id::{
+    cluster_index_id, ClusterIndexTableInfo, IndexInfo,
+};
 
 #[test]
 fn cluster_index_id_matches_source_table_matrix() {

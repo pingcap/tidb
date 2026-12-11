@@ -38,12 +38,15 @@ use tidb_proto::perftools::profiles as protos;
 use flamegraph::{FlamegraphCollector, FlamegraphNode};
 
 /// Go `CPUProfileInterval`: how long the CPU profile samples.
-pub static CPU_PROFILE_INTERVAL: std::sync::RwLock<Duration> = std::sync::RwLock::new(Duration::from_secs(30));
+pub static CPU_PROFILE_INTERVAL: std::sync::RwLock<Duration> =
+    std::sync::RwLock::new(Duration::from_secs(30));
 
 /// Go `CPUProfileInterval`'s current value.
 #[must_use]
 pub fn cpu_profile_interval() -> Duration {
-    *CPU_PROFILE_INTERVAL.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    *CPU_PROFILE_INTERVAL
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Go `profile.Parse`: a gzipped or plain `profile.proto`.
@@ -128,7 +131,9 @@ impl Collector {
             let Some(col_index) = goroutine.find(':') else {
                 return Err("goroutine incompatible with current go version".to_owned());
             };
-            let header = goroutine.get("goroutine".len() + 1..col_index).unwrap_or_default();
+            let header = goroutine
+                .get("goroutine".len() + 1..col_index)
+                .unwrap_or_default();
             let headers: Vec<&str> = header.trim().splitn(2, ' ').collect();
             if headers.len() != 2 {
                 return Err(format!("incompatible goroutine headers: {header}"));
@@ -146,9 +151,17 @@ impl Collector {
                 let identifier = if i == 0 {
                     func.to_owned()
                 } else if i == frames - 1 {
-                    format!("{}{}{func}", tidb_texttree::TREE_LAST_NODE, tidb_texttree::TREE_NODE_IDENTIFIER)
+                    format!(
+                        "{}{}{func}",
+                        tidb_texttree::TREE_LAST_NODE,
+                        tidb_texttree::TREE_NODE_IDENTIFIER
+                    )
                 } else {
-                    format!("{}{}{func}", tidb_texttree::TREE_MIDDLE_NODE, tidb_texttree::TREE_NODE_IDENTIFIER)
+                    format!(
+                        "{}{}{func}",
+                        tidb_texttree::TREE_MIDDLE_NODE,
+                        tidb_texttree::TREE_NODE_IDENTIFIER
+                    )
                 };
                 rows.push(vec![
                     Datum::new_string_datum(identifier),

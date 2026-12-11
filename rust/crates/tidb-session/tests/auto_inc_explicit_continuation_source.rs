@@ -17,5 +17,8 @@ fn implicit_insert_continues_after_explicit() {
     session.run("insert into t (v) values (3)").unwrap();
 
     // The implicit insert rebases to 11 (Go: max explicit id + 1).
-    assert_eq!(rows(&mut session, "select id from t order by id"), "1;10;11");
+    assert_eq!(
+        rows(&mut session, "select id from t order by id"),
+        "1;10;11"
+    );
 }

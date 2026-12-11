@@ -37,7 +37,10 @@ pub struct CorrelateSolver;
 
 impl CorrelateSolver {
     /// Go `(*CorrelateSolver).correlate`.
-    fn correlate(ctx: &RuleContext<'_>, mut p: LogicalPlan) -> Result<(LogicalPlan, bool), PlanError> {
+    fn correlate(
+        ctx: &RuleContext<'_>,
+        mut p: LogicalPlan,
+    ) -> Result<(LogicalPlan, bool), PlanError> {
         if matches!(p, LogicalPlan::CTE(_)) {
             return Ok((p, false));
         }
@@ -68,8 +71,14 @@ impl CorrelateSolver {
             return Ok((p, plan_changed));
         }
 
-        let left_schema = join.base.children()[0].schema().cloned().unwrap_or_default();
-        let right_schema = join.base.children()[1].schema().cloned().unwrap_or_default();
+        let left_schema = join.base.children()[0]
+            .schema()
+            .cloned()
+            .unwrap_or_default();
+        let right_schema = join.base.children()[1]
+            .schema()
+            .cloned()
+            .unwrap_or_default();
 
         // A NULL on either side of a LeftOuterSemi / AntiLeftOuterSemi key
         // answers NULL, which the correlated filter cannot.
@@ -78,7 +87,8 @@ impl CorrelateSolver {
             LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi
         ) {
             for eq_cond in &join.equal_conditions {
-                let Some((left_col, right_col)) = join_key_columns(eq_cond, &left_schema, &right_schema)
+                let Some((left_col, right_col)) =
+                    join_key_columns(eq_cond, &left_schema, &right_schema)
                 else {
                     return Ok((p, plan_changed));
                 };
@@ -114,7 +124,8 @@ impl CorrelateSolver {
         );
         sel.base.set_children(vec![cloned_inner]);
 
-        let Ok((_, mut inner_plan)) = LogicalPlan::Selection(sel).predicate_push_down(ctx, Vec::new())
+        let Ok((_, mut inner_plan)) =
+            LogicalPlan::Selection(sel).predicate_push_down(ctx, Vec::new())
         else {
             return Ok((p, plan_changed));
         };
@@ -135,7 +146,8 @@ impl CorrelateSolver {
             unreachable!("the plan was matched as a join above");
         };
         let mut base = BaseLogicalPlan::new(ctx.allocator, LogicalApply::TYPE, query_block_offset);
-        base.base.set_schema_shared(join.base.base.schema_shared().cloned());
+        base.base
+            .set_schema_shared(join.base.base.schema_shared().cloned());
         base.base
             .set_output_names_shared(join.base.base.output_names_shared().cloned());
         let left = join.base.children_mut().swap_remove(0);
@@ -165,7 +177,8 @@ impl CorrelateSolver {
         left_schema: &Schema,
         right_schema: &Schema,
     ) -> Result<Option<(Expression, CorrelatedColumn)>, PlanError> {
-        let Some((left_col, right_col)) = join_key_columns(eq_cond, left_schema, right_schema) else {
+        let Some((left_col, right_col)) = join_key_columns(eq_cond, left_schema, right_schema)
+        else {
             return Ok(None);
         };
         let cor_col = CorrelatedColumn::new(left_col.clone());
@@ -210,7 +223,10 @@ fn join_key_columns<'a>(
     right_schema: &'a Schema,
 ) -> Option<(&'a Column, &'a Column)> {
     let (col0, col1) = is_col_op_col(eq_cond)?;
-    match (left_schema.retrieve_column(col0), right_schema.retrieve_column(col1)) {
+    match (
+        left_schema.retrieve_column(col0),
+        right_schema.retrieve_column(col1),
+    ) {
         (Some(left_col), Some(right_col)) => Some((left_col, right_col)),
         _ => Some((
             left_schema.retrieve_column(col1)?,

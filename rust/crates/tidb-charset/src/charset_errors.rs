@@ -22,9 +22,9 @@
 
 use std::sync::LazyLock;
 
+use tidb_mysql::errors::errcode;
 use tidb_terror::catalog_support::{std_err, Class};
 use tidb_terror::TerrorError;
-use tidb_mysql::errors::errcode;
 
 /// Source `parser/charset.ErrInvalidCharacterString` (`pkg/parser/charset/encoding_base.go:29`).
 pub static ERR_INVALID_CHARACTER_STRING: LazyLock<TerrorError> =
@@ -52,9 +52,7 @@ mod go_class_code_tests {
             "charset::ERR_INVALID_CHARACTER_STRING"
         );
         assert_eq!(
-            super::ERR_INVALID_CHARACTER_STRING
-                .code()
-                .value(),
+            super::ERR_INVALID_CHARACTER_STRING.code().value(),
             errcode::ErrInvalidCharacterString as isize,
             "charset::ERR_INVALID_CHARACTER_STRING"
         );
@@ -74,9 +72,7 @@ mod go_class_code_tests {
             "charset::ERR_COLLATION_CHARSET_MISMATCH"
         );
         assert_eq!(
-            super::ERR_COLLATION_CHARSET_MISMATCH
-                .code()
-                .value(),
+            super::ERR_COLLATION_CHARSET_MISMATCH.code().value(),
             errcode::ErrCollationCharsetMismatch as isize,
             "charset::ERR_COLLATION_CHARSET_MISMATCH"
         );

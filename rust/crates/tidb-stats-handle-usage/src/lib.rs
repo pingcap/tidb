@@ -76,7 +76,6 @@ pub fn prepare_delta_updates(
     updates
 }
 
-
 /// Go `StatsUsage`.
 #[derive(Default)]
 pub struct StatsUsage {
@@ -633,7 +632,10 @@ mod tests {
             target: &deltas,
             delta: deltas.get_delta_and_reset(),
         };
-        assert_eq!(pending.collect_pending_stats_delta_table_ids(&[3, 2, 3, 1]), vec![1, 3]);
+        assert_eq!(
+            pending.collect_pending_stats_delta_table_ids(&[3, 2, 3, 1]),
+            vec![1, 3]
+        );
     }
 
     #[test]

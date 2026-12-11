@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `plugin.errInvalidPluginID` (`pkg/plugin/errors.go:23`).
 pub static ERR_INVALID_PLUGIN_ID: LazyLock<TerrorError> =
@@ -111,9 +111,7 @@ mod go_class_code_tests {
             "plugin::ERR_REQUIRE_VERSION_CHECK_FAIL"
         );
         assert_eq!(
-            super::ERR_REQUIRE_VERSION_CHECK_FAIL
-                .code()
-                .value(),
+            super::ERR_REQUIRE_VERSION_CHECK_FAIL.code().value(),
             errcode::ErrRequireVersionCheckFail as isize,
             "plugin::ERR_REQUIRE_VERSION_CHECK_FAIL"
         );

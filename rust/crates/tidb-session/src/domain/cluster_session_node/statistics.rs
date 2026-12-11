@@ -11,15 +11,15 @@
 //! below).
 
 use std::sync::Arc;
-use tidb_executor::cluster_analyze::AnalyzeStatement;
-use tidb_executor_lockstats::ClusterStatsLockStatement;
 use tidb_executor::analyze::exec::AnalyzeExec as _;
 use tidb_executor::analyze::panic_recovery::recover_analyze_panic;
+use tidb_executor::cluster_analyze::AnalyzeStatement;
 use tidb_executor::stats_exec::StatsExec as _;
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
+use tidb_executor_lockstats::ClusterStatsLockStatement;
 
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_executor::ddl_exec::WriteOutcome;
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 use super::ClusterServerSession;
 use tidb_executor::stats_exec::FlushStatsDeltaTargets;
@@ -55,8 +55,7 @@ impl<'s> ClusterServerSession<'s> {
     /// Applies client-transferred LOAD STATS bytes through the cluster handle.
     pub(super) fn run_load_stats(&mut self, data: &[u8]) -> Result<WriteOutcome, SqlQueryError> {
         let service = self.stats_statement_service();
-        self
-            .session
+        self.session
             .run_load_stats(data, service.as_ref())
             .map_err(super::map_error)?;
         Ok(NO_ROWS)
@@ -67,8 +66,7 @@ impl<'s> ClusterServerSession<'s> {
         targets: &FlushStatsDeltaTargets,
     ) -> Result<WriteOutcome, SqlQueryError> {
         let service = self.stats_statement_service();
-        self
-            .session
+        self.session
             .run_flush_stats_delta(targets, service.as_ref())
             .map_err(super::map_error)?;
         Ok(NO_ROWS)
@@ -80,8 +78,7 @@ impl<'s> ClusterServerSession<'s> {
         refresh: &tidb_ast::RefreshStatsStmt,
     ) -> Result<WriteOutcome, SqlQueryError> {
         let service = self.stats_statement_service();
-        self
-            .session
+        self.session
             .run_refresh_stats(refresh, service.as_ref())
             .map_err(super::map_error)?;
         Ok(NO_ROWS)
@@ -98,8 +95,7 @@ impl<'s> ClusterServerSession<'s> {
         physical_ids: &[i64],
     ) -> Result<WriteOutcome, SqlQueryError> {
         let service = self.stats_statement_service();
-        self
-            .session
+        self.session
             .run_drop_stats(physical_ids, service.as_ref())
             .map_err(super::map_error)?;
         Ok(NO_ROWS)
@@ -110,8 +106,7 @@ impl<'s> ClusterServerSession<'s> {
         statement: &ClusterStatsLockStatement,
     ) -> Result<WriteOutcome, SqlQueryError> {
         let service = self.stats_statement_service();
-        self
-            .session
+        self.session
             .run_stats_lock(statement, service.as_ref())
             .map_err(super::map_error)?;
         Ok(NO_ROWS)
@@ -154,7 +149,9 @@ pub(super) struct ClusterAnalyzePlanService {
 }
 
 /// The domain's [`ClusterAnalyzePlanService`].
-pub(super) fn analyze_plan_service(domain: &super::Domain) -> Arc<dyn crate::domain_services::AnalyzePlanService + Send + Sync> {
+pub(super) fn analyze_plan_service(
+    domain: &super::Domain,
+) -> Arc<dyn crate::domain_services::AnalyzePlanService + Send + Sync> {
     Arc::new(ClusterAnalyzePlanService {
         stats: Arc::clone(&domain.stats),
         session_pool: domain
@@ -165,7 +162,10 @@ pub(super) fn analyze_plan_service(domain: &super::Domain) -> Arc<dyn crate::dom
 }
 
 impl crate::domain_services::AnalyzePlanService for ClusterAnalyzePlanService {
-    fn get_predicate_columns(&self, table: &tidb_model::TableInfo) -> Result<Vec<i64>, tidb_driver_error::DriverError> {
+    fn get_predicate_columns(
+        &self,
+        table: &tidb_model::TableInfo,
+    ) -> Result<Vec<i64>, tidb_driver_error::DriverError> {
         let mut columns = Vec::new();
         tidb_stats_handle_storage::stats_read_writer::StatsSessionPool::call_with_sctx(
             &tidb_domain_core::sys_session::StatsPool {
@@ -185,20 +185,29 @@ impl crate::domain_services::AnalyzePlanService for ClusterAnalyzePlanService {
         Ok(columns)
     }
 
-    fn analyze_version_matches(&self, physical_id: i64, table: &tidb_model::TableInfo, version: i64) -> bool {
+    fn analyze_version_matches(
+        &self,
+        physical_id: i64,
+        table: &tidb_model::TableInfo,
+        version: i64,
+    ) -> bool {
         // Go master `tableStatsVersionChecker` (48db2c32147) reads the cache
         // with `GetNonPseudoPhysicalTableStats`: a miss creates no pseudo
         // table, and missing stats match any version, as pseudo ones do.
-        let stats = self.stats.get_physical_table_stats(physical_id, table.partition.is_some(), false, || {
-            tidb_stats::pseudo_table(table, false, true)
-        });
+        let stats = self.stats.get_physical_table_stats(
+            physical_id,
+            table.partition.is_some(),
+            false,
+            || tidb_stats::pseudo_table(table, false, true),
+        );
         tidb_stats::analyze_version_policy::analyze_version_matches(
-            stats.as_ref().map(|stats| i64::from(stats.hist_coll.stats_version)),
+            stats
+                .as_ref()
+                .map(|stats| i64::from(stats.hist_coll.stats_version)),
             stats.as_ref().is_some_and(|stats| stats.hist_coll.pseudo),
             version,
         )
     }
-
 }
 
 /// The cluster analyzer as the session's [`AnalyzeService`], for the
@@ -250,9 +259,8 @@ pub(super) fn analyze_service_over(
 /// [`StatsStatementService`]: crate::stats_statement_service::StatsStatementService
 pub(super) fn stats_statement_service(
     domain: &super::Domain,
-) -> crate::domain_services::StatementService<
-    dyn tidb_executor::stats_exec::StatsStatementService,
-> {
+) -> crate::domain_services::StatementService<dyn tidb_executor::stats_exec::StatsStatementService>
+{
     let stats_usage = Arc::clone(&domain.stats_usage);
     let catalog = Arc::clone(&domain.catalog);
     let stats = Arc::clone(&domain.stats);
@@ -314,11 +322,14 @@ impl tidb_executor::analyze::exec::AnalyzeService for ClusterAnalyzeService {
         &self,
         plan: &tidb_planner::plan_builder::analyze::Analyze,
         vars: &AnalyzeStatement,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_driver_error::DriverError> {
+    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_driver_error::DriverError>
+    {
         // Go `statsHandle`'s `StatsAnalyze` analyze-job methods.
         let jobs = tidb_stats_handle_autoanalyze::analyze_jobs::StatsAnalyzeJobs::new(
             self.session_pool.clone().map(|pool| {
-                pool as Arc<dyn tidb_syssession::Pool<dyn tidb_domain_core::sys_session::DomainSysSession>>
+                pool as Arc<
+                    dyn tidb_syssession::Pool<dyn tidb_domain_core::sys_session::DomainSysSession>,
+                >
             }),
             self.instance.clone(),
             self.connection_id,
@@ -389,14 +400,15 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
         db: &str,
         table: &str,
     ) -> Result<Option<tidb_stats_util::JsonTable>, tidb_driver_error::DriverError> {
-        let domain = self
-            .domain
-            .upgrade()
-            .ok_or_else(|| tidb_driver_error::DriverError::unsupported("the node's domain is closed"))?;
+        let domain = self.domain.upgrade().ok_or_else(|| {
+            tidb_driver_error::DriverError::unsupported("the node's domain is closed")
+        })?;
         // Go `is.TableByName` on the domain's latest schema.
         let catalog = self.catalog.get_latest();
         let (_, info) = catalog.table_info_by_name(db, table).ok_or_else(|| {
-            tidb_driver_error::DriverError::unsupported(format!("[schema:1146]Table '{db}.{table}' doesn't exist"))
+            tidb_driver_error::DriverError::unsupported(format!(
+                "[schema:1146]Table '{db}.{table}' doesn't exist"
+            ))
         })?;
         let info = info.read().clone();
         drop(catalog);
@@ -412,7 +424,9 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
     ) -> Result<Option<(Vec<String>, Vec<String>)>, tidb_driver_error::DriverError> {
         let catalog = self.catalog.get_latest();
         let (_, info) = catalog.table_info_by_name(db, table).ok_or_else(|| {
-            tidb_driver_error::DriverError::unsupported(format!("[schema:1146]Table '{db}.{table}' doesn't exist"))
+            tidb_driver_error::DriverError::unsupported(format!(
+                "[schema:1146]Table '{db}.{table}' doesn't exist"
+            ))
         })?;
         let table_id = info.read().id;
         drop(catalog);
@@ -422,14 +436,28 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
         };
         let mut indices = Vec::new();
         stats.hist_coll.for_each_index(|_, index| {
-            let name = index.info.as_ref().map(|info| info.read().name.original().to_owned()).unwrap_or_default();
-            indices.push(format!("{name}={}", index.stats_loaded_status.status_to_string()));
+            let name = index
+                .info
+                .as_ref()
+                .map(|info| info.read().name.original().to_owned())
+                .unwrap_or_default();
+            indices.push(format!(
+                "{name}={}",
+                index.stats_loaded_status.status_to_string()
+            ));
             false
         });
         let mut columns = Vec::new();
         stats.hist_coll.for_each_column(|_, column| {
-            let name = column.info.as_ref().map(|info| info.read().name.original().to_owned()).unwrap_or_default();
-            columns.push(format!("{name}={}", column.stats_loaded_status.status_to_string()));
+            let name = column
+                .info
+                .as_ref()
+                .map(|info| info.read().name.original().to_owned())
+                .unwrap_or_default();
+            columns.push(format!(
+                "{name}={}",
+                column.stats_loaded_status.status_to_string()
+            ));
             false
         });
         Ok(Some((indices, columns)))
@@ -464,7 +492,9 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
         )
         .map_err(tidb_driver_error::DriverError::unsupported)?;
         let snapshot = tidb_stats_handle::bootstrap::init_stats(
-            Arc::new(tidb_domain_core::sys_session::OwnedStatsPool(Arc::clone(pool))),
+            Arc::new(tidb_domain_core::sys_session::OwnedStatsPool(Arc::clone(
+                pool,
+            ))),
             &targets,
             table_ids,
             mode,
@@ -478,7 +508,8 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
         } else {
             for (table_id, state) in snapshot {
                 if let Some(table) = state.loaded() {
-                    self.stats.publish_analyzed_table(table_id, Arc::clone(table));
+                    self.stats
+                        .publish_analyzed_table(table_id, Arc::clone(table));
                 }
             }
         }
@@ -502,11 +533,15 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
     ) -> Result<String, tidb_driver_error::DriverError> {
         // Go `LockExec.Next`: the tables resolve against the domain's latest
         // schema (`do.InfoSchema()`) before the handle's transaction.
-        let request = statement.resolve(&self.catalog.get_latest()).map_err(|error| {
-            into_driver_error(
-                tidb_stats_handle_lockstats::cluster_stats_lock::cluster_stats_lock_error(error),
-            )
-        })?;
+        let request = statement
+            .resolve(&self.catalog.get_latest())
+            .map_err(|error| {
+                into_driver_error(
+                    tidb_stats_handle_lockstats::cluster_stats_lock::cluster_stats_lock_error(
+                        error,
+                    ),
+                )
+            })?;
         let session_pool = self.session_pool.as_ref().ok_or_else(|| {
             tidb_driver_error::DriverError::unsupported("the node's domain is closed")
         })?;
@@ -517,7 +552,10 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
         .map_err(|error| into_driver_error(stats_session_sql_error(error)))
     }
 
-    fn load_stats(&self, json: &tidb_stats_util::JsonTable) -> Result<(), tidb_driver_error::DriverError> {
+    fn load_stats(
+        &self,
+        json: &tidb_stats_util::JsonTable,
+    ) -> Result<(), tidb_driver_error::DriverError> {
         // Go's LOAD STATS path logs nothing on success.
         self.analyze
             .load_stats(

@@ -19,13 +19,13 @@
 
 use tidb_ast::{
     AdminBindingControlKind, AdminCheckHandleRange, AdminCheckStmt, AdminChecksumStmt,
-    CleanupTableLockStmt, AdminRecoverIndexStmt, AdminReloadKind, AdminShowDdlJobQueriesStmt,
-    AdminShowDdlJobsStmt, AdminShowNextRowIdStmt, AdminShowSlowMode, AdminShowSlowStmt,
-    AdminShowSlowTopScope, AdminStmt, BdrRole,
+    AdminRecoverIndexStmt, AdminReloadKind, AdminShowDdlJobQueriesStmt, AdminShowDdlJobsStmt,
+    AdminShowNextRowIdStmt, AdminShowSlowMode, AdminShowSlowStmt, AdminShowSlowTopScope, AdminStmt,
+    BdrRole, CleanupTableLockStmt,
 };
 use tidb_lexer::TokenKind;
 
-use crate::{ParseError, PResult, Parser};
+use crate::{PResult, ParseError, Parser};
 
 #[path = "admin/ddl_job_alter.rs"]
 mod ddl_job_alter;

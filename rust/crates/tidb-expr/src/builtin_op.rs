@@ -15,9 +15,7 @@
 //! `pkg/expression/builtin_op.go`: the logic, bit, truth-test, unary and
 //! `IS NULL` function classes, and `wrapWithIsTrue` (`expression.go`).
 
-use crate::builtin::{
-    new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass,
-};
+use crate::builtin::{new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass};
 use crate::expr_util::traits::is_logical_op;
 use crate::expression::Expression;
 use crate::wrap_cast::type_of;
@@ -71,7 +69,8 @@ fn logic_function(
     // Go's wrapWithIsTrue returns each integer argument unchanged.
     // Keep that common case in its existing slice.
     let args = if args.iter().all(|arg| {
-        arg.static_type().is_some_and(|tp| tp.eval_type() == EvalType::Int)
+        arg.static_type()
+            .is_some_and(|tp| tp.eval_type() == EvalType::Int)
     }) {
         args
     } else {
@@ -292,7 +291,10 @@ impl FunctionClass for UnaryNotFunctionClass {
         args: Vec<Expression>,
     ) -> Result<BaseBuiltinFunc, EvalError> {
         let mut arg_tp = type_of(&args[0]).eval_type();
-        if matches!(arg_tp, EvalType::Timestamp | EvalType::Datetime | EvalType::Duration) {
+        if matches!(
+            arg_tp,
+            EvalType::Timestamp | EvalType::Datetime | EvalType::Duration
+        ) {
             arg_tp = EvalType::Int;
         } else if arg_tp == EvalType::String {
             arg_tp = EvalType::Real;
@@ -366,7 +368,8 @@ impl FunctionClass for UnaryMinusFunctionClass {
             args[0],
             Expression::Column(_) | Expression::CorrelatedColumn(_)
         );
-        let build = |args, tp: EvalType| new_base_builtin_func_with_tp(ctx, FUNC_NAME, args, tp, &[tp]);
+        let build =
+            |args, tp: EvalType| new_base_builtin_func_with_tp(ctx, FUNC_NAME, args, tp, &[tp]);
 
         let eval_type = arg_expr_tp.eval_type();
         let mut bf = match eval_type {
@@ -465,10 +468,7 @@ mod argument_tests {
     use tidb_datatype::FieldType;
 
     use super::*;
-    use crate::{
-        builtin::UnfoldedBuildContext,
-        column::Column,
-    };
+    use crate::{builtin::UnfoldedBuildContext, column::Column};
 
     #[test]
     fn logical_strings_and_enum_integer_casts_keep_their_conversions() {
@@ -497,11 +497,9 @@ mod argument_tests {
             &[EvalType::Int, EvalType::Int],
         )
         .unwrap();
-        assert!(
-            cast.args[0]
-                .static_type()
-                .unwrap()
-                .has_flag(FieldTypeFlags::ENUM_SET_AS_INT)
-        );
+        assert!(cast.args[0]
+            .static_type()
+            .unwrap()
+            .has_flag(FieldTypeFlags::ENUM_SET_AS_INT));
     }
 }

@@ -14,11 +14,11 @@
 
 //! Behavioral tests retained from the Go source inventory.
 
-use tidb_planner_costusage::CostVer2;
 use tidb_planner::plan_cost_ver2::{
     index_scan_cost, reader_cost, table_scan_cost, CostFactorVars, TableScanInput, Ver2Factors,
 };
 use tidb_planner_core_operator_logicalop::data_source::TableScanPenaltyInput;
+use tidb_planner_costusage::CostVer2;
 
 /// Rows of the analyzed fixture table (`insert into t values` ×5,
 /// hint_test.go:368-369).
@@ -162,7 +162,11 @@ impl ScenarioPair {
     }
 }
 
-fn assert_baseline_cheaper(shape: impl Fn(&CostFactorVars) -> CostVer2, baseline: &CostFactorVars, hinted: &CostFactorVars) {
+fn assert_baseline_cheaper(
+    shape: impl Fn(&CostFactorVars) -> CostVer2,
+    baseline: &CostFactorVars,
+    hinted: &CostFactorVars,
+) {
     let base_total = shape(baseline);
     let hint_total = shape(hinted);
     assert!(

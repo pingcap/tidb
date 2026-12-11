@@ -38,14 +38,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_datatype::Datum;
 use tidb_expr::column::Column;
-use tidb_expr::grouping_sets::{GroupingSet, GroupingSets};
 use tidb_expr::constant::Constant;
 use tidb_expr::expression::{CorrelatedColumn, Expression};
+use tidb_expr::grouping_sets::{GroupingSet, GroupingSets};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::extract_cor_columns;
 
-use tidb_planner_cascades_base::{new_hash_equaler, Hasher, NIL_FLAG, NOT_NIL_FLAG};
 use crate::{schema_producer, BaseLogicalPlan};
+use tidb_planner_cascades_base::{new_hash_equaler, Hasher, NIL_FLAG, NOT_NIL_FLAG};
 use tidb_planner_core_base::PlanError;
 
 /// Go `tipb.GroupingMode`, which `LogicalExpand.GroupingMode` carries.
@@ -218,7 +218,9 @@ impl LogicalExpand {
         let (size, ids, id_to_gids) = self.rollup_grouping_sets.distinct_size();
         self.distinct_size = size as i64;
         self.rollup_grouping_ids = ids.unwrap_or_default();
-        self.rollup_id_to_gids = id_to_gids.map(|map| map.into_iter().collect()).unwrap_or_default();
+        self.rollup_id_to_gids = id_to_gids
+            .map(|map| map.into_iter().collect())
+            .unwrap_or_default();
     }
 
     /// Go `LogicalExpand.GenLevelProjections()` (`logical_expand.go:191`): one

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `br/pkg/operation`: the identity of one BR operation, which tags the
 //! lock files it writes into an external storage.
 
@@ -68,7 +67,9 @@ fn go_quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -90,7 +91,10 @@ impl Context {
             "BR operation started",
             &[
                 Field::new("operation_id", Value::Str(ctx.operation_id.clone())),
-                Field::new("operation_started_at", Value::Str(ctx.started_at.map(rfc3339).unwrap_or_default())),
+                Field::new(
+                    "operation_started_at",
+                    Value::Str(ctx.started_at.map(rfc3339).unwrap_or_default()),
+                ),
                 Field::new("host", Value::Str(host)),
                 Field::new("pid", Value::U64(u64::from(std::process::id()))),
                 Field::new("command", Value::Str(command.to_owned())),
@@ -119,7 +123,10 @@ impl Context {
         }
         match idx {
             Some(i) => value.clone_into(&mut self.hint_fields[i].value),
-            None => self.hint_fields.push(HintField { key: key.to_owned(), value: value.to_owned() }),
+            None => self.hint_fields.push(HintField {
+                key: key.to_owned(),
+                value: value.to_owned(),
+            }),
         }
     }
 
@@ -150,7 +157,11 @@ impl Context {
         if !hint.is_empty() {
             fields.push(format!("detail={}", go_quote(hint)));
         }
-        Ok(LockMetaInput { owner_id: self.operation_id.clone(), lock_type: resource.to_owned(), hint: fields.join(" ") })
+        Ok(LockMetaInput {
+            owner_id: self.operation_id.clone(),
+            lock_type: resource.to_owned(),
+            hint: fields.join(" "),
+        })
     }
 }
 
@@ -168,10 +179,16 @@ mod tests {
             hint_fields: Vec::new(),
         };
         ctx.set_hint_field("lineage_id", "123");
-        let meta = ctx.lock_meta(LOCK_RESOURCE_MIGRATION_READ, "test hint").unwrap();
+        let meta = ctx
+            .lock_meta(LOCK_RESOURCE_MIGRATION_READ, "test hint")
+            .unwrap();
         assert_eq!(meta.owner_id, "operation-id");
         assert_eq!(meta.lock_type, LOCK_RESOURCE_MIGRATION_READ);
-        assert!(meta.hint.starts_with("operation_started_at="), "{}", meta.hint);
+        assert!(
+            meta.hint.starts_with("operation_started_at="),
+            "{}",
+            meta.hint
+        );
         assert!(meta.hint.contains("lineage_id=123"), "{}", meta.hint);
         assert!(meta.hint.contains(r#"detail="test hint""#), "{}", meta.hint);
     }
@@ -180,10 +197,25 @@ mod tests {
     #[test]
     fn test_lock_meta_validation() {
         let cases = [
-            (Context::default(), LOCK_RESOURCE_MIGRATION_READ, "operation ID"),
-            (Context { operation_id: "operation-id".into(), ..Context::default() }, LOCK_RESOURCE_MIGRATION_READ, "operation started time"),
             (
-                Context { operation_id: "operation-id".into(), started_at: Some(SystemTime::now()), hint_fields: Vec::new() },
+                Context::default(),
+                LOCK_RESOURCE_MIGRATION_READ,
+                "operation ID",
+            ),
+            (
+                Context {
+                    operation_id: "operation-id".into(),
+                    ..Context::default()
+                },
+                LOCK_RESOURCE_MIGRATION_READ,
+                "operation started time",
+            ),
+            (
+                Context {
+                    operation_id: "operation-id".into(),
+                    started_at: Some(SystemTime::now()),
+                    hint_fields: Vec::new(),
+                },
                 "",
                 "resource type",
             ),

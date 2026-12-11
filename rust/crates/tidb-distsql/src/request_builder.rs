@@ -20,17 +20,21 @@
 //! payloads remain caller-owned bytes and TiKV routing/RPC remains explicitly
 //! outside this crate.
 
-use tidb_ranger::points::{full_int_range, full_not_null_range, full_range};
-use tidb_ranger::types::Range;
-use std::sync::Arc;
 use prost::bytes::Bytes;
-use tidb_tablecodec::table_key::encode_index_seek_key;
+use std::sync::Arc;
 use tidb_codec::encode_key;
-use tidb_tablecodec::table_key::encode_row_key;
 use tidb_datatype::Datum;
 use tidb_kv::{Handle, Key, ResourceGroupTagBuilder};
+use tidb_ranger::points::{full_int_range, full_not_null_range, full_range};
+use tidb_ranger::types::Range;
+use tidb_tablecodec::table_key::encode_index_seek_key;
+use tidb_tablecodec::table_key::encode_row_key;
 
-use crate::{DistSqlContext, IsolationLevel, KvRequestMetadata, PartitionIdAndRanges, ReadRequestBuilder, ReplicaReadType, RequestEnvelope, RequestSource, RequestType, StoreLabel, StoreType, TransportRequest, DC_LABEL_KEY, DEFAULT_DIST_SQL_CONCURRENCY, GLOBAL_REPLICA_SCOPE};
+use crate::{
+    DistSqlContext, IsolationLevel, KvRequestMetadata, PartitionIdAndRanges, ReadRequestBuilder,
+    ReplicaReadType, RequestEnvelope, RequestSource, RequestType, StoreLabel, StoreType,
+    TransportRequest, DC_LABEL_KEY, DEFAULT_DIST_SQL_CONCURRENCY, GLOBAL_REPLICA_SCOPE,
+};
 use tidb_kv::KeyRange;
 use tidb_kv::PartitionedKeyRanges;
 use tidb_kv::Priority;
@@ -135,11 +139,10 @@ impl RequestBuilder {
     }
 
     /// Wraps ordinary ranges as one non-partitioned source group.
-    pub fn set_non_partitioned_key_ranges(
-        &mut self,
-        key_ranges: Vec<KeyRange>,
-    ) -> &mut Self {
-        self.request.key_ranges = Some(Arc::new(PartitionedKeyRanges::new_non_partitioned(key_ranges)));
+    pub fn set_non_partitioned_key_ranges(&mut self, key_ranges: Vec<KeyRange>) -> &mut Self {
+        self.request.key_ranges = Some(Arc::new(PartitionedKeyRanges::new_non_partitioned(
+            key_ranges,
+        )));
         self
     }
 
@@ -149,9 +152,9 @@ impl RequestBuilder {
         key_ranges: Vec<KeyRange>,
         hints: Vec<usize>,
     ) -> &mut Self {
-        self.request.key_ranges = Some(Arc::new(PartitionedKeyRanges::new_non_partitioned_with_hints(
-            key_ranges, hints,
-        )));
+        self.request.key_ranges = Some(Arc::new(
+            PartitionedKeyRanges::new_non_partitioned_with_hints(key_ranges, hints),
+        ));
         self
     }
 
@@ -245,11 +248,7 @@ impl RequestBuilder {
     }
 
     /// Attaches a DAG shape and its already-marshalled source payload.
-    pub fn set_dag_request(
-        &mut self,
-        dag: RequestEnvelope,
-        data: impl Into<Vec<u8>>,
-    ) -> &mut Self {
+    pub fn set_dag_request(&mut self, dag: RequestEnvelope, data: impl Into<Vec<u8>>) -> &mut Self {
         if self.error.is_some() {
             return self;
         }
@@ -280,17 +279,23 @@ impl RequestBuilder {
         self.attach_dag_request(dag, data, Some(row_count_upper_bound))
     }
 
-    fn attach_dag_request(&mut self, dag: &RequestEnvelope, data: Bytes, row_count_upper_bound: Option<u64>) -> &mut Self {
+    fn attach_dag_request(
+        &mut self,
+        dag: &RequestEnvelope,
+        data: Bytes,
+        row_count_upper_bound: Option<u64>,
+    ) -> &mut Self {
         let partition_count = if dag.partition_count == 0 {
-            self
-                .request
+            self.request
                 .key_ranges
                 .as_ref()
                 .map_or(0, |ranges| ranges.partition_count())
         } else {
             dag.partition_count
         };
-        if let Some(concurrency) = dag.small_limit_concurrency_for(partition_count, row_count_upper_bound) {
+        if let Some(concurrency) =
+            dag.small_limit_concurrency_for(partition_count, row_count_upper_bound)
+        {
             self.request.concurrency = concurrency as isize;
         }
         self.request.request_type = RequestType::Dag;
@@ -543,14 +548,19 @@ impl RequestBuilder {
                 value: request.read_replica_scope.clone(),
             }];
         }
-        if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/distsql/assertRequestBuilderReplicaOption") {
+        if let Some(val) = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/distsql/assertRequestBuilderReplicaOption",
+        ) {
             let assert_scope = val.string();
-            if request.replica_read.is_closest_read() && assert_scope != request.read_replica_scope {
+            if request.replica_read.is_closest_read() && assert_scope != request.read_replica_scope
+            {
                 panic!("request builder get staleness option fail");
             }
         }
         if request.key_ranges.is_none() {
-            request.key_ranges = Some(Arc::new(PartitionedKeyRanges::new_non_partitioned(Vec::new())));
+            request.key_ranges = Some(Arc::new(PartitionedKeyRanges::new_non_partitioned(
+                Vec::new(),
+            )));
         }
 
         if let Some(single_scan) = self.dag_single_scan.take() {
@@ -802,9 +812,7 @@ pub fn common_handle_ranges_to_kv_ranges(
 /// Go `BuildTableRanges`: full record and public-index ranges for a
 /// table/partition layout. Global indexes exist only on a partitioned table,
 /// under the logical table ID, ahead of every partition's own ranges.
-pub fn build_table_ranges(
-    table: &TableRangeSpec,
-) -> Result<Vec<KeyRange>, KvRequestBuildError> {
+pub fn build_table_ranges(table: &TableRangeSpec) -> Result<Vec<KeyRange>, KvRequestBuildError> {
     if table.partition_ids.is_empty() {
         // Short path, no partition.
         return append_ranges(table, table.table_id);
@@ -1058,10 +1066,12 @@ mod int64_boundary_split_tests {
     fn bounds(ranges: &[Range]) -> Vec<(u64, u64)> {
         ranges
             .iter()
-            .map(|range| match (range.low_val.first(), range.high_val.first()) {
-                (Some(Datum::UInt(low)), Some(Datum::UInt(high))) => (*low, *high),
-                other => panic!("unsigned bounds, got {other:?}"),
-            })
+            .map(
+                |range| match (range.low_val.first(), range.high_val.first()) {
+                    (Some(Datum::UInt(low)), Some(Datum::UInt(high))) => (*low, *high),
+                    other => panic!("unsigned bounds, got {other:?}"),
+                },
+            )
             .collect()
     }
 
@@ -1092,8 +1102,12 @@ mod int64_boundary_split_tests {
 
     #[test]
     fn ranges_below_the_boundary_are_left_alone() {
-        let (first, second) =
-            split_ranges_across_int64_boundary(vec![range(1, 9), range(20, MAX)], true, false, false);
+        let (first, second) = split_ranges_across_int64_boundary(
+            vec![range(1, 9), range(20, MAX)],
+            true,
+            false,
+            false,
+        );
         assert_eq!(bounds(&first), vec![(1, 9), (20, MAX)]);
         assert!(second.is_empty(), "nothing reaches past the boundary");
     }
@@ -1133,7 +1147,8 @@ mod int64_boundary_split_tests {
         // i64::MAX, because `(MAX, MAX]` selects nothing.
         let mut input = range(MAX, MAX + 5);
         input.low_exclude = true;
-        let (signed, unsigned) = split_ranges_across_int64_boundary(vec![input], true, false, false);
+        let (signed, unsigned) =
+            split_ranges_across_int64_boundary(vec![input], true, false, false);
         assert!(signed.is_empty(), "an empty signed piece is omitted");
         assert_eq!(bounds(&unsigned), vec![(MAX + 1, MAX + 5)]);
     }
@@ -1143,7 +1158,8 @@ mod int64_boundary_split_tests {
         // The mirror image: exclusive at exactly i64::MAX + 1.
         let mut input = range(1, MAX + 1);
         input.high_exclude = true;
-        let (signed, unsigned) = split_ranges_across_int64_boundary(vec![input], true, false, false);
+        let (signed, unsigned) =
+            split_ranges_across_int64_boundary(vec![input], true, false, false);
         assert_eq!(bounds(&signed), vec![(1, MAX)]);
         assert!(unsigned.is_empty(), "an empty unsigned piece is omitted");
     }

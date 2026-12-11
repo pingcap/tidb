@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/dxf/framework/storage`: the distributed execution framework's
 //! `TaskManager`, the only code that reads or writes the framework's tables
 //! (`mysql.tidb_global_task`, `mysql.tidb_background_subtask`, their
@@ -33,8 +32,9 @@ mod task_table;
 
 pub use converter::{row2_sub_task, row2_task, task_id_to_key};
 pub use history::{
-    classify_task_error, validate_history_task_page_size, HistoryTaskPage, HistoryTaskSummary, TaskCleanupInfo, TaskCleanupInfoGetter,
-    DEFAULT_HISTORY_TASK_PAGE_SIZE, MAX_HISTORY_TASK_PAGE_SIZE, MIN_HISTORY_TASK_PAGE_SIZE,
+    classify_task_error, validate_history_task_page_size, HistoryTaskPage, HistoryTaskSummary,
+    TaskCleanupInfo, TaskCleanupInfoGetter, DEFAULT_HISTORY_TASK_PAGE_SIZE,
+    MAX_HISTORY_TASK_PAGE_SIZE, MIN_HISTORY_TASK_PAGE_SIZE,
 };
 pub use nodes::{get_dxf_cpu_count, get_node_resource, set_node_resource};
 pub use subtask_table::SubtaskError;
@@ -57,7 +57,8 @@ pub const TASK_COLUMNS: &str = "t.id, t.task_key, t.type, t.state, t.step, t.pri
 /// Go `InsertTaskColumns`.
 pub const INSERT_TASK_COLUMNS: &str = "task_key, type, state, priority, concurrency, step, meta, create_time, target_scope, max_node_count, extra_params, keyspace";
 /// Go `basicSubtaskColumns`.
-pub const BASIC_SUBTASK_COLUMNS: &str = "id, step, task_key, type, exec_id, state, concurrency, create_time, ordinal, start_time";
+pub const BASIC_SUBTASK_COLUMNS: &str =
+    "id, step, task_key, type, exec_id, state, concurrency, create_time, ordinal, start_time";
 /// Go `SubtaskColumns`.
 pub const SUBTASK_COLUMNS: &str = "id, step, task_key, type, exec_id, state, concurrency, create_time, ordinal, start_time, state_update_time, meta, summary";
 /// Go `InsertSubtaskColumns`.
@@ -156,9 +157,9 @@ impl From<tidb_sqlexec::SqlExecError> for StorageError {
         match error.downcast::<tidb_store_driver_error::sql_query_error::SqlQueryError>() {
             Ok(query_error) => match query_error.identity {
                 // Go `err.Error()` of a class without a description: `[code]message`.
-                Some(identity) if identity.class().description().is_empty() => {
-                    Self::Terror(tidb_terror::TerrorError::compatible(identity.code(), query_error.message))
-                }
+                Some(identity) if identity.class().description().is_empty() => Self::Terror(
+                    tidb_terror::TerrorError::compatible(identity.code(), query_error.message),
+                ),
                 Some(identity) => Self::Terror(tidb_terror::TerrorError::synthesize(
                     identity.class(),
                     identity.code(),
@@ -230,12 +231,18 @@ pub trait Manager: Send + Sync {
     ///
     /// # Errors
     /// No such task, or the query failed.
-    fn get_task_by_id(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<tidb_dxf::Task>;
+    fn get_task_by_id(&self, ctx: &tidb_gocontext::Context, task_id: i64)
+        -> Result<tidb_dxf::Task>;
     /// Go `ModifyTaskByID`.
     ///
     /// # Errors
     /// See [`TaskManager::modify_task_by_id`].
-    fn modify_task_by_id(&self, ctx: &tidb_gocontext::Context, task_id: i64, param: &tidb_dxf::ModifyParam) -> Result<()>;
+    fn modify_task_by_id(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        param: &tidb_dxf::ModifyParam,
+    ) -> Result<()>;
 }
 
 /// Go `SessionExecutor`: runs SQL on a session.
@@ -249,7 +256,11 @@ pub trait SessionExecutor: Send + Sync {
     ///
     /// # Errors
     /// The transaction or `f` failed.
-    fn with_new_txn(&self, ctx: &tidb_gocontext::Context, f: &mut dyn FnMut(&dyn SessionContext) -> Result<()>) -> Result<()>;
+    fn with_new_txn(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        f: &mut dyn FnMut(&dyn SessionContext) -> Result<()>,
+    ) -> Result<()>;
 }
 
 /// Go `TaskHandle`: the operations a task type's scheduler extension needs
@@ -259,7 +270,11 @@ pub trait TaskHandle: SessionExecutor {
     ///
     /// # Errors
     /// The query failed.
-    fn get_previous_subtask_metas(&self, task_id: i64, step: tidb_dxf::Step) -> Result<Vec<Vec<u8>>>;
+    fn get_previous_subtask_metas(
+        &self,
+        task_id: i64,
+        step: tidb_dxf::Step,
+    ) -> Result<Vec<Vec<u8>>>;
     /// Go `GetPreviousSubtaskSummary`.
     ///
     /// # Errors
@@ -276,11 +291,20 @@ impl Manager for TaskManager {
         TaskManager::get_cpu_count_of_node(self, ctx)
     }
 
-    fn get_task_by_id(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<tidb_dxf::Task> {
+    fn get_task_by_id(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+    ) -> Result<tidb_dxf::Task> {
         TaskManager::get_task_by_id(self, ctx, task_id)
     }
 
-    fn modify_task_by_id(&self, ctx: &tidb_gocontext::Context, task_id: i64, param: &tidb_dxf::ModifyParam) -> Result<()> {
+    fn modify_task_by_id(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        param: &tidb_dxf::ModifyParam,
+    ) -> Result<()> {
         TaskManager::modify_task_by_id(self, ctx, task_id, param)
     }
 }
@@ -290,7 +314,11 @@ impl SessionExecutor for TaskManager {
         TaskManager::with_new_session(self, f)
     }
 
-    fn with_new_txn(&self, ctx: &tidb_gocontext::Context, f: &mut dyn FnMut(&dyn SessionContext) -> Result<()>) -> Result<()> {
+    fn with_new_txn(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        f: &mut dyn FnMut(&dyn SessionContext) -> Result<()>,
+    ) -> Result<()> {
         TaskManager::with_new_txn(self, ctx, f)
     }
 }
@@ -301,7 +329,8 @@ pub struct TaskManager {
 }
 
 /// Go `taskManagerInstance`.
-static TASK_MANAGER_INSTANCE: std::sync::RwLock<Option<Arc<TaskManager>>> = std::sync::RwLock::new(None);
+static TASK_MANAGER_INSTANCE: std::sync::RwLock<Option<Arc<TaskManager>>> =
+    std::sync::RwLock::new(None);
 
 /// Go `dxfSvcTaskMgr`: only used on nextgen, and only initialized in a user
 /// keyspace, where it points to the SYSTEM keyspace.
@@ -324,7 +353,9 @@ pub fn get_task_manager() -> Result<Arc<TaskManager>> {
 
 /// Go `SetTaskManager`; `None` is Go's nil.
 pub fn set_task_manager(is: Option<Arc<TaskManager>>) {
-    *TASK_MANAGER_INSTANCE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = is;
+    *TASK_MANAGER_INSTANCE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = is;
 }
 
 /// Go `GetDXFSvcTaskMgr`: the task manager that reaches the DXF service.
@@ -339,14 +370,18 @@ pub fn get_dxf_svc_task_mgr() -> Result<Arc<TaskManager>> {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-            .ok_or_else(|| StorageError::Other("DXF service task manager is not initialized".to_owned()));
+            .ok_or_else(|| {
+                StorageError::Other("DXF service task manager is not initialized".to_owned())
+            });
     }
     get_task_manager()
 }
 
 /// Go `SetDXFSvcTaskMgr`.
 pub fn set_dxf_svc_task_mgr(mgr: Arc<TaskManager>) {
-    *DXF_SVC_TASK_MGR.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(mgr);
+    *DXF_SVC_TASK_MGR
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(mgr);
 }
 
 impl TaskManager {
@@ -362,7 +397,10 @@ impl TaskManager {
     ///
     /// # Errors
     /// The pool or `f` failed.
-    pub fn with_new_session(&self, f: &mut dyn FnMut(&dyn SessionContext) -> Result<()>) -> Result<()> {
+    pub fn with_new_session(
+        &self,
+        f: &mut dyn FnMut(&dyn SessionContext) -> Result<()>,
+    ) -> Result<()> {
         let mut outcome: Result<()> = Ok(());
         let pooled = self.se_pool.with_session(&mut |session| {
             session
@@ -413,7 +451,12 @@ impl TaskManager {
     ///
     /// # Errors
     /// The session or the statement failed.
-    pub fn execute_sql_with_new_session(&self, ctx: &tidb_gocontext::Context, sql: &str, arguments: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>> {
+    pub fn execute_sql_with_new_session(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        sql: &str,
+        arguments: &[SqlArg<'_>],
+    ) -> Result<Vec<Vec<Datum>>> {
         let mut rows = Vec::new();
         self.with_new_session(&mut |se| {
             rows = exec_sql(ctx, se, sql, arguments)?;
@@ -436,5 +479,6 @@ pub fn exec_sql(
     sql: &str,
     arguments: &[SqlArg<'_>],
 ) -> Result<Vec<Vec<Datum>>> {
-    tidb_sqlexec::exec_sql(context, se.sql_executor().as_ref(), sql, arguments).map_err(StorageError::from)
+    tidb_sqlexec::exec_sql(context, se.sql_executor().as_ref(), sql, arguments)
+        .map_err(StorageError::from)
 }

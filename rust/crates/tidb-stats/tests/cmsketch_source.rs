@@ -27,15 +27,13 @@ use chrono::Utc;
 use tidb_datatype::Datum;
 use tidb_stats::cmsketch::encode_integer_datum_value;
 use tidb_stats::{
-    cm_sketch_and_top_n_from_proto, decode_cmsketch,
-    decode_cmsketch_and_embedded_topn, decode_cmsketch_and_topn, encode_cmsketch_and_topn,
-    encode_cmsketch_without_topn, find_top_n, get_merged_topn_from_sorted_slice, hash_bytes,
-    merge_topn, merge_topn_and_update_cmsketch, new_cmsketch_and_topn,
-    query_top_n, query_value, sort_topn_meta,
-    topn_between_count, topn_decoded_string, topn_display_string, topn_lower_bound,
-    topn_meta_compare, topn_min_count, topn_total_count, CmsSketch, CmsSketchProto,
-    CmsSketchProtoRow, CmsSketchProtoTopN, CodecError, Hash128, MergeError, SharedTopNBytes, TopN,
-    TopNEntry,
+    cm_sketch_and_top_n_from_proto, decode_cmsketch, decode_cmsketch_and_embedded_topn,
+    decode_cmsketch_and_topn, encode_cmsketch_and_topn, encode_cmsketch_without_topn, find_top_n,
+    get_merged_topn_from_sorted_slice, hash_bytes, merge_topn, merge_topn_and_update_cmsketch,
+    new_cmsketch_and_topn, query_top_n, query_value, sort_topn_meta, topn_between_count,
+    topn_decoded_string, topn_display_string, topn_lower_bound, topn_meta_compare, topn_min_count,
+    topn_total_count, CmsSketch, CmsSketchProto, CmsSketchProtoRow, CmsSketchProtoTopN, CodecError,
+    Hash128, MergeError, SharedTopNBytes, TopN, TopNEntry,
 };
 
 fn build_seeded_zipf_sketch(
@@ -1225,7 +1223,6 @@ fn source_query_value_flattens_temporal_values_before_sketch_lookup() {
     }
 }
 
-
 #[test]
 fn source_query_bytes_failpoint_returns_the_scripted_go_int_conversion() {
     let cms = CmsSketch::new(5, 2_048);
@@ -1388,9 +1385,10 @@ fn cmsketch_wire_uses_live_shared_topn_lengths_and_preserves_empty_keys() {
         let (_, decoded) = decode_cmsketch_and_embedded_topn(&wire).unwrap();
         let decoded = decoded.unwrap();
         assert_eq!(decoded.entries().len(), 2);
-        assert!(decoded.entries().iter().any(|entry| {
-            entry.count == u64::MAX && entry.encoded == vec![b'b'; length]
-        }));
+        assert!(decoded
+            .entries()
+            .iter()
+            .any(|entry| { entry.count == u64::MAX && entry.encoded == vec![b'b'; length] }));
     }
 }
 
@@ -1785,9 +1783,27 @@ fn source_topn_merge_preserves_ranking_across_wide_key_prefixes() {
     *shared.write().unwrap() = key(b"a");
 
     let (selected, remainder) = merge_topn(&[Some(&first), Some(&second)], 1);
-    assert_eq!(selected.unwrap().entries()[0], TopNEntry { encoded: key(b"a"), count: 5 });
-    assert_eq!(remainder[0], TopNEntry { encoded: key(b"z"), count: 5 });
-    assert_eq!(remainder[1], TopNEntry { encoded: key(b""), count: 1 });
+    assert_eq!(
+        selected.unwrap().entries()[0],
+        TopNEntry {
+            encoded: key(b"a"),
+            count: 5
+        }
+    );
+    assert_eq!(
+        remainder[0],
+        TopNEntry {
+            encoded: key(b"z"),
+            count: 5
+        }
+    );
+    assert_eq!(
+        remainder[1],
+        TopNEntry {
+            encoded: key(b""),
+            count: 1
+        }
+    );
 
     let mut last = TopN::new(2);
     last.append(b"a", 5);
@@ -1795,14 +1811,32 @@ fn source_topn_merge_preserves_ranking_across_wide_key_prefixes() {
     let (selected, remainder) = merge_topn(&[Some(&first), Some(&second), Some(&last)], 2);
     *shared.write().unwrap() = b"changed".to_vec();
     let selected = selected.unwrap();
-    assert_eq!(selected.entries(), [
-        TopNEntry { encoded: b"a".to_vec(), count: 5 },
-        TopNEntry { encoded: key(b"z"), count: 6 },
-    ]);
-    assert_eq!(remainder, [
-        TopNEntry { encoded: key(b"a"), count: 5 },
-        TopNEntry { encoded: key(b""), count: 1 },
-    ]);
+    assert_eq!(
+        selected.entries(),
+        [
+            TopNEntry {
+                encoded: b"a".to_vec(),
+                count: 5
+            },
+            TopNEntry {
+                encoded: key(b"z"),
+                count: 6
+            },
+        ]
+    );
+    assert_eq!(
+        remainder,
+        [
+            TopNEntry {
+                encoded: key(b"a"),
+                count: 5
+            },
+            TopNEntry {
+                encoded: key(b""),
+                count: 1
+            },
+        ]
+    );
 }
 
 #[test]
@@ -1828,7 +1862,13 @@ fn source_topn_merge_checks_full_wide_keys_when_hash_samples_match() {
     assert_eq!(selected.num(), 2);
     assert_eq!(selected.query_bytes(&second_key), Some(3));
     assert_eq!(selected.query_bytes(&third_key), Some(2));
-    assert_eq!(remainder, [TopNEntry { encoded: first_key, count: 1 }]);
+    assert_eq!(
+        remainder,
+        [TopNEntry {
+            encoded: first_key,
+            count: 1
+        }]
+    );
 }
 
 #[test]
@@ -1880,13 +1920,15 @@ fn source_topn_zero_limit_clears_destination_before_spill() {
 fn source_optional_topn_stabilization_orders_equal_counts_by_bytes() {
     // Ten values of equal count: without the byte order for ties, which two
     // the TopN keeps follows the counting map's order.
-    let sample: Vec<Vec<u8>> = (b'a'..=b'j').rev().flat_map(|value| [vec![value], vec![value]]).collect();
+    let sample: Vec<Vec<u8>> = (b'a'..=b'j')
+        .rev()
+        .flat_map(|value| [vec![value], vec![value]])
+        .collect();
     let _guard = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/statistics/StabilizeV1AnalyzeTopN",
         "return(true)",
     );
-    let (_, topn, _, _) =
-        new_cmsketch_and_topn(5, 2_048, &sample, 1, 60).expect("sample builds");
+    let (_, topn, _, _) = new_cmsketch_and_topn(5, 2_048, &sample, 1, 60).expect("sample builds");
     let topn = topn.expect("threshold enables TopN");
     assert_eq!(topn.entries()[0].encoded, b"a");
     assert_eq!(topn.entries()[1].encoded, b"b");

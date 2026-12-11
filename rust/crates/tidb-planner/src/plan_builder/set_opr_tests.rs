@@ -32,14 +32,14 @@ use tidb_datatype::{
 use tidb_exprctx::ZonedNoColumns;
 use tidb_intset::FastIntSet;
 
-use tidb_infoschema::table_source::TableSource;
-use tidb_infoschema::table_source::SourceTable;
-use tidb_infoschema::table_source::SourceColumn;
 use super::set_opr::union_join_field_type;
 use super::PlanBuilder;
+use tidb_infoschema::table_source::SourceColumn;
+use tidb_infoschema::table_source::SourceTable;
+use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_base::{PlanError, PlanIdAllocator};
+use tidb_planner_core_operator_logicalop::LogicalPlan;
 
 // ***** the catalogue *****
 
@@ -115,26 +115,36 @@ fn catalog() -> TestCatalog {
     TestCatalog {
         current_database: "test".to_owned(),
         tables: vec![
-            { let mut fixture = SourceTable {
-                db_name: "test".to_owned(),
-                physical_table_id: 100,
-                columns: std::sync::Arc::new(vec![
-                    column(0, "a", bigint()),
-                    column(1, "b", bigint()),
-                    column(2, "u", unsigned_bigint(5)),
-                ]),
-                ..SourceTable::default()
-            }; fixture.set_table_id(100); fixture.set_table_name("t".to_owned()); fixture },
-            { let mut fixture = SourceTable {
-                db_name: "test".to_owned(),
-                physical_table_id: 101,
-                columns: std::sync::Arc::new(vec![
-                    column(0, "a", bigint()),
-                    column(1, "v", varchar(10)),
-                    column(2, "u", unsigned_bigint(20)),
-                ]),
-                ..SourceTable::default()
-            }; fixture.set_table_id(101); fixture.set_table_name("s".to_owned()); fixture },
+            {
+                let mut fixture = SourceTable {
+                    db_name: "test".to_owned(),
+                    physical_table_id: 100,
+                    columns: std::sync::Arc::new(vec![
+                        column(0, "a", bigint()),
+                        column(1, "b", bigint()),
+                        column(2, "u", unsigned_bigint(5)),
+                    ]),
+                    ..SourceTable::default()
+                };
+                fixture.set_table_id(100);
+                fixture.set_table_name("t".to_owned());
+                fixture
+            },
+            {
+                let mut fixture = SourceTable {
+                    db_name: "test".to_owned(),
+                    physical_table_id: 101,
+                    columns: std::sync::Arc::new(vec![
+                        column(0, "a", bigint()),
+                        column(1, "v", varchar(10)),
+                        column(2, "u", unsigned_bigint(20)),
+                    ]),
+                    ..SourceTable::default()
+                };
+                fixture.set_table_id(101);
+                fixture.set_table_name("s".to_owned());
+                fixture
+            },
         ],
     }
 }
@@ -301,7 +311,10 @@ fn test_intersect_builds_a_semi_join_over_a_de_duplicated_left_side() {
     let LogicalPlan::Join(join) = &plan else {
         panic!("expected a Join at the root, got {}", plan.tp());
     };
-    assert_eq!(join.join_type, tidb_planner_core_base::LogicalJoinType::Semi);
+    assert_eq!(
+        join.join_type,
+        tidb_planner_core_base::LogicalJoinType::Semi
+    );
     assert_eq!(join.base.children()[0].tp(), "Aggregation");
     // The two branches carry the same column type, so the `<=>` becomes a
     // JOIN KEY rather than a general condition.
@@ -640,7 +653,8 @@ fn test_the_recursive_parts_columns_are_nullable_and_freshly_identified() {
     }
     let class = cte.cte.as_ref().expect("a class");
     let seed_schema = class
-        .read().unwrap()
+        .read()
+        .unwrap()
         .seed_part_logical_plan
         .as_ref()
         .and_then(|seed| seed.schema().cloned())
@@ -709,7 +723,8 @@ fn test_a_recursive_declaration_with_no_self_reference_is_an_ordinary_cte() {
         .cte
         .as_ref()
         .expect("a class")
-        .read().unwrap()
+        .read()
+        .unwrap()
         .recursive_part_logical_plan
         .is_none());
 }

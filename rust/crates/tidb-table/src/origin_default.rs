@@ -15,12 +15,15 @@
 //! Go `table.GetColOriginDefaultValue` and the literal DEFAULT of a stored
 //! column: the value a stored `ColumnInfo`'s default materialises to.
 
-#[allow(unused_imports)]
-use tidb_datatype::{new_collation_enabled, parse_enum, parse_set_name, Datum, FieldType, FieldTypeCode, SessionTimeZone, Time};
-use tidb_goruntime::GoString;
 use tidb_datatype::RuntimeCollator;
-use tidb_model::{GoAny, GoAnyView};
+#[allow(unused_imports)]
+use tidb_datatype::{
+    new_collation_enabled, parse_enum, parse_set_name, Datum, FieldType, FieldTypeCode,
+    SessionTimeZone, Time,
+};
+use tidb_goruntime::GoString;
 use tidb_model::column::ColumnInfo;
+use tidb_model::{GoAny, GoAnyView};
 
 /// Go `ast.CurrentTimestamp`, as a column default stores it.
 pub const CURRENT_TIMESTAMP: &str = "CURRENT_TIMESTAMP";

@@ -20,16 +20,15 @@ use std::sync::{Arc, Mutex};
 
 use prost::Message;
 use tidb_codec::encode_value_in_timezone;
-use tidb_datatype::{parse_datetime, Datum, FieldType, FieldTypeCode, SessionTimeZone, TimeType};
-use tidb_kv::QueryResponseError;
-use tidb_kv::QueryResultSubset;
-use tidb_distsql::InjectedQueryRuntime;
-use tidb_distsql::KvRequestBuilder;
+use tidb_context::WarningCollector;
 use tidb_copr::query_transport::QueryOperation;
-use tidb_distsql::QueryResultContext;
 use tidb_copr::query_transport::QueryRuntimeError;
 use tidb_copr::query_transport::QueryTransport;
 use tidb_copr::response_channel::ResponseChannel;
+use tidb_datatype::{parse_datetime, Datum, FieldType, FieldTypeCode, SessionTimeZone, TimeType};
+use tidb_distsql::InjectedQueryRuntime;
+use tidb_distsql::KvRequestBuilder;
+use tidb_distsql::QueryResultContext;
 use tidb_distsql::SelectInput;
 use tidb_distsql::ANALYZE_RESULT_LABEL;
 use tidb_distsql::CHECKSUM_RESULT_LABEL;
@@ -37,11 +36,12 @@ use tidb_distsql::DAG_RESULT_LABEL;
 use tidb_distsql::GENERAL_SQL_TYPE;
 use tidb_distsql::INTERNAL_SQL_TYPE;
 use tidb_distsql::INTERNAL_TXN_STATS_SOURCE;
+use tidb_kv::QueryResponseError;
+use tidb_kv::QueryResultSubset;
 use tidb_kv::ResponseRuntimeStats;
+use tidb_kv::StoreType;
 use tidb_kv::TransportBinding;
 use tidb_kv::TransportRequest;
-use tidb_context::WarningCollector;
-use tidb_kv::StoreType;
 use tidb_proto::tipb::SelectResponse;
 use tidb_proto::{Chunk, EncodeType, KvrpcLockInfo};
 use tidb_trxevents::wrap_cop_meet_lock;
@@ -113,7 +113,6 @@ impl tidb_kv::Response for TrackingResponse {
         self.limiter_wait
     }
 }
-
 
 struct TrackingTransport(Option<TrackingResponse>);
 
@@ -259,8 +258,8 @@ fn select_with_runtime_stats_keeps_plan_identity_on_the_live_iterator() {
                 callee_address: "tikv-1".to_owned(),
                 request_rpc_stats_present: false,
                 backoff_sleep_ns: vec![("regionMiss".to_owned(), 9)],
-            ..ResponseRuntimeStats::default()
-        },
+                ..ResponseRuntimeStats::default()
+            },
         )
         .unwrap();
     source.finish().unwrap();
@@ -278,7 +277,10 @@ fn select_with_runtime_stats_keeps_plan_identity_on_the_live_iterator() {
     let mut iter = result.into_select_iter(Vec::new());
     assert!(iter.next_row().unwrap().is_none());
     let transport = runtime.into_transport();
-    assert_eq!(transport.operations[0], QueryOperation::SelectWithRuntimeStats);
+    assert_eq!(
+        transport.operations[0],
+        QueryOperation::SelectWithRuntimeStats
+    );
     let metadata = iter.result_metadata().expect("runtime-stats metadata");
     assert_eq!(metadata.cop_plan_ids, vec![1, 2, beyond_i32]);
     assert_eq!(metadata.root_plan_id, Some(beyond_i32));
@@ -295,7 +297,9 @@ fn analyze_overrides_request_source_at_the_send_boundary() {
         first.clone(),
         second.clone(),
     ])));
-    let mut result = runtime.analyze(&request, true, None, 0).expect("analyze response");
+    let mut result = runtime
+        .analyze(&request, true, None, 0)
+        .expect("analyze response");
     let metadata = result.result_metadata().clone();
     assert_eq!(result.next_raw().unwrap(), Some(first));
     assert_eq!(result.next_raw().unwrap(), Some(second));
@@ -329,7 +333,10 @@ fn checksum_preserves_general_result_metadata() {
     assert_eq!(metadata.sql_type, Some(GENERAL_SQL_TYPE));
     assert_eq!(metadata.store_type, StoreType::TiFlash);
     // No override: the request goes out under its own source.
-    assert_eq!(transport.request_sources[0], request.metadata().request_source);
+    assert_eq!(
+        transport.request_sources[0],
+        request.metadata().request_source
+    );
 }
 
 #[test]
@@ -601,7 +608,10 @@ fn analyze_raw_response(
     let response = TrackingResponse {
         subsets: VecDeque::from([QueryResultSubset {
             data: b"analyze payload!".to_vec().into(),
-            runtime: Some(ResponseRuntimeStats { scan_detail: Some(scan_detail), ..ResponseRuntimeStats::default() }),
+            runtime: Some(ResponseRuntimeStats {
+                scan_detail: Some(scan_detail),
+                ..ResponseRuntimeStats::default()
+            }),
         }]),
         closed: Arc::default(),
         limiter_wait: tidb_kv::LimiterWaitStats::default(),
@@ -609,15 +619,34 @@ fn analyze_raw_response(
     let mut runtime = InjectedQueryRuntime::new(TrackingTransport(Some(response)));
     let source: Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource> = dctx.clone();
     let mut result = runtime
-        .analyze(&request(StoreType::TiKv), true, Some(source), ANALYZE_PLAN_ID)
+        .analyze(
+            &request(StoreType::TiKv),
+            true,
+            Some(source),
+            ANALYZE_PLAN_ID,
+        )
         .expect("analyze response");
-    assert_eq!(result.next_raw().unwrap(), Some(b"analyze payload!".to_vec()));
+    assert_eq!(
+        result.next_raw().unwrap(),
+        Some(b"analyze payload!".to_vec())
+    );
     result.close().unwrap();
     result.close().unwrap();
 }
 
-fn scan_detail(total_keys: i64, processed_keys: i64, processed_keys_size: i64, total_keys_size: i64) -> tikv_client::util::ScanDetail {
-    tikv_client::util::ScanDetail { total_keys, processed_keys, processed_keys_size, total_keys_size, ..Default::default() }
+fn scan_detail(
+    total_keys: i64,
+    processed_keys: i64,
+    processed_keys_size: i64,
+    total_keys_size: i64,
+) -> tikv_client::util::ScanDetail {
+    tikv_client::util::ScanDetail {
+        total_keys,
+        processed_keys,
+        processed_keys_size,
+        total_keys_size,
+        ..Default::default()
+    }
 }
 
 // pkg/distsql/distsql_test.go TestAnalyze's raw-response statistics. Go's
@@ -629,8 +658,13 @@ fn analyze_records_raw_cop_stats_and_scan_bytes() {
     let dctx = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
     analyze_raw_response(&dctx, scan_detail(17, 13, 19, 0));
     assert!(dctx.exists_cop_stats(ANALYZE_PLAN_ID));
-    let scan_bytes = dctx.get_analyze_scan_bytes(ANALYZE_PLAN_ID).expect("scan bytes");
-    assert!((scan_bytes - 19.0 / 13.0 * 17.0).abs() < 1e-9, "{scan_bytes}");
+    let scan_bytes = dctx
+        .get_analyze_scan_bytes(ANALYZE_PLAN_ID)
+        .expect("scan bytes");
+    assert!(
+        (scan_bytes - 19.0 / 13.0 * 17.0).abs() < 1e-9,
+        "{scan_bytes}"
+    );
 
     // "uses backend scan bytes"
     for detail in [scan_detail(10, 2, 6, 123), scan_detail(10, 0, 0, 123)] {
@@ -643,7 +677,9 @@ fn analyze_records_raw_cop_stats_and_scan_bytes() {
     let dctx = Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
     analyze_raw_response(&dctx, scan_detail(10, 1, 100, 0));
     analyze_raw_response(&dctx, scan_detail(9, 9, 9, 0));
-    let scan_bytes = dctx.get_analyze_scan_bytes(ANALYZE_PLAN_ID).expect("scan bytes");
+    let scan_bytes = dctx
+        .get_analyze_scan_bytes(ANALYZE_PLAN_ID)
+        .expect("scan bytes");
     assert!((scan_bytes - 1009.0).abs() < 1e-9, "{scan_bytes}");
 }
 
@@ -652,7 +688,8 @@ fn analyze_records_raw_cop_stats_and_scan_bytes() {
 fn analyze_records_nothing_without_execution_info() {
     let set_collect = |on: bool| {
         tidb_config::config_tree::config::update_global(|config| {
-            config.instance.enable_collect_execution_info = tidb_config::config_tree::marshal::AtomicBool::new(on);
+            config.instance.enable_collect_execution_info =
+                tidb_config::config_tree::marshal::AtomicBool::new(on);
         });
     };
     set_collect(false);

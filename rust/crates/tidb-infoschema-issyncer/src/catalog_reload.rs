@@ -42,8 +42,8 @@ use tidb_model::schema_state::SchemaState;
 use tidb_model::{GoShared, GoSharedPointerSlice};
 
 use tidb_infoschema::cluster_catalog::{
-    list_tables, normalize_diff_loaded_table_info, with_meta_reader,
-    ClusterCatalogError, MetaSnapshot,
+    list_tables, normalize_diff_loaded_table_info, with_meta_reader, ClusterCatalogError,
+    MetaSnapshot,
 };
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_isvalidator::RelatedSchemaChange;
@@ -130,7 +130,9 @@ impl fmt::Display for FullReloadReason {
             Self::MissingObject { version, detail } => {
                 write!(formatter, "schema version {version} references {detail}")
             }
-            Self::DiffLoadFailed { detail } => write!(formatter, "failed to load schema diff: {detail}"),
+            Self::DiffLoadFailed { detail } => {
+                write!(formatter, "failed to load schema diff: {detail}")
+            }
         }
     }
 }
@@ -206,7 +208,9 @@ impl ReloadedCatalog {
 pub fn get_schema_version_with_non_empty_diff<S: MetaSnapshot>(
     snapshot: &mut S,
 ) -> Result<i64, ClusterCatalogError> {
-    with_meta_reader(snapshot, |meta| meta.get_schema_version_with_non_empty_diff())
+    with_meta_reader(snapshot, |meta| {
+        meta.get_schema_version_with_non_empty_diff()
+    })
 }
 
 /// Go `m.GetSchemaDiff(version)`.
@@ -241,7 +245,12 @@ pub fn reload_cross_ks_catalog<S: MetaSnapshot>(
     reload_catalog(snapshot, current, None, Some(legacy_next_gen))
 }
 
-fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedInfoSchema, row_ids: Option<&dyn tidb_table::table_from_meta::TableAutoIds>, legacy_next_gen: Option<&std::sync::OnceLock<bool>>) -> Result<ReloadedCatalog, ClusterCatalogError> {
+fn reload_catalog<S: MetaSnapshot>(
+    snapshot: &mut S,
+    current: &SessionExtendedInfoSchema,
+    row_ids: Option<&dyn tidb_table::table_from_meta::TableAutoIds>,
+    legacy_next_gen: Option<&std::sync::OnceLock<bool>>,
+) -> Result<ReloadedCatalog, ClusterCatalogError> {
     let cross_ks = legacy_next_gen.is_some();
     let is_legacy_next_gen = match legacy_next_gen {
         Some(cell) => crate::cross_ks::init_legacy_next_gen(snapshot, cell)?,
@@ -264,7 +273,15 @@ fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedIn
             to: needed,
         }
     } else {
-        match apply_diff_range(snapshot, current, loaded, needed, row_ids, cross_ks, is_legacy_next_gen)? {
+        match apply_diff_range(
+            snapshot,
+            current,
+            loaded,
+            needed,
+            row_ids,
+            cross_ks,
+            is_legacy_next_gen,
+        )? {
             Ok(applied) => return Ok(applied),
             Err(reason) => reason,
         }
@@ -272,7 +289,11 @@ fn reload_catalog<S: MetaSnapshot>(snapshot: &mut S, current: &SessionExtendedIn
 
     // Go `loadInfoSchema`: "add failpoint to simulate long-running schema
     // loading scenario".
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/issyncer/mock-load-schema-long-time").is_some_and(|val| val.bool()) {
+    if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/infoschema/issyncer/mock-load-schema-long-time",
+    )
+    .is_some_and(|val| val.bool())
+    {
         tidb_log::error("sleep before doing a full load", &[]);
         std::thread::sleep(std::time::Duration::from_secs(15));
     }
@@ -313,18 +334,27 @@ fn apply_diff_range<S: MetaSnapshot>(
     for version in loaded + 1..=needed {
         let diff = read_schema_diff(snapshot, version)?;
         if let Some(diff) = &diff {
-            if diff.regenerate_schema_map { return Ok(Err(FullReloadReason::RegenerateSchemaMap { version })); }
+            if diff.regenerate_schema_map {
+                return Ok(Err(FullReloadReason::RegenerateSchemaMap { version }));
+            }
             table_ids.extend([diff.table_id, diff.old_table_id]);
             for affected in diff.affected_options.iter_handles().flatten() {
                 let affected = affected.read();
                 table_ids.extend([affected.table_id, affected.old_table_id]);
             }
-            if diff.action_type == ActionType::ACTION_DROP_SCHEMA { dropped_schemas.insert(diff.schema_id); }
+            if diff.action_type == ActionType::ACTION_DROP_SCHEMA {
+                dropped_schemas.insert(diff.schema_id);
+            }
         }
         diffs.push((version, diff));
     }
-    if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/issyncer/MockTryLoadDiffError") {
-        let first = diffs.iter().find_map(|(_, diff)| diff.as_ref()).map(|diff| diff.action_type);
+    if let Some(val) =
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/issyncer/MockTryLoadDiffError")
+    {
+        let first = diffs
+            .iter()
+            .find_map(|(_, diff)| diff.as_ref())
+            .map(|diff| diff.action_type);
         let mocked = match val.string().as_str() {
             "exchangepartition" => Some(ActionType::ACTION_EXCHANGE_TABLE_PARTITION),
             "renametable" => Some(ActionType::ACTION_RENAME_TABLE),
@@ -332,7 +362,9 @@ fn apply_diff_range<S: MetaSnapshot>(
             _ => None,
         };
         if mocked.is_some() && first == mocked {
-            return Ok(Err(FullReloadReason::DiffLoadFailed { detail: "mock error".to_owned() }));
+            return Ok(Err(FullReloadReason::DiffLoadFailed {
+                detail: "mock error".to_owned(),
+            }));
         }
     }
     let mut catalog = if cross_ks {
@@ -356,7 +388,13 @@ fn apply_diff_range<S: MetaSnapshot>(
             catalog.record_empty_schema_version(version);
             continue;
         };
-        if crate::cross_ks::skip_loading_diff(snapshot, current, cross_ks, is_legacy_next_gen, &diff)? {
+        if crate::cross_ks::skip_loading_diff(
+            snapshot,
+            current,
+            cross_ks,
+            is_legacy_next_gen,
+            &diff,
+        )? {
             catalog.set_schema_meta_version(version);
             continue;
         }
@@ -411,7 +449,10 @@ fn apply_diff_range<S: MetaSnapshot>(
         }
     }
     let mut version = catalog.schema_meta_version();
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/infoschema/issyncer/afterLoadSchemaDiffs", &mut version);
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/infoschema/issyncer/afterLoadSchemaDiffs",
+        &mut version,
+    );
     Ok(Ok(ReloadedCatalog::Diffs {
         previous_version: loaded,
         catalog,
@@ -670,11 +711,20 @@ fn mview_refresh_out_of_place_cutover<S: MetaSnapshot>(
 ) -> AppliedDiff {
     let version = diff.version;
     if catalog.schema_by_id(diff.schema_id).is_none() {
-        return Ok(Err(missing(version, format!("unknown database {}", diff.schema_id))));
+        return Ok(Err(missing(
+            version,
+            format!("unknown database {}", diff.schema_id),
+        )));
     }
     let (old_table_id, new_table_id) = (diff.old_table_id, diff.table_id);
     let mut ids = Vec::new();
-    for dropped in [Some(old_table_id), (new_table_id != old_table_id).then_some(new_table_id)].into_iter().flatten() {
+    for dropped in [
+        Some(old_table_id),
+        (new_table_id != old_table_id).then_some(new_table_id),
+    ]
+    .into_iter()
+    .flatten()
+    {
         if table_id_is_valid(dropped) {
             match drop_table(catalog, version, diff.schema_id, dropped)? {
                 Ok(more) => ids.extend(more),
@@ -683,12 +733,25 @@ fn mview_refresh_out_of_place_cutover<S: MetaSnapshot>(
         }
     }
     if table_id_is_valid(new_table_id) {
-        match create_table(snapshot, catalog, version, diff.schema_id, new_table_id, diff.action_type)? {
+        match create_table(
+            snapshot,
+            catalog,
+            version,
+            diff.schema_id,
+            new_table_id,
+            diff.action_type,
+        )? {
             Ok(created) => ids.extend(created),
             Err(reason) => return Ok(Err(reason)),
         }
     }
-    match apply_affected_opts(snapshot, catalog, diff, diff.action_type, "nil affected option in schema diff")? {
+    match apply_affected_opts(
+        snapshot,
+        catalog,
+        diff,
+        diff.action_type,
+        "nil affected option in schema diff",
+    )? {
         Ok(more) => ids.extend(more),
         Err(reason) => return Ok(Err(reason)),
     }
@@ -782,7 +845,9 @@ fn table_ids<S: MetaSnapshot>(
         | ActionType::ACTION_EXCHANGE_TABLE_PARTITION
         | ActionType::ACTION_ALTER_TABLE_PARTITIONING
         | ActionType::ACTION_REMOVE_PARTITIONING
-        | ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => (diff.old_table_id, diff.table_id),
+        | ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => {
+            (diff.old_table_id, diff.table_id)
+        }
         _ => (diff.table_id, diff.table_id),
     })
 }
@@ -867,8 +932,7 @@ fn recover_schema<S: MetaSnapshot>(
     diff: &SchemaDiff,
 ) -> AppliedDiff {
     let version = diff.version;
-    if catalog.schema_by_id(diff.schema_id).is_some()
-    {
+    if catalog.schema_by_id(diff.schema_id).is_some() {
         return Ok(Err(FullReloadReason::ConflictingObject {
             version,
             detail: format!("database {} which is already loaded", diff.schema_id),
@@ -1151,7 +1215,11 @@ fn create_table<S: MetaSnapshot>(
         let mut tables = database
             .deprecated_tables
             .iter_handles()
-            .filter(|existing| existing.as_ref().is_none_or(|existing| existing.read().id != table.id))
+            .filter(|existing| {
+                existing
+                    .as_ref()
+                    .is_none_or(|existing| existing.read().id != table.id)
+            })
             .collect::<Vec<_>>();
         tables.push(Some(GoShared::new(table)));
         database.deprecated_tables = GoSharedPointerSlice::from_handles(tables);
@@ -1169,13 +1237,20 @@ pub fn load_info_schema<S: MetaSnapshot + ?Sized>(
 }
 
 /// Go `Loader.fetchAllSchemasWithTables` with the selected V1/V2 mode.
-pub fn load_info_schema_for_mode<S: MetaSnapshot + ?Sized>(snapshot: &mut S, use_v2: bool) -> Result<SessionExtendedInfoSchema, ClusterCatalogError> {
+pub fn load_info_schema_for_mode<S: MetaSnapshot + ?Sized>(
+    snapshot: &mut S,
+    use_v2: bool,
+) -> Result<SessionExtendedInfoSchema, ClusterCatalogError> {
     use tidb_domainutil::REPAIR_INFO;
-    tidb_infoschema::cluster_catalog::load_info_schema_for_mode(snapshot, &mut |di, tbl| {
-        !(REPAIR_INFO.in_repair_mode()
-            && REPAIR_INFO.check_and_fetch_repaired_table(di, tbl)
-            && tbl.read().state != tidb_model::schema_state::SchemaState::PUBLIC)
-    }, use_v2)
+    tidb_infoschema::cluster_catalog::load_info_schema_for_mode(
+        snapshot,
+        &mut |di, tbl| {
+            !(REPAIR_INFO.in_repair_mode()
+                && REPAIR_INFO.check_and_fetch_repaired_table(di, tbl)
+                && tbl.read().state != tidb_model::schema_state::SchemaState::PUBLIC)
+        },
+        use_v2,
+    )
 }
 
 /// Go `applyCreateTable`'s failpoint `repairFetchCreateTable`: a repair test
@@ -1186,13 +1261,14 @@ fn repair_fetch_create_table(
     tp: ActionType,
 ) -> bool {
     use tidb_domainutil::REPAIR_INFO;
-    let enabled = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/repairFetchCreateTable").is_some_and(|val| val.bool());
+    let enabled =
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/repairFetchCreateTable")
+            .is_some_and(|val| val.bool());
     enabled
         && REPAIR_INFO.in_repair_mode()
         && tp != ActionType::ACTION_REPAIR_TABLE
         && REPAIR_INFO.check_and_fetch_repaired_table(db_info, &GoShared::new(table.clone()))
 }
-
 
 /// Go `applyDropTable`'s catalog effect; an absent table is a no-op that
 /// answers nothing (`builder.go:969-971`), an absent database is Go's
@@ -1205,11 +1281,15 @@ fn drop_table(
 ) -> AppliedDiff {
     let mut ids = Vec::new();
     let found = catalog.edit_schema_by_id(db_id, |database| {
-        let mut tables = database.deprecated_tables.iter_handles().collect::<Vec<_>>();
-        if let Some(index) = tables
-            .iter()
-            .position(|existing| existing.as_ref().is_some_and(|existing| existing.read().id == table_id))
-        {
+        let mut tables = database
+            .deprecated_tables
+            .iter_handles()
+            .collect::<Vec<_>>();
+        if let Some(index) = tables.iter().position(|existing| {
+            existing
+                .as_ref()
+                .is_some_and(|existing| existing.read().id == table_id)
+        }) {
             let dropped = tables.remove(index).expect("matched a non-nil pointer");
             affected_ids(&dropped.read(), &mut ids);
             database.deprecated_tables = GoSharedPointerSlice::from_handles(tables);

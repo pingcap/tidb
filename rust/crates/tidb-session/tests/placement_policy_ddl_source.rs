@@ -132,7 +132,8 @@ fn placement_validation_success_rows_create_and_alter_settings() {
     // must leave the stored settings untouched.
     let before = policy_summary(&tk, "x");
     assert_eq!(
-        tk.must_get_err_code("alter placement policy x2 REGIONS=\"bj,sh\"", 8239).message,
+        tk.must_get_err_code("alter placement policy x2 REGIONS=\"bj,sh\"", 8239)
+            .message,
         "Unknown placement policy 'x2'"
     );
     assert_eq!(policy_summary(&tk, "x"), before);
@@ -252,7 +253,10 @@ fn alter_placement_policy_replaces_settings_and_unknown_policies_report_8239() {
     let (_, followers, primary_region, regions, schedule) = policy_summary(&tk, "x");
     assert_eq!(primary_region, "bj");
     assert_eq!(regions, "bj,sh");
-    assert_eq!(followers, 0, "stored followers reset (display default 2 is information_schema-only)");
+    assert_eq!(
+        followers, 0,
+        "stored followers reset (display default 2 is information_schema-only)"
+    );
     assert_eq!(schedule, "");
 
     // Normal case 2: adds SCHEDULE=EVEN.
@@ -305,8 +309,11 @@ fn alter_placement_policy_replaces_settings_and_unknown_policies_report_8239() {
     for name in ["x", "x2"] {
         // Go mysql.ErrPlacementPolicyNotExists.
         assert_eq!(
-            tk.must_get_err_code(&format!("alter placement policy {name} REGIONS=\"bj,sh\""), 8239)
-                .message,
+            tk.must_get_err_code(
+                &format!("alter placement policy {name} REGIONS=\"bj,sh\""),
+                8239
+            )
+            .message,
             format!("Unknown placement policy '{name}'")
         );
     }
@@ -364,10 +371,25 @@ fn create_table_with_placement_policy_resolves_table_and_partition_refs() {
     );
     let table = stored_table(&tk, "t_range_p");
     assert_eq!(table.placement_policy().unwrap().id, x_id);
-    let definitions = &table.meta().read().get_partition_info().unwrap().read().definitions.snapshot();
+    let definitions = &table
+        .meta()
+        .read()
+        .get_partition_info()
+        .unwrap()
+        .read()
+        .definitions
+        .snapshot();
     assert_eq!(definitions.len(), 3);
-    assert!(definitions[0].placement_policy_ref.is_none(), "p0 inherits nothing at DDL time");
-    let p1 = definitions[1].placement_policy_ref.as_ref().unwrap().read().clone();
+    assert!(
+        definitions[0].placement_policy_ref.is_none(),
+        "p0 inherits nothing at DDL time"
+    );
+    let p1 = definitions[1]
+        .placement_policy_ref
+        .as_ref()
+        .unwrap()
+        .read()
+        .clone();
     assert_eq!(p1.id, y_id);
     assert_eq!(p1.name.lowercase(), "y");
     assert!(definitions[2].placement_policy_ref.is_none());
@@ -382,9 +404,25 @@ fn create_table_with_placement_policy_resolves_table_and_partition_refs() {
     );
     let table = stored_table(&tk, "t_list_p");
     assert_eq!(table.placement_policy().unwrap().id, x_id);
-    let definitions = &table.meta().read().get_partition_info().unwrap().read().definitions.snapshot();
+    let definitions = &table
+        .meta()
+        .read()
+        .get_partition_info()
+        .unwrap()
+        .read()
+        .definitions
+        .snapshot();
     assert!(definitions[0].placement_policy_ref.is_none());
-    assert_eq!(definitions[1].placement_policy_ref.as_ref().unwrap().read().clone().id, y_id);
+    assert_eq!(
+        definitions[1]
+            .placement_policy_ref
+            .as_ref()
+            .unwrap()
+            .read()
+            .clone()
+            .id,
+        y_id
+    );
     assert!(definitions[2].placement_policy_ref.is_none());
     tk.must_exec("drop table if exists t_list_p");
 
@@ -395,10 +433,19 @@ fn create_table_with_placement_policy_resolves_table_and_partition_refs() {
     );
     let table = stored_table(&tk, "t_hash_p");
     assert_eq!(table.placement_policy().unwrap().id, x_id);
-    let definitions = &table.meta().read().get_partition_info().unwrap().read().definitions.snapshot();
+    let definitions = &table
+        .meta()
+        .read()
+        .get_partition_info()
+        .unwrap()
+        .read()
+        .definitions
+        .snapshot();
     assert_eq!(definitions.len(), 4);
     assert!(
-        definitions.iter().all(|definition| definition.placement_policy_ref.is_none()),
+        definitions
+            .iter()
+            .all(|definition| definition.placement_policy_ref.is_none()),
         "generated hash partitions carry no policy reference of their own"
     );
 }
@@ -432,7 +479,8 @@ fn drop_placement_policy_in_use_reports_8241_even_under_if_exists() {
     for name in ["p1", "p2", "p3"] {
         // Go mysql.ErrPlacementPolicyInUse.
         assert_eq!(
-            tk.must_get_err_code(&format!("drop placement policy {name}"), 8241).message,
+            tk.must_get_err_code(&format!("drop placement policy {name}"), 8241)
+                .message,
             format!("Placement policy '{name}' is still in use")
         );
 
@@ -463,7 +511,9 @@ fn drop_placement_policy_in_use_reports_8241_even_under_if_exists() {
 #[test]
 fn policy_cache_and_dependency_alter_seen_by_tables_drop_blocked_until_last_use() {
     let mut tk = TestKit::new();
-    tk.must_exec("create placement policy x primary_region=\"r1\" regions=\"r1,r2\" schedule=\"EVEN\"");
+    tk.must_exec(
+        "create placement policy x primary_region=\"r1\" regions=\"r1,r2\" schedule=\"EVEN\"",
+    );
     let x_id = policy_id(&tk, "x");
 
     tk.must_exec("create table t (a int) placement policy \"x\"");
@@ -502,14 +552,21 @@ fn policy_cache_and_dependency_alter_seen_by_tables_drop_blocked_until_last_use(
 
     // Drop the first dependent: still in use because of t2.
     tk.must_exec("drop table if exists t");
-    assert!(tk.info_schema().check_placement_policy_not_in_use_from_info_schema("x"));
+    assert!(tk
+        .info_schema()
+        .check_placement_policy_not_in_use_from_info_schema("x"));
     tk.must_get_err_code("drop placement policy x", 8241);
-    assert!(policy_exists(&tk, "x"), "the policy object survives the failed drops");
+    assert!(
+        policy_exists(&tk, "x"),
+        "the policy object survives the failed drops"
+    );
 
     // Drop the last dependent: the policy becomes droppable, and after the
     // drop it is gone.
     tk.must_exec("drop table if exists t2");
-    assert!(!tk.info_schema().check_placement_policy_not_in_use_from_info_schema("x"));
+    assert!(!tk
+        .info_schema()
+        .check_placement_policy_not_in_use_from_info_schema("x"));
     tk.must_exec("drop placement policy x");
     assert!(!policy_exists(&tk, "x"));
 }
@@ -540,9 +597,13 @@ fn alter_table_placement_updates_ref_and_failed_alter_keeps_old_ref() {
     assert_eq!(reference.name.lowercase(), "p1");
     assert!(
         table
-            .meta().read().get_partition_info()
+            .meta()
+            .read()
+            .get_partition_info()
             .unwrap()
-            .read().definitions.snapshot()
+            .read()
+            .definitions
+            .snapshot()
             .iter()
             .all(|definition| definition.placement_policy_ref.is_none()),
         "a table-level alter does not write partition references"
@@ -550,7 +611,8 @@ fn alter_table_placement_updates_ref_and_failed_alter_keeps_old_ref() {
 
     // Failed alter: 8239 and no effect on the stored reference.
     assert_eq!(
-        tk.must_get_err_code("alter table tp placement policy px", 8239).message,
+        tk.must_get_err_code("alter table tp placement policy px", 8239)
+            .message,
         "Unknown placement policy 'px'"
     );
     let reference_after = stored_table(&tk, "tp")
@@ -598,7 +660,9 @@ fn drop_partition_with_placement_frees_the_policy_only_after_the_partition_goes(
     tk.must_exec("alter table tp drop partition p0");
 
     // And with the partition gone, the policy is free.
-    assert!(!tk.info_schema().check_placement_policy_not_in_use_from_info_schema("p2"));
+    assert!(!tk
+        .info_schema()
+        .check_placement_policy_not_in_use_from_info_schema("p2"));
     tk.must_exec("drop placement policy p2");
 }
 
@@ -631,9 +695,21 @@ fn truncate_table_with_placement_keeps_table_and_partition_refs() {
     let reference = table.placement_policy().expect("table ref kept").clone();
     assert_eq!(reference.id, p1_id);
     assert_eq!(reference.name.lowercase(), "p1");
-    let definitions = &table.meta().read().get_partition_info().unwrap().read().definitions.snapshot();
+    let definitions = &table
+        .meta()
+        .read()
+        .get_partition_info()
+        .unwrap()
+        .read()
+        .definitions
+        .snapshot();
     assert!(definitions[0].placement_policy_ref.is_none());
-    let p1_ref = definitions[1].placement_policy_ref.as_ref().unwrap().read().clone();
+    let p1_ref = definitions[1]
+        .placement_policy_ref
+        .as_ref()
+        .unwrap()
+        .read()
+        .clone();
     assert_eq!(p1_ref.id, p2_id);
     assert_eq!(p1_ref.name.lowercase(), "p2");
     assert!(definitions[2].placement_policy_ref.is_none());
@@ -661,7 +737,10 @@ fn alter_database_runs_go_jobs_in_order() {
     ]);
     tk.must_exec("alter database d1 encryption='N' charset utf8mb4");
     tk.must_exec("create database d2");
-    let error = tk.must_get_err_code("alter database d2 charset latin1 placement policy=nopolicy", 8239);
+    let error = tk.must_get_err_code(
+        "alter database d2 charset latin1 placement policy=nopolicy",
+        8239,
+    );
     assert_eq!(error.message, "Unknown placement policy 'nopolicy'");
     tk.must_query("show create database d2")
         .check(["d2 CREATE DATABASE `d2` /*!40100 DEFAULT CHARACTER SET latin1 */"]);
@@ -684,17 +763,20 @@ fn modify_schema_default_placement_checks_the_policy_by_id_while_running() {
     let mut tk = TestKit::new();
     tk.must_exec("create placement policy p1 followers=1");
     let stale_id = policy_id(&tk, "p1") + 1_000_000;
-    let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
-        let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
-        if job.type_ != ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT {
-            return;
-        }
-        let args = tidb_model::get_modify_schema_args(job).unwrap().unwrap();
-        let reference = args.read().policy_ref.get();
-        if let Some(reference) = reference {
-            reference.write().id = stale_id;
-        }
-    });
+    let _hook = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        move |arg| {
+            let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+            if job.type_ != ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT {
+                return;
+            }
+            let args = tidb_model::get_modify_schema_args(job).unwrap().unwrap();
+            let reference = args.read().policy_ref.get();
+            if let Some(reference) = reference {
+                reference.write().id = stale_id;
+            }
+        },
+    );
     let error = tk.must_get_err_code("alter database test placement policy p1", 8239);
     assert_eq!(
         error.message,

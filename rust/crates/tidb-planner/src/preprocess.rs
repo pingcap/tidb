@@ -149,7 +149,10 @@ pub trait PreprocessContext {
     /// Go `resolveCtx.GetTableName(tbl)`'s `DBInfo` and `TableInfo` for a
     /// statement table (bf712cf67f6): the stored database name and table
     /// metadata, `None` when it does not resolve to a table (a CTE).
-    fn resolved_table(&self, _path: &[String]) -> Option<(String, tidb_model::GoShared<tidb_model::TableInfo>)> {
+    fn resolved_table(
+        &self,
+        _path: &[String],
+    ) -> Option<(String, tidb_model::GoShared<tidb_model::TableInfo>)> {
         None
     }
 }
@@ -235,7 +238,12 @@ fn pin_prepared_multi_delete_targets(stmt: &mut tidb_ast::Stmt, stmt_db: &str) {
     let ctes: Vec<String> = delete
         .with
         .as_ref()
-        .map(|with| with.ctes.iter().map(|cte| go_to_lower(cte.name.clone())).collect())
+        .map(|with| {
+            with.ctes
+                .iter()
+                .map(|cte| go_to_lower(cte.name.clone()))
+                .collect()
+        })
         .unwrap_or_default();
     let tidb_ast::DeleteKind::Multi { targets, from, .. } = &mut delete.kind else {
         return;
@@ -246,7 +254,13 @@ fn pin_prepared_multi_delete_targets(stmt: &mut tidb_ast::Stmt, stmt_db: &str) {
     let mut updatable = std::collections::BTreeMap::new();
     let mut by_key = std::collections::BTreeMap::new();
     let from = tidb_ast::JoinNode::Join(Box::new((**from).clone()));
-    collect_delete_table_names(&from, &go_to_lower(stmt_db.to_owned()), &ctes, &mut updatable, &mut by_key);
+    collect_delete_table_names(
+        &from,
+        &go_to_lower(stmt_db.to_owned()),
+        &ctes,
+        &mut updatable,
+        &mut by_key,
+    );
     for target in targets.iter_mut() {
         // Go `resolveMultiDeleteTarget`: a bare name the FROM provides (an
         // alias, a CTE) matches first; any other falls back to the default
@@ -477,15 +491,23 @@ impl Preprocessor<'_> {
 
 /// Go `checkCommitTSWrite`: the explicit write targets of INSERT and UPDATE
 /// may not name `_tidb_commit_ts`.
-fn check_commit_ts_write(columns: &[&str], assignments: &[tidb_ast::Assignment]) -> Result<(), PlanError> {
-    let is_commit_ts = |name: &str| go_to_lower(name.to_owned()) == crate::plan_builder::EXTRA_COMMIT_TS_NAME;
+fn check_commit_ts_write(
+    columns: &[&str],
+    assignments: &[tidb_ast::Assignment],
+) -> Result<(), PlanError> {
+    let is_commit_ts =
+        |name: &str| go_to_lower(name.to_owned()) == crate::plan_builder::EXTRA_COMMIT_TS_NAME;
     if columns.iter().any(|column| is_commit_ts(column))
-        || assignments.iter().any(|assign| assign.col.last().is_some_and(|name| is_commit_ts(name)))
+        || assignments
+            .iter()
+            .any(|assign| assign.col.last().is_some_and(|name| is_commit_ts(name)))
     {
-        return Err(PlanError::from(tidb_plannererrors::ERR_INTERNAL.gen_with_stack(format!(
-            "Usage of column name '{}' is not supported for now",
-            crate::plan_builder::EXTRA_COMMIT_TS_NAME
-        ))));
+        return Err(PlanError::from(
+            tidb_plannererrors::ERR_INTERNAL.gen_with_stack(format!(
+                "Usage of column name '{}' is not supported for now",
+                crate::plan_builder::EXTRA_COMMIT_TS_NAME
+            )),
+        ));
     }
     Ok(())
 }
@@ -494,12 +516,20 @@ impl Visitor for Preprocessor<'_> {
     fn enter(&mut self, node: &mut dyn Any) -> bool {
         if let Some(select) = node.downcast_ref::<tidb_ast::SelectStmt>() {
             // Go `foundRowsPreprocessor.Enter`, before the preprocessor's own.
-            match self.found_rows.check_select(self.ctx.noop_funcs_mode(), select) {
+            match self
+                .found_rows
+                .check_select(self.ctx.noop_funcs_mode(), select)
+            {
                 Err(err) => self.err = Some(err),
                 Ok(Some(crate::calc_found_rows::UnsupportedCalcFoundRows::Ignore(warning))) => {
                     self.result.ignore_calc_found_rows = true;
                     if let Some(warning) = warning {
-                        if !self.result.noop_warnings.iter().any(|existing| existing.to_string() == warning.to_string()) {
+                        if !self
+                            .result
+                            .noop_warnings
+                            .iter()
+                            .any(|existing| existing.to_string() == warning.to_string())
+                        {
                             self.result.noop_warnings.push(warning);
                         }
                     }
@@ -524,7 +554,12 @@ impl Visitor for Preprocessor<'_> {
                 .columns
                 .iter()
                 .map(String::as_str)
-                .chain(insert.set_columns.iter().filter_map(|path| path.last().map(String::as_str)))
+                .chain(
+                    insert
+                        .set_columns
+                        .iter()
+                        .filter_map(|path| path.last().map(String::as_str)),
+                )
                 .collect();
             if let Err(error) = check_commit_ts_write(&columns, &insert.on_duplicate) {
                 self.err = Some(error);
@@ -641,9 +676,13 @@ impl Preprocessor<'_> {
         }
         let db = path_schema(path, self.ctx.current_db());
         if let Some(name) = self.ctx.latest_read_only_schema(&db) {
-            if !self.ctx.can_write_read_only_schema(&go_to_lower(name.clone())) {
+            if !self
+                .ctx
+                .can_write_read_only_schema(&go_to_lower(name.clone()))
+            {
                 self.err = Some(PlanError::from(
-                    tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[name.into()]),
+                    tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE
+                        .gen_with_stack_by_args(&[name.into()]),
                 ));
             }
         }
@@ -678,13 +717,23 @@ impl Preprocessor<'_> {
             tidb_ast::UpdateKind::Single(table) => refs.push(table),
             tidb_ast::UpdateKind::Multi { from, .. } => collect_join_tables(from, &mut refs),
         }
-        let tables: Vec<(Vec<String>, String)> =
-            refs.iter().map(|table| (table.name.clone(), table_ref_visible_name(table))).collect();
+        let tables: Vec<(Vec<String>, String)> = refs
+            .iter()
+            .map(|table| (table.name.clone(), table_ref_visible_name(table)))
+            .collect();
         let mut names = Vec::new();
         for assignment in &update.assignments {
             let (schema, table, column) = match assignment.col.as_slice() {
-                [schema, table, column] => (go_to_lower(schema.clone()), go_to_lower(table.clone()), go_to_lower(column.clone())),
-                [table, column] => (String::new(), go_to_lower(table.clone()), go_to_lower(column.clone())),
+                [schema, table, column] => (
+                    go_to_lower(schema.clone()),
+                    go_to_lower(table.clone()),
+                    go_to_lower(column.clone()),
+                ),
+                [table, column] => (
+                    String::new(),
+                    go_to_lower(table.clone()),
+                    go_to_lower(column.clone()),
+                ),
                 [column] => (String::new(), String::new(), go_to_lower(column.clone())),
                 _ => continue,
             };
@@ -692,7 +741,10 @@ impl Preprocessor<'_> {
                 names.push(assignment.col[0].clone());
                 for (path, _) in &tables {
                     let name = go_to_lower(path.last().cloned().unwrap_or_default());
-                    if self.ctx.resolved_table(path).is_some_and(|(db, _)| go_to_lower(db) == schema)
+                    if self
+                        .ctx
+                        .resolved_table(path)
+                        .is_some_and(|(db, _)| go_to_lower(db) == schema)
                         && (table.is_empty() || table == name)
                     {
                         self.check_local_temporary_table_read_only(path);
@@ -736,9 +788,17 @@ impl Preprocessor<'_> {
                 _ => continue,
             };
             let mut key = name.clone();
-            let mut found = if schema.is_empty() { updatable.get(&key).copied() } else { None };
+            let mut found = if schema.is_empty() {
+                updatable.get(&key).copied()
+            } else {
+                None
+            };
             if found.is_none() {
-                key = if schema.is_empty() { format!("{current_db}.{name}") } else { format!("{schema}.{name}") };
+                key = if schema.is_empty() {
+                    format!("{current_db}.{name}")
+                } else {
+                    format!("{schema}.{name}")
+                };
                 found = updatable.get(&key).copied();
             }
             // The planner reports an unknown or non-updatable target.
@@ -795,11 +855,12 @@ impl Preprocessor<'_> {
                     // PARTITION's table.
                     for action in &alter.actions {
                         match action {
-                            tidb_ast::AlterTableAction::RenameTable { new_name } => names.push(schema(new_name)),
-                            tidb_ast::AlterTableAction::Partition(tidb_ast::AlterPartitionAction::Exchange {
-                                table,
-                                ..
-                            }) => names.push(schema(table)),
+                            tidb_ast::AlterTableAction::RenameTable { new_name } => {
+                                names.push(schema(new_name))
+                            }
+                            tidb_ast::AlterTableAction::Partition(
+                                tidb_ast::AlterPartitionAction::Exchange { table, .. },
+                            ) => names.push(schema(table)),
                             _ => {}
                         }
                     }
@@ -815,10 +876,13 @@ impl Preprocessor<'_> {
         }
         if let Some(admin) = node.downcast_ref::<tidb_ast::AdminStmt>() {
             return match admin {
-                tidb_ast::AdminStmt::AdminRecoverIndex(recover) | tidb_ast::AdminStmt::AdminCleanupIndex(recover) => {
+                tidb_ast::AdminStmt::AdminRecoverIndex(recover)
+                | tidb_ast::AdminStmt::AdminCleanupIndex(recover) => {
                     vec![schema(&recover.table)]
                 }
-                tidb_ast::AdminStmt::RefreshMaterializedView(refresh) => vec![schema(&refresh.view_name)],
+                tidb_ast::AdminStmt::RefreshMaterializedView(refresh) => {
+                    vec![schema(&refresh.view_name)]
+                }
                 tidb_ast::AdminStmt::PurgeMaterializedViewLog(purge) => vec![schema(&purge.table)],
                 _ => Vec::new(),
             };
@@ -846,7 +910,12 @@ impl Preprocessor<'_> {
                     let ctes: Vec<String> = delete
                         .with
                         .as_ref()
-                        .map(|with| with.ctes.iter().map(|cte| go_to_lower(cte.name.clone())).collect())
+                        .map(|with| {
+                            with.ctes
+                                .iter()
+                                .map(|cte| go_to_lower(cte.name.clone()))
+                                .collect()
+                        })
                         .unwrap_or_default();
                     self.extract_multi_delete_schemas(&targets, &from, &ctes)
                 }
@@ -874,16 +943,29 @@ impl Preprocessor<'_> {
             use tidb_planner_core_operator_logicalop::SelectLockType;
             let lock_type = match (lock.kind, lock.wait) {
                 (_, tidb_ast::LockWait::SkipLocked) => None,
-                (tidb_ast::LockKind::Update, tidb_ast::LockWait::Default) => Some(SelectLockType::ForUpdate),
-                (tidb_ast::LockKind::Update, tidb_ast::LockWait::NoWait) => Some(SelectLockType::ForUpdateNoWait),
-                (tidb_ast::LockKind::Update, tidb_ast::LockWait::Wait(_)) => Some(SelectLockType::ForUpdateWaitN),
-                (tidb_ast::LockKind::Share, tidb_ast::LockWait::Default) => Some(SelectLockType::ForShare),
-                (tidb_ast::LockKind::Share, tidb_ast::LockWait::NoWait) => Some(SelectLockType::ForShareNoWait),
-                (tidb_ast::LockKind::Share, tidb_ast::LockWait::Wait(_)) => Some(SelectLockType::ForShareWaitN),
+                (tidb_ast::LockKind::Update, tidb_ast::LockWait::Default) => {
+                    Some(SelectLockType::ForUpdate)
+                }
+                (tidb_ast::LockKind::Update, tidb_ast::LockWait::NoWait) => {
+                    Some(SelectLockType::ForUpdateNoWait)
+                }
+                (tidb_ast::LockKind::Update, tidb_ast::LockWait::Wait(_)) => {
+                    Some(SelectLockType::ForUpdateWaitN)
+                }
+                (tidb_ast::LockKind::Share, tidb_ast::LockWait::Default) => {
+                    Some(SelectLockType::ForShare)
+                }
+                (tidb_ast::LockKind::Share, tidb_ast::LockWait::NoWait) => {
+                    Some(SelectLockType::ForShareNoWait)
+                }
+                (tidb_ast::LockKind::Share, tidb_ast::LockWait::Wait(_)) => {
+                    Some(SelectLockType::ForShareWaitN)
+                }
             };
             let writes = lock_type.is_some_and(|lock_type| {
                 is_select_for_update_lock_type(lock_type)
-                    || (is_select_for_share_lock_type(lock_type) && self.ctx.shared_lock_promotion())
+                    || (is_select_for_share_lock_type(lock_type)
+                        && self.ctx.shared_lock_promotion())
             });
             if !writes {
                 return Vec::new();
@@ -892,8 +974,10 @@ impl Preprocessor<'_> {
             if let Some(from) = select.from.as_ref() {
                 collect_join_tables(from, &mut refs);
             }
-            let tables: Vec<(Vec<String>, String)> =
-                refs.iter().map(|table| (table.name.clone(), table_ref_visible_name(table))).collect();
+            let tables: Vec<(Vec<String>, String)> = refs
+                .iter()
+                .map(|table| (table.name.clone(), table_ref_visible_name(table)))
+                .collect();
             // Go resolves each OF name to the FROM source it names: an alias,
             // or the table itself.
             let of: Vec<(Vec<String>, String)> = lock
@@ -904,7 +988,9 @@ impl Preprocessor<'_> {
                     let source = match name.as_slice() {
                         [single] => tables
                             .iter()
-                            .find(|(_, alias)| go_to_lower(alias.clone()) == go_to_lower(single.clone()))
+                            .find(|(_, alias)| {
+                                go_to_lower(alias.clone()) == go_to_lower(single.clone())
+                            })
                             .map(|(path, _)| path.clone()),
                         _ => None,
                     };
@@ -939,7 +1025,11 @@ impl Preprocessor<'_> {
         if self.err.is_some() {
             return;
         }
-        if self.ctx.read_only_schema(&db).is_some() && !self.ctx.can_write_read_only_schema(&go_to_lower(db.clone())) {
+        if self.ctx.read_only_schema(&db).is_some()
+            && !self
+                .ctx
+                .can_write_read_only_schema(&go_to_lower(db.clone()))
+        {
             self.err = Some(PlanError::from(
                 tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[db.into()]),
             ));
@@ -955,7 +1045,10 @@ impl Preprocessor<'_> {
 ///
 /// `ErrSchemaInReadOnlyMode` for the first read-only database the statement
 /// writes.
-pub fn schema_read_only_checker(stmt: &mut tidb_ast::Stmt, ctx: &dyn PreprocessContext) -> Result<(), PlanError> {
+pub fn schema_read_only_checker(
+    stmt: &mut tidb_ast::Stmt,
+    ctx: &dyn PreprocessContext,
+) -> Result<(), PlanError> {
     struct Checker<'a>(Preprocessor<'a>);
     impl Visitor for Checker<'_> {
         fn enter(&mut self, _node: &mut dyn Any) -> bool {
@@ -1022,7 +1115,11 @@ fn collect_delete_table_names(
             let cte = matches!(table.name.as_slice(), [name] if ctes.contains(&go_to_lower(name.clone())));
             let name = match (&table.alias, table.name.as_slice()) {
                 (Some(alias), _) => go_to_lower(alias.clone()),
-                (None, [schema, name]) => format!("{}.{}", go_to_lower(schema.clone()), go_to_lower(name.clone())),
+                (None, [schema, name]) => format!(
+                    "{}.{}",
+                    go_to_lower(schema.clone()),
+                    go_to_lower(name.clone())
+                ),
                 (None, [name]) if cte => go_to_lower(name.clone()),
                 (None, [name]) => format!("{current_db}.{}", go_to_lower(name.clone())),
                 (None, _) => return,
@@ -1053,7 +1150,10 @@ fn update_assignment_targets_table(info: &tidb_model::TableInfo, column: &str) -
 
 /// The name a statement table is visible under: its alias, else its name.
 fn table_ref_visible_name(table: &tidb_ast::TableRef) -> String {
-    table.alias.clone().unwrap_or_else(|| table.name.last().cloned().unwrap_or_default())
+    table
+        .alias
+        .clone()
+        .unwrap_or_else(|| table.name.last().cloned().unwrap_or_default())
 }
 
 /// The table names Go's preprocessor visits under `inCreateOrDropTable`: a
@@ -1425,7 +1525,6 @@ pub fn resolve_ctx_table_names(stmt: &Stmt) -> Vec<Vec<String>> {
     stmt.clone().accept(&mut collector);
     collector.names
 }
-
 
 /// Go `preprocessor.resolveShowStmt` (`pkg/planner/core/preprocess.go:2028`)
 /// and the `handleTableName` the preprocessor then runs on `Table`: a SHOW

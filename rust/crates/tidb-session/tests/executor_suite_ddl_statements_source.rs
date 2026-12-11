@@ -21,7 +21,11 @@ use crate::support::testkit::TestKit;
 /// wire code and the message.
 #[track_caller]
 fn must_get_err(tk: &mut TestKit, sql: &str, code: u16, message: &str) {
-    assert_eq!(tk.must_get_err_code(sql, code).message, message, "sql: {sql}");
+    assert_eq!(
+        tk.must_get_err_code(sql, code).message,
+        message,
+        "sql: {sql}"
+    );
 }
 
 /// Go `executor_test.go:2386::testIssue50043WithInitSQL` with an empty init
@@ -76,16 +80,29 @@ fn issue50043_alter_drop_default_then_write() {
 fn issue51324_insert_default_and_null_contract() {
     let mut tk = TestKit::new();
     tk.must_exec("create table t (id int key, a int, b enum('a', 'b'))");
-    must_get_err(&mut tk, "insert into t values ()", 1364, "Field 'id' doesn't have a default value");
+    must_get_err(
+        &mut tk,
+        "insert into t values ()",
+        1364,
+        "Field 'id' doesn't have a default value",
+    );
     tk.must_exec("insert into t set id = 1");
     tk.must_exec("insert into t set id = 2, a = NULL, b = NULL");
     tk.must_exec("insert into t set id = 3, a = DEFAULT, b = DEFAULT");
-    tk.must_query("select * from t order by id")
-        .check(["1 <nil> <nil>", "2 <nil> <nil>", "3 <nil> <nil>"]);
+    tk.must_query("select * from t order by id").check([
+        "1 <nil> <nil>",
+        "2 <nil> <nil>",
+        "3 <nil> <nil>",
+    ]);
 
     tk.must_exec("alter table t alter column a drop default");
     tk.must_exec("alter table t alter column b drop default");
-    must_get_err(&mut tk, "insert into t set id = 4;", 1364, "Field 'a' doesn't have a default value");
+    must_get_err(
+        &mut tk,
+        "insert into t set id = 4;",
+        1364,
+        "Field 'a' doesn't have a default value",
+    );
     tk.must_exec("insert into t set id = 5, a = NULL, b = NULL;");
     must_get_err(
         &mut tk,
@@ -93,8 +110,12 @@ fn issue51324_insert_default_and_null_contract() {
         1364,
         "Field 'a' doesn't have a default value",
     );
-    tk.must_query("select * from t order by id")
-        .check(["1 <nil> <nil>", "2 <nil> <nil>", "3 <nil> <nil>", "5 <nil> <nil>"]);
+    tk.must_query("select * from t order by id").check([
+        "1 <nil> <nil>",
+        "2 <nil> <nil>",
+        "3 <nil> <nil>",
+        "5 <nil> <nil>",
+    ]);
 
     tk.must_exec("insert ignore into t set id = 4;");
     tk.must_query("show warnings")
@@ -124,10 +145,30 @@ fn issue51324_insert_default_and_null_contract() {
     // Test not null case.
     tk.must_exec("drop table t");
     tk.must_exec("create table t (id int key, a int not null, b enum('a', 'b') not null)");
-    must_get_err(&mut tk, "insert into t values ()", 1364, "Field 'id' doesn't have a default value");
-    must_get_err(&mut tk, "insert into t set id = 1", 1364, "Field 'a' doesn't have a default value");
-    must_get_err(&mut tk, "insert into t set id = 2, a = NULL, b = NULL", 1048, "Column 'a' cannot be null");
-    must_get_err(&mut tk, "insert into t set id = 2, a = 2, b = NULL", 1048, "Column 'b' cannot be null");
+    must_get_err(
+        &mut tk,
+        "insert into t values ()",
+        1364,
+        "Field 'id' doesn't have a default value",
+    );
+    must_get_err(
+        &mut tk,
+        "insert into t set id = 1",
+        1364,
+        "Field 'a' doesn't have a default value",
+    );
+    must_get_err(
+        &mut tk,
+        "insert into t set id = 2, a = NULL, b = NULL",
+        1048,
+        "Column 'a' cannot be null",
+    );
+    must_get_err(
+        &mut tk,
+        "insert into t set id = 2, a = 2, b = NULL",
+        1048,
+        "Column 'b' cannot be null",
+    );
     must_get_err(
         &mut tk,
         "insert into t set id = 3, a = DEFAULT, b = DEFAULT",
@@ -178,13 +219,18 @@ fn issue51324_insert_default_and_null_contract() {
         "Warning 1364 Field 'c' doesn't have a default value",
         "Warning 1364 Field 'd' doesn't have a default value",
     ]);
-    tk.must_exec("insert ignore into t (id) values (11),(12),(3) on duplicate key update id = id+10");
+    tk.must_exec(
+        "insert ignore into t (id) values (11),(12),(3) on duplicate key update id = id+10",
+    );
     tk.must_query("show warnings").check([
         "Warning 1364 Field 'a' doesn't have a default value",
         "Warning 1364 Field 'b' doesn't have a default value",
         "Warning 1364 Field 'c' doesn't have a default value",
         "Warning 1364 Field 'd' doesn't have a default value",
     ]);
-    tk.must_query("select * from t order by id")
-        .check(["13 <nil> <nil> 0 0", "21 1 <nil> 0 1", "22 1 <nil> 0 1"]);
+    tk.must_query("select * from t order by id").check([
+        "13 <nil> <nil> 0 0",
+        "21 1 <nil> 0 1",
+        "22 1 <nil> 0 1",
+    ]);
 }

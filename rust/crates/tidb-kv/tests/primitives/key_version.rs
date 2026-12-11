@@ -20,16 +20,17 @@ use tidb_kv::{
     gen_key_exists_err, get_cdc_write_source, get_lossy_ddl_reorg_source,
     get_min_inner_txn_start_ts, is_cdc_write_source_set, is_err_not_found,
     is_lossy_ddl_reorg_source_set, is_txn_retryable_error, set_cdc_write_source,
-    set_lossy_ddl_reorg_source, InnerTxnStartTsBox, Key, KeyRange,
-    RequestTypeSupportedChecker, Version, ERR_ASSERTION_FAILED, ERR_CANNOT_SET_NIL_VALUE,
-    ERR_ENTRY_TOO_LARGE, ERR_INVALID_TXN, ERR_KEY_EXISTS, ERR_KEY_TOO_LARGE, ERR_LOCK_EXPIRE,
-    ERR_NOT_EXIST, ERR_NOT_IMPLEMENTED, ERR_TXN_RETRYABLE, ERR_TXN_TOO_LARGE, ERR_WRITE_CONFLICT,
-    ERR_WRITE_CONFLICT_IN_TIDB, MAX_VERSION, MIN_VERSION, REQ_SUB_TYPE_ANALYZE_IDX,
-    REQ_SUB_TYPE_DESC, REQ_SUB_TYPE_GROUP_BY, REQ_SUB_TYPE_SIGNATURE, REQ_TYPE_ANALYZE,
-    REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_SELECT, TXN_RETRYABLE_MARK,
+    set_lossy_ddl_reorg_source, InnerTxnStartTsBox, Key, KeyRange, RequestTypeSupportedChecker,
+    Version, ERR_ASSERTION_FAILED, ERR_CANNOT_SET_NIL_VALUE, ERR_ENTRY_TOO_LARGE, ERR_INVALID_TXN,
+    ERR_KEY_EXISTS, ERR_KEY_TOO_LARGE, ERR_LOCK_EXPIRE, ERR_NOT_EXIST, ERR_NOT_IMPLEMENTED,
+    ERR_TXN_RETRYABLE, ERR_TXN_TOO_LARGE, ERR_WRITE_CONFLICT, ERR_WRITE_CONFLICT_IN_TIDB,
+    MAX_VERSION, MIN_VERSION, REQ_SUB_TYPE_ANALYZE_IDX, REQ_SUB_TYPE_DESC, REQ_SUB_TYPE_GROUP_BY,
+    REQ_SUB_TYPE_SIGNATURE, REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_SELECT,
+    TXN_RETRYABLE_MARK,
 };
 
-const PARTIAL_NEXT_FIXTURE: &str = include_str!("../../../../difftests/transaction-tests/fixtures/partial_next.hex");
+const PARTIAL_NEXT_FIXTURE: &str =
+    include_str!("../../../../difftests/transaction-tests/fixtures/partial_next.hex");
 
 fn decode_hex(input: &str) -> Vec<u8> {
     assert_eq!(input.len() % 2, 0, "hex fixture length must be even");
@@ -156,7 +157,11 @@ fn test_error_identity() {
         assert_eq!(error.class(), class);
         assert_eq!(error.code().value(), code as isize);
         assert_eq!(error.message(), template);
-        let class_name = if class == tidb_terror::TerrorClass::Kv { "kv" } else { "tikv" };
+        let class_name = if class == tidb_terror::TerrorClass::Kv {
+            "kv"
+        } else {
+            "tikv"
+        };
         assert_eq!(error.rfc_code(), format!("{class_name}:{code}"));
     }
 }
@@ -185,7 +190,10 @@ fn test_basic_func() {
 fn test_gen_key_exists_err() {
     let error = gen_key_exists_err(&["a", "b", "c"], "table.index");
     assert!(ERR_KEY_EXISTS.equal(Some(&error)));
-    assert_eq!(error.code().value(), tidb_errno::errcode::ErrDupEntry as isize);
+    assert_eq!(
+        error.code().value(),
+        tidb_errno::errcode::ErrDupEntry as isize
+    );
     assert_eq!(
         error.message(),
         "Duplicate entry 'a-b-c' for key 'table.index'"

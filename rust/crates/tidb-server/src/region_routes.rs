@@ -86,7 +86,8 @@ impl RegionMeta {
             region_id,
             leader: region.leader.as_ref().map(PeerJson::from),
             // Go's nil `Meta.Peers` marshals as `null`.
-            peers: (!region.peers.is_empty()).then(|| region.peers.iter().map(PeerJson::from).collect()),
+            peers: (!region.peers.is_empty())
+                .then(|| region.peers.iter().map(PeerJson::from).collect()),
             region_epoch: region
                 .region_epoch
                 .map(|(conf_ver, version)| RegionEpochJson { conf_ver, version }),
@@ -95,7 +96,10 @@ impl RegionMeta {
 }
 
 /// Go `TikvHandlerTool.GetRegionsMeta`.
-fn get_regions_meta(store: &dyn RegionStore, region_ids: &[u64]) -> Result<Vec<RegionMeta>, String> {
+fn get_regions_meta(
+    store: &dyn RegionStore,
+    region_ids: &[u64],
+) -> Result<Vec<RegionMeta>, String> {
     region_ids
         .iter()
         .map(|&region_id| {
@@ -153,7 +157,9 @@ impl RegionDetail {
     ) {
         let t_name = cur_table.name.original().to_owned();
         let t_id = cur_table.id;
-        let pi = cur_table.get_partition_info().map(|pi| pi.read().definitions.snapshot());
+        let pi = cur_table
+            .get_partition_info()
+            .map(|pi| pi.read().definitions.snapshot());
         let is_common_handle = cur_table.is_common_handle;
         let mut frames = Vec::new();
         for index in cur_table.indices.iter_deref() {
@@ -165,13 +171,21 @@ impl RegionDetail {
                 Some(definitions) => {
                     for def in definitions {
                         let name = format!("{t_name}({})", def.name.original());
-                        if let Some(f) = r.get_index_frame(def.id, index.id, db_name, &name, index.name.original()) {
+                        if let Some(f) = r.get_index_frame(
+                            def.id,
+                            index.id,
+                            db_name,
+                            &name,
+                            index.name.original(),
+                        ) {
                             frames.push(f);
                         }
                     }
                 }
                 None => {
-                    if let Some(f) = r.get_index_frame(t_id, index.id, db_name, &t_name, index.name.original()) {
+                    if let Some(f) =
+                        r.get_index_frame(t_id, index.id, db_name, &t_name, index.name.original())
+                    {
                         frames.push(f);
                     }
                 }
@@ -258,7 +272,9 @@ pub fn region_response(
         return None;
     };
     match *op {
-        "regions" | "ranges" | "disk-usage" => Some(table_response(store, schema, db_name, table_name, op)),
+        "regions" | "ranges" | "disk-usage" => {
+            Some(table_response(store, schema, db_name, table_name, op))
+        }
         // supports partition table, only get one physical table, prevent too many scatter schedulers.
         "scatter" | "stop-scatter" => Some((|| {
             let (table, physical_id) = crate::mvcc_routes::get_table(schema, db_name, table_name)?;
@@ -275,13 +291,22 @@ pub fn region_response(
 
 /// Go `RegionHandler` for `RegionsMeta`: the meta regions (`[m, n)`).
 fn regions_meta(store: &dyn RegionStore) -> Result<String, String> {
-    let record_region_ids: Vec<u64> = store.pd_scan_regions(b"m", b"n")?.iter().map(|region| region.id).collect();
+    let record_region_ids: Vec<u64> = store
+        .pd_scan_regions(b"m", b"n")?
+        .iter()
+        .map(|region| region.id)
+        .collect();
     to_json(&get_regions_meta(store, &record_region_ids)?)
 }
 
 /// Go `RegionHandler` for `/regions/{regionID}`.
-fn region_detail(store: &dyn RegionStore, schema: &Schema, region_id: &str) -> Result<String, String> {
-    let region_id_int = tidb_go_strconv::parse_int(region_id, 0, 64).map_err(|(_, error)| error.to_string())?;
+fn region_detail(
+    store: &dyn RegionStore,
+    schema: &Schema,
+    region_id: &str,
+) -> Result<String, String> {
+    let region_id_int =
+        tidb_go_strconv::parse_int(region_id, 0, 64).map_err(|(_, error)| error.to_string())?;
     let region_id = region_id_int as u64;
 
     // locate region
@@ -302,8 +327,15 @@ fn region_detail(store: &dyn RegionStore, schema: &Schema, region_id: &str) -> R
         if tidb_metadef::db::is_mem_db(database.name.lowercase()) {
             continue;
         }
-        for table in catalog.schema_table_infos(database.name.original()).map_err(|e| e.to_string())? {
-            region_detail.add_table_in_range(database.name.original(), &table.read(), &mut frame_range);
+        for table in catalog
+            .schema_table_infos(database.name.original())
+            .map_err(|e| e.to_string())?
+        {
+            region_detail.add_table_in_range(
+                database.name.original(),
+                &table.read(),
+                &mut frame_range,
+            );
         }
     }
     to_json(&region_detail)
@@ -349,7 +381,10 @@ fn get_regions_by_id(
 
 /// Go `createTableRanges`.
 fn create_table_ranges(tbl_id: i64, tbl_name: &str, table: &tidb_model::TableInfo) -> TableRanges {
-    use tidb_tablecodec::table_key::{encode_table_index_prefix, encode_table_prefix, gen_table_index_prefix, gen_table_record_prefix};
+    use tidb_tablecodec::table_key::{
+        encode_table_index_prefix, encode_table_prefix, gen_table_index_prefix,
+        gen_table_record_prefix,
+    };
     let index_prefix = gen_table_index_prefix(tbl_id);
     let record_prefix = gen_table_record_prefix(tbl_id);
     let table_end = encode_table_prefix(tbl_id + 1);
@@ -368,7 +403,10 @@ fn create_table_ranges(tbl_id: i64, tbl_name: &str, table: &tidb_model::TableInf
             let index = index.read();
             let start = encode_table_index_prefix(tbl_id, index.id);
             let end = encode_table_index_prefix(tbl_id, index.id + 1);
-            index_ranges.insert(index.name.original().to_owned(), create_range_detail(&start, &end));
+            index_ranges.insert(
+                index.name.original().to_owned(),
+                create_range_detail(&start, &end),
+            );
         }
         ranges.indices = Some(index_ranges);
     }
@@ -385,10 +423,14 @@ fn table_response(
 ) -> Result<String, String> {
     let catalog = schema();
     let Some((_, table)) = catalog.table_info_by_name(db_name, table_name) else {
-        return Err(format!("[schema:1146]Table '{db_name}.{table_name}' doesn't exist"));
+        return Err(format!(
+            "[schema:1146]Table '{db_name}.{table_name}' doesn't exist"
+        ));
     };
     let meta = table.read();
-    let partitions = meta.get_partition_info().map(|pi| pi.read().definitions.snapshot());
+    let partitions = meta
+        .get_partition_info()
+        .map(|pi| pi.read().definitions.snapshot());
     match op {
         "regions" => match partitions {
             // Partitioned table.
@@ -399,7 +441,12 @@ fn table_response(
                     .collect::<Result<Vec<_>, _>>()?;
                 to_json(&(!data.is_empty()).then_some(data))
             }
-            None => to_json(&get_regions_by_id(store, &meta, meta.id, meta.name.original())?),
+            None => to_json(&get_regions_by_id(
+                store,
+                &meta,
+                meta.id,
+                meta.name.original(),
+            )?),
         },
         "ranges" => match partitions {
             // Partitioned table.
@@ -431,14 +478,19 @@ fn regions_hot(store: &dyn RegionStore, schema: &Schema) -> Result<String, Strin
         let client = tidb_store_helper::try_get_pdhttp_client(store)
             .ok_or_else(|| tidb_store_helper::PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
         let region_metrics = tidb_store_helper::fetch_hot_region(&client, hot_type)?;
-        Ok(tidb_store_helper::fetch_region_table_index(store, &region_metrics, &schemas)?
-            .iter()
-            .map(HotTableIndex::from)
-            .collect())
+        Ok(
+            tidb_store_helper::fetch_region_table_index(store, &region_metrics, &schemas)?
+                .iter()
+                .map(HotTableIndex::from)
+                .collect(),
+        )
     };
     let hot_read = scrape_hot_info(tidb_store_helper::HotType::Read)?;
     let hot_write = scrape_hot_info(tidb_store_helper::HotType::Write)?;
-    to_json(&std::collections::BTreeMap::from([("read", hot_read), ("write", hot_write)]))
+    to_json(&std::collections::BTreeMap::from([
+        ("read", hot_read),
+        ("write", hot_write),
+    ]))
 }
 
 /// Go `helper.RegionMetric` as `WriteData` marshals it.
@@ -647,7 +699,10 @@ pub(crate) mod hot_scatter_tests {
                 let method = parts.next().unwrap().to_owned();
                 let path = parts.next().unwrap().to_owned();
                 let answer = reply(&method, &path);
-                recorded.lock().unwrap().push((method, path, String::from_utf8(body).unwrap()));
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((method, path, String::from_utf8(body).unwrap()));
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
@@ -672,7 +727,12 @@ pub(crate) mod hot_scatter_tests {
     }
 
     impl RegionStore for Store {
-        fn split_regions(&self, _: Vec<Vec<u8>>, _: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
+        fn split_regions(
+            &self,
+            _: Vec<Vec<u8>>,
+            _: bool,
+            _: Option<i64>,
+        ) -> (Vec<u64>, Option<String>) {
             unreachable!()
         }
         fn wait_scatter_region_finish(&self, _: u64, _: i64) -> Result<(), String> {
@@ -681,7 +741,11 @@ pub(crate) mod hot_scatter_tests {
         fn check_region_in_scattering(&self, _: u64) -> Result<bool, String> {
             unreachable!()
         }
-        fn load_regions_in_key_range(&self, _: &[u8], _: &[u8]) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
+        fn load_regions_in_key_range(
+            &self,
+            _: &[u8],
+            _: &[u8],
+        ) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
             unreachable!()
         }
         fn pd_http_client(&self) -> Option<tikv_client::pd_http::Client> {
@@ -727,7 +791,9 @@ pub(crate) mod hot_scatter_tests {
         }
     }
 
-    fn schema_with(table: tidb_model::TableInfo) -> impl Fn() -> tidb_infoschema::SessionExtendedInfoSchema {
+    fn schema_with(
+        table: tidb_model::TableInfo,
+    ) -> impl Fn() -> tidb_infoschema::SessionExtendedInfoSchema {
         move || {
             tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos(
                 vec![tidb_model::GoShared::new(tidb_model::DBInfo {
@@ -750,15 +816,23 @@ pub(crate) mod hot_scatter_tests {
     #[test]
     fn table_scatter_adds_and_deletes_gos_schedulers() {
         let (address, requests) = pd_fixture(|_, _| "\"ok\"".to_owned());
-        let store = Store { pd_http: None, pd_addrs: vec![address], regions: Vec::new() };
+        let store = Store {
+            pd_http: None,
+            pd_addrs: vec![address],
+            regions: Vec::new(),
+        };
         let schema = schema_with(table(41, "t", &[(1, "idx")]));
         let security = tidb_pd_client::ClusterSecurity::plaintext();
         assert_eq!(
-            region_response("/tables/test/t/scatter", &store, &schema, &security).unwrap().unwrap(),
+            region_response("/tables/test/t/scatter", &store, &schema, &security)
+                .unwrap()
+                .unwrap(),
             "\"success!\""
         );
         assert_eq!(
-            region_response("/tables/test/t/stop-scatter", &store, &schema, &security).unwrap().unwrap(),
+            region_response("/tables/test/t/stop-scatter", &store, &schema, &security)
+                .unwrap()
+                .unwrap(),
             "\"success!\""
         );
         let requests = requests.lock().unwrap().clone();
@@ -775,10 +849,19 @@ pub(crate) mod hot_scatter_tests {
         let index: serde_json::Value = serde_json::from_str(&requests[1].2).unwrap();
         assert_eq!(index["range_name"], "t-41-idx");
         assert_eq!(
-            requests[2..].iter().map(|(method, path, _)| (method.as_str(), path.as_str())).collect::<Vec<_>>(),
+            requests[2..]
+                .iter()
+                .map(|(method, path, _)| (method.as_str(), path.as_str()))
+                .collect::<Vec<_>>(),
             [
-                ("DELETE", "/pd/api/v1/schedulers/scatter-range-scheduler-t-41"),
-                ("DELETE", "/pd/api/v1/schedulers/scatter-range-scheduler-t-41-idx"),
+                (
+                    "DELETE",
+                    "/pd/api/v1/schedulers/scatter-range-scheduler-t-41"
+                ),
+                (
+                    "DELETE",
+                    "/pd/api/v1/schedulers/scatter-range-scheduler-t-41-idx"
+                ),
             ]
         );
     }

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{TableCommon, KvTableError};
+use super::{KvTableError, TableCommon};
 use tidb_kv::Key;
 
 const CACHE_TABLE_SIZE_LIMIT: usize = 64 * (1 << 20);
@@ -73,7 +73,11 @@ impl TableCommon {
     /// Go `TableInfo.Lock`.
     #[must_use]
     pub fn lock(&self) -> Option<tidb_model::TableLockInfo> {
-        self.meta.read().lock.as_ref().map(|lock| lock.read().clone())
+        self.meta
+            .read()
+            .lock
+            .as_ref()
+            .map(|lock| lock.read().clone())
     }
 
     /// Go `TableInfo.IsLocked`: a lock some session still holds.
@@ -86,8 +90,6 @@ impl TableCommon {
             .is_some_and(|lock| !lock.read().sessions.is_empty())
     }
 
-
-
     /// Enables table caching after the two source admission checks.
     ///
     /// # Errors
@@ -95,25 +97,24 @@ impl TableCommon {
     /// `ErrOptOnCacheTable` for a partitioned table or a
     /// table whose encoded keys and values exceed TiDB's 64 MiB limit, and
     /// [`KvTableError::Storage`] when the backend scan fails.
-    pub fn enable_cache(&mut self, store: &mut dyn tidb_kv::storage::TableStorage) -> Result<(), KvTableError> {
+    pub fn enable_cache(
+        &mut self,
+        store: &mut dyn tidb_kv::storage::TableStorage,
+    ) -> Result<(), KvTableError> {
         if self.is_cached() {
             return Ok(());
         }
         if self.partition.is_some() {
-            return Err(KvTableError::Mysql(
-                tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_OPT_ON_CACHE_TABLE
-                        .gen_with_stack_by_args(&["partition mode".into()]),
-                ),
-            ));
+            return Err(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
+                &tidb_dbterror::ERR_OPT_ON_CACHE_TABLE
+                    .gen_with_stack_by_args(&["partition mode".into()]),
+            )));
         }
         if self.cache_storage_size_exceeds(store, CACHE_TABLE_SIZE_LIMIT)? {
-            return Err(KvTableError::Mysql(
-                tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_OPT_ON_CACHE_TABLE
-                        .gen_with_stack_by_args(&["table too large".into()]),
-                ),
-            ));
+            return Err(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
+                &tidb_dbterror::ERR_OPT_ON_CACHE_TABLE
+                    .gen_with_stack_by_args(&["table too large".into()]),
+            )));
         }
         self.update_meta(|meta| {
             meta.table_cache_status_type = tidb_model::TableCacheStatusType::ENABLE;
@@ -208,7 +209,10 @@ impl CachedTable {
 
     /// Go `TakeStateRemoteHandle`: waits for the handle.
     fn take_state_remote_handle(&self) -> Box<dyn super::state_remote::StateRemote> {
-        let mut token = self.token.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut token = self
+            .token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             if let Some(handle) = token.take() {
                 return handle;
@@ -221,23 +225,36 @@ impl CachedTable {
     }
 
     /// Go `TakeStateRemoteHandleNoWait`.
-    fn take_state_remote_handle_no_wait(&self) -> Option<Box<dyn super::state_remote::StateRemote>> {
-        self.token.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    fn take_state_remote_handle_no_wait(
+        &self,
+    ) -> Option<Box<dyn super::state_remote::StateRemote>> {
+        self.token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// Go `PutStateRemoteHandle`.
     fn put_state_remote_handle(&self, handle: Box<dyn super::state_remote::StateRemote>) {
-        *self.token.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+        *self
+            .token
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
         self.token_returned.notify_one();
     }
 
     fn load_cache_data(&self) -> Option<std::sync::Arc<CacheData>> {
-        self.cache_data.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.cache_data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn store_cache_data(&self, data: CacheData) {
-        *self.cache_data.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(std::sync::Arc::new(data));
+        *self
+            .cache_data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::sync::Arc::new(data));
     }
 
     /// Go `TryReadFromCache`: the cached rows when `ts` reads inside the
@@ -247,7 +264,10 @@ impl CachedTable {
         self: &std::sync::Arc<Self>,
         ts: u64,
         lease_duration: std::time::Duration,
-    ) -> (Option<std::sync::Arc<tidb_kv::mem_buffer::MemBufferSnapshot>>, bool) {
+    ) -> (
+        Option<std::sync::Arc<tidb_kv::mem_buffer::MemBufferSnapshot>>,
+        bool,
+    ) {
         let Some(data) = self.load_cache_data() else {
             return (None, false);
         };
@@ -256,12 +276,17 @@ impl CachedTable {
             let now_time = super::state_remote::get_time_from_ts(ts);
             let distance = lease_time.saturating_sub(now_time);
             let trigger_failpoint =
-                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA1").is_some();
-            if distance <= super::state_remote::duration_millis(lease_duration / 2) || trigger_failpoint {
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA1")
+                    .is_some();
+            if distance <= super::state_remote::duration_millis(lease_duration / 2)
+                || trigger_failpoint
+            {
                 if let Some(handle) = self.take_state_remote_handle_no_wait() {
                     let table = std::sync::Arc::clone(self);
                     let data = std::sync::Arc::clone(&data);
-                    std::thread::spawn(move || table.renew_lease(handle, ts, &data, lease_duration));
+                    std::thread::spawn(move || {
+                        table.renew_lease(handle, ts, &data, lease_duration)
+                    });
                 }
             }
             // Data present without rows: a background load is running.
@@ -274,7 +299,8 @@ impl CachedTable {
     fn load_data_from_original_table(
         &self,
         store: &dyn tidb_kv::storage::KvStorage,
-    ) -> Result<(tidb_kv::mem_buffer::MemBufferSnapshot, u64, i64), tidb_kv::storage::StorageError> {
+    ) -> Result<(tidb_kv::mem_buffer::MemBufferSnapshot, u64, i64), tidb_kv::storage::StorageError>
+    {
         let mut buffer = tidb_kv::mem_buffer::MemBufferSnapshot::default();
         let mut start_ts = 0;
         let mut total_size = 0_i64;
@@ -311,7 +337,9 @@ impl CachedTable {
     ) {
         if let Some(handle) = self.take_state_remote_handle_no_wait() {
             let table = std::sync::Arc::clone(self);
-            std::thread::spawn(move || table.update_lock_for_read_with(handle, store, ts, lease_duration));
+            std::thread::spawn(move || {
+                table.update_lock_for_read_with(handle, store, ts, lease_duration)
+            });
         }
     }
 
@@ -395,13 +423,17 @@ impl CachedTable {
         data: &CacheData,
         lease_duration: std::time::Duration,
     ) {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA2").is_some() {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA2")
+            .is_some()
+        {
             self.put_state_remote_handle(handle);
             TEST_MOCK_RENEW_LEASE_ABA2.recv();
             handle = self.take_state_remote_handle();
         }
         self.renew_lease_with(handle, ts, data, lease_duration);
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA2").is_some() {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA2")
+            .is_some()
+        {
             TEST_MOCK_RENEW_LEASE_ABA2.send();
         }
     }
@@ -470,7 +502,10 @@ impl CachedTable {
     }
 
     /// Go `renew`.
-    fn renew(&self, lease: &std::sync::atomic::AtomicU64) -> Result<(), tidb_sqlexec::SqlExecError> {
+    fn renew(
+        &self,
+        lease: &std::sync::atomic::AtomicU64,
+    ) -> Result<(), tidb_sqlexec::SqlExecError> {
         let old_lease = lease.load(std::sync::atomic::Ordering::SeqCst);
         let new_lease = super::state_remote::go_time_to_ts(
             super::state_remote::get_time_from_ts(old_lease)
@@ -501,7 +536,6 @@ fn is_txn_retryable(error: &(dyn std::error::Error + Send + Sync)) -> bool {
     let message = error.to_string();
     message.contains("try again later") || message.contains("Write conflict")
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -544,23 +578,52 @@ mod tests {
     }
 
     impl StateRemote for FakeRemote {
-        fn load(&mut self, _tid: i64) -> Result<(CachedTableLockType, u64), tidb_sqlexec::SqlExecError> {
+        fn load(
+            &mut self,
+            _tid: i64,
+        ) -> Result<(CachedTableLockType, u64), tidb_sqlexec::SqlExecError> {
             Ok((CachedTableLockType::None, 0))
         }
-        fn lock_for_read(&mut self, tid: i64, lease: u64) -> Result<bool, tidb_sqlexec::SqlExecError> {
-            self.calls.lock().unwrap().push(format!("read {tid} {lease}"));
+        fn lock_for_read(
+            &mut self,
+            tid: i64,
+            lease: u64,
+        ) -> Result<bool, tidb_sqlexec::SqlExecError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("read {tid} {lease}"));
             Ok(self.grant_read)
         }
-        fn lock_for_write(&mut self, tid: i64, _d: Duration) -> Result<u64, tidb_sqlexec::SqlExecError> {
+        fn lock_for_write(
+            &mut self,
+            tid: i64,
+            _d: Duration,
+        ) -> Result<u64, tidb_sqlexec::SqlExecError> {
             self.calls.lock().unwrap().push(format!("write {tid}"));
             Ok(1 << 40)
         }
-        fn renew_read_lease(&mut self, tid: i64, old: u64, new: u64) -> Result<u64, tidb_sqlexec::SqlExecError> {
-            self.calls.lock().unwrap().push(format!("renew-read {tid} {old}"));
+        fn renew_read_lease(
+            &mut self,
+            tid: i64,
+            old: u64,
+            new: u64,
+        ) -> Result<u64, tidb_sqlexec::SqlExecError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("renew-read {tid} {old}"));
             Ok(new)
         }
-        fn renew_write_lease(&mut self, tid: i64, _new: u64) -> Result<bool, tidb_sqlexec::SqlExecError> {
-            self.calls.lock().unwrap().push(format!("renew-write {tid}"));
+        fn renew_write_lease(
+            &mut self,
+            tid: i64,
+            _new: u64,
+        ) -> Result<bool, tidb_sqlexec::SqlExecError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("renew-write {tid}"));
             Ok(true)
         }
     }
@@ -572,7 +635,10 @@ mod tests {
     impl tidb_kv::storage::KvStorage for FakeStore {
         fn run_in_new_txn(
             &self,
-            f: &mut dyn FnMut(u64, &mut dyn tidb_kv::storage::TableStorage) -> Result<(), tidb_kv::storage::StorageError>,
+            f: &mut dyn FnMut(
+                u64,
+                &mut dyn tidb_kv::storage::TableStorage,
+            ) -> Result<(), tidb_kv::storage::StorageError>,
         ) -> Result<(), tidb_kv::storage::StorageError> {
             let mut view = self.0.clone();
             f(77, &mut view)
@@ -605,13 +671,30 @@ mod tests {
         let remote = FakeRemote::default();
         refused.init(Box::new(remote.clone()));
         refused.update_lock_for_read(Arc::clone(&store), ts, lease_duration);
-        wait_until(|| remote.calls.lock().unwrap().len() == 1 && refused.token.lock().unwrap().is_some());
-        assert_eq!(refused.try_read_from_cache(ts, lease_duration).0.map(|b| b.entries.len()), None);
+        wait_until(|| {
+            remote.calls.lock().unwrap().len() == 1 && refused.token.lock().unwrap().is_some()
+        });
+        assert_eq!(
+            refused
+                .try_read_from_cache(ts, lease_duration)
+                .0
+                .map(|b| b.entries.len()),
+            None
+        );
 
         let table = Arc::new(CachedTable::new(42));
-        let remote = FakeRemote { grant_read: true, ..FakeRemote::default() };
+        let remote = FakeRemote {
+            grant_read: true,
+            ..FakeRemote::default()
+        };
         table.init(Box::new(remote.clone()));
-        assert_eq!(table.try_read_from_cache(ts, lease_duration).0.map(|b| b.entries.len()), None);
+        assert_eq!(
+            table
+                .try_read_from_cache(ts, lease_duration)
+                .0
+                .map(|b| b.entries.len()),
+            None
+        );
         table.update_lock_for_read(Arc::clone(&store), ts, lease_duration);
         let lease = lease_from_ts(ts, lease_duration);
         wait_until(|| {
@@ -619,11 +702,17 @@ mod tests {
                 .load_cache_data()
                 .is_some_and(|data| data.mem_buffer.is_some())
         });
-        assert_eq!(remote.calls.lock().unwrap()[..], [format!("read 42 {lease}")]);
+        assert_eq!(
+            remote.calls.lock().unwrap()[..],
+            [format!("read 42 {lease}")]
+        );
         // The rows of table 42 alone, read at the load's start ts.
         let (rows, loading) = table.try_read_from_cache(77, lease_duration);
         assert!(!loading);
-        assert_eq!(rows.unwrap().entries.keys().cloned().collect::<Vec<_>>(), [row.as_bytes().to_vec()]);
+        assert_eq!(
+            rows.unwrap().entries.keys().cloned().collect::<Vec<_>>(),
+            [row.as_bytes().to_vec()]
+        );
         let (before_start, loading) = table.try_read_from_cache(76, lease_duration);
         assert!(before_start.is_none() && !loading);
         assert!(table.try_read_from_cache(lease, lease_duration).0.is_none());
@@ -652,9 +741,19 @@ mod tests {
         assert!(table.try_read_from_cache(early, lease_duration).0.is_some());
         let late = (10_000 - 1_000) << 18;
         assert!(table.try_read_from_cache(late, lease_duration).0.is_some());
-        wait_until(|| table.load_cache_data().is_some_and(|data| data.lease != lease));
-        assert_eq!(remote.calls.lock().unwrap()[..], [format!("renew-read 42 {lease}")]);
-        assert_eq!(table.load_cache_data().unwrap().lease, lease_from_ts(late, lease_duration));
+        wait_until(|| {
+            table
+                .load_cache_data()
+                .is_some_and(|data| data.lease != lease)
+        });
+        assert_eq!(
+            remote.calls.lock().unwrap()[..],
+            [format!("renew-read 42 {lease}")]
+        );
+        assert_eq!(
+            table.load_cache_data().unwrap().lease,
+            lease_from_ts(late, lease_duration)
+        );
     }
 
     /// Go `WriteLockAndKeepAlive`: the lease is published before `wg` is
@@ -684,9 +783,10 @@ mod tests {
     fn an_oversized_cached_table_refuses_writes() {
         let table = CachedTable::new(42);
         table.check_write_size().unwrap();
-        table
-            .total_size
-            .store(CACHED_TABLE_SIZE_LIMIT + 1, std::sync::atomic::Ordering::SeqCst);
+        table.total_size.store(
+            CACHED_TABLE_SIZE_LIMIT + 1,
+            std::sync::atomic::Ordering::SeqCst,
+        );
         assert!(table.check_write_size().is_err());
     }
 }
@@ -706,12 +806,20 @@ impl TestRendezvous {
 
     /// `<-ch`.
     pub fn recv(&self) {
-        let _ = self.receiver.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
+        let _ = self
+            .receiver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .recv();
     }
 }
 
 /// Go `TestMockRenewLeaseABA2`.
-pub static TEST_MOCK_RENEW_LEASE_ABA2: std::sync::LazyLock<TestRendezvous> = std::sync::LazyLock::new(|| {
-    let (sender, receiver) = std::sync::mpsc::sync_channel(0);
-    TestRendezvous { sender, receiver: std::sync::Mutex::new(receiver) }
-});
+pub static TEST_MOCK_RENEW_LEASE_ABA2: std::sync::LazyLock<TestRendezvous> =
+    std::sync::LazyLock::new(|| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(0);
+        TestRendezvous {
+            sender,
+            receiver: std::sync::Mutex::new(receiver),
+        }
+    });

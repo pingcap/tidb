@@ -159,10 +159,7 @@ impl Art {
     }
 
     /// Go `ART.SetMemoryFootprintChangeHook`.
-    pub(crate) fn set_memory_footprint_change_hook(
-        &self,
-        hook: Arc<dyn Fn(u64) + Send + Sync>,
-    ) {
+    pub(crate) fn set_memory_footprint_change_hook(&self, hook: Arc<dyn Fn(u64) + Send + Sync>) {
         self.write().set_memory_footprint_change_hook(hook);
     }
 
@@ -226,7 +223,9 @@ impl Art {
 
     /// Go `ART.GetValueByHandle`.
     pub(crate) fn value_by_handle(&self, handle: ArtHandle) -> Option<Vec<u8>> {
-        self.read().get_value_by_handle(handle.0).map(<[u8]>::to_vec)
+        self.read()
+            .get_value_by_handle(handle.0)
+            .map(<[u8]>::to_vec)
     }
 
     /// Go `ART.Len`.

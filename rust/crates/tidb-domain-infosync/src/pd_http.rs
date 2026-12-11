@@ -69,7 +69,9 @@ fn is_affinity_group_api_path(request_path: &str) -> bool {
 /// Go `resp.Request.URL.Path` of a request URL.
 fn url_path(url: &str) -> &str {
     let without_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let path = without_scheme.find('/').map_or("", |start| &without_scheme[start..]);
+    let path = without_scheme
+        .find('/')
+        .map_or("", |start| &without_scheme[start..]);
     path.split(['?', '#']).next().unwrap_or_default()
 }
 
@@ -109,7 +111,11 @@ fn pd_response_handler(
     }
     Err(tikv_client::Error::External(Box::new(PdHttpStatusError {
         status_code: resp.status_code,
-        message: format!("{}{}", http_service_error_prefix(), String::from_utf8_lossy(&resp.body)),
+        message: format!(
+            "{}{}",
+            http_service_error_prefix(),
+            String::from_utf8_lossy(&resp.body)
+        ),
     })))
 }
 
@@ -170,10 +176,20 @@ mod tests {
     #[test]
     fn affinity_paths_keep_not_found_status() {
         let affinity = tikv_client::pd_http::AFFINITY_GROUPS;
-        for path in [format!("/gateway{affinity}"), format!("/gateway{affinity}/policies"), format!("{affinity}?ids=g1")] {
+        for path in [
+            format!("/gateway{affinity}"),
+            format!("/gateway{affinity}/policies"),
+            format!("{affinity}?ids=g1"),
+        ] {
             for status in [404, 412] {
-                let error = pd_response_handler(response(status, &path, "group already exists"), None).unwrap_err();
-                assert_eq!(error.to_string(), "[domain:8243]group already exists", "{path} {status}");
+                let error =
+                    pd_response_handler(response(status, &path, "group already exists"), None)
+                        .unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "[domain:8243]group already exists",
+                    "{path} {status}"
+                );
                 let status_error = pd_http_status_error(&error).expect("the status-carrying error");
                 assert_eq!(status_error.status_code, status, "{path}");
                 assert!(http_service_error(&error.to_string()).is_some());
@@ -186,11 +202,24 @@ mod tests {
     #[test]
     fn placement_keeps_legacy_not_found_handling() {
         for status in [404, 412, 400] {
-            let result = pd_response_handler(response(status, "/pd/api/v1/config/placement-rule", "placement rule error"), None);
+            let result = pd_response_handler(
+                response(
+                    status,
+                    "/pd/api/v1/config/placement-rule",
+                    "placement rule error",
+                ),
+                None,
+            );
             if status == 400 {
                 let error = result.unwrap_err();
                 assert_eq!(error.to_string(), "[domain:8243]placement rule error");
-                assert_eq!(http_service_error(&error.to_string()).unwrap().to_sql_error().code, 8243);
+                assert_eq!(
+                    http_service_error(&error.to_string())
+                        .unwrap()
+                        .to_sql_error()
+                        .code,
+                    8243
+                );
             } else {
                 result.unwrap();
             }

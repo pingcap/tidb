@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/objstore/recording`: the requests and bytes a component made to
 //! object storage.
 
@@ -49,14 +48,21 @@ impl Requests {
 
     /// Go `Merge`.
     pub fn merge(&self, other: &Self) {
-        self.get.fetch_add(other.get.load(Ordering::SeqCst), Ordering::SeqCst);
-        self.put.fetch_add(other.put.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.get
+            .fetch_add(other.get.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.put
+            .fetch_add(other.put.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 }
 
 impl fmt::Display for Requests {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{{get: {}, put: {}}}", self.get.load(Ordering::SeqCst), self.put.load(Ordering::SeqCst))
+        write!(
+            f,
+            "{{get: {}, put: {}}}",
+            self.get.load(Ordering::SeqCst),
+            self.put.load(Ordering::SeqCst)
+        )
     }
 }
 
@@ -71,7 +77,12 @@ pub struct Traffic {
 
 impl fmt::Display for Traffic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{{r: {}, w: {}}}", self.read.load(Ordering::SeqCst), self.write.load(Ordering::SeqCst))
+        write!(
+            f,
+            "{{r: {}, w: {}}}",
+            self.read.load(Ordering::SeqCst),
+            self.write.load(Ordering::SeqCst)
+        )
     }
 }
 
@@ -88,8 +99,12 @@ impl AccessStats {
     /// Go `Merge`.
     pub fn merge(&self, other: &Self) {
         self.requests.merge(&other.requests);
-        self.traffic.read.fetch_add(other.traffic.read.load(Ordering::SeqCst), Ordering::SeqCst);
-        self.traffic.write.fetch_add(other.traffic.write.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.traffic
+            .read
+            .fetch_add(other.traffic.read.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.traffic
+            .write
+            .fetch_add(other.traffic.write.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 
     /// Go `RecRequest`, given the request's HTTP method.
@@ -110,7 +125,11 @@ impl AccessStats {
 
 impl fmt::Display for AccessStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{{requests: {}, traffic: {}}}", self.requests, self.traffic)
+        write!(
+            f,
+            "{{requests: {}, traffic: {}}}",
+            self.requests, self.traffic
+        )
     }
 }
 
@@ -149,10 +168,16 @@ mod tests {
         stats.rec_request(Some("PUT"));
         stats.rec_read(10);
         stats.rec_write(20);
-        assert_eq!(stats.to_string(), "{requests: {get: 1, put: 1}, traffic: {r: 10, w: 20}}");
+        assert_eq!(
+            stats.to_string(),
+            "{requests: {get: 1, put: 1}, traffic: {r: 10, w: 20}}"
+        );
         let other = AccessStats::default();
         other.merge(&stats);
         other.merge(&stats);
-        assert_eq!(other.to_string(), "{requests: {get: 2, put: 2}, traffic: {r: 20, w: 40}}");
+        assert_eq!(
+            other.to_string(),
+            "{requests: {get: 2, put: 2}, traffic: {r: 20, w: 40}}"
+        );
     }
 }

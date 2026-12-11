@@ -28,14 +28,13 @@ use tidb_datatype::{Time, TimeType};
 use tidb_infoschema::cluster_catalog::{
     load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot,
 };
+use tidb_kv::transaction::BufferMutationOp;
+use tidb_meta::key;
+use tidb_metadef::{BOOTSTRAP_TABLES, DDL_TABLE_VERSION_TABLES};
 use tidb_session::mysql_bootstrap::{
     plan_mysql_bootstrap_with_layout, BootstrapEnvironment, BootstrapError, BootstrapLayout,
     BootstrapWrite, BOOTSTRAP_VIEW_COUNT,
 };
-use tidb_meta::key;
-use tidb_metadef::{BOOTSTRAP_TABLES, DDL_TABLE_VERSION_TABLES};
-use tidb_kv::transaction::BufferMutationOp;
-
 
 /// The next-gen plan, which is the layout every test here is about.
 fn plan_mysql_bootstrap(
@@ -126,13 +125,10 @@ fn a_bootstrapped_keyspace_loads_back_as_a_catalog_with_every_mysql_table() {
         .flat_map(|version| version.tables)
         .chain(BOOTSTRAP_TABLES.iter());
     // Go bootstrap also creates the MDL view, represented by the catalog owner.
-    assert!(database
-        .read().deprecated_tables
-        .iter_deref()
-        .any(|table| {
-            let table = table.read();
-            table.name.lowercase() == "tidb_mdl_view" && table.view.is_some()
-        }));
+    assert!(database.read().deprecated_tables.iter_deref().any(|table| {
+        let table = table.read();
+        table.name.lowercase() == "tidb_mdl_view" && table.view.is_some()
+    }));
     assert_eq!(
         database.read().deprecated_tables.iter_deref().count(),
         all_tables.clone().count() + 1
@@ -140,7 +136,8 @@ fn a_bootstrapped_keyspace_loads_back_as_a_catalog_with_every_mysql_table() {
     for table in all_tables {
         assert!(
             database
-                .read().deprecated_tables
+                .read()
+                .deprecated_tables
                 .iter_deref()
                 .any(|stored| {
                     let stored = stored.read();
@@ -161,11 +158,10 @@ fn bootstrap_creates_all_ddl_tables_and_advances_their_version() {
         4
     );
     let catalog = load_info_schema(&mut store).expect("the catalog loads");
-    let mysql = catalog
-        .schema_by_name("mysql")
-        .expect("mysql database");
+    let mysql = catalog.schema_by_name("mysql").expect("mysql database");
     let notifier = mysql
-        .read().deprecated_tables
+        .read()
+        .deprecated_tables
         .iter_deref()
         .find(|table| table.read().name.lowercase() == "tidb_ddl_notifier")
         .expect("DDL notifier table");
@@ -236,7 +232,9 @@ fn a_next_gen_bootstrap_spends_one_schema_version_per_ddl_job() {
     assert_eq!(history_jobs(&mut store).len(), 3);
     // Go draws an id per object and per job from 1: the views are 1 and 3,
     // `test` is 5, the jobs are 2, 4 and 6.
-    let (mysql, mdl_view) = catalog.table_info_by_name("mysql", "tidb_mdl_view").unwrap();
+    let (mysql, mdl_view) = catalog
+        .table_info_by_name("mysql", "tidb_mdl_view")
+        .unwrap();
     let mdl_view = mdl_view.read();
     assert_eq!(mysql.read().id, tidb_metadef::system::SYSTEM_DATABASE_ID);
     assert_eq!(mdl_view.id, 1);
@@ -246,9 +244,7 @@ fn a_next_gen_bootstrap_spends_one_schema_version_per_ddl_job() {
     let sys_view = sys_view.read();
     assert_eq!(sys.read().id, tidb_metadef::system::SYS_DATABASE_ID);
     assert_eq!(sys_view.id, 3);
-    let test = catalog
-        .schema_by_name("test")
-        .unwrap();
+    let test = catalog.schema_by_name("test").unwrap();
     assert_eq!(test.read().id, 5);
     assert_eq!(store.pairs[&key::next_global_id_kv_key()], b"6");
 }
@@ -385,13 +381,22 @@ fn history_jobs(store: &mut MetaStore) -> Vec<tidb_model::Job> {
 /// either kernel.
 #[test]
 fn test_bootstrap_in_next_gen_invalid_system_table() {
-    let _sql = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/session/mockCreateSystemTableSQL", |arg| {
-        let table = arg.downcast_mut::<tidb_metadef::BootstrapTable>().expect("mockCreateSystemTableSQL passes the table");
-        table.create_sql = "create table t(id int primary key) partition by hash(id) partitions 4";
-    });
+    let _sql = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/session/mockCreateSystemTableSQL",
+        |arg| {
+            let table = arg
+                .downcast_mut::<tidb_metadef::BootstrapTable>()
+                .expect("mockCreateSystemTableSQL passes the table");
+            table.create_sql =
+                "create table t(id int primary key) partition by hash(id) partitions 4";
+        },
+    );
     let mut store = MetaStore::default();
     let err = plan_mysql_bootstrap(&mut store, 467_996_279_696_261_139, &environment())
         .expect_err("a partitioned system table refuses the bootstrap")
         .to_string();
-    assert!(err.contains("system table should not be partitioned table"), "{err}");
+    assert!(
+        err.contains("system table should not be partitioned table"),
+        "{err}"
+    );
 }

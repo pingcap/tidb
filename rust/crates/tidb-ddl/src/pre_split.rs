@@ -21,12 +21,12 @@
 //! Failures are logged and swallowed, as Go's are: TiKV splits the table on
 //! its own later.
 
-use tidb_tablecodec::table_key::{
-    encode_row_key_with_handle, encode_table_index_prefix, gen_table_prefix, RecordHandle,
-};
 use tidb_kv::region_map::RegionStore;
 use tidb_log::{Field, Value};
 use tidb_model::TableInfo;
+use tidb_tablecodec::table_key::{
+    encode_row_key_with_handle, encode_table_index_prefix, gen_table_prefix, RecordHandle,
+};
 
 /// Go `GlobalScatterGroupID`.
 const GLOBAL_SCATTER_GROUP_ID: i64 = -1;
@@ -102,14 +102,19 @@ pub fn pre_split_and_scatter_parts(
     scatter_scope: &str,
     session_zone: &tidb_datatype::SessionTimeZone,
 ) {
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/preSplitAndScatter", &mut scatter_scope.to_owned());
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/ddl/preSplitAndScatter",
+        &mut scatter_scope.to_owned(),
+    );
     if table.temp_table_type != tidb_model::TempTableType::NONE {
         return;
     }
     let has_region_split_config = has_explicit_region_split_config(table);
     // split-table controls only implicit table-boundary splitting.
     // PRE_SPLIT_REGIONS takes precedence.
-    if crate::ENABLE_SPLIT_TABLE_REGION.load(std::sync::atomic::Ordering::Relaxed) == 0 && !has_region_split_config {
+    if crate::ENABLE_SPLIT_TABLE_REGION.load(std::sync::atomic::Ordering::Relaxed) == 0
+        && !has_region_split_config
+    {
         return;
     }
     // Go runs the split in the background when nothing is scattered; the
@@ -140,7 +145,10 @@ pub(crate) const SCATTER_TABLE: &str = "table";
 /// Go `hasSplitPolicies`.
 fn has_split_policies(table: &TableInfo) -> bool {
     table.table_split_policy.is_some()
-        || table.indices.iter_deref().any(|index| index.read().region_split_policy.is_some())
+        || table
+            .indices
+            .iter_deref()
+            .any(|index| index.read().region_split_policy.is_some())
 }
 
 /// Go `hasExplicitRegionSplitConfig`.
@@ -179,14 +187,24 @@ pub(crate) fn split_partition_table_region(
     let mut region_ids = Vec::new();
     if has_split_policies(table) {
         let policies = prepare_split_policies_for_table(session_zone, table);
-        region_ids.extend(apply_split_policies_for_table(store, table, table.id, scope, &policies));
+        region_ids.extend(apply_split_policies_for_table(
+            store, table, table.id, scope, &policies,
+        ));
         for &partition in partitions {
-            region_ids.extend(apply_split_policies_for_table(store, table, partition, scope, &policies));
+            region_ids.extend(apply_split_policies_for_table(
+                store, table, partition, scope, &policies,
+            ));
         }
     } else if has_explicit_region_split_config(table) {
         let (scatter, scatter_group_id) = scatter_config(scope, table.id);
         // Try to split global index region here.
-        region_ids.extend(split_index_region(store, table, scatter, table.id, scatter_group_id));
+        region_ids.extend(split_index_region(
+            store,
+            table,
+            scatter,
+            table.id,
+            scatter_group_id,
+        ));
         for &partition in partitions {
             region_ids.extend(pre_split_physical_table_by_shard_row_id(
                 store, table, partition, scope,
@@ -214,7 +232,10 @@ struct PreparedSplitPolicy {
 #[derive(Default)]
 struct PreparedSplitPolicies {
     table: Option<PreparedSplitPolicy>,
-    indexes: Vec<(tidb_model::GoShared<tidb_model::IndexInfo>, PreparedSplitPolicy)>,
+    indexes: Vec<(
+        tidb_model::GoShared<tidb_model::IndexInfo>,
+        PreparedSplitPolicy,
+    )>,
 }
 
 /// Go `prepareSplitPolicy`.
@@ -230,7 +251,12 @@ fn prepare_split_policy(
         .map_err(|error| format!("parse lower bound: {}", error.message))?;
     let upper = parse_values_to_datums(&zone, &policy.upper.snapshot(), bound_cols)
         .map_err(|error| format!("parse upper bound: {}", error.message))?;
-    Ok(PreparedSplitPolicy { zone, lower, upper, regions: policy.regions as usize })
+    Ok(PreparedSplitPolicy {
+        zone,
+        lower,
+        upper,
+        regions: policy.regions as usize,
+    })
 }
 
 /// Go `prepareTableSplitPolicy`: the handle columns' bounds, neither NULL.
@@ -242,8 +268,10 @@ fn prepare_table_split_policy(
     use tidb_ddl_build::split_region::check_split_policy_bounds_not_null;
     let bound_cols = tidb_util_regionsplit::get_handle_column_infos(table);
     let prepared = prepare_split_policy(session_zone, policy, &bound_cols)?;
-    check_split_policy_bounds_not_null(&prepared.lower, &bound_cols).map_err(|error| error.message)?;
-    check_split_policy_bounds_not_null(&prepared.upper, &bound_cols).map_err(|error| error.message)?;
+    check_split_policy_bounds_not_null(&prepared.lower, &bound_cols)
+        .map_err(|error| error.message)?;
+    check_split_policy_bounds_not_null(&prepared.upper, &bound_cols)
+        .map_err(|error| error.message)?;
     Ok(prepared)
 }
 
@@ -271,7 +299,12 @@ fn prepare_split_policies_for_table(
     for index in table.indices.iter_deref() {
         let (policy, primary) = {
             let read = index.read();
-            (read.region_split_policy.as_ref().map(|policy| policy.read().clone()), read.primary)
+            (
+                read.region_split_policy
+                    .as_ref()
+                    .map(|policy| policy.read().clone()),
+                read.primary,
+            )
         };
         let Some(policy) = policy else {
             continue;
@@ -279,7 +312,8 @@ fn prepare_split_policies_for_table(
         if table.has_clustered_index() && primary {
             continue;
         }
-        let bound_cols = tidb_ddl_build::split_region::split_policy_index_columns(table, &index.read());
+        let bound_cols =
+            tidb_ddl_build::split_region::split_policy_index_columns(table, &index.read());
         match prepare_split_policy(session_zone, &policy, &bound_cols) {
             Ok(values) => prepared.indexes.push((index.clone(), values)),
             Err(error) => tidb_ddl_logutil::ddl_logger().warn(
@@ -311,20 +345,25 @@ fn apply_split_policies_for_table(
     let (scatter, scatter_group_id) = scatter_config(scope, table.id);
     let partitioned = table.get_partition_info().is_some();
     let split_range_error = &*tidb_dbterror::ERR_INVALID_SPLIT_REGION_RANGES;
-    if let Some(policy) = policies.table.as_ref().filter(|_| !partitioned || physical_id != table.id) {
-        let keys = tidb_util_regionsplit::build_handle_cols_for_split(table).and_then(|handle_cols| {
-            tidb_util_regionsplit::get_split_table_keys(
-                &policy.zone,
-                table,
-                &handle_cols,
-                physical_id,
-                &policy.lower,
-                &policy.upper,
-                policy.regions,
-                Vec::new(),
-                split_range_error,
-            )
-        });
+    if let Some(policy) = policies
+        .table
+        .as_ref()
+        .filter(|_| !partitioned || physical_id != table.id)
+    {
+        let keys =
+            tidb_util_regionsplit::build_handle_cols_for_split(table).and_then(|handle_cols| {
+                tidb_util_regionsplit::get_split_table_keys(
+                    &policy.zone,
+                    table,
+                    &handle_cols,
+                    physical_id,
+                    &policy.lower,
+                    &policy.upper,
+                    policy.regions,
+                    Vec::new(),
+                    split_range_error,
+                )
+            });
         match keys {
             Err(error) => tidb_ddl_logutil::ddl_logger().warn(
                 "failed to generate split keys for table policy",
@@ -345,7 +384,9 @@ fn apply_split_policies_for_table(
     }
     for (index, policy) in &policies.indexes {
         let global = index.read().global;
-        if partitioned && ((global && table.id != physical_id) || (!global && table.id == physical_id)) {
+        if partitioned
+            && ((global && table.id != physical_id) || (!global && table.id == physical_id))
+        {
             continue;
         }
         let keys = tidb_util_regionsplit::get_split_index_keys(
@@ -392,9 +433,9 @@ fn pre_split_physical_table_by_shard_row_id(
     scope: &str,
 ) -> Vec<u64> {
     // Go `autoid.NewShardIDFormat` over the primary key's type (or BIGINT).
-    let unsigned = table.get_pk_col_info().is_some_and(|column| {
-        tidb_mysql::has_unsigned_flag(column.read().get_flag() as usize)
-    });
+    let unsigned = table
+        .get_pk_col_info()
+        .is_some_and(|column| tidb_mysql::has_unsigned_flag(column.read().get_flag() as usize));
     let shard_bits = sharding_bits(table);
     let mut incremental_bits = if table.auto_random_range_bits == 0 {
         ROW_ID_BIT_LENGTH - shard_bits
@@ -426,7 +467,13 @@ fn pre_split_physical_table_by_shard_row_id(
             &error,
         );
     }
-    region_ids.extend(split_index_region(store, table, scatter, physical_id, scatter_group_id));
+    region_ids.extend(split_index_region(
+        store,
+        table,
+        scatter,
+        physical_id,
+        scatter_group_id,
+    ));
     region_ids
 }
 
@@ -509,10 +556,7 @@ fn wait_scatter_region_finish(store: &dyn RegionStore, region_ids: &[u64]) {
 /// table's `CREATE TABLE` pre-splits its record range
 /// (`preSplitAndScatterTable` with no scatter). `splits` names the ids the
 /// bootstrap gave its tables ([`tidb_session::mysql_bootstrap::BootstrapSplits`]).
-pub fn split_bootstrap_tables(
-    store: &dyn RegionStore,
-    splits: &BootstrapSplits,
-) {
+pub fn split_bootstrap_tables(store: &dyn RegionStore, splits: &BootstrapSplits) {
     for group in &splits.global_batches {
         let keys = group.iter().map(|id| gen_table_prefix(*id)).collect();
         let (_, error) = store.split_regions(keys, false, Some(GLOBAL_SCATTER_GROUP_ID));
@@ -560,7 +604,12 @@ mod tests {
     }
 
     impl RegionStore for FakeSplitStore {
-        fn split_regions(&self, keys: Vec<Vec<u8>>, scatter: bool, table_id: Option<i64>) -> (Vec<u64>, Option<String>) {
+        fn split_regions(
+            &self,
+            keys: Vec<Vec<u8>>,
+            scatter: bool,
+            table_id: Option<i64>,
+        ) -> (Vec<u64>, Option<String>) {
             self.calls.lock().unwrap().push((keys, scatter, table_id));
             (Vec::new(), None)
         }
@@ -570,7 +619,11 @@ mod tests {
         fn check_region_in_scattering(&self, _: u64) -> Result<bool, String> {
             Ok(false)
         }
-        fn load_regions_in_key_range(&self, _: &[u8], _: &[u8]) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
+        fn load_regions_in_key_range(
+            &self,
+            _: &[u8],
+            _: &[u8],
+        ) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
             Ok(Vec::new())
         }
     }
@@ -596,14 +649,19 @@ mod tests {
         })
         .to_string())
         .unwrap();
-        for (scope, expected_group_id) in [("table", table_id), ("global", GLOBAL_SCATTER_GROUP_ID)] {
+        for (scope, expected_group_id) in [("table", table_id), ("global", GLOBAL_SCATTER_GROUP_ID)]
+        {
             let store = FakeSplitStore::default();
             split_partition_table_region(&store, &table, &[p0, p1], scope, &SessionTimeZone::utc());
             let mut key_table_ids = Vec::new();
             let mut index_keys = Vec::new();
             for (i, (keys, scatter, group_id)) in store.calls.lock().unwrap().iter().enumerate() {
                 assert!(scatter, "{scope}: split call {i} did not enable scatter");
-                assert_eq!(*group_id, Some(expected_group_id), "{scope}: split call {i} used the wrong scatter group ID");
+                assert_eq!(
+                    *group_id,
+                    Some(expected_group_id),
+                    "{scope}: split call {i} used the wrong scatter group ID"
+                );
                 for key in keys {
                     key_table_ids.push(decode_table_id(key));
                     if let Ok(KeyHead::Index { table_id, index_id }) = decode_key_head(key) {
@@ -614,7 +672,15 @@ mod tests {
             key_table_ids.sort_unstable();
             assert_eq!(key_table_ids, [table_id, p0, p0, p0, p1, p1, p1], "{scope}");
             index_keys.sort_unstable();
-            assert_eq!(index_keys, [(table_id, global_index), (p0, local_index + 1), (p1, local_index + 1)], "{scope}");
+            assert_eq!(
+                index_keys,
+                [
+                    (table_id, global_index),
+                    (p0, local_index + 1),
+                    (p1, local_index + 1)
+                ],
+                "{scope}"
+            );
         }
     }
 
@@ -622,10 +688,16 @@ mod tests {
 
     /// Go `buildSplitPolicyTestTableInfo`: the table `create_sql` builds, at
     /// id 100, and its statement.
-    fn build_split_policy_test_table_info(create_sql: &str) -> (TableInfo, tidb_ast::CreateTableStmt) {
+    fn build_split_policy_test_table_info(
+        create_sql: &str,
+    ) -> (TableInfo, tidb_ast::CreateTableStmt) {
         let statement = tidb_parser::parse(create_sql).expect("CREATE TABLE parses");
-        let tidb_ast::Stmt::Ddl(ddl) = statement else { panic!("not DDL: {create_sql}") };
-        let tidb_ast::DdlStmt::CreateTable(ref create) = *ddl else { panic!("not CREATE TABLE: {create_sql}") };
+        let tidb_ast::Stmt::Ddl(ddl) = statement else {
+            panic!("not DDL: {create_sql}")
+        };
+        let tidb_ast::DdlStmt::CreateTable(ref create) = *ddl else {
+            panic!("not CREATE TABLE: {create_sql}")
+        };
         let mut info = tidb_ddl_build::table_info_build::build_table_info_with_stmt(
             &create,
             "test",
@@ -648,9 +720,15 @@ mod tests {
         apply: &SessionTimeZone,
     ) -> Vec<Vec<u8>> {
         let (mut info, create) = build_split_policy_test_table_info(create_sql);
-        assert_eq!(create.splits.len(), 1, "expected exactly one split policy in {create_sql}");
-        tidb_ddl_build::table_info_build::set_create_table_split_policies(&create, &mut info, define)
-            .expect("the policy normalizes");
+        assert_eq!(
+            create.splits.len(),
+            1,
+            "expected exactly one split policy in {create_sql}"
+        );
+        tidb_ddl_build::table_info_build::set_create_table_split_policies(
+            &create, &mut info, define,
+        )
+        .expect("the policy normalizes");
         let store = FakeSplitStore::default();
         split_table_region(&store, &info, "", apply);
         let calls = store.calls.lock().unwrap();
@@ -658,7 +736,11 @@ mod tests {
         calls[0].0.clone()
     }
 
-    fn policy(lower: &str, upper: &str, regions: i64) -> tidb_model::GoShared<tidb_model::RegionSplitPolicy> {
+    fn policy(
+        lower: &str,
+        upper: &str,
+        regions: i64,
+    ) -> tidb_model::GoShared<tidb_model::RegionSplitPolicy> {
         tidb_model::GoShared::new(tidb_model::RegionSplitPolicy {
             lower: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(vec![lower.to_owned()]),
             upper: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(vec![upper.to_owned()]),
@@ -670,16 +752,26 @@ mod tests {
     fn calls_of(info: &TableInfo) -> Vec<Vec<Vec<u8>>> {
         let store = FakeSplitStore::default();
         split_table_region(&store, info, "", &SessionTimeZone::utc());
-        let calls = store.calls.lock().unwrap().iter().map(|(keys, _, _)| keys.clone()).collect();
+        let calls = store
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(keys, _, _)| keys.clone())
+            .collect();
         calls
     }
 
     fn normalize_error(create_sql: &str) -> u16 {
         let (mut info, create) = build_split_policy_test_table_info(create_sql);
-        tidb_ddl_build::table_info_build::set_create_table_split_policies(&create, &mut info, &SessionTimeZone::utc())
-            .expect_err("the policy is refused")
-            .to_mysql_error()
-            .code
+        tidb_ddl_build::table_info_build::set_create_table_split_policies(
+            &create,
+            &mut info,
+            &SessionTimeZone::utc(),
+        )
+        .expect_err("the policy is refused")
+        .to_mysql_error()
+        .code
     }
 
     /// Go `TestSplitPolicyConvertsBoundsToColumnType` (fa3d56e6c65): a
@@ -714,13 +806,16 @@ mod tests {
             format!("create table t (id bigint primary key, v bigint unsigned, index idx_v(v)) split index idx_v between (0) and ({upper}) regions 4")
         };
         let from_negative = split_keys_for_persisted_policy(&table_sql("-1"), &utc, &utc);
-        let from_max = split_keys_for_persisted_policy(&table_sql("18446744073709551615"), &utc, &utc);
+        let from_max =
+            split_keys_for_persisted_policy(&table_sql("18446744073709551615"), &utc, &utc);
         assert!(!from_negative.is_empty());
         assert_eq!(from_max, from_negative);
 
         // pre-fix negative bigint unsigned table policy is replayed
         let split_keys = |upper: &str| {
-            let (mut info, _) = build_split_policy_test_table_info("create table t (id bigint unsigned primary key)");
+            let (mut info, _) = build_split_policy_test_table_info(
+                "create table t (id bigint unsigned primary key)",
+            );
             info.table_split_policy = Some(policy("0", upper, 4));
             let calls = calls_of(&info);
             assert_eq!(calls.len(), 1);
@@ -732,7 +827,8 @@ mod tests {
         let table_sql = |lower: &str, upper: &str| {
             format!("create table t (a int, b varchar(20), primary key (a, b) clustered) split between ({lower}) and ({upper}) regions 4")
         };
-        let converted = split_keys_for_persisted_policy(&table_sql("'0', 'x'", "'100', 'z'"), &utc, &utc);
+        let converted =
+            split_keys_for_persisted_policy(&table_sql("'0', 'x'", "'100', 'z'"), &utc, &utc);
         let typed = split_keys_for_persisted_policy(&table_sql("0, 'x'", "100, 'z'"), &utc, &utc);
         assert!(!converted.is_empty());
         assert_eq!(typed, converted);
@@ -743,29 +839,45 @@ mod tests {
             tidb_errno::errcode::WarnDataTruncated
         );
         assert_eq!(
-            normalize_error("create table t (id bigint primary key) split between (null) and (10000) regions 4"),
+            normalize_error(
+                "create table t (id bigint primary key) split between (null) and (10000) regions 4"
+            ),
             tidb_errno::errcode::ErrBadNull
         );
 
         // pre-fix unconvertible persisted policy is skipped
-        let (mut info, _) = build_split_policy_test_table_info("create table t (id bigint primary key)");
+        let (mut info, _) =
+            build_split_policy_test_table_info("create table t (id bigint primary key)");
         info.table_split_policy = Some(policy("'not-an-integer'", "10000", 4));
         assert!(calls_of(&info).is_empty());
-        let (info, _) = build_split_policy_test_table_info("create table t (id bigint primary key, v bigint, index idx_v(v))");
-        info.find_index_by_name("idx_v").unwrap().write().region_split_policy =
-            Some(policy("'not-an-integer'", "10000", 4));
+        let (info, _) = build_split_policy_test_table_info(
+            "create table t (id bigint primary key, v bigint, index idx_v(v))",
+        );
+        info.find_index_by_name("idx_v")
+            .unwrap()
+            .write()
+            .region_split_policy = Some(policy("'not-an-integer'", "10000", 4));
         assert!(calls_of(&info).is_empty());
 
         // pre-fix null table bound is skipped; a null index bound remains valid
-        let (mut info, _) = build_split_policy_test_table_info("create table t (id bigint primary key)");
+        let (mut info, _) =
+            build_split_policy_test_table_info("create table t (id bigint primary key)");
         info.table_split_policy = Some(policy("NULL", "10000", 4));
         assert!(calls_of(&info).is_empty());
-        let (info, _) = build_split_policy_test_table_info("create table t (id bigint primary key, v bigint, index idx_v(v))");
-        info.find_index_by_name("idx_v").unwrap().write().region_split_policy = Some(policy("NULL", "10000", 4));
+        let (info, _) = build_split_policy_test_table_info(
+            "create table t (id bigint primary key, v bigint, index idx_v(v))",
+        );
+        info.find_index_by_name("idx_v")
+            .unwrap()
+            .write()
+            .region_split_policy = Some(policy("NULL", "10000", 4));
         assert_eq!(calls_of(&info).len(), 1);
 
         // timestamp policy keeps defining time zone, literal and expression
-        let plus8 = SessionTimeZone::Fixed { name: "+08:00".to_owned(), offset_secs: 8 * 3600 };
+        let plus8 = SessionTimeZone::Fixed {
+            name: "+08:00".to_owned(),
+            offset_secs: 8 * 3600,
+        };
         for create_sql in [
             "create table t (id bigint primary key, ts timestamp, index idx_ts(ts)) split index idx_ts between ('2020-01-01 00:00:00') and ('2020-01-02 00:00:00') regions 4",
             "create table t (id bigint primary key, ts timestamp, index idx_ts(ts)) split index idx_ts between (from_unixtime(1577836800)) and (from_unixtime(1577923200)) regions 4",
@@ -811,17 +923,24 @@ mod tests {
             for key in keys {
                 match decode_key_head(key).unwrap() {
                     KeyHead::Record { table_id } => records.push(table_id),
-                    KeyHead::Index { table_id, index_id } if index_id == global_id || index_id == global_id + 1 => {
+                    KeyHead::Index { table_id, index_id }
+                        if index_id == global_id || index_id == global_id + 1 =>
+                    {
                         globals.push(table_id);
                     }
-                    KeyHead::Index { table_id, index_id } if index_id == local_id || index_id == local_id + 1 => {
+                    KeyHead::Index { table_id, index_id }
+                        if index_id == local_id || index_id == local_id + 1 =>
+                    {
                         locals.push(table_id);
                     }
                     other => panic!("unexpected key head {other:?}"),
                 }
             }
         }
-        assert!(records.contains(&p0) && records.contains(&p1) && !records.contains(&table_id), "{records:?}");
+        assert!(
+            records.contains(&p0) && records.contains(&p1) && !records.contains(&table_id),
+            "{records:?}"
+        );
         globals.dedup();
         assert_eq!(globals, [table_id]);
         locals.sort_unstable();

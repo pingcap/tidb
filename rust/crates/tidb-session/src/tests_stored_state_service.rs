@@ -8,13 +8,13 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use tidb_executor::analyze::exec::AnalyzeService;
-use tidb_executor::ddl_exec::DdlService;
 use crate::domain_services::DomainServices;
-use tidb_executor::stats_exec::StatsStatementService;
 use crate::stored_state_service::{AccountService, PendingSysvarChange, SysvarService};
 use crate::tests_support::*;
 use crate::*;
+use tidb_executor::analyze::exec::AnalyzeService;
+use tidb_executor::ddl_exec::DdlService;
+use tidb_executor::stats_exec::StatsStatementService;
 
 struct FakeSysvars {
     scratch: GlobalSysvars,
@@ -50,23 +50,46 @@ impl PendingSysvarChange for FakePendingSysvars {
 struct Unreached;
 
 impl DdlService for Unreached {
-    fn set_tiflash_replica(&self, schema: &str, table: &str, count: u64, labels: &[String], context: &tidb_sessionctx::StmtContext) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, DriverError> { let _ = (schema, table, count, labels, context); unreachable!("a SET runs no DDL job") }
+    fn set_tiflash_replica(
+        &self,
+        schema: &str,
+        table: &str,
+        count: u64,
+        labels: &[String],
+        context: &tidb_sessionctx::StmtContext,
+    ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, DriverError> {
+        let _ = (schema, table, count, labels, context);
+        unreachable!("a SET runs no DDL job")
+    }
 
-    fn create_view(&self, schema: &str, name: &str, or_replace: bool, info: &tidb_model::TableInfo, context: &tidb_sessionctx::StmtContext)
-        -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, DriverError> {
+    fn create_view(
+        &self,
+        schema: &str,
+        name: &str,
+        or_replace: bool,
+        info: &tidb_model::TableInfo,
+        context: &tidb_sessionctx::StmtContext,
+    ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, DriverError> {
         let _ = (schema, name, or_replace, info, context);
         unreachable!("a SET runs no DDL job")
     }
 
-    fn do_ddl_job_wrapper(&self, _: &tidb_sessionctx::StmtContext, _: tidb_ddl::JobWrapper)
-        -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, DriverError> { unreachable!("a SET runs no DDL job") }
-
-    fn execute_ddl(
-        &self, _: &tidb_ast::Stmt, _: &str, _: &tidb_sessionctx::StmtContext,
+    fn do_ddl_job_wrapper(
+        &self,
+        _: &tidb_sessionctx::StmtContext,
+        _: tidb_ddl::JobWrapper,
     ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, DriverError> {
         unreachable!("a SET runs no DDL job")
     }
 
+    fn execute_ddl(
+        &self,
+        _: &tidb_ast::Stmt,
+        _: &str,
+        _: &tidb_sessionctx::StmtContext,
+    ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, DriverError> {
+        unreachable!("a SET runs no DDL job")
+    }
 
     fn check_cached_table_ddl(
         &self,
@@ -82,11 +105,19 @@ impl DdlService for Unreached {
 }
 
 impl crate::domain_services::AnalyzePlanService for Unreached {
-    fn get_predicate_columns(&self, _table: &tidb_model::TableInfo) -> Result<Vec<i64>, DriverError> {
+    fn get_predicate_columns(
+        &self,
+        _table: &tidb_model::TableInfo,
+    ) -> Result<Vec<i64>, DriverError> {
         unreachable!("a SET plans no ANALYZE")
     }
 
-    fn analyze_version_matches(&self, _physical_id: i64, _table: &tidb_model::TableInfo, _version: i64) -> bool {
+    fn analyze_version_matches(
+        &self,
+        _physical_id: i64,
+        _table: &tidb_model::TableInfo,
+        _version: i64,
+    ) -> bool {
         unreachable!("a SET plans no ANALYZE")
     }
 }
@@ -96,9 +127,7 @@ impl AccountService for Unreached {
         unreachable!("a SET reads no account")
     }
 
-    fn system_session(
-        &self,
-    ) -> Result<Box<dyn crate::user_table::AccountSqlSession>, DriverError> {
+    fn system_session(&self) -> Result<Box<dyn crate::user_table::AccountSqlSession>, DriverError> {
         unreachable!("a SET opens no system session")
     }
 
@@ -168,15 +197,15 @@ fn set_global_persists_each_assignment_through_the_domain() {
 }
 
 mod analyze {
-    use tidb_executor::analyze::exec::AnalyzeExec as _;
     use std::cell::RefCell;
     use std::sync::Arc;
+    use tidb_executor::analyze::exec::AnalyzeExec as _;
 
     use tidb_executor::cluster_analyze::AnalyzeStatement;
     use tidb_executor::real_tikv_analyze::AnalyzeExecReport;
 
-    use tidb_executor::analyze::exec::AnalyzeService;
     use crate::*;
+    use tidb_executor::analyze::exec::AnalyzeService;
 
     #[derive(Default)]
     struct Recording(RefCell<Vec<String>>);
@@ -279,8 +308,7 @@ mod analyze {
             .unwrap();
         let service = Recording::default();
         let planned = plan(&mut session, "ANALYZE TABLE an_pt PARTITION p0");
-        let _ = session
-            .run_analyze_statements(&planned, None, &service);
+        let _ = session.run_analyze_statements(&planned, None, &service);
         assert_eq!(*service.0.borrow(), ["flush 3", "execute an_pt"]);
     }
 }

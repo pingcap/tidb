@@ -31,21 +31,25 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use tidb_executor::mview::{mlog_purge::MlogPurgeExec as _, mv_refresh_observability::MvRefreshObservabilityExec as _, mview_compare::MviewCompareExec as _, mview_refresh::MviewRefreshExec as _, mview_show::MviewShowExec as _, mview_task::MviewTaskExec as _};
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
-use tidb_executor::compiler::PreparedAstCompile;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tidb_executor::compiler::PreparedAstCompile;
+use tidb_executor::mview::{
+    mlog_purge::MlogPurgeExec as _, mv_refresh_observability::MvRefreshObservabilityExec as _,
+    mview_compare::MviewCompareExec as _, mview_refresh::MviewRefreshExec as _,
+    mview_show::MviewShowExec as _, mview_task::MviewTaskExec as _,
+};
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 
+pub use load_stats_arm::ClientLocalFileReader;
 use tidb_ast::Stmt;
 use tidb_datatype::{Datum, FieldType};
-use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_driver_error::DriverError;
+use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_mathutil::MysqlRng;
-pub use load_stats_arm::ClientLocalFileReader;
-use txn_mode::txn_mode_for_begin;
 use tidb_vardef::txn_mode::{SessionTxnMode, PESSIMISTIC_TXN_MODE};
+use txn_mode::txn_mode_for_begin;
 
 /// Go's `privileges` and `expression` package `init`s: they set the
 /// extension package's hooks (`extension.RegisterDynamicPrivilege`,
@@ -55,12 +59,26 @@ use tidb_vardef::txn_mode::{SessionTxnMode, PESSIMISTIC_TXN_MODE};
 /// test that sets extensions up run this.
 pub fn init_extension_hooks() {
     fn set<F>(slot: &std::sync::RwLock<Option<F>>, f: F) {
-        *slot.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(f);
+        *slot
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(f);
     }
-    set(&tidb_extension::REGISTER_DYNAMIC_PRIVILEGE, tidb_privilege::register_dynamic_privilege);
-    set(&tidb_extension::REMOVE_DYNAMIC_PRIVILEGE, tidb_privilege::remove_dynamic_privilege);
-    set(&tidb_extension::REGISTER_EXTENSION_FUNC, tidb_expr::extension::register_extension_func);
-    set(&tidb_extension::REMOVE_EXTENSION_FUNC, tidb_expr::extension::remove_extension_func);
+    set(
+        &tidb_extension::REGISTER_DYNAMIC_PRIVILEGE,
+        tidb_privilege::register_dynamic_privilege,
+    );
+    set(
+        &tidb_extension::REMOVE_DYNAMIC_PRIVILEGE,
+        tidb_privilege::remove_dynamic_privilege,
+    );
+    set(
+        &tidb_extension::REGISTER_EXTENSION_FUNC,
+        tidb_expr::extension::register_extension_func,
+    );
+    set(
+        &tidb_extension::REMOVE_EXTENSION_FUNC,
+        tidb_expr::extension::remove_extension_func,
+    );
 }
 
 /// Go `approxParseSQLTokenCnt`: estimates the token count used to reserve
@@ -240,16 +258,13 @@ pub enum StmtResult {
     Done(bool),
 }
 
-use tidb_executor::StmtOutput;
 use tidb_ddl::ddl_history::DdlJobHistoryStore;
+use tidb_executor::StmtOutput;
 use tidb_kv::lock_waits::DataLockWaitsProvider;
-
-
 
 use tidb_stats_handle_usage_predicatecolumn::cluster_predicate_column::ColumnStatsUsageProvider;
 
 use tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider;
-
 
 /// The cluster's BDR role, Go's meta key `BDRRole`, where a front end keeps
 /// it in a shared store rather than in its own catalog.
@@ -257,10 +272,8 @@ use tidb_domain_core::domain::GlobalIdGenerator;
 
 use tidb_meta::BdrRoleStore;
 
-use tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider;
 use tidb_executor::stmt_ctx_build::ResultMaterializationAuthority;
-
-
+use tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider;
 
 /// A process-wide catalog shared by every session, as Go's domain-owned
 /// `infoschema` is shared by every session of a TiDB instance.
@@ -308,7 +321,9 @@ impl SharedCatalog {
     }
 
     /// Locks the catalog image.
-    pub fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, SessionExtendedInfoSchema>> {
+    pub fn lock(
+        &self,
+    ) -> std::sync::LockResult<std::sync::MutexGuard<'_, SessionExtendedInfoSchema>> {
         self.catalog.lock()
     }
 
@@ -407,11 +422,19 @@ impl MdlStatementLocks {
     /// Go `tryLockMDLAndUpdateSchemaIfNecessary`'s mode for a statement
     /// that locks: an internal session's read-only statement in a
     /// non-pessimistic, non-bulk transaction skips MDL.
-    pub(crate) fn locking(internal: bool, read_only: bool, pessimistic: bool, bulk_dml: bool) -> Self {
+    pub(crate) fn locking(
+        internal: bool,
+        read_only: bool,
+        pessimistic: bool,
+        bulk_dml: bool,
+    ) -> Self {
         if internal && read_only && !pessimistic && !bulk_dml {
             Self::InternalReadOnlySkip
         } else {
-            Self::Lock { internal, read_only }
+            Self::Lock {
+                internal,
+                read_only,
+            }
         }
     }
 
@@ -420,10 +443,18 @@ impl MdlStatementLocks {
     /// do not take MDL on the DDL framework tables (recording a write's
     /// skip), and an internal read-only statement skips the tables it has
     /// not locked already.
-    pub(crate) fn skips_lock(self, ddl_system_table: bool, already_locked: bool, record_skipped: impl FnOnce(bool)) -> bool {
+    pub(crate) fn skips_lock(
+        self,
+        ddl_system_table: bool,
+        already_locked: bool,
+        record_skipped: impl FnOnce(bool),
+    ) -> bool {
         match self {
             Self::Off => true,
-            Self::Lock { internal: true, read_only } if ddl_system_table => {
+            Self::Lock {
+                internal: true,
+                read_only,
+            } if ddl_system_table => {
                 if !read_only {
                     record_skipped(false);
                 }
@@ -446,7 +477,14 @@ impl MdlStatementLocks {
 /// syncer read and write on internal sessions.
 pub(crate) fn is_ddl_system_table(db_lower_name: &str, tbl_lower_name: &str) -> bool {
     tidb_metadef::db::is_system_db(db_lower_name)
-        && matches!(tbl_lower_name, "tidb_ddl_job" | "tidb_ddl_reorg" | "tidb_ddl_history" | "tidb_mdl_info" | "tidb_ddl_notifier")
+        && matches!(
+            tbl_lower_name,
+            "tidb_ddl_job"
+                | "tidb_ddl_reorg"
+                | "tidb_ddl_history"
+                | "tidb_mdl_info"
+                | "tidb_ddl_notifier"
+        )
 }
 
 /// [`is_ddl_system_table`] by the tables' reserved IDs.
@@ -454,7 +492,11 @@ pub(crate) fn is_ddl_system_table_id(table_id: i64) -> bool {
     use tidb_metadef::system::*;
     matches!(
         table_id,
-        TI_DBDDLJOB_TABLE_ID | TI_DBDDLREORG_TABLE_ID | TI_DBDDLHISTORY_TABLE_ID | TI_DBMDLINFO_TABLE_ID | TI_DBDDLNOTIFIER_TABLE_ID
+        TI_DBDDLJOB_TABLE_ID
+            | TI_DBDDLREORG_TABLE_ID
+            | TI_DBDDLHISTORY_TABLE_ID
+            | TI_DBMDLINFO_TABLE_ID
+            | TI_DBDDLNOTIFIER_TABLE_ID
     )
 }
 
@@ -797,7 +839,8 @@ pub struct Session {
         Option<Arc<Mutex<tidb_stats_handle_usage_indexusage::SessionIndexUsageCollector>>>,
     /// The node's storage-backed current lock-wait reader.
     data_lock_waits: Option<std::sync::Arc<dyn DataLockWaitsProvider>>,
-    tiflash_system_table: Option<std::sync::Arc<dyn tidb_kv::tiflash_system_table::TiFlashSystemTableClient>>,
+    tiflash_system_table:
+        Option<std::sync::Arc<dyn tidb_kv::tiflash_system_table::TiFlashSystemTableClient>>,
     historical_read_provider: Option<Arc<txn::HistoricalReadProvider>>,
     /// The server's activation of the statement's transaction; see
     /// [`Self::set_statement_txn_activator`].
@@ -835,8 +878,7 @@ pub struct Session {
     analyze_status: Option<std::sync::Arc<dyn AnalyzeStatusProvider>>,
     /// Go `pdhelper.GlobalPDHelper`: the node's, installed when the session
     /// opens; a session with no node behind it has a store without PD.
-    approximate_table_counts:
-        std::sync::Arc<dyn tidb_pdhelper::ApproximateTableCountProvider>,
+    approximate_table_counts: std::sync::Arc<dyn tidb_pdhelper::ApproximateTableCountProvider>,
     /// Pinned Go's fresh information-schema table-size reader.
     table_storage_stats: Option<std::sync::Arc<dyn TableStorageStatsProvider>>,
     /// Where the BDR role lives when it is not this catalog's (a cluster
@@ -867,12 +909,14 @@ pub struct Session {
     /// through string lookups; the generation stamp buys the same read cost
     /// without a hook per variable. Measured before the cache: the two were
     /// the hottest user-code frames under sysbench, ahead of the parser.
-    statement_var_cache:
-        std::cell::RefCell<Option<std::sync::Arc<tidb_executor::stmt_ctx_build::StatementVarSnapshot>>>,
+    statement_var_cache: std::cell::RefCell<
+        Option<std::sync::Arc<tidb_executor::stmt_ctx_build::StatementVarSnapshot>>,
+    >,
     cost_env_cache:
         std::cell::RefCell<Option<(u64, Arc<tidb_planner::find_best_task::coster::CostEnv>)>>,
-    prepared_plan_cache_environment_cache:
-        std::cell::RefCell<Option<tidb_executor::compiler::prepared_ast::PreparedPlanCacheEnvironmentCache>>,
+    prepared_plan_cache_environment_cache: std::cell::RefCell<
+        Option<tidb_executor::compiler::prepared_ast::PreparedPlanCacheEnvironmentCache>,
+    >,
     /// Where this session reports the tables its statements bind, for the
     /// node's metadata-lock gate; see [`MdlRelatedTableSink`].
     mdl_related_tables: Option<std::sync::Arc<dyn MdlRelatedTableSink>>,
@@ -886,7 +930,8 @@ pub struct Session {
     mdl_statement_tables: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<i64>>>,
     /// Go `StmtCtx.RelatedTableIDs`: the tables, views and sequences the
     /// statement's planner resolved; a statement starts with none.
-    pub(crate) stmt_related_table_ids: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<i64>>>,
+    pub(crate) stmt_related_table_ids:
+        std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<i64>>>,
     /// Go `ExecuteStmt(ctx, ...)`'s `ctx`: the running statement's context,
     /// which a materialized view task's context derives from (Go
     /// `newMVTaskCancelController(kctx)`); a connection's statements run
@@ -1088,7 +1133,13 @@ pub struct Session {
     process_plan_info: Arc<std::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>>,
     /// Go master `RefreshMaterializedViewExec.stepObserver`: the step
     /// collector of a REFRESH ... WITH PROFILE this session runs.
-    pub(crate) mv_refresh_observer: Option<Arc<std::sync::Mutex<tidb_executor::mview::mv_refresh_observability::MvRefreshObserveCollector>>>,
+    pub(crate) mv_refresh_observer: Option<
+        Arc<
+            std::sync::Mutex<
+                tidb_executor::mview::mv_refresh_observability::MvRefreshObserveCollector,
+            >,
+        >,
+    >,
     /// Go `SessionVars.RewritePhaseInfo`, `DurationOptimizer` and
     /// `DurationWaitTS`, set by the planner and the transaction tier.
     phase_durations: tidb_variable::phase_durations::SessionPhaseDurations,
@@ -1132,8 +1183,8 @@ pub struct Session {
     store_keyspace_id: u32,
 }
 
-use tidb_sessmgr::normalize_statement_digest;
 use tidb_sessmgr as process;
+use tidb_sessmgr::normalize_statement_digest;
 
 impl Session {
     /// Builds the Go `createSessionWithOpt` state over an already selected
@@ -1435,7 +1486,10 @@ impl Session {
         {
             return;
         }
-        tidb_breakpoint::inject(self, tidb_sessiontxn::failpoint::BREAK_POINT_BEFORE_EXECUTOR_FIRST_RUN);
+        tidb_breakpoint::inject(
+            self,
+            tidb_sessiontxn::failpoint::BREAK_POINT_BEFORE_EXECUTOR_FIRST_RUN,
+        );
     }
 }
 
@@ -1487,52 +1541,50 @@ impl Drop for Session {
     }
 }
 
-
-
 mod account;
 mod account_password;
 use tidb_bindinfo::binding;
 mod binding_arm;
 mod compiler_session;
+mod execute_prepared;
 mod stmt_ctx_session;
 mod tiflash_cluster;
-mod execute_prepared;
 pub use binding_arm::GlobalBindingWriter;
 use tidb_bindinfo::binding_cache;
 use tidb_executor::blacklist;
-/// Go `pkg/testkit` for this crate's tests and its integration suites.
-#[cfg(any(test, feature = "testkit"))]
-pub mod testkit;
+pub mod analyze_service;
 pub mod bootstrap;
 mod classify;
-pub mod session_errors;
 mod ddl_jobs;
 pub mod ddl_service;
+mod dispatch;
 pub mod domain_services;
-pub mod stored_state_service;
-pub mod analyze_service;
+mod gcutil;
+mod identity;
 mod import_into;
 pub mod import_query;
 mod load_data;
-pub mod stats_statement_service;
-mod dispatch;
-mod gcutil;
-mod mview_session;
-pub mod restricted_sql;
-mod session_telemetry;
-mod identity;
 pub mod load_stats_arm;
+mod mview_session;
 mod perfschema_retriever;
+pub mod restricted_sql;
+pub mod session_errors;
+mod session_telemetry;
+pub mod stats_statement_service;
+pub mod stored_state_service;
+/// Go `pkg/testkit` for this crate's tests and its integration suites.
+#[cfg(any(test, feature = "testkit"))]
+pub mod testkit;
 use tidb_executor::compiler::non_prepared_plan_cache;
 mod nontransactional;
 pub use nontransactional::{NonTransactionalDml, NonTransactionalInput, NonTransactionalStep};
 mod noop;
 mod observation;
-use tidb_executor::compiler::prepared_ast;
 use tidb_executor::compiler::prepared as prepared_statements;
-pub mod session_states;
+use tidb_executor::compiler::prepared_ast;
 mod record_set;
 mod session_plan_cache;
+pub mod session_states;
 use record_set::StatementCompletion;
 pub use record_set::{SessionRecordSet, StatementExecution};
 use tidb_executor::record_set::OpenedStatement;
@@ -1545,9 +1597,9 @@ pub mod domain;
 pub mod lazy_transaction;
 pub mod statement_lifecycle;
 pub mod store_session;
+mod txn;
 pub mod txn_manager;
 pub mod txn_mode;
-mod txn;
 pub use txn::{
     HistoricalRead, HistoricalReadProvider, SnapshotSchemaProvider, StatementTxnActivator,
     TxnManagerOps,
@@ -1555,24 +1607,22 @@ pub use txn::{
 mod user_table;
 mod variables;
 mod warnings;
-pub(crate) use classify::{
-    statement_kind_of, statement_priority_of, StatementKind,
-};
 pub use classify::StmtKind;
+pub(crate) use classify::{statement_kind_of, statement_priority_of, StatementKind};
 pub use prepared_ast::PreparedAst;
-pub(crate) use variables::datum_text;
 use tidb_context::SqlWarn;
 use tidb_context::WarningLevel;
+pub(crate) use variables::datum_text;
 // The crate's unit-test modules, one sorted list (`test_modules.rs`).
 #[cfg(test)]
 include!("test_modules.rs");
-mod process_arm;
-mod show;
-mod plan_replayer;
 mod calibrate_resource;
+mod plan_replayer;
+mod process_arm;
 mod query_watch;
-use tidb_variable::vars;
+mod show;
 use tidb_domain::global_sysvars::GlobalSysvars;
+use tidb_variable::vars;
 pub use vars::{SessionVars, VarError};
 
 /// The node's latest published schema as Go's
@@ -1681,7 +1731,9 @@ impl Session {
     ) {
         // Go `clientConn.attrs`, which `Server.GetConAttrs` reads.
         if let Some(process) = &self.process {
-            process.registry().set_conn_attrs(process.id(), attributes.clone());
+            process
+                .registry()
+                .set_conn_attrs(process.id(), attributes.clone());
         }
         self.connection_attributes = attributes;
     }
@@ -1760,7 +1812,11 @@ impl Session {
         mode: tidb_kv::ReplicaReadType,
         read_only: bool,
     ) -> tidb_kv::ReplicaReadType {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessionctx/variable/GetReplicaReadUnadjusted").is_some() {
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/sessionctx/variable/GetReplicaReadUnadjusted",
+        )
+        .is_some()
+        {
             return mode;
         }
         if !read_only || self.stmt_rc_check_ts() || self.rc_write_check_ts() {
@@ -1849,7 +1905,9 @@ impl Session {
     /// reaches it from `buildDataSource`: each stored table it binds -- a
     /// view's body included -- joins the transaction's map at the node's
     /// schema version then. `None` when this statement locks nothing.
-    pub(crate) fn mdl_related_table_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
+    pub(crate) fn mdl_related_table_recorder(
+        &self,
+    ) -> Option<tidb_variable::MdlRelatedTableRecorder> {
         let mode = self.mdl_statement_locks;
         if mode == MdlStatementLocks::Off {
             return None;
@@ -1864,12 +1922,19 @@ impl Session {
         Some(std::sync::Arc::new(move |table_id: i64| {
             // Go `tryLockMDLAndUpdateSchemaIfNecessary`'s internal-session
             // skips (fd418040e3b); the DDL framework tables have reserved IDs.
-            if mode.skips_lock(is_ddl_system_table_id(table_id), sink.related_table(table_id).is_some(), |read_only| {
-                sink.record_skipped(table_id, read_only);
-            }) {
+            if mode.skips_lock(
+                is_ddl_system_table_id(table_id),
+                sink.related_table(table_id).is_some(),
+                |read_only| {
+                    sink.record_skipped(table_id, read_only);
+                },
+            ) {
                 return;
             }
-            if !locked.lock().is_ok_and(|mut locked| locked.insert(table_id)) {
+            if !locked
+                .lock()
+                .is_ok_and(|mut locked| locked.insert(table_id))
+            {
                 return;
             }
             sink.record_table(table_id, version.as_ref().map_or(0, |source| source()));
@@ -1889,9 +1954,11 @@ impl Session {
     /// `func(info string, _ error) { sessVars.LastTxnInfo = info }`.
     pub(crate) fn commit_hook(&self) -> tidb_store_driver_txn::session_commit_protocol::CommitHook {
         let last_txn_info = self.vars.last_txn_info.clone();
-        tidb_store_driver_txn::session_commit_protocol::CommitHook(std::sync::Arc::new(move |info, _| {
-            last_txn_info.set(info);
-        }))
+        tidb_store_driver_txn::session_commit_protocol::CommitHook(std::sync::Arc::new(
+            move |info, _| {
+                last_txn_info.set(info);
+            },
+        ))
     }
 
     /// [`Self::set_last_txn_info_started`] for the store transaction a server
@@ -1934,11 +2001,16 @@ impl Session {
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(default)
         };
-        (size("tidb_init_chunk_size", 32), size("tidb_max_chunk_size", 1024))
+        (
+            size("tidb_init_chunk_size", 32),
+            size("tidb_max_chunk_size", 1024),
+        )
     }
 
     /// The plan the last executed statement published (for `TRACE`).
-    pub fn published_plan(&self) -> Option<std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>> {
+    pub fn published_plan(
+        &self,
+    ) -> Option<std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>> {
         let cell = self
             .process_plan_info
             .lock()
@@ -2157,7 +2229,9 @@ impl Session {
     /// Go `meta.Mutator`'s `BDRRole` key on the session's store.
     fn bdr_role_store(&self) -> Result<std::sync::Arc<dyn BdrRoleStore>, DriverError> {
         self.bdr_role_store.clone().ok_or_else(|| {
-            DriverError::unsupported("ADMIN SET/UNSET/SHOW BDR ROLE needs this node's TiKV meta store")
+            DriverError::unsupported(
+                "ADMIN SET/UNSET/SHOW BDR ROLE needs this node's TiKV meta store",
+            )
         })
     }
 
@@ -2170,9 +2244,8 @@ impl Session {
     pub fn broadcast(&mut self, sql: &str) -> Result<(), DriverError> {
         let ctx = self.statement_context(false);
         let viewer = self.viewer_state();
-        let result = self.with_catalog_mut(|is| {
-            tidb_executor::simple::broadcast(&viewer, is, &ctx, sql)
-        });
+        let result =
+            self.with_catalog_mut(|is| tidb_executor::simple::broadcast(&viewer, is, &ctx, sql));
         self.drain_eval_warnings(&ctx);
         result
     }
@@ -2301,7 +2374,10 @@ impl Session {
 
     /// Go `sctx.GetInfoSchema()`: the node's schema this session's catalog
     /// was built from.
-    pub fn set_info_schema(&mut self, info_schema: Arc<tidb_infoschema::SessionExtendedInfoSchema>) {
+    pub fn set_info_schema(
+        &mut self,
+        info_schema: Arc<tidb_infoschema::SessionExtendedInfoSchema>,
+    ) {
         self.info_schema = Some(info_schema);
     }
 
@@ -2323,9 +2399,11 @@ impl Session {
     pub fn select_database(&mut self, name: &str) -> Result<(), DriverError> {
         self.use_database(name)?;
         if let Some(guard) = &self.process {
-            guard
-                .registry()
-                .statement_finished(guard.id(), &self.vars.current_db, &self.server_status_2_str());
+            guard.registry().statement_finished(
+                guard.id(),
+                &self.vars.current_db,
+                &self.server_status_2_str(),
+            );
         }
         Ok(())
     }
@@ -2358,7 +2436,8 @@ impl Session {
                 previous.previous_plan = previous.plan.take();
                 previous.previous_runtime_stats_coll = previous.runtime_stats_coll.take();
                 previous.previous_explain = previous.explain_marker;
-                previous.previous_brief_binary_plan = std::mem::take(&mut previous.brief_binary_plan);
+                previous.previous_brief_binary_plan =
+                    std::mem::take(&mut previous.brief_binary_plan);
                 previous.previous_in_execute = previous.in_execute;
             }
             cell.previous_plan = previous.previous_plan;
@@ -2398,9 +2477,11 @@ impl Session {
             }
         }
         if let Some(guard) = &self.process {
-            guard
-                .registry()
-                .statement_finished(guard.id(), &self.vars.current_db, &self.server_status_2_str());
+            guard.registry().statement_finished(
+                guard.id(),
+                &self.vars.current_db,
+                &self.server_status_2_str(),
+            );
         }
     }
 
@@ -2414,14 +2495,18 @@ impl Session {
     /// Go `SimpleExec.executeUse` over this session and its schema.
     fn use_database(&mut self, name: &str) -> Result<(), DriverError> {
         let catalog = self.shared_catalog();
-        let catalog = catalog.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let catalog = catalog
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         tidb_executor::simple::execute_use(self, &catalog, name)
     }
 
     /// The current database, or Go's `ErrNoDB` when none is selected.
     fn require_current_database(&self) -> Result<&str, DriverError> {
         if self.vars.current_db.is_empty() {
-            return Err(DriverError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
+            ));
         }
         Ok(&self.vars.current_db)
     }
@@ -2751,7 +2836,10 @@ impl Session {
     /// an execution cache entry or access-path pins.
     pub fn probe_prepared(&mut self, prepared: &PreparedAst) -> Result<StmtOutput, DriverError> {
         if let Some(columns) = session_states::prepared_columns(prepared.statement()) {
-            return Ok(StmtOutput::Rows { columns, rows: Vec::new() });
+            return Ok(StmtOutput::Rows {
+                columns,
+                rows: Vec::new(),
+            });
         }
         let values = vec![Datum::Null; prepared.parameter_count()];
         let statement = tidb_executor::bind_prepared_statement(prepared.statement(), &values)?;
@@ -2869,7 +2957,10 @@ impl Session {
         if !client_multi_statements {
             match self.vars().multi_statement_mode() {
                 0 => {
-                    return Err(DriverError::from((&tidb_server_err::servererr_errors::ERR_MULTI_STATEMENT_DISABLED).gen_with_stack(DISABLED.to_owned())))
+                    return Err(DriverError::from(
+                        (&tidb_server_err::servererr_errors::ERR_MULTI_STATEMENT_DISABLED)
+                            .gen_with_stack(DISABLED.to_owned()),
+                    ))
                 }
                 1 => {}
                 _ => self.deferred_multi_statement_warning = true,
@@ -2920,7 +3011,11 @@ impl Session {
     }
 
     /// Go `tk.ExecWithContext(ctx, sql)`: runs `sql` under `ctx`.
-    pub fn exec_with_context(&mut self, ctx: &tidb_gocontext::Context, sql: &str) -> Result<StmtResult, DriverError> {
+    pub fn exec_with_context(
+        &mut self,
+        ctx: &tidb_gocontext::Context,
+        sql: &str,
+    ) -> Result<StmtResult, DriverError> {
         let previous = std::mem::replace(&mut self.exec_ctx, ctx.clone());
         let result = self.run(sql);
         self.exec_ctx = previous;
@@ -2970,10 +3065,16 @@ impl Session {
     pub fn stmt_ctx_trackers(
         &self,
     ) -> Option<(Arc<tidb_memory::Tracker>, Arc<tidb_memory::Tracker>)> {
-        self.statement_result_authority.borrow().as_ref().map(|authority| {
-            let memory = authority.statement_memory();
-            (Arc::clone(memory.stmt_tracker()), Arc::clone(memory.stmt_disk_tracker()))
-        })
+        self.statement_result_authority
+            .borrow()
+            .as_ref()
+            .map(|authority| {
+                let memory = authority.statement_memory();
+                (
+                    Arc::clone(memory.stmt_tracker()),
+                    Arc::clone(memory.stmt_disk_tracker()),
+                )
+            })
     }
 
     /// Go `SessionVars.MemTracker` / `DiskTracker`: the session roots the
@@ -2981,10 +3082,16 @@ impl Session {
     pub fn session_trackers(
         &self,
     ) -> Option<(Arc<tidb_memory::Tracker>, Arc<tidb_memory::Tracker>)> {
-        self.statement_result_authority.borrow().as_ref().map(|authority| {
-            let memory = authority.statement_memory();
-            (Arc::clone(memory.session_tracker()), Arc::clone(memory.session_disk_tracker()))
-        })
+        self.statement_result_authority
+            .borrow()
+            .as_ref()
+            .map(|authority| {
+                let memory = authority.statement_memory();
+                (
+                    Arc::clone(memory.session_tracker()),
+                    Arc::clone(memory.session_disk_tracker()),
+                )
+            })
     }
 
     /// Go `session.PrepareStmt`: the statement prepared for the binary
@@ -3097,7 +3204,9 @@ impl Session {
         for column in meta.columns.iter_deref() {
             let id = column.read().id;
             if let Some(item) = published.hist_coll.get_column(id) {
-                let mut item = item.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut item = item
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 item.info = Some(column);
                 item.physical_id = physical_id;
                 item.is_handle = handle_id == Some(id);
@@ -3106,7 +3215,9 @@ impl Session {
         for index in meta.indices.iter_deref() {
             let id = index.read().id;
             if let Some(item) = published.hist_coll.get_index(id) {
-                let mut item = item.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut item = item
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 item.info = Some(index);
                 item.physical_id = physical_id;
             }
@@ -3153,14 +3264,21 @@ impl Session {
 
     /// Go `s.cluster.MockRegionManager` of this session's mock store.
     #[doc(hidden)]
-    pub fn mock_region_manager_for_test(&self) -> Arc<tidb_unistore_tikv::region_manager::MockRegionManager> {
+    pub fn mock_region_manager_for_test(
+        &self,
+    ) -> Arc<tidb_unistore_tikv::region_manager::MockRegionManager> {
         self.node().mock_region_manager()
     }
 
     /// The domain and store of this session's mock store, for a GC worker
     /// over it (Go `gcworker.NewMockGCWorker(store)`).
     #[doc(hidden)]
-    pub fn gc_worker_parts_for_test(&self) -> (Arc<tidb_domain_core::domain::Domain>, tidb_ddl::embedded_store::InProcessOpener) {
+    pub fn gc_worker_parts_for_test(
+        &self,
+    ) -> (
+        Arc<tidb_domain_core::domain::Domain>,
+        tidb_ddl::embedded_store::InProcessOpener,
+    ) {
         self.node().gc_worker_parts()
     }
 
@@ -3173,7 +3291,9 @@ impl Session {
 
     /// Go `dom.StatsHandle().DDL().DDLEventCh()` on this session's node.
     #[doc(hidden)]
-    pub fn stats_ddl_event_ch_for_test(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
+    pub fn stats_ddl_event_ch_for_test(
+        &self,
+    ) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
         self.node().stats_ddl_event_ch()
     }
 
@@ -3187,14 +3307,20 @@ impl Session {
     /// Observes the requests this session's store receives (`None` removes
     /// the observer).
     #[cfg(test)]
-    pub(crate) fn set_store_send_hook(&self, hook: Option<tidb_unistore::rpc::UnistoreRPCClientSendHook>) {
+    pub(crate) fn set_store_send_hook(
+        &self,
+        hook: Option<tidb_unistore::rpc::UnistoreRPCClientSendHook>,
+    ) {
         self.node().set_store_send_hook(hook);
     }
 
     /// Go `UnistoreRPCClientResponseHook` on this session's store (`None`
     /// removes it).
     #[cfg(test)]
-    pub(crate) fn set_store_response_hook(&self, hook: Option<tidb_unistore::rpc::UnistoreRPCClientResponseHook>) {
+    pub(crate) fn set_store_response_hook(
+        &self,
+        hook: Option<tidb_unistore::rpc::UnistoreRPCClientResponseHook>,
+    ) {
         self.node().set_store_response_hook(hook);
     }
 
@@ -3297,8 +3423,11 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some((valid, allocator)) = pool {
-            if valid.load(std::sync::atomic::Ordering::Relaxed) && allocator.check_reuse_alloc_size() {
-                self.use_chunk_alloc.store(true, std::sync::atomic::Ordering::Relaxed);
+            if valid.load(std::sync::atomic::Ordering::Relaxed)
+                && allocator.check_reuse_alloc_size()
+            {
+                self.use_chunk_alloc
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -3321,11 +3450,23 @@ impl Session {
         }
         let var = |name: &str| self.vars.get_system(name).ok();
         let size = |name: &str, default: i64| {
-            var(name).and_then(|value| value.parse::<usize>().ok()).unwrap_or(default as usize)
+            var(name)
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(default as usize)
         };
-        let init_cap = size(tidb_vardef::tidb_vars::TIDB_INIT_CHUNK_SIZE, tidb_vardef::defaults::DEF_INIT_CHUNK_SIZE);
-        let max_chunk_size = size(tidb_vardef::tidb_vars::TIDB_MAX_CHUNK_SIZE, tidb_vardef::defaults::DEF_MAX_CHUNK_SIZE);
-        Some(allocator.alloc(fields, init_cap, max_chunk_size).into_pooled_chunk())
+        let init_cap = size(
+            tidb_vardef::tidb_vars::TIDB_INIT_CHUNK_SIZE,
+            tidb_vardef::defaults::DEF_INIT_CHUNK_SIZE,
+        );
+        let max_chunk_size = size(
+            tidb_vardef::tidb_vars::TIDB_MAX_CHUNK_SIZE,
+            tidb_vardef::defaults::DEF_MAX_CHUNK_SIZE,
+        );
+        Some(
+            allocator
+                .alloc(fields, init_cap, max_chunk_size)
+                .into_pooled_chunk(),
+        )
     }
 
     /// Go `clientConn.dispatch` / `handleQuery`: reset and install the pool
@@ -3378,13 +3519,16 @@ impl Session {
         self.begin_statement_observation(sql);
         self.publish_statement_start(sql);
         // Go `session.ExecuteStmt`, after `LazyTxn.onStmtStart`.
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/mockStmtSlow", |value| {
-            if sql.contains("/* sleep */") {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    value.as_int().unwrap_or_default().max(0) as u64,
-                ));
-            }
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/session/mockStmtSlow",
+            |value| {
+                if sql.contains("/* sleep */") {
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        value.as_int().unwrap_or_default().max(0) as u64,
+                    ));
+                }
+            },
+        );
         // Go's `ResetContextOfStmt` promotes the PRECEDING statement's
         // publication into the `Prev*` fields the next statement reads, so
         // the promotion happens at the boundary, once, for every statement.
@@ -3394,8 +3538,9 @@ impl Session {
         // reports the PRECEDING statement rather than itself.
         self.vars.prev_found_in_plan_cache = std::mem::take(&mut self.vars.found_in_plan_cache);
         // Go `ExchangeChunkStatus`, at the same `ResetContextOfStmt` boundary.
-        self.vars.pre_use_chunk_alloc =
-            self.use_chunk_alloc.swap(false, std::sync::atomic::Ordering::Relaxed);
+        self.vars.pre_use_chunk_alloc = self
+            .use_chunk_alloc
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
         self.reset_chunk_allocator();
         // Go promotes `FoundInBinding` at the same boundary, which is why
         // `select @@last_plan_from_binding` reports the statement BEFORE it
@@ -3551,7 +3696,9 @@ impl Session {
         let footprint = Arc::clone(&self.mem_db_footprint);
         let session = Arc::clone(self.session_memory.session_tracker());
         Some(Arc::new(move |memory: u64| {
-            let mut footprint = footprint.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut footprint = footprint
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let tracker = footprint.get_or_insert_with(|| {
                 let tracker = tidb_memory::Tracker::new(tidb_memory::LABEL_FOR_MEM_DB, -1);
                 tracker.attach_to(&session);
@@ -3610,7 +3757,12 @@ impl Session {
         identity: Option<tidb_terror::TerrorIdentity>,
     ) {
         self.warnings.clear();
-        self.append_sql_warning(SqlWarn::from_error(WarningLevel::Error, code, message, identity));
+        self.append_sql_warning(SqlWarn::from_error(
+            WarningLevel::Error,
+            code,
+            message,
+            identity,
+        ));
     }
 
     /// go `driver_tidb.go:376`: every statement error lands in the statement
@@ -3633,7 +3785,12 @@ impl Session {
         {
             return;
         }
-        self.append_sql_warning(SqlWarn::from_error(WarningLevel::Error, code, message, identity));
+        self.append_sql_warning(SqlWarn::from_error(
+            WarningLevel::Error,
+            code,
+            message,
+            identity,
+        ));
     }
 
     /// Clears the statement warning buffer (go `ResetContextOfStmt`'s
@@ -3790,12 +3947,12 @@ impl Session {
 
 #[cfg(test)]
 mod session_source_tests {
-    use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
-    use tidb_executor::compiler::PreparedAstCompile;
     use super::{
-        approx_compile_plan_token_cnt, approx_parse_sql_token_cnt, DomainMap,
-        NoAvailableDomain, Session,
+        approx_compile_plan_token_cnt, approx_parse_sql_token_cnt, DomainMap, NoAvailableDomain,
+        Session,
     };
+    use tidb_executor::compiler::PreparedAstCompile;
+    use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 
     // Go pkg/session/tidb_test.go::TestDomapHandleNil.
     #[test]
@@ -3940,19 +4097,16 @@ mod session_source_tests {
     }
 }
 
-mod tests_stored_state_service;
+pub mod bootstrap_publish;
+pub mod cluster_sysvar_writer;
+pub mod ddl_session_pool;
 pub mod mysql_bootstrap;
+pub mod starter_bootstrap_file;
+pub mod sync_upgrade;
+mod tests_stored_state_service;
 pub mod upgrade_def;
 pub mod upgrade_run;
-pub mod sync_upgrade;
-pub mod bootstrap_publish;
-pub mod starter_bootstrap_file;
-pub mod ddl_session_pool;
-pub mod cluster_sysvar_writer;
 use tidb_variable::sysvar;
-
-
-
 
 impl tidb_executor::sessionctx::SessionContext for Session {
     fn session_vars(&self) -> &SessionVars {
@@ -4026,7 +4180,14 @@ impl tidb_executor::sessionctx::SessionContext for Session {
         // Go context, so nothing cancels it.
         let ctx = tidb_gocontext::Context::background();
         task_mgr
-            .with_new_session(&mut |se| tidb_dxf_storage::TaskManager::init_meta_session(&ctx, se, &server_id, &service_scope))
+            .with_new_session(&mut |se| {
+                tidb_dxf_storage::TaskManager::init_meta_session(
+                    &ctx,
+                    se,
+                    &server_id,
+                    &service_scope,
+                )
+            })
             .map_err(storage_err)
     }
 
@@ -4040,13 +4201,16 @@ impl tidb_executor::sessionctx::SessionContext for Session {
 }
 
 impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
-    fn snapshot_ts(&self) -> u64 { self.vars.snapshot_ts() }
+    fn snapshot_ts(&self) -> u64 {
+        self.vars.snapshot_ts()
+    }
 
     fn refresh_snapshot_info_schema(
         &self,
         ts: u64,
     ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, tidb_planner_core_base::PlanError> {
-        self.refresh_snapshot_info_schema_at(ts).map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
+        self.refresh_snapshot_info_schema_at(ts)
+            .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
     }
 
     fn request_dynamic_verification(&self, privilege: &str, with_grant: bool) -> bool {
@@ -4114,7 +4278,8 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
                 .unwrap_or_default(),
             // Go `vardef.PersistAnalyzeOptions` / `vardef.AnalyzeColumnOptions`:
             // process-wide, set by the global variables' hooks.
-            persist_analyze_options: tidb_vardef::PERSIST_ANALYZE_OPTIONS.load(std::sync::atomic::Ordering::SeqCst),
+            persist_analyze_options: tidb_vardef::PERSIST_ANALYZE_OPTIONS
+                .load(std::sync::atomic::Ordering::SeqCst),
             analyze_column_options: {
                 let value = tidb_vardef::ANALYZE_COLUMN_OPTIONS
                     .read()
@@ -4144,7 +4309,10 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
         .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
     }
 
-    fn get_predicate_columns(&self, table: &tidb_model::TableInfo) -> Result<Vec<i64>, tidb_planner_core_base::PlanError> {
+    fn get_predicate_columns(
+        &self,
+        table: &tidb_model::TableInfo,
+    ) -> Result<Vec<i64>, tidb_planner_core_base::PlanError> {
         let Some(services) = self.domain_services() else {
             return Ok(Vec::new());
         };
@@ -4154,12 +4322,24 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
             .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
     }
 
-    fn analyze_version_matches(&self, physical_id: i64, table: &tidb_model::TableInfo, version: i64) -> bool {
-        self.domain_services()
-            .is_none_or(|services| services.analyze_plan.analyze_version_matches(physical_id, table, version))
+    fn analyze_version_matches(
+        &self,
+        physical_id: i64,
+        table: &tidb_model::TableInfo,
+        version: i64,
+    ) -> bool {
+        self.domain_services().is_none_or(|services| {
+            services
+                .analyze_plan
+                .analyze_version_matches(physical_id, table, version)
+        })
     }
 
-    fn analyze_version_matches_for_table(&self, table: &tidb_model::TableInfo, version: i64) -> bool {
+    fn analyze_version_matches_for_table(
+        &self,
+        table: &tidb_model::TableInfo,
+        version: i64,
+    ) -> bool {
         // Go `statsAnalyze.AnalyzeVersionMatchesForTable`: the global stats,
         // then each partition's.
         if !self.analyze_version_matches(table.id, table, version) {
@@ -4219,11 +4399,11 @@ impl tidb_executor::sessionctx::PrivilegeManager for Session {
     /// Go `checker.FindEdge` reads the privilege cache: a role edge written
     /// into `mysql.role_edges` directly counts only after FLUSH PRIVILEGES.
     fn find_edge(&self, role: &(String, String), user: &(String, String)) -> bool {
-        self.privileges.as_ref()
+        self.privileges
+            .as_ref()
             .is_some_and(|cache| cache.find_role(user, role))
     }
 }
-
 
 mod extension;
 
@@ -4231,8 +4411,9 @@ pub mod extensionimpl;
 
 /// Go `executor.TestSetConfigServerInfoKey`'s value: the servers `SET
 /// CONFIG` reads instead of `infoschema.GetClusterServerInfo`.
-pub type TestSetConfigServerInfo =
-    Arc<dyn Fn() -> Result<Vec<tidb_domain::cluster_topology::ClusterServer>, String> + Send + Sync>;
+pub type TestSetConfigServerInfo = Arc<
+    dyn Fn() -> Result<Vec<tidb_domain::cluster_topology::ClusterServer>, String> + Send + Sync,
+>;
 
 /// Go `executor.TestSetConfigHTTPHandlerKey`'s value: the handler `SET
 /// CONFIG` posts each node's request to (`url`, body) -> (status code,
@@ -4273,7 +4454,9 @@ impl PipelinedDmlDecision {
     fn table_is_referred(is: &SessionExtendedInfoSchema, db: &str, table: &str) -> bool {
         use tidb_hack::{GoCaseCompare as _, GoToLower as _};
         if let Some(v2) = is.v2() {
-            return !v2.get_table_referred_foreign_keys(&db.go_to_lower(), &table.go_to_lower()).is_empty();
+            return !v2
+                .get_table_referred_foreign_keys(&db.go_to_lower(), &table.go_to_lower())
+                .is_empty();
         }
         is.table_entries().any(|(_, _, entry)| {
             let tidb_infoschema::TableEntry::Kv(child) = entry else {
@@ -4300,7 +4483,8 @@ impl tidb_sessionctx::SessionTxnFuture for PipelinedDmlDecision {
         ctx: &tidb_sessionctx::StmtContext,
         is: &dyn std::any::Any,
     ) -> Option<tikv_client::PipelinedTxnOptions> {
-        let warn = |message: &str| ctx.append_warning_parts(tidb_errno::errcode::ErrUnknown, message);
+        let warn =
+            |message: &str| ctx.append_warning_parts(tidb_errno::errcode::ErrUnknown, message);
         if !self.bulk_dml_enabled || self.read_only {
             return None;
         }
@@ -4345,7 +4529,11 @@ impl tidb_sessionctx::SessionTxnFuture for PipelinedDmlDecision {
             return None;
         };
         let tables = self.phases.as_ref().map(|phases| {
-            phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).tables.clone()
+            phases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .tables
+                .clone()
         });
         for table in tables.unwrap_or_default() {
             // get table schema from current infoschema
@@ -4366,13 +4554,16 @@ impl tidb_sessionctx::SessionTxnFuture for PipelinedDmlDecision {
             };
             let info = info.read();
             if ctx.foreign_key_checks()
-                && (!info.foreign_keys.is_empty() || Self::table_is_referred(is, &table.db, &table.table))
+                && (!info.foreign_keys.is_empty()
+                    || Self::table_is_referred(is, &table.db, &table.table))
             {
                 warn("Pipelined DML can not be used on table with foreign keys when foreign_key_checks = ON. Fallback to standard mode");
                 return None;
             }
             if info.temp_table_type != tidb_model::table::TempTableType::NONE {
-                warn("Pipelined DML can not be used on temporary tables. Fallback to standard mode");
+                warn(
+                    "Pipelined DML can not be used on temporary tables. Fallback to standard mode",
+                );
                 return None;
             }
             if info.table_cache_status_type != tidb_model::table::TableCacheStatusType::DISABLE {
@@ -4382,7 +4573,11 @@ impl tidb_sessionctx::SessionTxnFuture for PipelinedDmlDecision {
         }
         // tidb_dml_type=bulk will invalidate the config pessimistic-auto-commit.
         // The behavior is as if the config is set to false. But we generate a warning for it.
-        if tidb_config::config_tree::config::get_global_config().pessimistic_txn.pessimistic_auto_commit.load() {
+        if tidb_config::config_tree::config::get_global_config()
+            .pessimistic_txn
+            .pessimistic_auto_commit
+            .load()
+        {
             warn("pessimistic-auto-commit config is ignored in favor of Pipelined DML");
         }
         Some(tikv_client::tikv::pipelined_txn_options(
@@ -4404,7 +4599,9 @@ impl Session {
         decision.phases = None;
         let ctx = tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_context(self, false);
         if let Ok(catalog) = self.lock_catalog() {
-            let _ = tidb_sessionctx::SessionTxnFuture::use_pipelined_dml_or_warn(&decision, &ctx, &*catalog);
+            let _ = tidb_sessionctx::SessionTxnFuture::use_pipelined_dml_or_warn(
+                &decision, &ctx, &*catalog,
+            );
         }
         self.drain_eval_warnings(&ctx);
     }
@@ -4419,7 +4616,11 @@ impl Session {
 impl PipelinedDmlDecision {
     fn from_session(session: &Session) -> Self {
         let this = session;
-        let on = |name: &str| this.vars.get_system(name).is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value));
+        let on = |name: &str| {
+            this.vars
+                .get_system(name)
+                .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
+        };
         let dml_batch_size = this
             .vars
             .get_system(tidb_vardef::tidb_vars::TIDB_DML_BATCH_SIZE)
@@ -4439,7 +4640,10 @@ impl PipelinedDmlDecision {
             internal: this.vars.restricted_sql,
             in_txn: this.in_transaction(),
             autocommit: this.is_autocommit(),
-            phases: this.statement_observation.as_ref().map(|observation| Arc::clone(&observation.phases)),
+            phases: this
+                .statement_observation
+                .as_ref()
+                .map(|observation| Arc::clone(&observation.phases)),
         }
     }
 }

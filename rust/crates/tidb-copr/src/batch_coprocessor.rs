@@ -23,13 +23,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tidb_proto::coprocessor;
 use tidb_kv::driver::tikv_store::TikvStore;
-use tikv_client::tikv::Backoffer;
 use tidb_kv::{
-    CancelHandle, KvRequestMetadata, MppStoreTask, QueryResponseError,
-    QueryResultSubset, TransportRequest,
+    CancelHandle, KvRequestMetadata, MppStoreTask, QueryResponseError, QueryResultSubset,
+    TransportRequest,
 };
+use tidb_proto::coprocessor;
+use tikv_client::tikv::Backoffer;
 use tikv_client::tikv::{BatchCoprocessorStreamRequest, BatchCoprocessorStreamResponse};
 
 use crate::mpp_client::{
@@ -110,7 +110,9 @@ async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
 /// Go `appendWarning(warn)` for each of a task build's warnings.
 fn append_warnings(append_warning: Option<&tidb_kv::AppendWarning>, warnings: Vec<String>) {
     if let Some(append_warning) = append_warning {
-        warnings.into_iter().for_each(|warning| (append_warning.0)(warning));
+        warnings
+            .into_iter()
+            .for_each(|warning| (append_warning.0)(warning));
     }
 }
 
@@ -138,7 +140,9 @@ pub fn send_batch<S: tikv_client::PdClient + 'static>(
     let ctx = cancellation.context();
     let to_native = |ranges: &[tidb_kv::KeyRange]| -> Ranges {
         Ranges::Native(crate::key_ranges::key_ranges_to_proto(
-            ranges.iter().map(|range| (range.start_key.as_slice(), range.end_key.as_slice())),
+            ranges
+                .iter()
+                .map(|range| (range.start_key.as_slice(), range.end_key.as_slice())),
         ))
     };
     let partition_ranges = req.partition_table_ranges();
@@ -160,7 +164,15 @@ pub fn send_batch<S: tikv_client::PdClient + 'static>(
         crate::batch_cop_tasks::COP_BUILD_TASK_MAX_BACKOFF,
         request.variables(),
     );
-    let build = build_batch_cop_tasks(&mut bo, store, &req, &ctx, &kv_context, ranges, &partition_ids);
+    let build = build_batch_cop_tasks(
+        &mut bo,
+        store,
+        &req,
+        &ctx,
+        &kv_context,
+        ranges,
+        &partition_ids,
+    );
     let tasks = store.block_on(async {
         if req.max_execution_time_ms == 0 {
             return Some(build.await);
@@ -173,7 +185,9 @@ pub fn send_batch<S: tikv_client::PdClient + 'static>(
     // Go (cfb54f9e87c): the deadline's cause recovers the statement timeout
     // even when region lookup formatted the cancellation as text.
     let Some(tasks) = tasks else {
-        return Ok(tidb_kv::CopErrorResponse::boxed(sql_error(&tidb_exeerrors::ERR_MAX_EXEC_TIME_EXCEEDED)));
+        return Ok(tidb_kv::CopErrorResponse::boxed(sql_error(
+            &tidb_exeerrors::ERR_MAX_EXEC_TIME_EXCEEDED,
+        )));
     };
     let tasks = tasks?;
     let append_warning = request.append_warning();
@@ -202,7 +216,9 @@ pub fn send_batch<S: tikv_client::PdClient + 'static>(
         .into_iter()
         .map(|task| {
             let worker = Arc::clone(&worker);
-            store.runtime().spawn(async move { worker.handle_task(task).await })
+            store
+                .runtime()
+                .spawn(async move { worker.handle_task(task).await })
         })
         .collect();
     Ok(Box::new(BatchCopIterator {
@@ -228,11 +244,14 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
     async fn handle_task(&self, task: MppStoreTask) {
         // Go `backoff.NewBackofferWithVars(ctx, CopNextMaxBackoff, b.vars)`.
         let mut bo_max_sleep = crate::cop_client::COP_NEXT_MAX_BACKOFF;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/copr/ReduceCopNextMaxBackoff", |val| {
-            if val.bool() {
-                bo_max_sleep = 2;
-            }
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/copr/ReduceCopNextMaxBackoff",
+            |val| {
+                if val.bool() {
+                    bo_max_sleep = 2;
+                }
+            },
+        );
         let mut bo = crate::cop_client::new_backoffer_with_vars(bo_max_sleep, self.vars.clone());
         let mut tasks = vec![task];
         let mut idx = 0;
@@ -273,14 +292,15 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
             ranges.sort_by(|a, b| a.start.cmp(&b.start));
             Ranges::Native(ranges)
         };
-        let (ranges, partition_ids): (Vec<Ranges>, Vec<i64>) = if task.partition_table_regions.is_empty() {
-            (vec![sorted(&task.regions)], Vec::new())
-        } else {
-            task.partition_table_regions
-                .iter()
-                .map(|trs| (sorted(&trs.regions), trs.physical_table_id))
-                .unzip()
-        };
+        let (ranges, partition_ids): (Vec<Ranges>, Vec<i64>) =
+            if task.partition_table_regions.is_empty() {
+                (vec![sorted(&task.regions)], Vec::new())
+            } else {
+                task.partition_table_regions
+                    .iter()
+                    .map(|trs| (sorted(&trs.regions), trs.physical_table_id))
+                    .unzip()
+            };
         build_batch_cop_tasks(
             bo,
             &self.store,
@@ -310,11 +330,12 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
             .first()
             .and_then(|region| region.ranges.first())
             .map_or(&[][..], |range| range.start.as_ref());
-        let rg_name = if tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::Relaxed) {
-            self.req.resource_group_name.clone()
-        } else {
-            String::new()
-        };
+        let rg_name =
+            if tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::Relaxed) {
+                self.req.resource_group_name.clone()
+            } else {
+                String::new()
+            };
         let mut cop_req = coprocessor::BatchRequest {
             tp: self.req.request_type.raw(),
             start_ts: self.req.start_ts,
@@ -350,15 +371,19 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
         let keyspace = self.store.store().keyspace();
         (cop_req.regions, cop_req.table_regions) = match keyspace {
             tikv_client::request::Keyspace::Enable { keyspace_id } => {
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                    .map_err(|error| QueryResponseError::Source(error.to_string()))?
-                    .encode_batch_coprocessor_regions(&task.regions, &task.partition_table_regions)
+                tikv_client::request::ApiV2Codec::new(
+                    tikv_client::request::KeyMode::Txn,
+                    keyspace_id,
+                )
+                .map_err(|error| QueryResponseError::Source(error.to_string()))?
+                .encode_batch_coprocessor_regions(&task.regions, &task.partition_table_regions)
             }
             _ => (task.regions.clone(), task.partition_table_regions.clone()),
         };
         let context = cop_req.context.get_or_insert_with(Default::default);
         context.api_version = keyspace.api_version() as i32;
-        context.keyspace = keyspace.context_keyspace_id()
+        context.keyspace = keyspace
+            .context_keyspace_id()
             .map(tidb_proto::kvrpcpb::context::Keyspace::KeyspaceId);
         let target = MppTarget::new(&self.store, &task.address, &self.rpc_interceptor);
         // Go `sender.SendReqToAddr(bo, task.ctx, task.regionInfos, req,
@@ -377,7 +402,10 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
         )
         .await;
         match sent {
-            Ok(response) => self.handle_streamed_batch_cop_response(bo, response, task).await.map(|()| Vec::new()),
+            Ok(response) => self
+                .handle_streamed_batch_cop_response(bo, response, task)
+                .await
+                .map(|()| Vec::new()),
             Err(error) => {
                 // E.g. RPC error like "connection refused"? retry the task
                 if on_send_fail_for_batch_regions(&self.ctx, bo, &target, task, &error).await {
@@ -389,7 +417,9 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
                 if error.canceled() {
                     return Err(QueryResponseError::Source(error.cause()));
                 }
-                Err(sql_error(&tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT))
+                Err(sql_error(
+                    &tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT,
+                ))
             }
         }
     }
@@ -431,7 +461,9 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
                         return Err(QueryResponseError::Source(error.to_string()));
                     }
                     // No coprocessor.Response for network error, rebuild task based on the last success one.
-                    return Err(sql_error(&tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT));
+                    return Err(sql_error(
+                        &tidb_kv::tikv_errors::ERR_TI_FLASH_SERVER_TIMEOUT,
+                    ));
                 }
             }
         }
@@ -452,7 +484,10 @@ impl<S: tikv_client::PdClient> BatchCopWorker<S> {
         }
         if !response.retry_regions.is_empty() {
             // multiple regions are stale and need to be refreshed
-            let stale = response.retry_regions.len().min(MAX_INVALIDATED_RETRY_REGIONS);
+            let stale = response
+                .retry_regions
+                .len()
+                .min(MAX_INVALIDATED_RETRY_REGIONS);
             invalidate_mpp_retry_regions(&self.store, &response.retry_regions[..stale]).await;
             return Ok(());
         }

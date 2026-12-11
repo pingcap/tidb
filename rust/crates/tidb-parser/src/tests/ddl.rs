@@ -450,11 +450,26 @@ fn test_alter_database_restore() {
 #[test]
 fn test_alter_database_read_only() {
     for (sql, restored) in [
-        ("ALTER DATABASE test READ ONLY = 1", "ALTER DATABASE `test` READ ONLY = 1"),
-        ("ALTER DATABASE test READ ONLY = 0", "ALTER DATABASE `test` READ ONLY = 0"),
-        ("ALTER DATABASE test READ ONLY = default", "ALTER DATABASE `test` READ ONLY = DEFAULT"),
-        ("ALTER SCHEMA test READ ONLY = 1", "ALTER DATABASE `test` READ ONLY = 1"),
-        ("ALTER DATABASE test READ ONLY 1", "ALTER DATABASE `test` READ ONLY = 1"),
+        (
+            "ALTER DATABASE test READ ONLY = 1",
+            "ALTER DATABASE `test` READ ONLY = 1",
+        ),
+        (
+            "ALTER DATABASE test READ ONLY = 0",
+            "ALTER DATABASE `test` READ ONLY = 0",
+        ),
+        (
+            "ALTER DATABASE test READ ONLY = default",
+            "ALTER DATABASE `test` READ ONLY = DEFAULT",
+        ),
+        (
+            "ALTER SCHEMA test READ ONLY = 1",
+            "ALTER DATABASE `test` READ ONLY = 1",
+        ),
+        (
+            "ALTER DATABASE test READ ONLY 1",
+            "ALTER DATABASE `test` READ ONLY = 1",
+        ),
         ("ALTER DATABASE READ ONLY 1", "ALTER DATABASE READ ONLY = 1"),
     ] {
         assert_eq!(r(sql), restored, "{sql}");

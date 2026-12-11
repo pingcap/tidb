@@ -24,7 +24,9 @@
 //! mock leaves `StatsNode.Tp` at its zero value `IndexType`, so every mock
 //! node here is [`tidb_planner_cardinality::selectivity_greedy::StatsNodeType::Index`].
 
-use tidb_planner_cardinality::selectivity_greedy::{get_usable_sets_by_greedy, StatsNode, StatsNodeType};
+use tidb_planner_cardinality::selectivity_greedy::{
+    get_usable_sets_by_greedy, StatsNode, StatsNodeType,
+};
 
 /// Go `main_test.go:64 MockStatsNode` -- zero-valued Tp (index), given id,
 /// predicate mask, and column count.

@@ -41,12 +41,18 @@ fn col_def_str_to_col_info(def: &str) -> ColumnInfo {
     let tidb_ast::DdlStmt::AlterTable(alter) = &**ddl else {
         panic!("expected ALTER TABLE");
     };
-    let Some(tidb_ast::AlterTableAction::ModifyColumn { column, .. }) = alter.actions.first() else {
+    let Some(tidb_ast::AlterTableAction::ModifyColumn { column, .. }) = alter.actions.first()
+    else {
         panic!("expected MODIFY COLUMN");
     };
     let context = tidb_metabuild::Context::default();
-    let mut info = tidb_ddl_build::table_info_build::new_modified_column(column, "utf8mb4", "utf8mb4_bin", &context)
-        .unwrap_or_else(|error| panic!("{def}: {error:?}"));
+    let mut info = tidb_ddl_build::table_info_build::new_modified_column(
+        column,
+        "utf8mb4",
+        "utf8mb4_bin",
+        &context,
+    )
+    .unwrap_or_else(|error| panic!("{def}: {error:?}"));
     tidb_ddl_build::table_info_build::process_modify_column_options(&mut info, column, &context)
         .unwrap_or_else(|error| panic!("{def}: {error:?}"));
     info
@@ -54,8 +60,12 @@ fn col_def_str_to_col_info(def: &str) -> ColumnInfo {
 
 fn table_of(columns: Vec<ColumnInfo>, indices: Vec<IndexInfo>) -> TableInfo {
     TableInfo {
-        columns: GoSharedPointerSlice::from_handles(columns.into_iter().map(GoShared::new).map(Some).collect()),
-        indices: GoSharedPointerSlice::from_handles(indices.into_iter().map(GoShared::new).map(Some).collect()),
+        columns: GoSharedPointerSlice::from_handles(
+            columns.into_iter().map(GoShared::new).map(Some).collect(),
+        ),
+        indices: GoSharedPointerSlice::from_handles(
+            indices.into_iter().map(GoShared::new).map(Some).collect(),
+        ),
         ..TableInfo::default()
     }
 }
@@ -138,7 +148,11 @@ fn test_modify_column() {
         let col_b = col_def_str_to_col_info(to);
         let tbl = table_of(vec![col_a.clone()], Vec::new());
         let result = analyze_modify_column(&tbl, &col_a, &col_b);
-        assert_eq!(result.as_ref().err().map(error_text), expected, "origin:{origin}, to:{to}");
+        assert_eq!(
+            result.as_ref().err().map(error_text),
+            expected,
+            "origin:{origin}, to:{to}"
+        );
     }
 }
 
@@ -150,31 +164,58 @@ fn test_modify_column_primary_key_and_indexed_collation() {
         column.add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
         column
     };
-    let pk_flag = "[ddl:8200]Unsupported modify column: this column has primary key flag".to_owned();
+    let pk_flag =
+        "[ddl:8200]Unsupported modify column: this column has primary key flag".to_owned();
     for (old, new) in [
         ("int", "tinyint"),
-        ("varchar(10) character set utf8mb4", "varchar(10) character set ascii"),
-        ("varchar(10) collate utf8_bin", "varchar(10) collate utf8_general_ci"),
+        (
+            "varchar(10) character set utf8mb4",
+            "varchar(10) character set ascii",
+        ),
+        (
+            "varchar(10) collate utf8_bin",
+            "varchar(10) collate utf8_general_ci",
+        ),
     ] {
         let mut old_col = primary_key(old);
         let new_col = col_def_str_to_col_info(new);
         let tbl = new_indexed_table(&mut old_col);
-        assert_eq!(analyze_modify_column(&tbl, &old_col, &new_col).err().as_ref().map(error_text), Some(pk_flag.clone()), "{old} -> {new}");
+        assert_eq!(
+            analyze_modify_column(&tbl, &old_col, &new_col)
+                .err()
+                .as_ref()
+                .map(error_text),
+            Some(pk_flag.clone()),
+            "{old} -> {new}"
+        );
     }
 
     let mut idx_old = col_def_str_to_col_info("varchar(10) collate utf8_bin");
     let idx_new = col_def_str_to_col_info("varchar(10) collate utf8_general_ci");
     let idx_tbl = new_indexed_table(&mut idx_old);
-    assert_eq!(analyze_modify_column(&idx_tbl, &idx_old, &idx_new).unwrap(), modify_type::INDEX_REORG);
     assert_eq!(
-        resolve_modify_column_type(&idx_tbl, &idx_old, &idx_new, modify_type::NONE, STRICT_ALL_TABLES).unwrap(),
+        analyze_modify_column(&idx_tbl, &idx_old, &idx_new).unwrap(),
+        modify_type::INDEX_REORG
+    );
+    assert_eq!(
+        resolve_modify_column_type(
+            &idx_tbl,
+            &idx_old,
+            &idx_new,
+            modify_type::NONE,
+            STRICT_ALL_TABLES
+        )
+        .unwrap(),
         modify_type::REORG
     );
 
     let mut text_old = col_def_str_to_col_info("text collate utf8_bin");
     let text_new = col_def_str_to_col_info("text collate utf8_general_ci");
     let text_tbl = new_indexed_table(&mut text_old);
-    assert_eq!(analyze_modify_column(&text_tbl, &text_old, &text_new).unwrap(), modify_type::REORG);
+    assert_eq!(
+        analyze_modify_column(&text_tbl, &text_old, &text_new).unwrap(),
+        modify_type::REORG
+    );
 
     let mut reorg_old = col_def_str_to_col_info("char(20) collate utf8mb4_bin");
     let reorg_new = col_def_str_to_col_info("varchar(10) collate utf8_unicode_ci");
@@ -186,12 +227,21 @@ fn test_modify_column_primary_key_and_indexed_collation() {
     let mut bin_old = primary_key("char(4) character set utf8 collate utf8_bin");
     let bin_new = col_def_str_to_col_info("varchar(8) character set utf8 collate utf8_bin");
     let bin_tbl = new_indexed_table(&mut bin_old);
-    assert_eq!(analyze_modify_column(&bin_tbl, &bin_old, &bin_new).err().as_ref().map(error_text), Some(pk_flag));
+    assert_eq!(
+        analyze_modify_column(&bin_tbl, &bin_old, &bin_new)
+            .err()
+            .as_ref()
+            .map(error_text),
+        Some(pk_flag)
+    );
 
     let mut ci_old = primary_key("char(4) character set utf8 collate utf8_general_ci");
     let ci_new = col_def_str_to_col_info("varchar(8) character set utf8 collate utf8_general_ci");
     let ci_tbl = new_indexed_table(&mut ci_old);
-    assert_eq!(analyze_modify_column(&ci_tbl, &ci_old, &ci_new).unwrap(), modify_type::NO_REORG);
+    assert_eq!(
+        analyze_modify_column(&ci_tbl, &ci_old, &ci_new).unwrap(),
+        modify_type::NO_REORG
+    );
 }
 
 /// Go `TestModifyColumn/resolveModifyColumnType`.
@@ -223,13 +273,45 @@ fn test_modify_column_resolve_modify_column_type() {
     };
     let cases = [
         case("intWidening", "int", "bigint", modify_type::NO_REORG),
-        case("intWideningNullToNotNull", "int", "bigint not null", modify_type::NO_REORG_WITH_CHECK),
-        case("intNarrowStrict", "bigint", "int", modify_type::NO_REORG_WITH_CHECK),
-        Case { sql_mode: MODE_NONE, ..case("intNarrowNonStrict", "bigint", "int", modify_type::REORG) },
-        Case { stored_type: MYSQL_TYPE_NULL, ..case("intNarrowLegacyTypeNull", "bigint", "int", modify_type::REORG) },
-        Case { partitioned: true, ..case("intNarrowPartitioned", "bigint", "int", modify_type::REORG) },
-        Case { has_tiflash: true, ..case("intNarrowTiFlash", "bigint", "int", modify_type::REORG) },
-        case("intSignToggleStatsFallback", "int", "int unsigned", modify_type::REORG),
+        case(
+            "intWideningNullToNotNull",
+            "int",
+            "bigint not null",
+            modify_type::NO_REORG_WITH_CHECK,
+        ),
+        case(
+            "intNarrowStrict",
+            "bigint",
+            "int",
+            modify_type::NO_REORG_WITH_CHECK,
+        ),
+        Case {
+            sql_mode: MODE_NONE,
+            ..case("intNarrowNonStrict", "bigint", "int", modify_type::REORG)
+        },
+        Case {
+            stored_type: MYSQL_TYPE_NULL,
+            ..case(
+                "intNarrowLegacyTypeNull",
+                "bigint",
+                "int",
+                modify_type::REORG,
+            )
+        },
+        Case {
+            partitioned: true,
+            ..case("intNarrowPartitioned", "bigint", "int", modify_type::REORG)
+        },
+        Case {
+            has_tiflash: true,
+            ..case("intNarrowTiFlash", "bigint", "int", modify_type::REORG)
+        },
+        case(
+            "intSignToggleStatsFallback",
+            "int",
+            "int unsigned",
+            modify_type::REORG,
+        ),
         Case {
             want_post_pre: modify_type::NO_REORG_WITH_CHECK,
             ..case(
@@ -249,30 +331,59 @@ fn test_modify_column_resolve_modify_column_type() {
                 modify_type::PRECHECK,
             )
         },
-        case("charToVarcharNoIndex", "char(10) collate utf8mb4_bin", "varchar(20) collate utf8mb4_bin", modify_type::NO_REORG),
+        case(
+            "charToVarcharNoIndex",
+            "char(10) collate utf8mb4_bin",
+            "varchar(20) collate utf8mb4_bin",
+            modify_type::NO_REORG,
+        ),
         Case {
             has_index: true,
-            ..case("charToVarcharIndexedBin", "char(10) collate utf8mb4_bin", "varchar(20) collate utf8mb4_bin", modify_type::INDEX_REORG)
+            ..case(
+                "charToVarcharIndexedBin",
+                "char(10) collate utf8mb4_bin",
+                "varchar(20) collate utf8mb4_bin",
+                modify_type::INDEX_REORG,
+            )
         },
-        case("binaryWideningReorg", "binary(4)", "binary(8)", modify_type::REORG),
+        case(
+            "binaryWideningReorg",
+            "binary(4)",
+            "binary(8)",
+            modify_type::REORG,
+        ),
     ];
     for tc in cases {
         let mut old_col = col_def_str_to_col_info(tc.origin);
         let new_col = col_def_str_to_col_info(tc.to);
         old_col.id = 1;
         old_col.offset = 0;
-        let indices = if tc.has_index { vec![index_on(1, "idx_a", &[(&old_col, 0)])] } else { Vec::new() };
+        let indices = if tc.has_index {
+            vec![index_on(1, "idx_a", &[(&old_col, 0)])]
+        } else {
+            Vec::new()
+        };
         let mut tbl = table_of(vec![old_col.clone()], indices);
         if tc.partitioned {
             tbl.partition = Some(GoShared::new(tidb_model::PartitionInfo::default()));
         }
         if tc.has_tiflash {
-            tbl.tiflash_replica = Some(GoShared::new(tidb_model::TiFlashReplicaInfo { count: 1, ..Default::default() }));
+            tbl.tiflash_replica = Some(GoShared::new(tidb_model::TiFlashReplicaInfo {
+                count: 1,
+                ..Default::default()
+            }));
         }
-        let got = resolve_modify_column_type(&tbl, &old_col, &new_col, tc.stored_type, tc.sql_mode).unwrap();
+        let got = resolve_modify_column_type(&tbl, &old_col, &new_col, tc.stored_type, tc.sql_mode)
+            .unwrap();
         assert_eq!(got, tc.want_initial, "{}", tc.name);
         if tc.want_post_pre != modify_type::NONE {
-            let post = resolve_modify_column_type_after_precheck(&tbl, &old_col, &new_col, got, tc.sql_mode);
+            let post = resolve_modify_column_type_after_precheck(
+                &tbl,
+                &old_col,
+                &new_col,
+                got,
+                tc.sql_mode,
+            );
             assert_eq!(post, tc.want_post_pre, "{}", tc.name);
         }
     }
@@ -284,10 +395,19 @@ fn test_modify_column_resolve_modify_column_type() {
 fn test_convert_between_char_and_varchar() {
     use tidb_datatype::FieldTypeCode;
     for varchar_type in [FieldTypeCode::Varchar, FieldTypeCode::VarString] {
-        assert!(convert_between_char_and_varchar(varchar_type, FieldTypeCode::String));
-        assert!(convert_between_char_and_varchar(FieldTypeCode::String, varchar_type));
+        assert!(convert_between_char_and_varchar(
+            varchar_type,
+            FieldTypeCode::String
+        ));
+        assert!(convert_between_char_and_varchar(
+            FieldTypeCode::String,
+            varchar_type
+        ));
     }
-    assert!(!convert_between_char_and_varchar(FieldTypeCode::Long, FieldTypeCode::String));
+    assert!(!convert_between_char_and_varchar(
+        FieldTypeCode::Long,
+        FieldTypeCode::String
+    ));
 }
 
 /// Go `TestGetModifyColumnType`: the kind its `getModifyColumnType`
@@ -305,28 +425,118 @@ fn test_get_modify_column_type() {
         ("int unsigned", "bigint", false, modify_type::REORG),
         ("int unsigned", "bigint", true, modify_type::REORG),
         ("char(10)", "char(20)", false, modify_type::NO_REORG),
-        ("char(20)", "char(10)", false, modify_type::NO_REORG_WITH_CHECK),
-        ("char(20) collate utf8mb4_bin", "char(10) collate utf8mb4_bin", true, modify_type::NO_REORG_WITH_CHECK),
-        ("char(20) collate utf8mb4_general_ci", "char(10) collate utf8mb4_general_ci", true, modify_type::NO_REORG_WITH_CHECK),
+        (
+            "char(20)",
+            "char(10)",
+            false,
+            modify_type::NO_REORG_WITH_CHECK,
+        ),
+        (
+            "char(20) collate utf8mb4_bin",
+            "char(10) collate utf8mb4_bin",
+            true,
+            modify_type::NO_REORG_WITH_CHECK,
+        ),
+        (
+            "char(20) collate utf8mb4_general_ci",
+            "char(10) collate utf8mb4_general_ci",
+            true,
+            modify_type::NO_REORG_WITH_CHECK,
+        ),
         ("char(10)", "varchar(20)", false, modify_type::NO_REORG),
-        ("char(20)", "varchar(10)", false, modify_type::NO_REORG_WITH_CHECK),
-        ("char(20) collate utf8mb4_bin", "varchar(10) collate utf8mb4_bin", true, modify_type::INDEX_REORG),
-        ("char(20) collate utf8mb4_general_ci", "varchar(10) collate utf8mb4_general_ci", true, modify_type::NO_REORG_WITH_CHECK),
+        (
+            "char(20)",
+            "varchar(10)",
+            false,
+            modify_type::NO_REORG_WITH_CHECK,
+        ),
+        (
+            "char(20) collate utf8mb4_bin",
+            "varchar(10) collate utf8mb4_bin",
+            true,
+            modify_type::INDEX_REORG,
+        ),
+        (
+            "char(20) collate utf8mb4_general_ci",
+            "varchar(10) collate utf8mb4_general_ci",
+            true,
+            modify_type::NO_REORG_WITH_CHECK,
+        ),
         ("varchar(10)", "varchar(20)", false, modify_type::NO_REORG),
-        ("varchar(20)", "varchar(10)", false, modify_type::NO_REORG_WITH_CHECK),
-        ("varchar(20) collate utf8mb4_bin", "varchar(10) collate utf8mb4_bin", true, modify_type::NO_REORG_WITH_CHECK),
-        ("varchar(20) collate utf8mb4_general_ci", "varchar(10) collate utf8mb4_general_ci", true, modify_type::NO_REORG_WITH_CHECK),
-        ("varchar(10)", "char(20)", false, modify_type::NO_REORG_WITH_CHECK),
-        ("varchar(20)", "char(10)", false, modify_type::NO_REORG_WITH_CHECK),
-        ("varchar(20) collate utf8mb4_bin", "char(10) collate utf8mb4_bin", true, modify_type::INDEX_REORG),
-        ("varchar(20) collate utf8mb4_general_ci", "char(10) collate utf8mb4_general_ci", true, modify_type::NO_REORG_WITH_CHECK),
+        (
+            "varchar(20)",
+            "varchar(10)",
+            false,
+            modify_type::NO_REORG_WITH_CHECK,
+        ),
+        (
+            "varchar(20) collate utf8mb4_bin",
+            "varchar(10) collate utf8mb4_bin",
+            true,
+            modify_type::NO_REORG_WITH_CHECK,
+        ),
+        (
+            "varchar(20) collate utf8mb4_general_ci",
+            "varchar(10) collate utf8mb4_general_ci",
+            true,
+            modify_type::NO_REORG_WITH_CHECK,
+        ),
+        (
+            "varchar(10)",
+            "char(20)",
+            false,
+            modify_type::NO_REORG_WITH_CHECK,
+        ),
+        (
+            "varchar(20)",
+            "char(10)",
+            false,
+            modify_type::NO_REORG_WITH_CHECK,
+        ),
+        (
+            "varchar(20) collate utf8mb4_bin",
+            "char(10) collate utf8mb4_bin",
+            true,
+            modify_type::INDEX_REORG,
+        ),
+        (
+            "varchar(20) collate utf8mb4_general_ci",
+            "char(10) collate utf8mb4_general_ci",
+            true,
+            modify_type::NO_REORG_WITH_CHECK,
+        ),
         // different collation
-        ("char(20) collate utf8mb4_bin", "varchar(10) collate utf8_unicode_ci", true, modify_type::REORG),
-        ("char(20) collate utf8_unicode_ci", "varchar(10) collate utf8mb4_bin", true, modify_type::REORG),
-        ("varchar(20) collate utf8mb4_bin", "char(10) collate utf8_unicode_ci", true, modify_type::REORG),
-        ("varchar(20) collate utf8_unicode_ci", "char(10) collate utf8mb4_bin", true, modify_type::REORG),
+        (
+            "char(20) collate utf8mb4_bin",
+            "varchar(10) collate utf8_unicode_ci",
+            true,
+            modify_type::REORG,
+        ),
+        (
+            "char(20) collate utf8_unicode_ci",
+            "varchar(10) collate utf8mb4_bin",
+            true,
+            modify_type::REORG,
+        ),
+        (
+            "varchar(20) collate utf8mb4_bin",
+            "char(10) collate utf8_unicode_ci",
+            true,
+            modify_type::REORG,
+        ),
+        (
+            "varchar(20) collate utf8_unicode_ci",
+            "char(10) collate utf8mb4_bin",
+            true,
+            modify_type::REORG,
+        ),
         // Go master `TestModifyColumnPreserveOriginDefault/indexReorgPreservesOriginDefault`.
-        ("char(10) collate utf8mb4_bin", "varchar(20) collate utf8mb4_bin", true, modify_type::INDEX_REORG),
+        (
+            "char(10) collate utf8mb4_bin",
+            "varchar(20) collate utf8mb4_bin",
+            true,
+            modify_type::INDEX_REORG,
+        ),
     ];
     let non_strict_cases = [
         ("bigint", "int", false, modify_type::REORG),
@@ -347,17 +557,26 @@ fn test_get_modify_column_type() {
             (old_col.id, old_col.offset) = (3, 2);
             let new_col = col_def_str_to_col_info(after);
             let indices = if index {
-                vec![index_on(1, "idx_a", &[(&old_col, 2)]), index_on(2, "PRIMARY", &[(&p1, 0), (&p2, 1)])]
+                vec![
+                    index_on(1, "idx_a", &[(&old_col, 2)]),
+                    index_on(2, "PRIMARY", &[(&p1, 0), (&p2, 1)]),
+                ]
             } else {
                 Vec::new()
             };
             let tbl = table_of(vec![p1, p2, old_col.clone()], indices);
-            let mut got = resolve_modify_column_type(&tbl, &old_col, &new_col, modify_type::NONE, sql_mode)
-                .unwrap_or_else(|error| panic!("{before} -> {after}: {error:?}"));
+            let mut got =
+                resolve_modify_column_type(&tbl, &old_col, &new_col, modify_type::NONE, sql_mode)
+                    .unwrap_or_else(|error| panic!("{before} -> {after}: {error:?}"));
             if got == modify_type::PRECHECK {
-                got = resolve_modify_column_type_after_precheck(&tbl, &old_col, &new_col, got, sql_mode);
+                got = resolve_modify_column_type_after_precheck(
+                    &tbl, &old_col, &new_col, got, sql_mode,
+                );
             }
-            assert_eq!(got, expected, "before type: {before}, after type: {after}, index {index}");
+            assert_eq!(
+                got, expected,
+                "before type: {before}, after type: {after}, index {index}"
+            );
         }
     };
     run(&strict_cases, STRICT_ALL_TABLES);

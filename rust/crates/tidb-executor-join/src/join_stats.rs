@@ -178,9 +178,15 @@ impl RuntimeStats for IndexLookUpJoinRuntimeStatsSnapshot {
                 buf.push_str(", ");
             }
             buf.push_str("adaptive:{outer:");
-            buf.push_str(&format!("{}/{}", snapshot.outer_fetched, snapshot.outer_consumed));
+            buf.push_str(&format!(
+                "{}/{}",
+                snapshot.outer_fetched, snapshot.outer_consumed
+            ));
             if snapshot.has_lookup_stage {
-                buf.push_str(&format!(", lookup:{}/{}", snapshot.lookup_handles, snapshot.lookup_rows));
+                buf.push_str(&format!(
+                    ", lookup:{}/{}",
+                    snapshot.lookup_handles, snapshot.lookup_rows
+                ));
             }
             buf.push_str(", outstanding:");
             buf.push_str(&snapshot.outer_outstanding_at_stop.to_string());
@@ -265,18 +271,20 @@ mod tests {
         stats.record_probe(Duration::from_secs(2));
         let mut stats = stats.snapshot();
         assert_eq!(stats.string(), "probe:2s");
-        stats.adaptive_limit_snapshot = Some(tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitSnapshot {
-            has_lookup_stage: true,
-            output_rows: 1000,
-            outer_fetched: 1413,
-            outer_consumed: 1000,
-            outer_outstanding_at_stop: 413,
-            lookup_handles: 1256,
-            lookup_rows: 1000,
-            lookup_outstanding_at_stop: 256,
-            stopped: true,
-            ..Default::default()
-        });
+        stats.adaptive_limit_snapshot = Some(
+            tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitSnapshot {
+                has_lookup_stage: true,
+                output_rows: 1000,
+                outer_fetched: 1413,
+                outer_consumed: 1000,
+                outer_outstanding_at_stop: 413,
+                lookup_handles: 1256,
+                lookup_rows: 1000,
+                lookup_outstanding_at_stop: 256,
+                stopped: true,
+                ..Default::default()
+            },
+        );
         let adaptive = "adaptive:{outer:1413/1000, lookup:1256/1000, outstanding:413/256, blocked:outer=0s,lookup=0s}";
         let cloned = stats.clone_box();
         assert!(cloned.string().contains(adaptive), "{}", cloned.string());
@@ -284,13 +292,22 @@ mod tests {
         merged.merge(cloned.as_ref());
         assert!(merged.string().contains(adaptive), "{}", merged.string());
         merged.merge(&stats);
-        assert!(merged.string().contains("outer:1413/1000"), "{}", merged.string());
+        assert!(
+            merged.string().contains("outer:1413/1000"),
+            "{}",
+            merged.string()
+        );
         let mut outer_only = IndexLookUpJoinRuntimeStatsSnapshot::default();
-        outer_only.adaptive_limit_snapshot = Some(tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitSnapshot {
-            outer_fetched: 3,
-            outer_consumed: 3,
-            ..Default::default()
-        });
-        assert_eq!(outer_only.string(), "adaptive:{outer:3/3, outstanding:0, blocked:0s}");
+        outer_only.adaptive_limit_snapshot = Some(
+            tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitSnapshot {
+                outer_fetched: 3,
+                outer_consumed: 3,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            outer_only.string(),
+            "adaptive:{outer:3/3, outstanding:0, blocked:0s}"
+        );
     }
 }

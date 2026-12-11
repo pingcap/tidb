@@ -43,24 +43,24 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod task;
-pub mod to_pb;
 pub mod enforce;
 pub mod final_mode_agg;
-pub mod fragment;
 pub mod fk_plan;
+pub mod fragment;
 pub mod physical_calc_found_rows;
 pub mod physical_table_reader;
 pub mod pushdown;
+pub mod task;
+pub mod to_pb;
 
 mod memory;
 pub mod part_info;
 pub mod range_rebuild;
 pub mod tiflash_predicate_push_down;
 pub use part_info::PhysPlanPartInfo;
-use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_kv::store_type::StoreType;
 use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_property::stats_info::HistCollExt as _;
 pub mod shuffle;
 pub mod single_scan_index_join;
 pub mod storage_engine_usage;
@@ -70,18 +70,16 @@ use tidb_expr::expression::Expression;
 use tidb_expr::expression::{Column, CorrelatedColumn};
 use tidb_expr::schema::Schema;
 
-use tidb_planner_costusage::{CostVer2, PlanCostOption};
+use crate::physical_table_reader::{MissingTableDescriptorError, ReadReqType, TableScanCountError};
+use crate::task::{RootTask, Task};
 use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::{BasePlan, PlanError, PlanIdAllocator};
+use tidb_planner_costusage::{CostVer2, PlanCostOption};
+use tidb_planner_property::stats_info::StatsInfo;
 use tidb_planner_property::{
     choose_partition_keys, ColumnSortItem, MppPartitionColumn, MppPartitionType, PhysicalProperty,
     TaskType,
 };
-use crate::physical_table_reader::{
-    MissingTableDescriptorError, ReadReqType, TableScanCountError,
-};
-use tidb_planner_core_base::{BasePlan, PlanError, PlanIdAllocator};
-use tidb_planner_property::stats_info::StatsInfo;
-use crate::task::{RootTask, Task};
 
 /// Go `physicalop.BasePhysicalPlan` (`base_physical_plan.go:120`).
 ///
@@ -125,12 +123,18 @@ impl PlanCostVer2Cache {
     /// The cached cost, `None` while `PlanCostInit` is false.
     #[must_use]
     pub fn get(&self) -> Option<CostVer2> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Go `p.PlanCostVer2 = cost; p.PlanCostInit = true`.
     pub fn set(&self, cost: CostVer2) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cost);
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cost);
     }
 }
 
@@ -320,8 +324,7 @@ pub fn exhaust_physical_plans_4_logical_selection_with_mpp(
             blacklist,
             report,
         );
-    if prop.task_tp != TaskType::Mpp && mpp_allowed && can_push_down_to_tiflash
-    {
+    if prop.task_tp != TaskType::Mpp && mpp_allowed && can_push_down_to_tiflash {
         let mut mpp_prop = prop.clone_essential_fields();
         mpp_prop.task_tp = TaskType::Mpp;
         mpp_prop.index_join_prop = prop.index_join_prop.clone();
@@ -514,7 +517,9 @@ impl PhysicalProjection {
     /// scan subtree.
     #[must_use]
     pub fn requires_skip_scan(&self) -> bool {
-        self.base.first_child_req_prop().is_some_and(|prop| prop.skip_scan_info.is_some())
+        self.base
+            .first_child_req_prop()
+            .is_some_and(|prop| prop.skip_scan_info.is_some())
     }
 }
 
@@ -842,13 +847,14 @@ impl ColWithCmpFuncManager {
         args: &[tidb_datatype::Datum],
     ) -> Result<tidb_ranger::types::Ranges, PlanError> {
         if args.len() != self.ops.len() {
-            return Err(PlanError::internal("an index join's comparison values do not align with its operators"));
+            return Err(PlanError::internal(
+                "an index join's comparison values do not align with its operators",
+            ));
         }
-        let target_type = self
-            .target_col
-            .ret_type
-            .clone()
-            .ok_or_else(|| PlanError::internal("an index join's comparison target has no type"))?;
+        let target_type =
+            self.target_col.ret_type.clone().ok_or_else(|| {
+                PlanError::internal("an index join's comparison target has no type")
+            })?;
         let target = tidb_expr::expression::Expression::Column(self.target_col.clone());
         let exprs = self
             .ops
@@ -861,17 +867,17 @@ impl ColWithCmpFuncManager {
                     tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Tiny),
                     vec![
                         target.clone(),
-                        tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(
-                            value.clone(),
-                            target_type.clone(),
-                        )),
+                        tidb_expr::expression::Expression::Constant(
+                            tidb_expr::constant::Constant::new(value.clone(), target_type.clone()),
+                        ),
                     ],
                 )
                 .map_err(|error| PlanError::internal(format!("{error:?}")))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let ranges = tidb_ranger::ranger::build_column_range(&exprs, &target_type, self.col_length, 0)
-            .map_err(|error| PlanError::internal(format!("{error:?}")))?;
+        let ranges =
+            tidb_ranger::ranger::build_column_range(&exprs, &target_type, self.col_length, 0)
+                .map_err(|error| PlanError::internal(format!("{error:?}")))?;
         Ok(ranges.ranges)
     }
 
@@ -1099,7 +1105,8 @@ fn sort_base(
         sort.base.base.query_block_offset(),
     );
     base.base.set_stats(stats);
-    base.base.set_schema(sort.base.schema_or_child_schema().cloned());
+    base.base
+        .set_schema(sort.base.schema_or_child_schema().cloned());
     base.set_children_req_props(vec![Some(child_prop)]);
     base
 }
@@ -1141,7 +1148,13 @@ fn get_nominal_sort(
         ..PhysicalProperty::default()
     };
     Some(PhysicalPlan::NominalSort(NominalSort {
-        base: sort_base(sort, child_prop.expected_cnt, allocator, skew_ratio, child_prop),
+        base: sort_base(
+            sort,
+            child_prop.expected_cnt,
+            allocator,
+            skew_ratio,
+            child_prop,
+        ),
         by_items: sort.by_items.clone(),
         only_column,
     }))
@@ -1161,7 +1174,13 @@ fn get_nominal_sort_simple(
     let mut child_prop = req_prop.clone_essential_fields();
     child_prop.sort_items = sort_items;
     Some(PhysicalPlan::NominalSort(NominalSort {
-        base: sort_base(sort, req_prop.expected_cnt, allocator, skew_ratio, child_prop),
+        base: sort_base(
+            sort,
+            req_prop.expected_cnt,
+            allocator,
+            skew_ratio,
+            child_prop,
+        ),
         by_items: sort.by_items.clone(),
         only_column: true,
     }))
@@ -1181,7 +1200,10 @@ pub fn get_prop_by_order_by_items_contain_scalar_func(
     for item in items {
         match &item.expr {
             tidb_expr::expression::Expression::Column(column) => {
-                prop_items.push(tidb_planner_property::SortItem::new(column.clone(), item.desc));
+                prop_items.push(tidb_planner_property::SortItem::new(
+                    column.clone(),
+                    item.desc,
+                ));
             }
             tidb_expr::expression::Expression::ScalarFunction(function) => {
                 let (column, desc) = function.get_single_column(item.desc)?;
@@ -1345,7 +1367,8 @@ pub fn exhaust_physical_plans_4_logical_limit(
             p.base.base.query_block_offset(),
         );
         base.base.set_stats(p.base.base.stats_info().cloned());
-        base.base.set_schema(p.base.schema_or_child_schema().cloned());
+        base.base
+            .set_schema(p.base.schema_or_child_schema().cloned());
         base.set_children_req_props(vec![Some(result_prop.clone())]);
         ret.push(PhysicalPlan::Limit(PhysicalLimit {
             base,
@@ -1371,18 +1394,31 @@ pub struct ColumnarIndexExtra {
 
 /// Go `buildInvertedIndexExtra`.
 #[must_use]
-pub fn build_inverted_index_extra(index_info: &tidb_model::GoShared<tidb_model::IndexInfo>) -> ColumnarIndexExtra {
+pub fn build_inverted_index_extra(
+    index_info: &tidb_model::GoShared<tidb_model::IndexInfo>,
+) -> ColumnarIndexExtra {
     let (index_id, column_id) = {
         let index = index_info.read();
-        (index.id, index.inverted_info.as_ref().map_or(0, |info| info.read().column_id))
+        (
+            index.id,
+            index
+                .inverted_info
+                .as_ref()
+                .map_or(0, |info| info.read().column_id),
+        )
     };
     ColumnarIndexExtra {
         index_info: index_info.clone(),
         query_info: tidb_proto::tipb::ColumnarIndexInfo {
             index_type: Some(tidb_proto::tipb::ColumnarIndexType::TypeInverted as i32),
-            index: Some(tidb_proto::tipb::columnar_index_info::Index::InvertedQueryInfo(
-                tidb_proto::tipb::InvertedQueryInfo { index_id: Some(index_id), column_id: Some(column_id) },
-            )),
+            index: Some(
+                tidb_proto::tipb::columnar_index_info::Index::InvertedQueryInfo(
+                    tidb_proto::tipb::InvertedQueryInfo {
+                        index_id: Some(index_id),
+                        column_id: Some(column_id),
+                    },
+                ),
+            ),
         },
     }
 }
@@ -1414,7 +1450,8 @@ pub fn build_vector_index_extra(
 ) -> Option<ColumnarIndexExtra> {
     use tidb_proto::tipb;
     let vs = vector_prop.search_info.as_ref()?;
-    let metric = tidb_model::indexable_fn_name_to_distance_metric(&vs.distance_fn_name.to_lowercase())?;
+    let metric =
+        tidb_model::indexable_fn_name_to_distance_metric(&vs.distance_fn_name.to_lowercase())?;
     let distance_metric = tipb::VectorDistanceMetric::from_str_name(metric)? as i32;
     let mut ref_vec = Vec::new();
     vs.vector.serialize_to(&mut ref_vec);
@@ -1422,16 +1459,22 @@ pub fn build_vector_index_extra(
         index_info: index_info.clone(),
         query_info: tipb::ColumnarIndexInfo {
             index_type: Some(tipb::ColumnarIndexType::TypeVector as i32),
-            index: Some(tipb::columnar_index_info::Index::AnnQueryInfo(tipb::AnnQueryInfo {
-                query_type: Some(tipb::AnnQueryType::OrderBy as i32),
-                distance_metric: Some(distance_metric),
-                top_k: Some(vector_prop.top_k),
-                column_name: Some(column_name.to_owned()),
-                index_id: Some(index_info.read().id),
-                ref_vec_f32: Some(ref_vec),
-                column: Some(tidb_util::misc::column_to_proto(&vs.column.to_info(), false, true)),
-                ..tipb::AnnQueryInfo::default()
-            })),
+            index: Some(tipb::columnar_index_info::Index::AnnQueryInfo(
+                tipb::AnnQueryInfo {
+                    query_type: Some(tipb::AnnQueryType::OrderBy as i32),
+                    distance_metric: Some(distance_metric),
+                    top_k: Some(vector_prop.top_k),
+                    column_name: Some(column_name.to_owned()),
+                    index_id: Some(index_info.read().id),
+                    ref_vec_f32: Some(ref_vec),
+                    column: Some(tidb_util::misc::column_to_proto(
+                        &vs.column.to_info(),
+                        false,
+                        true,
+                    )),
+                    ..tipb::AnnQueryInfo::default()
+                },
+            )),
         },
     })
 }
@@ -1502,13 +1545,16 @@ pub struct PhysicalTableScan {
     /// outer row (`indexJoinPathRangeInfo` / `indexJoinIntPKRangeInfo`).
     pub range_info: String,
     /// Go `getTableScanPenalty`'s table/session inputs.
-    pub table_scan_penalty: tidb_planner_core_operator_logicalop::data_source::TableScanPenaltyInput,
+    pub table_scan_penalty:
+        tidb_planner_core_operator_logicalop::data_source::TableScanPenaltyInput,
     /// Schema-resolved fields consumed by the TiKV protobuf lowering path.
     /// Go reads these values from this operator's `Table` and `Columns`.
-    pub tikv_pushdown: Option<tidb_planner_core_operator_logicalop::tikv_scan_spec::TiKvTableScanSpec>,
+    pub tikv_pushdown:
+        Option<tidb_planner_core_operator_logicalop::tikv_scan_spec::TiKvTableScanSpec>,
     /// The resolved table metadata behind Go's `Table` pointer. The Rust
     /// schema boundary retains only the fields needed by this scan.
-    pub resolved_descriptor: Option<tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableDescriptor>,
+    pub resolved_descriptor:
+        Option<tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableDescriptor>,
     /// Go `PlanPartInfo` (`copTask.PhysPlanPartInfo`, shared with the reader
     /// above): kept so the plan cache charges what Go charges.
     pub plan_part_info: Option<std::sync::Arc<PhysPlanPartInfo>>,
@@ -1621,8 +1667,9 @@ impl PhysicalTableScan {
         let mut schema = self.base.base.schema().cloned().unwrap_or_default();
         schema.columns.push(handle_col.clone());
         self.base.base.set_schema(Some(schema));
-        self.columns
-            .push(tidb_model::GoShared::new(tidb_model::ColumnInfo::new_extra_handle_col_info()));
+        self.columns.push(tidb_model::GoShared::new(
+            tidb_model::ColumnInfo::new_extra_handle_col_info(),
+        ));
         (handle_col, true)
     }
 
@@ -1630,7 +1677,8 @@ impl PhysicalTableScan {
     #[must_use]
     pub fn has_full_text_index_push_down(&self) -> bool {
         self.used_columnar_indexes.iter().any(|idx| {
-            idx.query_info.index_type == Some(tidb_proto::tipb::ColumnarIndexType::TypeFulltext as i32)
+            idx.query_info.index_type
+                == Some(tidb_proto::tipb::ColumnarIndexType::TypeFulltext as i32)
         })
     }
 
@@ -1663,19 +1711,27 @@ impl PhysicalTableScan {
     /// Returns the pre-resolved TiKV scan fields, when this plan is executable
     /// by the bounded TiKV DAG path.
     #[must_use]
-    pub const fn pushdown(&self) -> Option<&tidb_planner_core_operator_logicalop::tikv_scan_spec::TiKvTableScanSpec> {
+    pub const fn pushdown(
+        &self,
+    ) -> Option<&tidb_planner_core_operator_logicalop::tikv_scan_spec::TiKvTableScanSpec> {
         self.tikv_pushdown.as_ref()
     }
 
     /// Returns the source-authoritative table descriptor.
     #[must_use]
-    pub const fn descriptor(&self) -> Option<tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableDescriptor> {
+    pub const fn descriptor(
+        &self,
+    ) -> Option<tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableDescriptor>
+    {
         self.resolved_descriptor
     }
 
     /// Returns the source-resolved full/range scan kind.
     #[must_use]
-    pub const fn scan_kind(&self) -> Option<tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind> {
+    pub const fn scan_kind(
+        &self,
+    ) -> Option<tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind>
+    {
         match self.resolved_descriptor {
             Some(descriptor) => Some(descriptor.scan_kind()),
             None => None,
@@ -1862,7 +1918,8 @@ pub fn exhaust_physical_plans_4_logical_max_one_row(
     prop: &PhysicalProperty,
     allocator: &PlanIdAllocator,
 ) -> Vec<PhysicalPlan> {
-    if !prop.is_sort_item_empty() || prop.task_tp == tidb_planner_property::task_type::TaskType::Mpp {
+    if !prop.is_sort_item_empty() || prop.task_tp == tidb_planner_property::task_type::TaskType::Mpp
+    {
         return Vec::new();
     }
     let mut base = BasePhysicalPlan::new(
@@ -1982,10 +2039,16 @@ impl PhysicalCTESource {
         stats: Option<StatsInfo>,
         schema: tidb_expr::schema::Schema,
     ) -> Self {
-        let mut base = BasePhysicalPlan::new(allocator, tidb_plancodec::TYPE_PHYSICAL_CTE_SOURCE, 0);
+        let mut base =
+            BasePhysicalPlan::new(allocator, tidb_plancodec::TYPE_PHYSICAL_CTE_SOURCE, 0);
         base.base.set_stats(stats);
         base.base.set_schema(Some(schema));
-        Self { base, id_for_storage, cte_sink_num: 0, cte_source_num: 0 }
+        Self {
+            base,
+            id_for_storage,
+            cte_sink_num: 0,
+            cte_source_num: 0,
+        }
     }
 }
 
@@ -2049,7 +2112,8 @@ pub fn find_best_task_4_logical_cte(
         .cte
         .as_ref()
         .ok_or_else(|| PlanError::internal("findBestTask4LogicalCTE: CTEClass is nil"))?
-        .read().unwrap();
+        .read()
+        .unwrap();
     let seed_plan = class
         .seed_part_physical_plan
         .as_deref()
@@ -2097,14 +2161,26 @@ pub fn find_best_task_4_logical_cte(
             partition_tp = tidb_planner_property::MppPartitionType::Any;
             partition_cols = Vec::new();
         }
-        Task::Mpp(crate::task::MppTask::new_with_hash_cols(physical, partition_tp, partition_cols, Vec::new()))
+        Task::Mpp(crate::task::MppTask::new_with_hash_cols(
+            physical,
+            partition_tp,
+            partition_cols,
+            Vec::new(),
+        ))
     } else {
         let mut root = RootTask::default();
         root.set_plan(physical);
         Task::Root(root)
     };
     if prop.can_add_enforcer {
-        crate::enforce::enforce_property_in(prop, task, allocator, evaluate, mpp_warning_sink, attacher)
+        crate::enforce::enforce_property_in(
+            prop,
+            task,
+            allocator,
+            evaluate,
+            mpp_warning_sink,
+            attacher,
+        )
     } else {
         Ok(task)
     }
@@ -2148,7 +2224,11 @@ pub fn find_best_task_4_logical_cte_table(
     if prop.index_join_prop.is_some() || !prop.is_sort_item_empty() {
         return Task::invalid_task();
     }
-    let mut base = BasePhysicalPlan::new(allocator, tidb_planner_core_operator_logicalop::LogicalCTETable::TYPE, 0);
+    let mut base = BasePhysicalPlan::new(
+        allocator,
+        tidb_planner_core_operator_logicalop::LogicalCTETable::TYPE,
+        0,
+    );
     base.base.set_stats(p.base.base.stats_info().cloned());
     base.base.set_schema(p.base.base.schema().cloned());
     let cte_table = PhysicalPlan::CTETable(PhysicalCTETable {
@@ -2204,7 +2284,11 @@ pub fn find_best_task_4_logical_show(
     if prop.index_join_prop.is_some() || !prop.is_sort_item_empty() {
         return Task::invalid_task();
     }
-    let mut base = BasePhysicalPlan::new(allocator, tidb_planner_core_operator_logicalop::LogicalShow::TYPE, 0);
+    let mut base = BasePhysicalPlan::new(
+        allocator,
+        tidb_planner_core_operator_logicalop::LogicalShow::TYPE,
+        0,
+    );
     base.base.set_stats(Some(StatsInfo::new(1.0, [])));
     base.base.set_schema(p.base.base.schema().cloned());
     let show = PhysicalPlan::Show(PhysicalShow {
@@ -2229,7 +2313,11 @@ pub fn find_best_task_4_logical_show_ddl_jobs(
     if prop.index_join_prop.is_some() || !prop.is_sort_item_empty() {
         return Task::invalid_task();
     }
-    let mut base = BasePhysicalPlan::new(allocator, tidb_planner_core_operator_logicalop::LogicalShowDDLJobs::TYPE, 0);
+    let mut base = BasePhysicalPlan::new(
+        allocator,
+        tidb_planner_core_operator_logicalop::LogicalShowDDLJobs::TYPE,
+        0,
+    );
     base.base.set_stats(Some(StatsInfo::new(1.0, [])));
     base.base.set_schema(p.base.base.schema().cloned());
     let show = PhysicalPlan::ShowDDLJobs(PhysicalShowDDLJobs {
@@ -2255,7 +2343,8 @@ pub struct PhysicalLock {
     /// Go `Lock`.
     pub lock: tidb_planner_core_operator_logicalop::lock::SelectLockInfo,
     /// Go `TblID2Handle`: each table's handles.
-    pub tbl_id2_handle: std::collections::BTreeMap<i64, Vec<tidb_planner_util::handle_cols::HandleCols>>,
+    pub tbl_id2_handle:
+        std::collections::BTreeMap<i64, Vec<tidb_planner_util::handle_cols::HandleCols>>,
     /// Go `TblID2PhysTblIDCol`.
     pub tbl_id2_phys_tbl_id_col: std::collections::BTreeMap<i64, tidb_expr::column::Column>,
 }
@@ -2292,7 +2381,11 @@ pub fn exhaust_physical_plans_4_logical_lock(
         .base
         .stats_info()
         .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
-    let mut base = BasePhysicalPlan::new(allocator, tidb_planner_core_operator_logicalop::LogicalLock::TYPE, 0);
+    let mut base = BasePhysicalPlan::new(
+        allocator,
+        tidb_planner_core_operator_logicalop::LogicalLock::TYPE,
+        0,
+    );
     base.base.set_stats(stats);
     base.set_children_req_props(vec![Some(child_prop)]);
     vec![PhysicalPlan::Lock(PhysicalLock {
@@ -2467,7 +2560,8 @@ pub fn exhaust_physical_plans_4_logical_sequence(
     mpp_allowed: bool,
 ) -> Vec<PhysicalPlan> {
     use tidb_planner_property::{CteProducerStatus, MppPartitionType};
-    let mut possible_children_props: Vec<(PhysicalProperty, PhysicalProperty)> = Vec::with_capacity(2);
+    let mut possible_children_props: Vec<(PhysicalProperty, PhysicalProperty)> =
+        Vec::with_capacity(2);
     let mut any_type = PhysicalProperty {
         task_tp: TaskType::Mpp,
         expected_cnt: f64::MAX,
@@ -3003,7 +3097,8 @@ pub struct PhysicalIndexScan {
     /// cardinality adapter consumes the full ranger type.
     pub covering_ranges: Vec<tidb_planner_cardinality::index_range_policy::IndexRangeShape>,
     /// Schema-validated fields consumed by TiKV protobuf lowering.
-    pub tikv_pushdown: Option<tidb_planner_core_operator_logicalop::tikv_scan_spec::ValidatedIndexPushdown>,
+    pub tikv_pushdown:
+        Option<tidb_planner_core_operator_logicalop::tikv_scan_spec::ValidatedIndexPushdown>,
     /// Go `DBName`.
     pub db_name: String,
     /// Go `Prop`.
@@ -3039,7 +3134,8 @@ impl PhysicalIndexScan {
         // Go master f994e8da277: `IdxCols` may exceed the declared index
         // columns when handle columns were appended (one for an int handle,
         // possibly several for a common handle).
-        let mut index_cols: Vec<Column> = Vec::with_capacity(idx_cols.len().max(index.columns.len()) + 1);
+        let mut index_cols: Vec<Column> =
+            Vec::with_capacity(idx_cols.len().max(index.columns.len()) + 1);
         index_cols.extend(idx_cols.iter().cloned());
         for i in idx_cols.len()..index.columns.len() {
             if let Some(Some(column)) = idx_expr_cols.get(i) {
@@ -3051,9 +3147,12 @@ impl PhysicalIndexScan {
                     .get(i)
                     .and_then(|column| usize::try_from(column.read().offset).ok())
                     .and_then(|offset| table.columns.get(offset))
-                    .ok_or_else(|| PlanError::internal("index column is absent from immutable table metadata"))?;
+                    .ok_or_else(|| {
+                        PlanError::internal("index column is absent from immutable table metadata")
+                    })?;
                 let table_column = table_column.read();
-                let mut column = Column::new(alloc_plan_column_id()?, table_column.field_type.clone());
+                let mut column =
+                    Column::new(alloc_plan_column_id()?, table_column.field_type.clone());
                 column.id = table_column.id;
                 index_cols.push(column);
             }
@@ -3064,18 +3163,27 @@ impl PhysicalIndexScan {
         // when a handle column repeats a declared index column, because the
         // executor addresses the handle right after the declared columns.
         if table.is_common_handle && idx_cols.len() <= index.columns.len() {
-            index_cols.extend(idx_expr_cols.iter().skip(index.columns.len()).flatten().cloned());
+            index_cols.extend(
+                idx_expr_cols
+                    .iter()
+                    .skip(index.columns.len())
+                    .flatten()
+                    .cloned(),
+            );
         }
         let mut set_handle = index_cols.len() > index.columns.len();
         if !set_handle {
             for col in columns {
                 let col = col.read();
-                if (col.field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY) && table.pk_is_handle)
+                if (col
+                    .field_type
+                    .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)
+                    && table.pk_is_handle)
                     || col.id == tidb_model::column::EXTRA_HANDLE_ID
                 {
-                    let Some(handle_col) =
-                        data_source_schema.and_then(|schema| tidb_expr::column::column_by_id(&schema.columns, col.id))
-                    else {
+                    let Some(handle_col) = data_source_schema.and_then(|schema| {
+                        tidb_expr::column::column_by_id(&schema.columns, col.id)
+                    }) else {
                         continue;
                     };
                     index_cols.push(handle_col.clone());
@@ -3105,11 +3213,17 @@ impl PhysicalIndexScan {
             // If it's double read case, the first index must return handle. So we should add extra handle column
             // if there isn't a handle column.
             if !set_handle && !table.is_common_handle {
-                index_cols.push(extra_column(tidb_model::column::EXTRA_HANDLE_ID, tidb_model::column::EXTRA_HANDLE_NAME)?);
+                index_cols.push(extra_column(
+                    tidb_model::column::EXTRA_HANDLE_ID,
+                    tidb_model::column::EXTRA_HANDLE_NAME,
+                )?);
             }
             // If it's global index, handle and PhysTblID columns has to be added, so that needed pids can be filtered.
             if index.global && extra_phys_tbl_col.is_none() {
-                index_cols.push(extra_column(tidb_model::column::EXTRA_PHYS_TBL_ID, tidb_model::column::EXTRA_PHYS_TBL_ID_NAME)?);
+                index_cols.push(extra_column(
+                    tidb_model::column::EXTRA_PHYS_TBL_ID,
+                    tidb_model::column::EXTRA_PHYS_TBL_ID_NAME,
+                )?);
             }
         }
         if let Some(column) = extra_phys_tbl_col {
@@ -3128,8 +3242,16 @@ impl PhysicalIndexScan {
         is_double_read: bool,
         alloc_plan_column_id: &dyn Fn() -> Result<i64, PlanError>,
     ) -> Result<(), PlanError> {
-        let table = self.table.as_ref().ok_or_else(|| PlanError::internal("an index scan has no table"))?.read();
-        let index = self.index.as_ref().ok_or_else(|| PlanError::internal("an index scan has no index"))?.read();
+        let table = self
+            .table
+            .as_ref()
+            .ok_or_else(|| PlanError::internal("an index scan has no table"))?
+            .read();
+        let index = self
+            .index
+            .as_ref()
+            .ok_or_else(|| PlanError::internal("an index scan has no index"))?
+            .read();
         self.need_common_handle = table.is_common_handle;
         let columns = Self::init_schema_columns(
             &self.idx_cols,
@@ -3150,13 +3272,12 @@ impl PhysicalIndexScan {
     /// resolved range shape instead of the generic construction-time type.
     #[must_use]
     pub fn resolved_explain_id(&self, ignore_suffix: bool) -> String {
-        let plan_type = if self.ranges.is_empty()
-            || tidb_ranger::types::has_full_range(&self.ranges, false)
-        {
-            "IndexFullScan"
-        } else {
-            "IndexRangeScan"
-        };
+        let plan_type =
+            if self.ranges.is_empty() || tidb_ranger::types::has_full_range(&self.ranges, false) {
+                "IndexFullScan"
+            } else {
+                "IndexRangeScan"
+            };
         if ignore_suffix {
             plan_type.to_owned()
         } else {
@@ -3194,12 +3315,17 @@ impl PhysicalIndexScan {
         mut self,
         descriptor: tidb_planner_core_operator_logicalop::tikv_scan_spec::ResolvedIndexDescriptor,
         pushdown: tidb_planner_core_operator_logicalop::tikv_scan_spec::TiKvIndexScanSpec,
-    ) -> Result<Self, tidb_planner_core_operator_logicalop::tikv_scan_spec::IndexPushdownMetadataError> {
-        self.tikv_pushdown = Some(tidb_planner_core_operator_logicalop::tikv_scan_spec::ValidatedIndexPushdown::new(
-            self.index_id,
-            descriptor,
-            pushdown,
-        )?);
+    ) -> Result<
+        Self,
+        tidb_planner_core_operator_logicalop::tikv_scan_spec::IndexPushdownMetadataError,
+    > {
+        self.tikv_pushdown = Some(
+            tidb_planner_core_operator_logicalop::tikv_scan_spec::ValidatedIndexPushdown::new(
+                self.index_id,
+                descriptor,
+                pushdown,
+            )?,
+        );
         Ok(self)
     }
 
@@ -3242,7 +3368,9 @@ impl PhysicalIndexScan {
 
     /// Returns the schema-validated TiKV fields, if supplied.
     #[must_use]
-    pub const fn pushdown(&self) -> Option<&tidb_planner_core_operator_logicalop::tikv_scan_spec::TiKvIndexScanSpec> {
+    pub const fn pushdown(
+        &self,
+    ) -> Option<&tidb_planner_core_operator_logicalop::tikv_scan_spec::TiKvIndexScanSpec> {
         match self.tikv_pushdown.as_ref() {
             Some(pushdown) => Some(pushdown.spec()),
             None => None,
@@ -3548,11 +3676,16 @@ impl PhysicalTableScan {
         let unsigned_int_handle = self.table.as_ref().is_some_and(|table| {
             let table = table.read();
             table.pk_is_handle
-                && table
-                    .get_pk_col_info()
-                    .is_some_and(|pk_col_info| pk_col_info.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED))
+                && table.get_pk_col_info().is_some_and(|pk_col_info| {
+                    pk_col_info
+                        .read()
+                        .field_type
+                        .has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED)
+                })
         });
-        self.ranges.iter().all(|ran| ran.is_full_range(unsigned_int_handle))
+        self.ranges
+            .iter()
+            .all(|ran| ran.is_full_range(unsigned_int_handle))
     }
 }
 
@@ -3610,7 +3743,9 @@ impl PhysicalIndexMergeReader {
     /// Go `Init`'s `p.TablePlans[0].(*PhysicalTableScan).HandleCols`: the
     /// handle columns of the table plan's scan.
     #[must_use]
-    pub fn table_plan_handle_cols(table_plan: Option<&PhysicalPlan>) -> Option<tidb_planner_util::handle_cols::HandleCols> {
+    pub fn table_plan_handle_cols(
+        table_plan: Option<&PhysicalPlan>,
+    ) -> Option<tidb_planner_util::handle_cols::HandleCols> {
         let mut plan = table_plan?;
         loop {
             match plan {
@@ -3874,7 +4009,10 @@ pub fn get_prop_by_order_by_items(
 /// PREFIX of the by-item list — same column (`EqualColumn` is unique-id
 /// equality), same direction, non-columns never match.
 #[must_use]
-pub fn match_items(prop: &PhysicalProperty, items: &[tidb_expression_aggregation::ByItems]) -> bool {
+pub fn match_items(
+    prop: &PhysicalProperty,
+    items: &[tidb_expression_aggregation::ByItems],
+) -> bool {
     if items.len() < prop.sort_items.len() {
         return false;
     }
@@ -3922,7 +4060,8 @@ pub fn get_phys_limits(
             topn.base.base.query_block_offset(),
         );
         base.base.set_stats(topn.base.base.stats_info().cloned());
-        base.base.set_schema(topn.base.schema_or_child_schema().cloned());
+        base.base
+            .set_schema(topn.base.schema_or_child_schema().cloned());
         base.set_children_req_props(vec![Some(result_prop.clone())]);
         ret.push(PhysicalPlan::Limit(PhysicalLimit {
             base,
@@ -4052,7 +4191,8 @@ pub fn get_phys_top_n(
                 topn.base.base.query_block_offset(),
             );
             base.base.set_stats(topn.base.base.stats_info().cloned());
-            base.base.set_schema(topn.base.schema_or_child_schema().cloned());
+            base.base
+                .set_schema(topn.base.schema_or_child_schema().cloned());
             base.set_children_req_props(vec![Some(result_prop)]);
             ret.push(PhysicalPlan::TopN(PhysicalTopN {
                 base,
@@ -4081,7 +4221,8 @@ pub fn get_phys_top_n(
             topn.base.base.query_block_offset(),
         );
         base.base.set_stats(topn.base.base.stats_info().cloned());
-        base.base.set_schema(topn.base.schema_or_child_schema().cloned());
+        base.base
+            .set_schema(topn.base.schema_or_child_schema().cloned());
         base.set_children_req_props(vec![Some(result_prop.clone())]);
         ret.push(PhysicalPlan::TopN(PhysicalTopN {
             base,
@@ -4104,7 +4245,8 @@ pub fn get_phys_top_n(
                     topn.base.base.query_block_offset(),
                 );
                 base.base.set_stats(topn.base.base.stats_info().cloned());
-                base.base.set_schema(topn.base.schema_or_child_schema().cloned());
+                base.base
+                    .set_schema(topn.base.schema_or_child_schema().cloned());
                 base.set_children_req_props(vec![Some(advisory_prop)]);
                 ret.push(PhysicalPlan::TopN(PhysicalTopN {
                     base,
@@ -4143,7 +4285,8 @@ pub fn get_phys_top_n(
                     topn.base.base.query_block_offset(),
                 );
                 base.base.set_stats(topn.base.base.stats_info().cloned());
-                base.base.set_schema(topn.base.schema_or_child_schema().cloned());
+                base.base
+                    .set_schema(topn.base.schema_or_child_schema().cloned());
                 base.set_children_req_props(vec![Some(result_prop)]);
                 ret.push(PhysicalPlan::TopN(PhysicalTopN {
                     base,
@@ -4268,10 +4411,13 @@ fn admit_index_join_prop_for_agg(
         .collect();
     let schema = la.base.base.schema();
     child.other_conditions.retain(|cond| {
-        tidb_expr::simple_expr::extract_columns(cond).iter().all(|col| {
-            // columns from the outer side.
-            !schema.is_some_and(|schema| schema.contains(col)) || group_by_cols.contains(&col.unique_id)
-        })
+        tidb_expr::simple_expr::extract_columns(cond)
+            .iter()
+            .all(|col| {
+                // columns from the outer side.
+                !schema.is_some_and(|schema| schema.contains(col))
+                    || group_by_cols.contains(&col.unique_id)
+            })
     });
     Some(child)
 }
@@ -4341,8 +4487,9 @@ pub fn get_hash_aggs_with_mpp_options(
         return Vec::new();
     }
     // Go `ShouldCheckTiFlashPushDown`: a TiFlash replica the session may read.
-    let can_push_down_to_mpp =
-        agg.base.has_tiflash() && tiflash_in_isolation_read && check_agg_can_push_mpp(agg, blacklist, report);
+    let can_push_down_to_mpp = agg.base.has_tiflash()
+        && tiflash_in_isolation_read
+        && check_agg_can_push_mpp(agg, blacklist, report);
     if prop.task_tp == TaskType::Mpp && !can_push_down_to_mpp {
         return Vec::new();
     }
@@ -4426,7 +4573,12 @@ fn check_agg_can_push_mpp(
     blacklist: &tidb_expr::infer_pushdown::ExprPushDownBlacklist,
     report: &dyn Fn(String),
 ) -> bool {
-    crate::final_mode_agg::check_can_push_down_to_mpp(&agg.agg_funcs, &agg.group_by_items, blacklist, report)
+    crate::final_mode_agg::check_can_push_down_to_mpp(
+        &agg.agg_funcs,
+        &agg.group_by_items,
+        blacklist,
+        report,
+    )
 }
 
 fn get_mpp_hash_aggs(
@@ -4439,10 +4591,9 @@ fn get_mpp_hash_aggs(
     enable_3_stage_multi_distinct_agg: bool,
     tiflash_pre_agg_mode: &str,
 ) -> Vec<PhysicalPlan> {
-    let has_final_agg = agg
-        .agg_funcs
-        .first()
-        .is_some_and(|function| function.mode == tidb_expression_aggregation::AggFunctionMode::Final);
+    let has_final_agg = agg.agg_funcs.first().is_some_and(|function| {
+        function.mode == tidb_expression_aggregation::AggFunctionMode::Final
+    });
     let stats = agg
         .base
         .base
@@ -4764,7 +4915,8 @@ pub fn get_stream_aggs(
         } else {
             &[TaskType::CopSingleRead, TaskType::Root]
         };
-        if agg.has_distinct() && allow_distinct_agg_push_down && !agg.distinct_args_meets_property() {
+        if agg.has_distinct() && allow_distinct_agg_push_down && !agg.distinct_args_meets_property()
+        {
             // if distinct agg push down is allowed, while the distinct args doesn't meet the required property, continue
             // to next possible property check.
             continue;
@@ -4784,8 +4936,11 @@ pub fn get_stream_aggs(
                     .base
                     .stats_info()
                     .map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, skew_ratio));
-                let mut base =
-                    BasePhysicalPlan::new(allocator, "StreamAgg", agg.base.base.query_block_offset());
+                let mut base = BasePhysicalPlan::new(
+                    allocator,
+                    "StreamAgg",
+                    agg.base.base.query_block_offset(),
+                );
                 base.base.set_stats(stats);
                 base.base.set_schema(agg.base.base.schema().cloned());
                 base.set_children_req_props(vec![Some(child)]);
@@ -4808,8 +4963,9 @@ pub fn get_stream_aggs(
             stream_aggs.push(make_stream_agg(child_prop));
             if let Some(mut req) = skip_req {
                 if prop.is_prefix(&req) {
-                    req.skip_scan_info =
-                        Some(tidb_planner_property::SkipScanInfo { target_col: skip_target.clone() });
+                    req.skip_scan_info = Some(tidb_planner_property::SkipScanInfo {
+                        target_col: skip_target.clone(),
+                    });
                     stream_aggs.push(make_stream_agg(req));
                 }
             }
@@ -4819,9 +4975,7 @@ pub fn get_stream_aggs(
     // child's `CanAddEnforcer` is the essential difference: findBestTask may
     // install the group-key Sort below the StreamAgg when no access path
     // delivers that order naturally.
-    if prefer_agg_type & tidb_hint::PREFER_STREAM_AGG != 0
-        && prop.index_join_prop.is_none()
-    {
+    if prefer_agg_type & tidb_hint::PREFER_STREAM_AGG != 0 && prop.index_join_prop.is_none() {
         let child_sort = group_by_cols
             .iter()
             .map(|column| tidb_planner_property::SortItem::new(column.clone(), desc))
@@ -4891,7 +5045,9 @@ pub fn get_skip_scan_agg_requirement(
     group_by: &[tidb_expr::column::Column],
     mut desc: bool,
 ) -> (Option<tidb_expr::column::Column>, bool, bool) {
-    use tidb_planner_core_operator_logicalop::aggregation::{AGG_FUNC_FIRST_ROW, AGG_FUNC_MAX, AGG_FUNC_MIN};
+    use tidb_planner_core_operator_logicalop::aggregation::{
+        AGG_FUNC_FIRST_ROW, AGG_FUNC_MAX, AGG_FUNC_MIN,
+    };
     let mut target: Option<tidb_expr::column::Column> = None;
     let (mut has_min, mut has_max) = (false, false);
     for agg in aggs {
@@ -4908,11 +5064,17 @@ pub fn get_skip_scan_agg_requirement(
         if col.virtual_expr.is_some() {
             return (None, false, false);
         }
-        if group_by.iter().any(|group| group.unique_id == col.unique_id) {
+        if group_by
+            .iter()
+            .any(|group| group.unique_id == col.unique_id)
+        {
             // Aggregates on grouping keys can use any representative row.
             continue;
         }
-        if target.as_ref().is_some_and(|target| target.unique_id != col.unique_id) {
+        if target
+            .as_ref()
+            .is_some_and(|target| target.unique_id != col.unique_id)
+        {
             return (None, false, false);
         }
         target = Some(col.clone());
@@ -5036,22 +5198,23 @@ fn try_to_get_mpp_windows(
     if !all_supported {
         return Vec::new();
     }
-    if let Some(frame) = window
-        .frame
-        .as_ref()
-        .filter(|frame| frame.frame_type == tidb_planner_core_operator_logicalop::window::FrameType::Ranges)
-    {
+    if let Some(frame) = window.frame.as_ref().filter(|frame| {
+        frame.frame_type == tidb_planner_core_operator_logicalop::window::FrameType::Ranges
+    }) {
         let bounds = [frame.start.as_ref(), frame.end.as_ref()];
         let expr_ctx = enforce::get_expr_ctx(warnings);
         let zone = expr_ctx.time_zone();
         let pc = tidb_expr::expr_to_pb::PbConverter::new(expr_ctx, false, &zone);
         for bound in bounds.into_iter().flatten() {
-            if let Err(expr) = tidb_expr::expr_to_pb::expressions_to_pb_list(&pc, &bound.calc_funcs) {
+            if let Err(expr) = tidb_expr::expr_to_pb::expressions_to_pb_list(&pc, &bound.calc_funcs)
+            {
                 let text = tidb_expr::explain::physical_expression_text_with_columns(
                     expr_ctx,
                     expr,
                     &[],
-                    tidb_expr::explain::ExpressionTextStyle::StringWithCtx(tidb_expr::explain::RedactionMode::Disabled),
+                    tidb_expr::explain::ExpressionTextStyle::StringWithCtx(
+                        tidb_expr::explain::RedactionMode::Disabled,
+                    ),
                 )
                 .unwrap_or_default();
                 raise(&format!(
@@ -5106,19 +5269,19 @@ fn try_to_get_mpp_windows(
             .iter()
             .map(|item| tidb_planner_property::MppPartitionColumn {
                 col: item.col.clone(),
-                collate_id: item
-                    .col
-                    .get_static_type()
-                    .map_or(-1, |field_type| {
-                        tidb_planner_property::get_collate_id_by_name_for_partition(field_type.collation_name())
-                    }),
+                collate_id: item.col.get_static_type().map_or(-1, |field_type| {
+                    tidb_planner_property::get_collate_id_by_name_for_partition(
+                        field_type.collation_name(),
+                    )
+                }),
             })
             .collect();
         // Match the parent's required partition.
         if prop.mpp_partition_tp == MppPartitionType::Hash {
             match prop.is_subset_of(&partition_cols) {
                 Some(matches) if !matches.is_empty() => {
-                    partition_cols = tidb_planner_property::choose_partition_keys(&partition_cols, &matches);
+                    partition_cols =
+                        tidb_planner_property::choose_partition_keys(&partition_cols, &matches);
                 }
                 _ => return Vec::new(),
             }
@@ -5189,7 +5352,9 @@ pub fn exhaust_physical_plans_4_logical_window(
 ) -> Vec<PhysicalPlan> {
     let mut windows = Vec::new();
     if mpp_allowed && window.base.has_tiflash() {
-        windows.extend(try_to_get_mpp_windows(window, prop, allocator, skew_ratio, blacklist, warnings));
+        windows.extend(try_to_get_mpp_windows(
+            window, prop, allocator, skew_ratio, blacklist, warnings,
+        ));
     }
     // A parent that needs an MPP task takes no TiDB window.
     if prop.task_tp == TaskType::Mpp {
@@ -5770,7 +5935,11 @@ impl PhysicalPlan {
                 expressions(&mut result, &op.right_conditions);
                 expressions(&mut result, &op.other_conditions);
             }
-            Self::IndexJoin(op) | Self::IndexHashJoin(PhysicalIndexHashJoin { physical_index_join: op, .. }) => {
+            Self::IndexJoin(op)
+            | Self::IndexHashJoin(PhysicalIndexHashJoin {
+                physical_index_join: op,
+                ..
+            }) => {
                 expressions(&mut result, &op.left_conditions);
                 expressions(&mut result, &op.right_conditions);
             }
@@ -5986,7 +6155,7 @@ impl PhysicalPlan {
                 idx_col_lens: op.idx_col_lens.clone(),
                 compare_filters: op.compare_filters.clone(),
                 range_rebuild: op.range_rebuild.clone(),
-                        }
+            }
         }
         fn base_of(base: &BasePhysicalPlan) -> BasePhysicalPlan {
             BasePhysicalPlan {
@@ -6090,7 +6259,9 @@ impl PhysicalPlan {
                 resolved_descriptor: op.resolved_descriptor,
                 plan_part_info: op.plan_part_info.clone(),
                 filter_condition: op.filter_condition.clone(),
-                late_materialization_filter_condition: op.late_materialization_filter_condition.clone(),
+                late_materialization_filter_condition: op
+                    .late_materialization_filter_condition
+                    .clone(),
                 late_materialization_selectivity: op.late_materialization_selectivity,
                 used_columnar_indexes: op.used_columnar_indexes.clone(),
                 // Go `plan-cache-clone:"shallow"`.
@@ -6188,9 +6359,11 @@ impl PhysicalPlan {
             Self::Sequence(op) => Self::Sequence(PhysicalSequence {
                 base: base_of(&op.base),
             }),
-            Self::CalcFoundRows(op) => Self::CalcFoundRows(physical_calc_found_rows::PhysicalCalcFoundRows {
-                base: base_of(&op.base),
-            }),
+            Self::CalcFoundRows(op) => {
+                Self::CalcFoundRows(physical_calc_found_rows::PhysicalCalcFoundRows {
+                    base: base_of(&op.base),
+                })
+            }
             Self::Apply(op) => Self::Apply(PhysicalApply {
                 hash_join: PhysicalHashJoin {
                     base: base_of(&op.hash_join.base),
@@ -6525,7 +6698,8 @@ fn extract_outer_apply_correlated_cols_helper(
         _ => {}
     }
     for child in children {
-        let (child_cor_cols, child_outer_schemas) = extract_outer_apply_correlated_cols_helper(child);
+        let (child_cor_cols, child_outer_schemas) =
+            extract_outer_apply_correlated_cols_helper(child);
         all_cor_cols.extend(child_cor_cols);
         all_outer_schemas.extend(child_outer_schemas);
     }
@@ -6624,7 +6798,10 @@ fn visit_physical_correlated_columns_mut(
             expressions(&mut op.other_conditions, visitor);
         }
         PhysicalPlan::IndexJoin(op)
-        | PhysicalPlan::IndexHashJoin(PhysicalIndexHashJoin { physical_index_join: op, .. }) => {
+        | PhysicalPlan::IndexHashJoin(PhysicalIndexHashJoin {
+            physical_index_join: op,
+            ..
+        }) => {
             expressions(&mut op.left_conditions, visitor);
             expressions(&mut op.right_conditions, visitor);
         }
@@ -6740,7 +6917,6 @@ pub fn extract_cor_columns_by_schema_4_physical_plan(
 }
 
 pub mod expand;
-
 
 /// Clone eligibility for an independently owned Apply worker executor tree.
 /// Go `SafeClone`: the `%T doesn't support cloning` error of the first

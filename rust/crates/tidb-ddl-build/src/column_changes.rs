@@ -16,8 +16,8 @@
 //! Go `ModifyColumn`'s qualifier check and the client error of a failed data
 //! step.
 
-use tidb_terror::MysqlError;
 use tidb_hack::GoToLower;
+use tidb_terror::MysqlError;
 
 /// Go `ModifyColumn`'s check of a qualified column name (`db.t.c`): its
 /// schema and table must be the altered table's.
@@ -54,8 +54,7 @@ fn check_column_qualifier_part(
         )
     } else {
         MysqlError::from_terror(
-            &tidb_dbterror::ERR_WRONG_TABLE_NAME
-                .gen_with_stack_by_args(&[written.into()]),
+            &tidb_dbterror::ERR_WRONG_TABLE_NAME.gen_with_stack_by_args(&[written.into()]),
         )
     })
 }
@@ -70,8 +69,8 @@ pub fn modify_column_error(error: tidb_table::tables::KvTableError) -> MysqlErro
         // error (the backfill's `ErrEntryTooLarge`, a region error) keeps
         // its own, as Go's job error does.
         error @ (KvTableError::Mysql(_) | KvTableError::Storage(_)) => error.into_mysql_error(),
-        other => tidb_terror::MysqlError::from_terror(&tidb_util::misc::syntax_error(
-            format!("column modification failed: {other:?}"),
-        )),
+        other => tidb_terror::MysqlError::from_terror(&tidb_util::misc::syntax_error(format!(
+            "column modification failed: {other:?}"
+        ))),
     }
 }

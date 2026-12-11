@@ -21,10 +21,10 @@
 use std::sync::Arc;
 
 use crate::analyze::exec::AnalyzeExec;
-use tidb_stats_handle_storage::json::parse_stats_json;
-use tidb_stats_util::JsonTable;
 use crate::{DriverError, TableCommon, TableEntry};
 use tidb_hack::go_to_lower;
+use tidb_stats_handle_storage::json::parse_stats_json;
+use tidb_stats_util::JsonTable;
 
 /// The physical tables a `FLUSH STATS_DELTA` dumps.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -63,8 +63,14 @@ pub trait StatsStatementService {
 
     /// Go `getStatsForTable` for the plan replayer: the named table's
     /// statistics as JSON (`DumpStatsToJSON(..., true)`).
-    fn plan_replayer_stats_json(&self, _db: &str, _table: &str) -> Result<Option<JsonTable>, DriverError> {
-        Err(DriverError::unsupported("this node has no statistics to dump"))
+    fn plan_replayer_stats_json(
+        &self,
+        _db: &str,
+        _table: &str,
+    ) -> Result<Option<JsonTable>, DriverError> {
+        Err(DriverError::unsupported(
+            "this node has no statistics to dump",
+        ))
     }
 
     /// Go `dumpStatsMemStatus`'s lines for the named table -- each index's
@@ -133,7 +139,11 @@ pub trait StatsExec: AnalyzeExec {
                 };
                 ids.push(table.table_id());
                 if let Some(pi) = table.meta().read().get_partition_info() {
-                    ids.extend(pi.read().definitions.map_visible(|definition| definition.id));
+                    ids.extend(
+                        pi.read()
+                            .definitions
+                            .map_visible(|definition| definition.id),
+                    );
                 }
             };
             for object in objects {
@@ -227,7 +237,10 @@ pub trait StatsExec: AnalyzeExec {
                                 None => {
                                     let error = tidb_terror::MysqlError::from_terror(
                                         &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                                            .gen_with_stack_by_args(&[database.into(), table.into()]),
+                                            .gen_with_stack_by_args(&[
+                                                database.into(),
+                                                table.into(),
+                                            ]),
                                     );
                                     warnings.push((error.code, error.message));
                                 }
@@ -394,8 +407,7 @@ pub fn get_physical_ids_and_partition_names(
     let Some(pi) = table.meta().read().get_partition_info() else {
         if !partition_names.is_empty() {
             return Err(DriverError::from(
-                tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
-                    .gen_with_stack_by_args(&[]),
+                tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
             ));
         }
         return Ok(vec![table.table_id()]);

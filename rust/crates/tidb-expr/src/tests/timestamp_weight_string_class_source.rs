@@ -45,8 +45,14 @@ fn timestamp_is_float_follows_the_argument_type_like_go() {
         ("timestamp(20240315.5)", "STR:2024-03-15 00:00:00.0"),
         ("timestamp('20240315.5')", "STR:2024-03-15 05:00:00.0"),
         ("timestamp(20240315)", "STR:2024-03-15 00:00:00"),
-        ("timestamp(cast(20240315 as unsigned))", "STR:2024-03-15 00:00:00"),
-        ("timestamp(cast(1 as signed) + 20240314)", "STR:2024-03-15 00:00:00"),
+        (
+            "timestamp(cast(20240315 as unsigned))",
+            "STR:2024-03-15 00:00:00",
+        ),
+        (
+            "timestamp(cast(1 as signed) + 20240314)",
+            "STR:2024-03-15 00:00:00",
+        ),
     ] {
         assert_eq!(chunk_e(expr), want, "{expr}");
     }
@@ -69,7 +75,11 @@ fn timestamp_invalid_arguments_go_through_handle_invalid_time_error() {
     ] {
         let read = Statement::new(ErrorLevel::Warn);
         assert_eq!(chunk_e_with(expr, &read), "NULL", "{expr}");
-        assert_eq!(*read.warnings.borrow(), [(1292, message.to_owned())], "{expr}");
+        assert_eq!(
+            *read.warnings.borrow(),
+            [(1292, message.to_owned())],
+            "{expr}"
+        );
 
         let strict = Statement::new(ErrorLevel::Error);
         let failed = chunk_e_with(expr, &strict);
@@ -92,8 +102,14 @@ fn timestamp_sum_follows_time_add_like_go() {
     assert!(read.warnings.borrow().is_empty());
 
     for (expr, want) in [
-        ("timestamp('0001-01-01', '-800:00:00')", "STR:0000-00-00 16:00:00"),
-        ("timestamp('2020-01-01', '1 10:00:00.5')", "STR:2020-01-02 10:00:00.5"),
+        (
+            "timestamp('0001-01-01', '-800:00:00')",
+            "STR:0000-00-00 16:00:00",
+        ),
+        (
+            "timestamp('2020-01-01', '1 10:00:00.5')",
+            "STR:2020-01-02 10:00:00.5",
+        ),
         ("timestamp('2020-01-01', 'x')", "NULL"),
     ] {
         let strict = Statement::new(ErrorLevel::Error);
@@ -117,7 +133,10 @@ fn weight_string_padding_is_built_by_the_class_like_go() {
     ] {
         assert_eq!(chunk_e(expr), want, "{expr}");
     }
-    for expr in ["weight_string('a' as char(0))", "weight_string('a' as binary(0))"] {
+    for expr in [
+        "weight_string('a' as char(0))",
+        "weight_string('a' as binary(0))",
+    ] {
         let failed = chunk_e(expr);
         assert!(
             failed.contains("Incorrect type for argument 0 in function weight_string."),

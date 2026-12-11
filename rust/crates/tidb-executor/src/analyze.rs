@@ -45,12 +45,14 @@ pub mod panic_recovery;
 
 use std::borrow::{Borrow, Cow};
 
+use tidb_charset::Collation;
 #[cfg(test)]
 use tidb_codec::encode_value;
 use tidb_codec::{append_value_refs_in_timezone, estimate_value_size};
-use tidb_charset::Collation;
 use tidb_datatype::{CollationCollator, Datum, EvalType, FieldType, FieldTypeCode};
-use tidb_stats::builder::{build_hist_and_topn, BuildOptions, SampleCollector, SampleItem, EMPTY_SAMPLE_ITEM_SIZE};
+use tidb_stats::builder::{
+    build_hist_and_topn, BuildOptions, SampleCollector, SampleItem, EMPTY_SAMPLE_ITEM_SIZE,
+};
 use tidb_stats::cmsketch::TopN;
 use tidb_stats::histogram::Histogram;
 use tidb_stats::row_sample_collector::{
@@ -234,7 +236,8 @@ pub struct AnalyzeStatement {
 pub struct AnalyzeRuntimeStats {
     /// Go `DistSQLContext.RuntimeStatsColl`, `None` when the statement
     /// collects no execution info.
-    pub source: Option<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+    pub source:
+        Option<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
     /// Go `Analyze.ID()`.
     pub plan_id: i64,
 }
@@ -267,15 +270,16 @@ impl AnalyzeStatement {
             scan_concurrency: tidb_vardef::defaults::DEF_ANALYZE_DIST_SQL_SCAN_CONCURRENCY,
             store_batch_size: tidb_vardef::defaults::DEF_TIDB_ANALYZE_STORE_BATCH_SIZE,
             build_stats_concurrency: tidb_vardef::defaults::DEF_BUILD_STATS_CONCURRENCY as usize,
-            analyze_partition_concurrency: tidb_vardef::defaults::DEF_TIDB_ANALYZE_PARTITION_CONCURRENCY as usize,
-            sampling_stats_concurrency: tidb_vardef::defaults::DEF_BUILD_SAMPLING_STATS_CONCURRENCY as usize,
+            analyze_partition_concurrency:
+                tidb_vardef::defaults::DEF_TIDB_ANALYZE_PARTITION_CONCURRENCY as usize,
+            sampling_stats_concurrency: tidb_vardef::defaults::DEF_BUILD_SAMPLING_STATS_CONCURRENCY
+                as usize,
             eval_context: crate::StmtContext::for_query().into(),
             options: AnalyzeOptions::default(),
             runtime_stats: AnalyzeRuntimeStats::default(),
         }
     }
 }
-
 
 /// One column this `ANALYZE` builds a histogram for.
 #[derive(Clone, Debug)]
@@ -404,7 +408,10 @@ impl AnalyzePlan {
             }
             // Only a one-column key proves its column distinct (Go
             // `uniqueBySchema`'s `len(idx.Columns) == 1`).
-            if let (true, [first]) = (index.single_column_unique, index.column_positions.as_slice()) {
+            if let (true, [first]) = (
+                index.single_column_unique,
+                index.column_positions.as_slice(),
+            ) {
                 unique_covered[*first] = true;
             }
         }
@@ -513,7 +520,8 @@ impl AnalyzePlan {
                         .map_err(|error| AnalyzeError::Encode(error.to_string()))?
                 }
                 _ => encoded.len(),
-            } as i64 - 1;
+            } as i64
+                - 1;
             slots.push(
                 SlotValue {
                     encoded_value: encoded,
@@ -690,11 +698,13 @@ impl<'a> AnalyzeRun<'a> {
         let sample_rate = options
             .sample_rate
             .unwrap_or_else(|| get_adjusted_sample_rate(realtime_count, None));
-        let policy = SamplePolicy::new_row_sample_collector(options.num_samples, sample_rate).ok_or_else(|| {
-            AnalyzeError::Unsupported(
-                "ANALYZE TABLE needs a positive SAMPLES count or a positive SAMPLERATE".to_owned(),
-            )
-        })?;
+        let policy = SamplePolicy::new_row_sample_collector(options.num_samples, sample_rate)
+            .ok_or_else(|| {
+                AnalyzeError::Unsupported(
+                    "ANALYZE TABLE needs a positive SAMPLES count or a positive SAMPLERATE"
+                        .to_owned(),
+                )
+            })?;
         let slot_count = plan.slot_count();
         Ok(Self {
             plan,
@@ -711,7 +721,8 @@ impl<'a> AnalyzeRun<'a> {
     /// Rows must arrive in ascending record-key/handle order; both native
     /// production scanners satisfy that contract.
     pub fn push(&mut self, columns: &[Datum]) -> Result<(), AnalyzeError> {
-        self.plan.prepare_slots(columns, &mut self.slots, &mut self.encoded_slot)?;
+        self.plan
+            .prepare_slots(columns, &mut self.slots, &mut self.encoded_slot)?;
         // Go's sample row contains the handle columns and rebuilds a Handle
         // after collectors merge. This engine has one ordered record-range
         // scan rather than region collectors, so the scan position is an
@@ -802,16 +813,34 @@ impl<'a> AnalyzeRun<'a> {
         let build = |slice_pos: usize| -> Result<Option<AnalyzedHistogram>, AnalyzeError> {
             let mut memory = CollectorMemory::new(mem_tracker);
             let built = if slice_pos < column_count {
-                Self::build_column(plan, options, scanned_rows, &slot_stats, &sampled, slice_pos, &mut memory)
+                Self::build_column(
+                    plan,
+                    options,
+                    scanned_rows,
+                    &slot_stats,
+                    &sampled,
+                    slice_pos,
+                    &mut memory,
+                )
             } else {
-                Self::build_index(plan, options, scanned_rows, &slot_stats, &sampled, slice_pos - column_count, &mut memory)
-                    .map(Some)
+                Self::build_index(
+                    plan,
+                    options,
+                    scanned_rows,
+                    &slot_stats,
+                    &sampled,
+                    slice_pos - column_count,
+                    &mut memory,
+                )
+                .map(Some)
             };
             // Go `releaseCollectorMemory`, after the build or its error.
             memory.release_collector();
             built
         };
-        let built = (0..total).map(|_| std::sync::Mutex::new(None)).collect::<Vec<_>>();
+        let built = (0..total)
+            .map(|_| std::sync::Mutex::new(None))
+            .collect::<Vec<_>>();
         let (task_tx, task_rx) = crossbeam_channel::bounded::<usize>(total.max(1));
         for slice_pos in 0..total {
             let _ = task_tx.send(slice_pos);
@@ -850,7 +879,9 @@ impl<'a> AnalyzeRun<'a> {
         if let Some(error) = failure.into_inner().expect("build failure") {
             return Err(error);
         }
-        let mut built = built.into_iter().map(|slot| slot.into_inner().expect("built slot"));
+        let mut built = built
+            .into_iter()
+            .map(|slot| slot.into_inner().expect("built slot"));
         let columns = built.by_ref().take(column_count).flatten().collect();
         let indexes = built.flatten().collect();
         Ok(AnalyzedTable {
@@ -1006,7 +1037,12 @@ struct CollectorMemory<'a> {
 
 impl<'a> CollectorMemory<'a> {
     fn new(tracker: Option<&'a std::sync::Arc<tidb_memory::Tracker>>) -> Self {
-        Self { tracker, collector_mem_size: 0, cur_buffered: 0, total_buffered: 0 }
+        Self {
+            tracker,
+            collector_mem_size: 0,
+            cur_buffered: 0,
+            total_buffered: 0,
+        }
     }
 
     fn consume_collector(&mut self, bytes: i64) {
@@ -1039,7 +1075,8 @@ impl<'a> CollectorMemory<'a> {
     /// Go `finalMemSize := hist.MemoryUsage() + topn.MemoryUsage()`.
     fn consume_final(&self, histogram: &Histogram, topn: Option<&TopN>) {
         if let Some(tracker) = self.tracker {
-            let final_mem_size = histogram.memory_usage() + topn.map_or(0, |topn| topn.memory_usage() as i64);
+            let final_mem_size =
+                histogram.memory_usage() + topn.map_or(0, |topn| topn.memory_usage() as i64);
             let _ = tracker.consume(final_mem_size);
         }
     }
@@ -1054,7 +1091,10 @@ impl<'a> CollectorMemory<'a> {
             "github.com/pingcap/tidb/pkg/executor/analyzeSamplingBuildBeforeReleaseCollectorMemory",
             &mut (collector_mem_size, tracker.bytes_consumed()),
         );
-        debug_assert!(collector_mem_size >= 0, "collector memory size should be non-negative");
+        debug_assert!(
+            collector_mem_size >= 0,
+            "collector memory size should be non-negative"
+        );
         tracker.release(collector_mem_size);
         self.collector_mem_size = 0;
         tidb_failpoint::inject_call(
@@ -1092,7 +1132,7 @@ mod tests {
             &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL
                 .gen_with_stack("Truncated incorrect date value: '0000-00-00'"),
         )
-            .from_evaluation();
+        .from_evaluation();
         for error in [
             tidb_table::tables::KvTableError::Mysql(original.clone()),
             tidb_table::tables::KvTableError::Storage(tidb_kv::storage::StorageError::Sql(
@@ -1158,7 +1198,8 @@ mod tests {
         let plan = AnalyzePlan::new(columns, Vec::new(), "t").unwrap();
         let mut slots = Vec::new();
         let mut encoded = Vec::new();
-        plan.prepare_slots(&values, &mut slots, &mut encoded).unwrap();
+        plan.prepare_slots(&values, &mut slots, &mut encoded)
+            .unwrap();
 
         for (position, (slot, value)) in slots.iter().zip(&values).enumerate() {
             let original = encode_value(std::slice::from_ref(value)).unwrap();

@@ -660,7 +660,13 @@ fn prewrite_shards_from_parts(
     for_update_ts_constraints: &[kvrpcpb::prewrite_request::ForUpdateTsConstraint],
     retry: bool,
     pd_client: &Arc<impl PdClient>,
-) -> BoxStream<'static, Result<((Vec<kvrpcpb::Mutation>, Vec<i32>, Vec<Option<u64>>, u64), RegionWithLeader)>> {
+) -> BoxStream<
+    'static,
+    Result<(
+        (Vec<kvrpcpb::Mutation>, Vec<i32>, Vec<Option<u64>>, u64),
+        RegionWithLeader,
+    )>,
+> {
     let has_constraints = !for_update_ts_constraints.is_empty();
     let mut constraints_by_index = if has_constraints {
         let mut table = vec![None; mutations.len()];
@@ -693,18 +699,16 @@ fn prewrite_shards_from_parts(
         items.sort_by(|a, b| a.mutation.key.cmp(&b.mutation.key));
     }
     // Go `batched.appendBatchMutationsBySize`.
-    let batch_size = if crate::util::eval_failpoint(
-        "twoPCRequestBatchSizeLimit",
-        crate::util::FailpointValue,
-    )
-    .ok()
-    .flatten()
-    .is_some()
-    {
-        1
-    } else {
-        TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed)
-    };
+    let batch_size =
+        if crate::util::eval_failpoint("twoPCRequestBatchSizeLimit", crate::util::FailpointValue)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            1
+        } else {
+            TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed)
+        };
 
     region_stream_for_keys(items.into_iter(), pd_client.clone())
         .flat_map(move |result| match result {
@@ -736,7 +740,12 @@ fn prewrite_shards_from_parts(
                         region.as_ref().expect("region available").clone()
                     };
                     out.push(Ok((
-                        (batch_mutations, batch_actions, batch_constraints, region_txn_size),
+                        (
+                            batch_mutations,
+                            batch_actions,
+                            batch_constraints,
+                            region_txn_size,
+                        ),
                         batch_region,
                     )));
                 }
@@ -967,18 +976,16 @@ fn two_pc_key_shards<B: Batchable<Item = Vec<u8>>>(
         keys.sort();
     }
     // Go `batched.appendBatchMutationsBySize`.
-    let batch_size = if crate::util::eval_failpoint(
-        "twoPCRequestBatchSizeLimit",
-        crate::util::FailpointValue,
-    )
-    .ok()
-    .flatten()
-    .is_some()
-    {
-        1
-    } else {
-        TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed)
-    };
+    let batch_size =
+        if crate::util::eval_failpoint("twoPCRequestBatchSizeLimit", crate::util::FailpointValue)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            1
+        } else {
+            TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed)
+        };
 
     region_stream_for_keys(keys.into_iter(), pd_client.clone())
         .flat_map(move |result| match result {
@@ -1306,18 +1313,16 @@ fn pessimistic_lock_shards_from_mutations(
         mutations.sort_by(|a, b| a.key.cmp(&b.key));
     }
     // Go `batched.appendBatchMutationsBySize`.
-    let batch_size = if crate::util::eval_failpoint(
-        "twoPCRequestBatchSizeLimit",
-        crate::util::FailpointValue,
-    )
-    .ok()
-    .flatten()
-    .is_some()
-    {
-        1
-    } else {
-        TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed)
-    };
+    let batch_size =
+        if crate::util::eval_failpoint("twoPCRequestBatchSizeLimit", crate::util::FailpointValue)
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            1
+        } else {
+            TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed)
+        };
     region_stream_for_keys(mutations.into_iter(), pd_client.clone())
         .flat_map(move |result| match result {
             Ok((mutations, region)) => {
@@ -1350,11 +1355,7 @@ impl Shardable for kvrpcpb::PessimisticLockRequest {
         &self,
         pd_client: &Arc<impl PdClient>,
     ) -> BoxStream<'static, Result<(Self::Shard, RegionWithLeader)>> {
-        pessimistic_lock_shards_from_mutations(
-            self.mutations.clone(),
-            self.wake_up_mode,
-            pd_client,
-        )
+        pessimistic_lock_shards_from_mutations(self.mutations.clone(), self.wake_up_mode, pd_client)
     }
 
     fn take_shards(
@@ -1828,7 +1829,6 @@ impl Process<kvrpcpb::CheckTxnStatusResponse> for DefaultProcessor {
     }
 }
 
-
 pub fn new_check_secondary_locks_request(
     keys: Vec<Vec<u8>>,
     start_version: u64,
@@ -2112,8 +2112,18 @@ impl Shardable for kvrpcpb::FlushRequest {
         let mut mutations = self.mutations.clone();
         mutations.sort_by(|a, b| a.key.cmp(&b.key));
         // Go `batched.appendBatchMutationsBySize`.
-        let batch_size = if crate::util::eval_failpoint("twoPCRequestBatchSizeLimit", crate::util::FailpointValue).ok().flatten().is_some() { 1 }
-            else { TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed) };
+        let batch_size = if crate::util::eval_failpoint(
+            "twoPCRequestBatchSizeLimit",
+            crate::util::FailpointValue,
+        )
+        .ok()
+        .flatten()
+        .is_some()
+        {
+            1
+        } else {
+            TXN_COMMIT_BATCH_SIZE.load(Ordering::Relaxed)
+        };
         region_stream_for_keys(mutations.into_iter(), pd_client.clone())
             .flat_map(move |result| match result {
                 Ok((mutations, region)) => {
@@ -2656,7 +2666,15 @@ mod tests {
             ..Default::default()
         };
         same(&prewrite, (vec![mutation(b"a")], vec![2], vec![Some(6)], 1));
-        same(&prewrite, (vec![mutation(b"b"), mutation(b"c")], vec![1, 1], vec![None, None], 2));
+        same(
+            &prewrite,
+            (
+                vec![mutation(b"b"), mutation(b"c")],
+                vec![1, 1],
+                vec![None, None],
+                2,
+            ),
+        );
         let keys = vec![b"a".to_vec(), b"b".to_vec()];
         let shard = vec![b"b".to_vec()];
         same(

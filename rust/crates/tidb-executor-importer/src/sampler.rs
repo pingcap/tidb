@@ -47,7 +47,9 @@ impl SampledKvSizeResult {
 /// Go `rand.Perm(n)` over a source seeded from the clock, as Go's global
 /// source is randomly seeded.
 fn perm(n: usize) -> Vec<usize> {
-    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as i64);
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos() as i64);
     let mut r = tidb_go_rand::Rand::new(seed);
     let mut m = vec![0; n];
     for i in 0..n {
@@ -64,7 +66,11 @@ impl LoadDataController {
     ///
     /// # Errors
     /// A sampled file could not be read or encoded.
-    pub fn sample_index_size_ratio(&self, ctx: &Context, ks_codec: &[u8]) -> Result<f64, DriverError> {
+    pub fn sample_index_size_ratio(
+        &self,
+        ctx: &Context,
+        ks_codec: &[u8],
+    ) -> Result<f64, DriverError> {
         let result = self.sample_kv_size(ctx, ks_codec)?;
         if result.data_kv_size == 0 {
             return Ok(0.0);
@@ -79,14 +85,21 @@ impl LoadDataController {
     /// # Errors
     /// The format cannot be sampled, or a sampled file could not be read or
     /// encoded.
-    pub fn sample_kv_size(&self, ctx: &Context, ks_codec: &[u8]) -> Result<SampledKvSizeResult, DriverError> {
+    pub fn sample_kv_size(
+        &self,
+        ctx: &Context,
+        ks_codec: &[u8],
+    ) -> Result<SampledKvSizeResult, DriverError> {
         self.validate_kv_size_sample_config()?;
         if self.data_files.is_empty() {
             return Ok(SampledKvSizeResult::default());
         }
         let p = perm(self.data_files.len());
-        let files: Vec<&SourceFileMeta> =
-            p.iter().take(self.data_files.len().min(MAX_SAMPLE_FILE_COUNT)).map(|&i| &self.data_files[i]).collect();
+        let files: Vec<&SourceFileMeta> = p
+            .iter()
+            .take(self.data_files.len().min(MAX_SAMPLE_FILE_COUNT))
+            .map(|&i| &self.data_files[i])
+            .collect();
         let rows_per_file = TOTAL_SAMPLE_ROW_COUNT / files.len();
         let mut result = SampledKvSizeResult::default();
         let mut first_err = None;
@@ -113,16 +126,19 @@ impl LoadDataController {
         let p = &self.plan;
         if !matches!(p.format.as_str(), "csv" | "sql" | "parquet") {
             return Err(DriverError::from(
-                tidb_exeerrors::ERR_LOAD_DATA_UNSUPPORTED_FORMAT.gen_with_stack_by_args(&[p.format.clone().into()]),
+                tidb_exeerrors::ERR_LOAD_DATA_UNSUPPORTED_FORMAT
+                    .gen_with_stack_by_args(&[p.format.clone().into()]),
             ));
         }
         if !p.fields_enclosed_by.is_empty()
             && (p.fields_enclosed_by.starts_with(&p.fields_terminated_by)
                 || p.fields_terminated_by.starts_with(&p.fields_enclosed_by))
         {
-            return Err(DriverError::from(tidb_exeerrors::ERR_LOAD_DATA_WRONG_FORMAT_CONFIG.gen_with_stack_by_args(&[
-                "FIELDS ENCLOSED BY and TERMINATED BY must not be prefix of each other".into(),
-            ])));
+            return Err(DriverError::from(
+                tidb_exeerrors::ERR_LOAD_DATA_WRONG_FORMAT_CONFIG.gen_with_stack_by_args(&[
+                    "FIELDS ENCLOSED BY and TERMINATED BY must not be prefix of each other".into(),
+                ]),
+            ));
         }
         Ok(())
     }
@@ -167,11 +183,18 @@ impl LoadDataController {
             match parser.read_row() {
                 Ok(()) => {}
                 Err(tidb_lightning_mydump::CsvError::Eof) => break,
-                Err(e) => return Err(encode_err(std::sync::Arc::new(std::io::Error::other(e.to_string())), start_pos)),
+                Err(e) => {
+                    return Err(encode_err(
+                        std::sync::Arc::new(std::io::Error::other(e.to_string())),
+                        start_pos,
+                    ))
+                }
             }
             let row = parser.last_row().clone();
             source_size += sampled_row_source_size(parquet, parser.as_ref(), start_pos, row.length);
-            let kvs = encoder.encode(&row.row, row.row_id).map_err(|e| encode_err(std::sync::Arc::new(e), start_pos))?;
+            let kvs = encoder
+                .encode(&row.row, row.row_id)
+                .map_err(|e| encode_err(std::sync::Arc::new(e), start_pos))?;
             batch.add(kvs).map_err(other)?;
         }
         let (data, index) = batch.group_checksum.data_and_index_sum_size();
@@ -192,5 +215,9 @@ fn sampled_row_source_size(
     }
     let (end_pos, _) = parser.pos();
     let delta = end_pos - start_pos;
-    if delta > 0 { delta } else { length as i64 }
+    if delta > 0 {
+        delta
+    } else {
+        length as i64
+    }
 }

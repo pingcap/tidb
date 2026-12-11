@@ -18,8 +18,8 @@
 //! before physical index conversion. Both are explicit at this boundary, so a
 //! generic Rust candidate cannot silently become an index scan.
 
-use tidb_planner_util::path::{IndexLookUpPushDownByType, AccessPath};
 use tidb_planner_core_operator_logicalop::data_source::PossibleAccessPath;
+use tidb_planner_util::path::{AccessPath, IndexLookUpPushDownByType};
 use tidb_sessionctx::{IndexLookUpPushDownPolicy, IndexLookupPushDownSession};
 
 pub(crate) mod index_merge;
@@ -52,8 +52,16 @@ impl IsolationRead {
     /// the variable's validation never lets a session blank.
     #[must_use]
     pub fn new(value: &str, tiflash_engine_removed_due_to_strict_sql_mode: bool) -> Self {
-        let value = if value.is_empty() { "tikv,tiflash,tidb" } else { value };
-        let has = |name: &str| value.split(',').any(|engine| engine.trim().eq_ignore_ascii_case(name));
+        let value = if value.is_empty() {
+            "tikv,tiflash,tidb"
+        } else {
+            value
+        };
+        let has = |name: &str| {
+            value
+                .split(',')
+                .any(|engine| engine.trim().eq_ignore_ascii_case(name))
+        };
         Self {
             tikv: has("tikv"),
             tiflash: has("tiflash") && !tiflash_engine_removed_due_to_strict_sql_mode,
@@ -90,16 +98,28 @@ pub fn filter_path_by_isolation_read<P: std::borrow::Borrow<AccessPath>>(
     ) {
         return Ok(());
     }
-    let available_engines = paths.iter().rev().fold(Vec::<&'static str>::new(), |mut engines, path| {
-        let engine = if path.borrow().is_tiflash_path() { "tiflash" } else { "tikv" };
-        if !engines.contains(&engine) {
-            engines.push(engine);
-        }
-        engines
-    });
+    let available_engines =
+        paths
+            .iter()
+            .rev()
+            .fold(Vec::<&'static str>::new(), |mut engines, path| {
+                let engine = if path.borrow().is_tiflash_path() {
+                    "tiflash"
+                } else {
+                    "tikv"
+                };
+                if !engines.contains(&engine) {
+                    engines.push(engine);
+                }
+                engines
+            });
     paths.retain(|path| isolation_read.permits(path.borrow()));
     if paths.is_empty() {
-        let help = if isolation_read.value.to_ascii_lowercase().contains("tiflash") {
+        let help = if isolation_read
+            .value
+            .to_ascii_lowercase()
+            .contains("tiflash")
+        {
             if isolation_read.tiflash_engine_removed_due_to_strict_sql_mode {
                 ". Please check tiflash replica or check if the query is not readonly and sql mode is strict"
             } else {
@@ -122,7 +142,9 @@ pub fn filter_path_by_isolation_read<P: std::borrow::Borrow<AccessPath>>(
     }
     if let (false, Some(sink)) = (isolation_read.tiflash, mpp_warning_sink) {
         if isolation_read.tiflash_engine_removed_due_to_strict_sql_mode {
-            sink.raise_mpp_warning("MPP mode may be blocked because the query is not readonly and sql mode is strict.");
+            sink.raise_mpp_warning(
+                "MPP mode may be blocked because the query is not readonly and sql mode is strict.",
+            );
         } else {
             sink.raise_mpp_warning(&format!(
                 "MPP mode may be blocked because 'tidb_isolation_read_engines'(value: '{}') not match, need 'tiflash'.",
@@ -160,7 +182,8 @@ pub(crate) struct AccessPathDerivationContext<'a> {
     pub plan_cache_marker: Option<&'a dyn tidb_planner_core_base::PlanCacheMarker>,
     /// Go `recordUsedItemStatsStatus`; `None` outside the statement's
     /// statistics derivation.
-    pub used_stats_recorder: Option<&'a dyn tidb_planner_core_operator_logicalop::plan_context::UsedStatsRecorder>,
+    pub used_stats_recorder:
+        Option<&'a dyn tidb_planner_core_operator_logicalop::plan_context::UsedStatsRecorder>,
     /// Go `util.GetPushDownCtx(ds.SCtx())`'s warning half.
     pub push_down_warning_sink:
         Option<&'a dyn tidb_planner_core_operator_logicalop::plan_context::PushDownWarningSink>,
@@ -168,7 +191,10 @@ pub(crate) struct AccessPathDerivationContext<'a> {
 
 impl AccessPathDerivationContext<'_> {
     /// Go `expression.CanExprsPushDown(util.GetPushDownCtx(ds.SCtx()), exprs, kv.TiKV)`.
-    pub(crate) fn can_exprs_push_down_tikv(&self, exprs: &[tidb_expr::expression::Expression]) -> bool {
+    pub(crate) fn can_exprs_push_down_tikv(
+        &self,
+        exprs: &[tidb_expr::expression::Expression],
+    ) -> bool {
         tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
             exprs,
             tidb_kv::store_type::StoreType::TiKv,
@@ -248,8 +274,9 @@ pub(crate) fn generate_index_merge_path(
             "IndexMerge is inapplicable or disabled. Got no_index_merge hint or tidb_enable_index_merge is off.",
         );
     } else if source.is_local_temporary() {
-        index_merge_warning =
-            Some("IndexMerge is inapplicable or disabled. Cannot use IndexMerge on temporary table.");
+        index_merge_warning = Some(
+            "IndexMerge is inapplicable or disabled. Cannot use IndexMerge on temporary table.",
+        );
     } else {
         let mut merges = Vec::new();
         // Go `generateOtherIndexMerge`'s `isPossibleIdxMerge`, over
@@ -259,7 +286,11 @@ pub(crate) fn generate_index_merge_path(
                 "IndexMerge is inapplicable or disabled. No available filter or available index.",
             );
         } else {
-            merges.extend(indexmerge_unfinished_path::generate_or_index_merge(source, context, use_plan_cache)?);
+            merges.extend(indexmerge_unfinished_path::generate_or_index_merge(
+                source,
+                context,
+                use_plan_cache,
+            )?);
             merges.extend(index_merge::generate_and_index_merge_4_normal_index(
                 source,
                 context,
@@ -381,7 +412,9 @@ pub(crate) fn clean_access_path_for_fts(
         .flatten()
         .filter(|path| {
             let path = match path {
-                PossibleAccessPath::Shared(position) => &source.all_possible_access_paths[*position],
+                PossibleAccessPath::Shared(position) => {
+                    &source.all_possible_access_paths[*position]
+                }
                 PossibleAccessPath::IndexMerge(path) => path,
             };
             path.store_type == tidb_kv::store_type::StoreType::TiFlash
@@ -440,7 +473,11 @@ pub fn get_possible_access_paths(
     // that case — the first version of this port did, and the test caught it.
     let is_common_handle = table.is_common_handle();
     let mut paths = Vec::with_capacity(table.table_indices().len() + 1);
-    let primary_index = table.table_indices().iter().find(|index| index.read().primary).cloned();
+    let primary_index = table
+        .table_indices()
+        .iter()
+        .find(|index| index.read().primary)
+        .cloned();
     paths.push(AccessPath::table_path(
         tidb_kv::store_type::StoreType::TiKv,
         is_common_handle,
@@ -462,9 +499,12 @@ pub fn get_possible_access_paths(
             continue;
         }
         if check_latest_schema && latest_indexes.is_none() {
-            let (indexes, changed) =
-                tidb_planner_util_domainmisc::get_latest_index_info(latest_index_schema, table.table_id(), 0)
-                    .map_err(|error| tidb_planner_core_base::PlanError::internal(error.to_string()))?;
+            let (indexes, changed) = tidb_planner_util_domainmisc::get_latest_index_info(
+                latest_index_schema,
+                table.table_id(),
+                0,
+            )
+            .map_err(|error| tidb_planner_core_base::PlanError::internal(error.to_string()))?;
             latest_indexes = indexes;
             check_latest_schema = changed;
         }
@@ -503,19 +543,26 @@ pub fn get_possible_access_paths(
             paths.push(path);
             continue;
         }
-        paths.push(tidb_planner_util::path::AccessPath::index_path(index.clone()));
+        paths.push(tidb_planner_util::path::AccessPath::index_path(
+            index.clone(),
+        ));
     }
-    paths.extend(hypo_indexes.iter().map(|index| tidb_planner_util::path::AccessPath::index_path(index.clone())));
+    paths.extend(
+        hypo_indexes
+            .iter()
+            .map(|index| tidb_planner_util::path::AccessPath::index_path(index.clone())),
+    );
     Ok(paths)
 }
-
 
 /// Core's `getPossibleAccessPaths` hint resolution, registered for the rules
 /// (Go `utilfuncp.GetPossibleAccessPaths`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CoreAccessPathResolver;
 
-impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver for CoreAccessPathResolver {
+impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver
+    for CoreAccessPathResolver
+{
     fn apply_table_index_hints(
         &self,
         table: &tidb_infoschema::table_source::SourceTable,
@@ -555,7 +602,10 @@ impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver for 
             paths,
             table_name,
             db_name,
-            &IsolationRead::new(isolation_read_engines_value, tiflash_engine_removed_due_to_strict_sql_mode),
+            &IsolationRead::new(
+                isolation_read_engines_value,
+                tiflash_engine_removed_due_to_strict_sql_mode,
+            ),
             None,
         )
     }
@@ -564,12 +614,19 @@ impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver for 
 /// Go `getPathByIndexName`: the position of the path `name` names -- the
 /// TiKV table path for PRIMARY of a clustered table, an exact index name, or
 /// the only index whose name `name` prefixes.
-fn path_by_index_name(paths: &[AccessPath], name: &str, has_clustered_index: bool) -> Option<usize> {
+fn path_by_index_name(
+    paths: &[AccessPath],
+    name: &str,
+    has_clustered_index: bool,
+) -> Option<usize> {
     let mut prefix_path = None;
     let mut prefix_matches = 0;
     for (position, path) in paths.iter().enumerate() {
         // Only accept TiKV's primary key table path.
-        if path.is_tikv_table_path() && tidb_mysql::lowercase_equal(name, "primary") && has_clustered_index {
+        if path.is_tikv_table_path()
+            && tidb_mysql::lowercase_equal(name, "primary")
+            && has_clustered_index
+        {
             return Some(position);
         }
         // If it's not a TiKV table path and the index is nil, it could not
@@ -580,13 +637,19 @@ fn path_by_index_name(paths: &[AccessPath], name: &str, has_clustered_index: boo
         if tidb_mysql::lowercase_equal(index.read().name.original(), name) {
             return Some(position);
         }
-        if tidb_mysql::to_lowercase(index.read().name.original()).starts_with(&tidb_mysql::to_lowercase(name)) {
+        if tidb_mysql::to_lowercase(index.read().name.original())
+            .starts_with(&tidb_mysql::to_lowercase(name))
+        {
             prefix_path = Some(position);
             prefix_matches += 1;
         }
     }
     // Return only unique prefix matches.
-    if prefix_matches == 1 { prefix_path } else { None }
+    if prefix_matches == 1 {
+        prefix_path
+    } else {
+        None
+    }
 }
 
 /// Applies Go `getPossibleAccessPaths`' table-syntax and already-matched
@@ -666,7 +729,10 @@ pub fn apply_table_index_hints(
         && (session.policy != IndexLookUpPushDownPolicy::AffinityForce || table.has_affinity())
     {
         for path in &mut public_paths {
-            if path.index_info().is_some_and(|metadata| unsupported_reason(metadata).is_none()) {
+            if path
+                .index_info()
+                .is_some_and(|metadata| unsupported_reason(metadata).is_none())
+            {
                 path.index_lookup_push_down_by = IndexLookUpPushDownByType::SysVar;
             }
         }
@@ -719,12 +785,22 @@ pub fn apply_table_index_hints(
                 continue;
             }
             // Go `getPathByIndexName`.
-            let path = path_by_index_name(&public_paths, name, table.pk_is_handle() || table.is_common_handle());
+            let path = path_by_index_name(
+                &public_paths,
+                name,
+                table.pk_is_handle() || table.is_common_handle(),
+            );
             let Some(position) = path else {
                 if comment_style {
                     // Go appends `ErrKeyDoesNotExist` as a warning for a
                     // comment-style hint.
-                    warnings(1176, format!("Key '{name}' doesn't exist in table '{}'", table.table_name()));
+                    warnings(
+                        1176,
+                        format!(
+                            "Key '{name}' doesn't exist in table '{}'",
+                            table.table_name()
+                        ),
+                    );
                     continue;
                 }
                 return Err(tidb_planner_core_base::PlanError::from(
@@ -741,7 +817,8 @@ pub fn apply_table_index_hints(
                 continue;
             }
             // Go `isTiKVIndexByName`.
-            let is_tikv_index = tidb_mysql::lowercase_equal(name, "primary") && table.pk_is_handle()
+            let is_tikv_index = tidb_mysql::lowercase_equal(name, "primary")
+                && table.pk_is_handle()
                 || path
                     .index
                     .as_ref()
@@ -775,7 +852,10 @@ pub fn apply_table_index_hints(
                         continue;
                     }
                     if let Some(reason) = unsupported_reason(metadata) {
-                        warnings(1815, format!("hint INDEX_LOOKUP_PUSHDOWN is inapplicable, {reason}"));
+                        warnings(
+                            1815,
+                            format!("hint INDEX_LOOKUP_PUSHDOWN is inapplicable, {reason}"),
+                        );
                         continue;
                     }
                     path.index_lookup_push_down_by = IndexLookUpPushDownByType::Hint;
@@ -793,21 +873,33 @@ pub fn apply_table_index_hints(
         let path = &public_paths[position];
         path.is_tikv_table_path()
             || path.is_tiflash_simple_table_path()
-            || !path.index.as_ref().is_some_and(|index| ignored.contains(&index.read().id))
+            || !path
+                .index
+                .as_ref()
+                .is_some_and(|index| ignored.contains(&index.read().id))
     });
     if remove_global_indexes {
         // Go `removeGlobalIndexPaths`.
         available.retain(|&position| {
-            !public_paths[position].index.as_ref().is_some_and(|index| index.read().global)
+            !public_paths[position]
+                .index
+                .as_ref()
+                .is_some_and(|index| index.read().global)
         });
     }
     if available.is_empty() {
         available.push(table_path);
     }
-    if available.iter().all(|&position| public_paths[position].is_undetermined()) {
+    if available
+        .iter()
+        .all(|&position| public_paths[position].is_undetermined())
+    {
         available.push(table_path);
     }
-    Ok(available.into_iter().map(|position| public_paths[position].clone()).collect())
+    Ok(available
+        .into_iter()
+        .map(|position| public_paths[position].clone())
+        .collect())
 }
 
 /// Pinned Go `indexIsAvailableByHints`, the deliberately smaller hint check
@@ -879,7 +971,9 @@ pub fn index_is_available_by_hints(
         // `QBHintHandler.resolveHintDBName`).
         let hint_db = table.db_name.as_deref().unwrap_or_default();
         if !tidb_mysql::lowercase_equal(&table.name, table_alias)
-            || !(hint_db.is_empty() || tidb_mysql::lowercase_equal(hint_db, db_name) || hint_db == "*")
+            || !(hint_db.is_empty()
+                || tidb_mysql::lowercase_equal(hint_db, db_name)
+                || hint_db == "*")
         {
             continue;
         }
@@ -898,11 +992,11 @@ pub fn index_is_available_by_hints(
 mod enumeration_tests {
     use std::collections::BTreeMap;
 
-    use super::{get_possible_access_paths as enumerate_possible_access_paths};
+    use super::get_possible_access_paths as enumerate_possible_access_paths;
 
-    use tidb_planner_util::path::{AccessPath};
     use tidb_infoschema::table_source::LatestIndexSchema;
     use tidb_infoschema::table_source::SourceTable;
+    use tidb_planner_util::path::AccessPath;
 
     // All WRITTEN: Go's coverage of getPossibleAccessPaths is
     // planner-integration bound. Each expectation cites the Go line it
@@ -986,8 +1080,9 @@ mod enumeration_tests {
         // Go admits a columnar index only as a TiFlash path, and only while
         // the TiFlash replica is available (`planbuilder.go:1399-1408`).
         let columnar = index("v");
-        columnar.write().vector_info =
-            Some(tidb_model::GoShared::new(tidb_model::VectorIndexInfo::default()));
+        columnar.write().vector_info = Some(tidb_model::GoShared::new(
+            tidb_model::VectorIndexInfo::default(),
+        ));
         assert_eq!(
             get_possible_access_paths(&table(vec![columnar]), false).len(),
             1
@@ -996,14 +1091,11 @@ mod enumeration_tests {
 
     #[test]
     fn read_committed_connected_session_uses_only_latest_public_indexes() {
-        let mut source = table(vec![
-            index("removed"),
-            {
-                let public = index("public");
-                public.write().id = 2;
-                public
-            },
-        ]);
+        let mut source = table(vec![index("removed"), {
+            let public = index("public");
+            public.write().id = 2;
+            public
+        }]);
         source.set_table_id(42);
         let latest = LatestIndexSchema {
             lazy: None,
@@ -1020,9 +1112,17 @@ mod enumeration_tests {
             )]),
         };
 
-        let paths =
-            enumerate_possible_access_paths(&source, false, Some(&latest), Some(7), false, false, &[], false)
-                .unwrap();
+        let paths = enumerate_possible_access_paths(
+            &source,
+            false,
+            Some(&latest),
+            Some(7),
+            false,
+            false,
+            &[],
+            false,
+        )
+        .unwrap();
 
         assert_eq!(
             paths,
@@ -1077,7 +1177,8 @@ mod enumeration_tests {
     fn internal_session_does_not_consult_the_latest_domain_schema() {
         let source = table(vec![index("i1")]);
         let paths =
-            enumerate_possible_access_paths(&source, false, None, None, false, false, &[], false).unwrap();
+            enumerate_possible_access_paths(&source, false, None, None, false, false, &[], false)
+                .unwrap();
         assert_eq!(paths.len(), 2);
     }
 
@@ -1093,9 +1194,17 @@ mod enumeration_tests {
             table_indexes: BTreeMap::from([(42, Vec::new())]),
         };
 
-        let paths =
-            enumerate_possible_access_paths(&source, false, Some(&latest), Some(7), true, true, &[], false)
-                .unwrap();
+        let paths = enumerate_possible_access_paths(
+            &source,
+            false,
+            Some(&latest),
+            Some(7),
+            true,
+            true,
+            &[],
+            false,
+        )
+        .unwrap();
         assert_eq!(paths.len(), 1);
     }
 }
@@ -1119,17 +1228,25 @@ mod index_range_collation_tests {
             high_exclude: false,
         };
         assert_eq!(ordinal_of_range_cond(&range), 1);
-        assert!(tidb_planner_core_operator_logicalop::data_source_paths::only_point_ranges(
-            tidb_planner_core_operator_logicalop::data_source_paths::PointRangePath::Index { column_count: 1 },
-            std::slice::from_ref(&range),
-        ));
+        assert!(
+            tidb_planner_core_operator_logicalop::data_source_paths::only_point_ranges(
+                tidb_planner_core_operator_logicalop::data_source_paths::PointRangePath::Index {
+                    column_count: 1
+                },
+                std::slice::from_ref(&range),
+            )
+        );
         let mut binary_range = range.clone();
         binary_range.collators[0] = Collation::Binary;
         assert_eq!(ordinal_of_range_cond(&binary_range), 0);
-        assert!(!tidb_planner_core_operator_logicalop::data_source_paths::only_point_ranges(
-            tidb_planner_core_operator_logicalop::data_source_paths::PointRangePath::Index { column_count: 1 },
-            &[binary_range],
-        ));
+        assert!(
+            !tidb_planner_core_operator_logicalop::data_source_paths::only_point_ranges(
+                tidb_planner_core_operator_logicalop::data_source_paths::PointRangePath::Index {
+                    column_count: 1
+                },
+                &[binary_range],
+            )
+        );
     }
 
     #[test]
@@ -1142,9 +1259,13 @@ mod index_range_collation_tests {
             high_exclude: false,
         };
         assert_eq!(ordinal_of_range_cond(&range), 1);
-        assert!(tidb_planner_core_operator_logicalop::data_source_paths::only_point_ranges(
-            tidb_planner_core_operator_logicalop::data_source_paths::PointRangePath::Index { column_count: 2 },
-            &[range],
-        ));
+        assert!(
+            tidb_planner_core_operator_logicalop::data_source_paths::only_point_ranges(
+                tidb_planner_core_operator_logicalop::data_source_paths::PointRangePath::Index {
+                    column_count: 2
+                },
+                &[range],
+            )
+        );
     }
 }

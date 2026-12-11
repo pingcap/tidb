@@ -171,7 +171,11 @@ fn a_table_not_in_normal_mode_is_protected_like_go() {
     }
     set_table_mode(&stack, "t1_foreign_key", TableMode::IMPORT);
     assert_eq!(
-        refusal(&mut session, "ALTER TABLE t1_foreign_key DROP FOREIGN KEY fk_1").as_deref(),
+        refusal(
+            &mut session,
+            "ALTER TABLE t1_foreign_key DROP FOREIGN KEY fk_1"
+        )
+        .as_deref(),
         Some("8258|Table t1_foreign_key is in mode Import"),
     );
     set_table_mode(&stack, "t1_restore_import", TableMode::RESTORE);
@@ -243,7 +247,13 @@ fn a_table_not_in_normal_mode_is_protected_like_go() {
 
     // Back in `TableModeNormal` the table is an ordinary one.
     set_table_mode(&stack, "t1_restore_import", TableMode::NORMAL);
-    assert_eq!(refusal(&mut session, "insert into t1_restore_import values(1, 1, 1)"), None);
+    assert_eq!(
+        refusal(
+            &mut session,
+            "insert into t1_restore_import values(1, 1, 1)"
+        ),
+        None
+    );
     assert_eq!(
         displayed(rows(&mut session, "select * from t1_restore_import")),
         [["1", "1", "1"]]
@@ -486,17 +496,41 @@ fn copies_views_children_and_point_gets_of_a_protected_table_like_go() {
     set_table_mode(&stack, "t_pk_protected", TableMode::IMPORT);
     let protected_restore = Some("8258|Table t1_restore_import is in mode Restore");
 
-    for (like, of) in [("t1_restore_import_2", "t1_restore_import"), ("t_pk_like", "t_pk_protected")] {
-        assert_eq!(refusal(&mut session, &format!("create table {like} like {of}")), None);
-        let (_, info) = stack.factory.catalog_snapshot().table_info_by_name("test", like).unwrap();
+    for (like, of) in [
+        ("t1_restore_import_2", "t1_restore_import"),
+        ("t_pk_like", "t_pk_protected"),
+    ] {
+        assert_eq!(
+            refusal(&mut session, &format!("create table {like} like {of}")),
+            None
+        );
+        let (_, info) = stack
+            .factory
+            .catalog_snapshot()
+            .table_info_by_name("test", like)
+            .unwrap();
         assert_eq!(info.read().mode, TableMode::NORMAL, "{like}");
-        let row = if like == "t_pk_like" { "1, 10, 100" } else { "1, 1, 1" };
-        assert_eq!(refusal(&mut session, &format!("insert into {like} values({row})")), None, "{like}");
+        let row = if like == "t_pk_like" {
+            "1, 10, 100"
+        } else {
+            "1, 1, 1"
+        };
+        assert_eq!(
+            refusal(&mut session, &format!("insert into {like} values({row})")),
+            None,
+            "{like}"
+        );
         assert_eq!(refusal(&mut session, &format!("drop table {like}")), None);
     }
 
-    rows(&mut session, "create view t1_restore_import_view as select * from t1_restore_import");
-    rows(&mut session, "create view t1_restore_import_nested_view as select * from t1_restore_import_view");
+    rows(
+        &mut session,
+        "create view t1_restore_import_view as select * from t1_restore_import",
+    );
+    rows(
+        &mut session,
+        "create view t1_restore_import_nested_view as select * from t1_restore_import_view",
+    );
     for allowed in [
         "show create view t1_restore_import_view",
         "show columns from t1_restore_import_view",
@@ -518,19 +552,40 @@ fn copies_views_children_and_point_gets_of_a_protected_table_like_go() {
         "explain insert into t2 values((select max(c1) from t1_restore_import_view), 1, 1)",
         "explain analyze insert into t2 select * from t1_restore_import_view",
     ] {
-        assert_eq!(refusal(&mut session, protected).as_deref(), protected_restore, "{protected}");
+        assert_eq!(
+            refusal(&mut session, protected).as_deref(),
+            protected_restore,
+            "{protected}"
+        );
     }
     rows(&mut session, "set @v = 1");
     // EXECUTE's `generateNewPlan` -> `Optimize` checks a view's tables for a
     // query and a DML alike.
     for (name, sql) in [
-        ("stmt_view", "select * from t1_restore_import_view where c1 = ?"),
-        ("stmt_ins", "insert into t2 select * from t1_restore_import_view where c1 = ?"),
-        ("stmt_upd", "update t2 set c2 = ? where c1 in (select c1 from t1_restore_import_view)"),
+        (
+            "stmt_view",
+            "select * from t1_restore_import_view where c1 = ?",
+        ),
+        (
+            "stmt_ins",
+            "insert into t2 select * from t1_restore_import_view where c1 = ?",
+        ),
+        (
+            "stmt_upd",
+            "update t2 set c2 = ? where c1 in (select c1 from t1_restore_import_view)",
+        ),
     ] {
         // Go's PREPARE builds without `CheckTableMode`.
-        assert_eq!(refusal(&mut session, &format!("prepare {name} from '{sql}'")), None, "prepare {sql}");
-        assert_eq!(refusal(&mut session, &format!("execute {name} using @v")).as_deref(), protected_restore, "{sql}");
+        assert_eq!(
+            refusal(&mut session, &format!("prepare {name} from '{sql}'")),
+            None,
+            "prepare {sql}"
+        );
+        assert_eq!(
+            refusal(&mut session, &format!("execute {name} using @v")).as_deref(),
+            protected_restore,
+            "{sql}"
+        );
         rows(&mut session, &format!("deallocate prepare {name}"));
     }
 
@@ -538,8 +593,15 @@ fn copies_views_children_and_point_gets_of_a_protected_table_like_go() {
         &mut session,
         "create table foreign_key_child(id int primary key, pid INT, INDEX idx_pid (pid),FOREIGN KEY (pid) REFERENCES t1_restore_import(c1) ON DELETE CASCADE)",
     );
-    for protected in ["insert into foreign_key_child values(1, 1)", "update foreign_key_child set pid = 2 where id = 1"] {
-        assert_eq!(refusal(&mut session, protected).as_deref(), protected_restore, "{protected}");
+    for protected in [
+        "insert into foreign_key_child values(1, 1)",
+        "update foreign_key_child set pid = 2 where id = 1",
+    ] {
+        assert_eq!(
+            refusal(&mut session, protected).as_deref(),
+            protected_restore,
+            "{protected}"
+        );
     }
     rows(&mut session, "drop table foreign_key_child");
 
@@ -573,7 +635,11 @@ fn copies_views_children_and_point_gets_of_a_protected_table_like_go() {
     }
     set_table_mode(&stack, "mv_mode_protected", TableMode::IMPORT);
     assert_eq!(
-        refusal(&mut session, "refresh materialized view mv_mode_protected complete out of place").as_deref(),
+        refusal(
+            &mut session,
+            "refresh materialized view mv_mode_protected complete out of place"
+        )
+        .as_deref(),
         Some("8258|Table mv_mode_protected is in mode Import"),
     );
 }
@@ -597,20 +663,31 @@ fn a_shadow_of_a_protected_materialized_view_is_refused_like_go() {
         rows(&mut tk, sql);
     }
     set_table_mode(&stack, "mv_mode_protected", TableMode::IMPORT);
-    let (schema, mv) = stack.factory.catalog_snapshot().table_info_by_name("test", "mv_mode_protected").unwrap();
+    let (schema, mv) = stack
+        .factory
+        .catalog_snapshot()
+        .table_info_by_name("test", "mv_mode_protected")
+        .unwrap();
     let mut shadow = mv.read().clone();
     shadow.id = 0;
     shadow.name = tidb_ast::CiString::new("__mv_shadow_blocked");
     shadow.mode = TableMode::NORMAL;
     shadow.materialized_view = None;
     shadow.materialized_view_base = None;
-    shadow.materialized_view_shadow = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewShadowInfo {
-        source_mview_id: mv.read().id,
-        ..Default::default()
-    }));
+    shadow.materialized_view_shadow = Some(tidb_model::GoShared::new(
+        tidb_model::table::MaterializedViewShadowInfo {
+            source_mview_id: mv.read().id,
+            ..Default::default()
+        },
+    ));
     let ddl = std::sync::Arc::clone(&tk.domain_services().unwrap().ddl);
     let error = ddl
-        .create_materialized_view_shadow_table(schema.read().id, "test", shadow, &tk.ddl_statement_context())
+        .create_materialized_view_shadow_table(
+            schema.read().id,
+            "test",
+            shadow,
+            &tk.ddl_statement_context(),
+        )
         .unwrap_err();
     assert!(error.to_string().contains("is in mode Import"), "{error}");
 }
@@ -632,9 +709,13 @@ fn a_prefetched_point_plan_of_a_protected_table_is_refused_like_go() {
     }
     set_table_mode(&stack, "t_pk_protected", TableMode::IMPORT);
     rows(&mut session, "begin pessimistic");
-    let query = "select v from t_pk_protected where id = 1; update t_pk_protected set v = 2 where id = 1";
+    let query =
+        "select v from t_pk_protected where id = 1; update t_pk_protected set v = 2 where id = 1";
     let statements = session.split_statements(query, true).unwrap();
-    session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap();
+    session
+        .node_conn()
+        .prefetch_point_plan_keys(&statements, query)
+        .unwrap();
     for (index, statement) in statements.iter().enumerate() {
         session.set_point_plan_value(Some(index));
         assert_eq!(

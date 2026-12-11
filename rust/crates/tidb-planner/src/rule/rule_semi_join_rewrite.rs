@@ -15,23 +15,28 @@
 //! Go `pkg/planner/core/rule_semi_join_rewrite.go` and
 //! `logicalop.LogicalJoin.SemiJoinRewrite`.
 
-use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
 use tidb_expr::expr_util::substitute::SubstituteOptions;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::{merge_schema, Schema};
+use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
 
 use tidb_hint::join_hint_flags::REWRITE_SEMI_JOIN as PREFER_REWRITE_SEMI_JOIN;
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_operator_logicalop::aggregation::AGG_FUNC_FIRST_ROW;
 
+use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
-use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalAggregation, LogicalPlan, LogicalProjection, LogicalSelection};
-use tidb_planner_core_base::{PlanError};
+use tidb_planner_core_operator_logicalop::{
+    BaseLogicalPlan, LogicalAggregation, LogicalPlan, LogicalProjection, LogicalSelection,
+};
 
 /// Go `SemiJoinRewriter`.
 pub struct SemiJoinRewriter;
 
-fn rewrite_join(context: &RuleContext<'_>, mut join: tidb_planner_core_operator_logicalop::LogicalJoin) -> LogicalPlan {
+fn rewrite_join(
+    context: &RuleContext<'_>,
+    mut join: tidb_planner_core_operator_logicalop::LogicalJoin,
+) -> LogicalPlan {
     if !matches!(
         join.join_type,
         LogicalJoinType::Semi | LogicalJoinType::LeftOuterSemi
@@ -227,10 +232,10 @@ mod tests {
     use tidb_expr::column::Column;
     use tidb_expr::scalar_function::ScalarFunction;
 
-    use tidb_planner_core_operator_logicalop::plan_context::{HintWarningSink, LogicalOptRule};
     use crate::rule::rule_tests::test_context;
+    use tidb_planner_core_base::PlanIdAllocator;
+    use tidb_planner_core_operator_logicalop::plan_context::{HintWarningSink, LogicalOptRule};
     use tidb_planner_core_operator_logicalop::{LogicalJoin, LogicalTableDual};
-    use tidb_planner_core_base::{PlanIdAllocator};
 
     use super::*;
 
@@ -261,7 +266,10 @@ mod tests {
                 Expression::Column(column(left)),
                 Expression::Column(column(right)),
             ],
-        ).unwrap().into_scalar_function().unwrap()
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap()
     }
 
     fn join(

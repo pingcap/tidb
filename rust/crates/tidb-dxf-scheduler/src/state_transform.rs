@@ -15,8 +15,9 @@
 //! Go `state_transform.go`.
 
 use tidb_dxf::{
-    TaskState, TASK_STATE_CANCELLING, TASK_STATE_FAILED, TASK_STATE_PAUSED, TASK_STATE_PAUSING, TASK_STATE_PENDING,
-    TASK_STATE_RESUMING, TASK_STATE_REVERTED, TASK_STATE_REVERTING, TASK_STATE_RUNNING, TASK_STATE_SUCCEED,
+    TaskState, TASK_STATE_CANCELLING, TASK_STATE_FAILED, TASK_STATE_PAUSED, TASK_STATE_PAUSING,
+    TASK_STATE_PENDING, TASK_STATE_RESUMING, TASK_STATE_REVERTED, TASK_STATE_REVERTING,
+    TASK_STATE_RUNNING, TASK_STATE_SUCCEED,
 };
 
 /// Go `VerifyTaskStateTransform`: whether the task state transform is valid.
@@ -25,11 +26,23 @@ pub fn verify_task_state_transform(from: &TaskState, to: &TaskState) -> bool {
     let rules: &[(TaskState, &[TaskState])] = &[
         (
             TASK_STATE_PENDING,
-            &[TASK_STATE_RUNNING, TASK_STATE_CANCELLING, TASK_STATE_PAUSING, TASK_STATE_SUCCEED, TASK_STATE_FAILED],
+            &[
+                TASK_STATE_RUNNING,
+                TASK_STATE_CANCELLING,
+                TASK_STATE_PAUSING,
+                TASK_STATE_SUCCEED,
+                TASK_STATE_FAILED,
+            ],
         ),
         (
             TASK_STATE_RUNNING,
-            &[TASK_STATE_SUCCEED, TASK_STATE_REVERTING, TASK_STATE_FAILED, TASK_STATE_CANCELLING, TASK_STATE_PAUSING],
+            &[
+                TASK_STATE_SUCCEED,
+                TASK_STATE_REVERTING,
+                TASK_STATE_FAILED,
+                TASK_STATE_CANCELLING,
+                TASK_STATE_PAUSING,
+            ],
         ),
         (TASK_STATE_SUCCEED, &[]),
         (
@@ -52,14 +65,17 @@ pub fn verify_task_state_transform(from: &TaskState, to: &TaskState) -> bool {
         return true;
     }
 
-    rules.iter().find(|(state, _)| state == from).is_some_and(|(_, targets)| targets.contains(to))
+    rules
+        .iter()
+        .find(|(state, _)| state == from)
+        .is_some_and(|(_, targets)| targets.contains(to))
 }
 
 #[cfg(test)]
 mod tests {
     use tidb_dxf::{
-        TASK_STATE_CANCELLING, TASK_STATE_PAUSING, TASK_STATE_PENDING, TASK_STATE_RESUMING, TASK_STATE_REVERTED,
-        TASK_STATE_REVERTING, TASK_STATE_RUNNING, TASK_STATE_SUCCEED,
+        TASK_STATE_CANCELLING, TASK_STATE_PAUSING, TASK_STATE_PENDING, TASK_STATE_RESUMING,
+        TASK_STATE_REVERTED, TASK_STATE_REVERTING, TASK_STATE_RUNNING, TASK_STATE_SUCCEED,
     };
 
     use super::verify_task_state_transform;
@@ -79,7 +95,11 @@ mod tests {
             (TASK_STATE_CANCELLING, TASK_STATE_RUNNING, false),
         ];
         for (old_state, new_state, expect) in test_cases {
-            assert_eq!(verify_task_state_transform(&old_state, &new_state), expect, "{old_state} -> {new_state}");
+            assert_eq!(
+                verify_task_state_transform(&old_state, &new_state),
+                expect,
+                "{old_state} -> {new_state}"
+            );
         }
     }
 }

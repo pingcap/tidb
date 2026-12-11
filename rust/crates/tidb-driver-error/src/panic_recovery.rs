@@ -89,6 +89,9 @@ mod tests {
             std::panic::panic_any(error.clone());
         });
         let expected = ExecError::from(error);
-        assert_eq!(format!("{:?}", recovered.unwrap_err()), format!("{expected:?}"));
+        assert_eq!(
+            format!("{:?}", recovered.unwrap_err()),
+            format!("{expected:?}")
+        );
     }
 }

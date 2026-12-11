@@ -57,7 +57,10 @@ pub(crate) fn remove_locks(mut plan: PhysicalPlan) -> PhysicalPlan {
 }
 
 /// Marks the point get at the end of the single-child chain as locking.
-pub(crate) fn set_point_get_lock(plan: &mut PhysicalPlan, lock: (tidb_planner_core_operator_logicalop::SelectLockType, u64)) {
+pub(crate) fn set_point_get_lock(
+    plan: &mut PhysicalPlan,
+    lock: (tidb_planner_core_operator_logicalop::SelectLockType, u64),
+) {
     match plan {
         PhysicalPlan::PointGet(op) => {
             op.lock = true;
@@ -182,7 +185,10 @@ pub fn eliminate_physical_projection_for_update(
     col_ref_from_update_plan: &std::collections::BTreeSet<i64>,
 ) -> PhysicalPlan {
     let mut disabled = false;
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/DisableProjectionPostOptimization", |value| disabled = value.bool());
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/planner/core/DisableProjectionPostOptimization",
+        |value| disabled = value.bool(),
+    );
     if disabled {
         return plan;
     }
@@ -288,7 +294,10 @@ pub(crate) fn eliminate_projection_preserving_shuffle(
     // projection's schema first (unless this one is empty) ...
     let child = &mut projection.base.children_mut()[0];
     if !projection_schema.is_empty() && matches!(child, PhysicalPlan::Projection(_)) {
-        child.base_mut().base.set_schema(Some(projection_schema.clone()));
+        child
+            .base_mut()
+            .base
+            .set_schema(Some(projection_schema.clone()));
     }
     // ... and only then does a column an UPDATE assignment reads, which the
     // child carries under another identity, keep the projection.
@@ -318,7 +327,10 @@ pub(crate) fn eliminate_projection_preserving_shuffle(
 /// Go postOptimize `enableParallelApply`: an Apply whose inner child clones
 /// runs with the executor concurrency (keeping the outer order when its outer
 /// child requires one), else it warns; inner Apply descendants remain serial.
-pub fn enable_parallel_apply<C: crate::optimizer::OptimizeContext>(ctx: &C, plan: &mut PhysicalPlan) {
+pub fn enable_parallel_apply<C: crate::optimizer::OptimizeContext>(
+    ctx: &C,
+    plan: &mut PhysicalPlan,
+) {
     if let PhysicalPlan::Apply(apply) = plan {
         let outer = 1 - apply.hash_join.inner_child_idx;
         let has_order = apply
@@ -353,7 +365,10 @@ pub fn enable_parallel_apply<C: crate::optimizer::OptimizeContext>(ctx: &C, plan
 /// Go `countStarRewrite` (`optimizer.go:528`): an aggregation of only
 /// `count(constant)` over a single-column full TiFlash scan reads the
 /// narrowest NOT NULL fixed-width column instead of the handle, and counts it.
-pub(crate) fn count_star_rewrite(plan: &mut PhysicalPlan, column_ids: &tidb_planner_core_base::ColumnIdAllocator) {
+pub(crate) fn count_star_rewrite(
+    plan: &mut PhysicalPlan,
+    column_ids: &tidb_planner_core_base::ColumnIdAllocator,
+) {
     count_star_rewrite_internal(plan, column_ids);
     if let PhysicalPlan::TableReader(reader) = plan {
         if let Some(table_plan) = reader.table_plan.as_deref_mut() {
@@ -366,12 +381,23 @@ pub(crate) fn count_star_rewrite(plan: &mut PhysicalPlan, column_ids: &tidb_plan
     }
 }
 
-fn count_star_rewrite_internal(plan: &mut PhysicalPlan, column_ids: &tidb_planner_core_base::ColumnIdAllocator) {
+fn count_star_rewrite_internal(
+    plan: &mut PhysicalPlan,
+    column_ids: &tidb_planner_core_base::ColumnIdAllocator,
+) {
     use tidb_expr::expression::Expression;
     use tidb_planner_core_operator_logicalop::data_source_paths::ResolvedTableScanKind;
     let (agg_funcs, group_by_items, children) = match plan {
-        PhysicalPlan::HashAgg(agg) => (&mut agg.agg_funcs, &agg.group_by_items, agg.base.children_mut()),
-        PhysicalPlan::StreamAgg(agg) => (&mut agg.agg_funcs, &agg.group_by_items, agg.base.children_mut()),
+        PhysicalPlan::HashAgg(agg) => (
+            &mut agg.agg_funcs,
+            &agg.group_by_items,
+            agg.base.children_mut(),
+        ),
+        PhysicalPlan::StreamAgg(agg) => (
+            &mut agg.agg_funcs,
+            &agg.group_by_items,
+            agg.base.children_mut(),
+        ),
         _ => return,
     };
     if !group_by_items.is_empty() || children.len() != 1 {
@@ -395,14 +421,21 @@ fn count_star_rewrite_internal(plan: &mut PhysicalPlan, column_ids: &tidb_planne
     let Some(schema) = scan.base.base.schema() else {
         return;
     };
-    if !full_scan || scan.store_type != tidb_kv::store_type::StoreType::TiFlash || schema.columns.len() != 1 {
+    if !full_scan
+        || scan.store_type != tidb_kv::store_type::StoreType::TiFlash
+        || schema.columns.len() != 1
+    {
         return;
     }
     // Go `rewriteTableScanAndAggArgs`: prefer the narrowest NOT NULL column
     // of the table (`Table.Columns`), else keep the handle or the column the
     // scan reads.
     let current = schema.columns[0].clone();
-    let width = |column: &tidb_expr::column::Column| column.get_static_type().map_or(0, tidb_datatype::FieldType::flen);
+    let width = |column: &tidb_expr::column::Column| {
+        column
+            .get_static_type()
+            .map_or(0, tidb_datatype::FieldType::flen)
+    };
     let mut result = current.clone();
     let mut result_flen = width(&current);
     let mut changed = false;
@@ -410,7 +443,9 @@ fn count_star_rewrite_internal(plan: &mut PhysicalPlan, column_ids: &tidb_planne
         let Some(field_type) = column.get_static_type() else {
             continue;
         };
-        if field_type.is_var_length_type() || !field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL) {
+        if field_type.is_var_length_type()
+            || !field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
+        {
             continue;
         }
         if field_type.flen() < result_flen {

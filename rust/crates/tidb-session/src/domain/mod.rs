@@ -26,34 +26,31 @@ use self::node_config::NodeConfig;
 use self::real_tikv_node::RunConfiguredNodeError;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
-pub mod peer_address;
-pub mod session_api;
-pub mod resultset_source;
-pub mod wire_status;
-pub mod pipeline_session;
-pub mod configured_user_store;
 pub mod auth_identity;
-pub mod native_password;
-pub mod secure_transport;
 pub mod cluster_session_node;
+pub mod cluster_topology;
+pub mod configured_user_store;
 pub mod cross_ks;
 mod cross_ks_ddl;
-pub mod resource_groups_controller;
 pub mod global_config_sync;
-pub mod cluster_topology;
-pub mod serverinfo_etcd;
-pub mod real_tikv_node;
-pub mod unistore_node;
 pub mod mock_store;
+pub mod native_password;
+pub mod peer_address;
+pub mod pipeline_session;
+pub mod real_tikv_node;
+pub mod resource_groups_controller;
+pub mod resultset_source;
+pub mod secure_transport;
+pub mod serverinfo_etcd;
+pub mod session_api;
+pub mod unistore_node;
+pub mod wire_status;
 
 #[cfg(test)]
 use tidb_test_isolation::isolate_process_globals;
 
-
-
-
-use tidb_logutil::{log_recovered_panic, zap_error, zap_stack};
 use tidb_domain_core::node_config;
+use tidb_logutil::{log_recovered_panic, zap_error, zap_stack};
 
 pub use tidb_go_net::join_host_port;
 
@@ -119,8 +116,9 @@ fn open_memory_arbitrator(
     // Go `initGlobalMemArbitrator`: an unlimited server arbitrates the
     // host's memory.
     let limit = if limit == 0 {
-        tidb_memory::mem_total()
-            .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?
+        tidb_memory::mem_total().map_err(|error| {
+            RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string()))
+        })?
     } else {
         limit
     };

@@ -26,7 +26,10 @@ use crate::VarError;
 /// default (its registry value, or what the server set it to at startup, Go
 /// `SetSysVar`).
 fn registry_default(name: &str) -> std::borrow::Cow<'static, str> {
-    crate::sysvar::get_sys_var(name).map_or(std::borrow::Cow::Borrowed(""), crate::sysvar::effective_default_value)
+    crate::sysvar::get_sys_var(name).map_or(
+        std::borrow::Cow::Borrowed(""),
+        crate::sysvar::effective_default_value,
+    )
 }
 
 pub(crate) fn registry_default_collation_for_utf8mb4() -> String {
@@ -94,7 +97,9 @@ fn parse_shard_allocate_step(value: &str) -> u64 {
 }
 
 pub(crate) fn registry_enable_no_backslash_escapes_in_like() -> bool {
-    parse_enable_no_backslash_escapes_in_like(&registry_default("tidb_enable_no_backslash_escapes_in_like"))
+    parse_enable_no_backslash_escapes_in_like(&registry_default(
+        "tidb_enable_no_backslash_escapes_in_like",
+    ))
 }
 
 fn parse_enable_no_backslash_escapes_in_like(value: &str) -> bool {
@@ -106,7 +111,11 @@ pub(crate) fn registry_div_precision_increment() -> u32 {
 }
 
 fn parse_div_precision_increment(value: &str) -> u32 {
-    value.parse::<u32>().ok().filter(|value| *value > 0).unwrap_or(4)
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|value| *value > 0)
+        .unwrap_or(4)
 }
 
 pub(crate) fn registry_windowing_use_high_precision() -> bool {
@@ -138,7 +147,9 @@ pub(crate) fn registry_tidb_opt_join_reorder_threshold() -> i32 {
 }
 
 fn parse_tidb_opt_join_reorder_threshold(value: &str) -> i32 {
-    value.parse::<i32>().unwrap_or(tidb_vardef::defaults::DEF_TIDB_OPT_JOIN_REORDER_THRESHOLD as i32)
+    value
+        .parse::<i32>()
+        .unwrap_or(tidb_vardef::defaults::DEF_TIDB_OPT_JOIN_REORDER_THRESHOLD as i32)
 }
 
 pub(crate) fn registry_default_str_match_selectivity() -> f64 {
@@ -150,7 +161,9 @@ fn parse_default_str_match_selectivity(value: &str) -> f64 {
 }
 
 pub(crate) fn registry_enable_pseudo_for_outdated_stats() -> bool {
-    parse_enable_pseudo_for_outdated_stats(&registry_default("tidb_enable_pseudo_for_outdated_stats"))
+    parse_enable_pseudo_for_outdated_stats(&registry_default(
+        "tidb_enable_pseudo_for_outdated_stats",
+    ))
 }
 
 fn parse_enable_pseudo_for_outdated_stats(value: &str) -> bool {
@@ -162,7 +175,9 @@ pub(crate) fn registry_stats_load_sync_wait() -> u64 {
 }
 
 fn parse_stats_load_sync_wait(value: &str) -> u64 {
-    value.parse::<u64>().unwrap_or(tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_SYNC_WAIT as u64)
+    value
+        .parse::<u64>()
+        .unwrap_or(tidb_vardef::defaults::DEF_TIDB_STATS_LOAD_SYNC_WAIT as u64)
 }
 
 pub(crate) fn registry_opt_index_prune_threshold() -> i32 {
@@ -178,7 +193,9 @@ pub(crate) fn registry_range_max_size() -> i64 {
 }
 
 fn parse_range_max_size(value: &str) -> i64 {
-    value.parse::<i64>().unwrap_or(tidb_vardef::defaults::DEF_TIDB_OPT_RANGE_MAX_SIZE)
+    value
+        .parse::<i64>()
+        .unwrap_or(tidb_vardef::defaults::DEF_TIDB_OPT_RANGE_MAX_SIZE)
 }
 
 pub(crate) fn registry_opt_prefix_index_single_scan() -> bool {
@@ -230,7 +247,9 @@ fn parse_enable_3_stage_distinct_agg(value: &str) -> bool {
 }
 
 pub(crate) fn registry_enable_3_stage_multi_distinct_agg() -> bool {
-    parse_enable_3_stage_multi_distinct_agg(&registry_default("tidb_opt_enable_three_stage_multi_distinct_agg"))
+    parse_enable_3_stage_multi_distinct_agg(&registry_default(
+        "tidb_opt_enable_three_stage_multi_distinct_agg",
+    ))
 }
 
 fn parse_enable_3_stage_multi_distinct_agg(value: &str) -> bool {
@@ -246,7 +265,9 @@ fn parse_tiflash_pre_agg_mode(value: &str) -> String {
 }
 
 pub(crate) fn registry_opt_partial_ordered_index_for_topn() -> String {
-    parse_opt_partial_ordered_index_for_topn(&registry_default("tidb_opt_partial_ordered_index_for_topn"))
+    parse_opt_partial_ordered_index_for_topn(&registry_default(
+        "tidb_opt_partial_ordered_index_for_topn",
+    ))
 }
 
 fn parse_opt_partial_ordered_index_for_topn(value: &str) -> String {
@@ -270,7 +291,9 @@ fn parse_enable_force_inline_cte(value: &str) -> bool {
 }
 
 pub(crate) fn registry_enable_mpp_shared_cte_execution() -> bool {
-    parse_enable_mpp_shared_cte_execution(&registry_default("tidb_opt_enable_mpp_shared_cte_execution"))
+    parse_enable_mpp_shared_cte_execution(&registry_default(
+        "tidb_opt_enable_mpp_shared_cte_execution",
+    ))
 }
 
 fn parse_enable_mpp_shared_cte_execution(value: &str) -> bool {
@@ -294,7 +317,9 @@ fn parse_enable_semi_join_rewrite(value: &str) -> bool {
 }
 
 pub(crate) fn registry_enable_alternative_logical_plans() -> bool {
-    parse_enable_alternative_logical_plans(&registry_default("tidb_opt_enable_alternative_logical_plans"))
+    parse_enable_alternative_logical_plans(&registry_default(
+        "tidb_opt_enable_alternative_logical_plans",
+    ))
 }
 
 fn parse_enable_alternative_logical_plans(value: &str) -> bool {
@@ -302,7 +327,9 @@ fn parse_enable_alternative_logical_plans(value: &str) -> bool {
 }
 
 pub(crate) fn registry_explain_non_evaled_sub_query() -> bool {
-    parse_explain_non_evaled_sub_query(&registry_default("tidb_opt_enable_non_eval_scalar_subquery"))
+    parse_explain_non_evaled_sub_query(&registry_default(
+        "tidb_opt_enable_non_eval_scalar_subquery",
+    ))
 }
 
 fn parse_explain_non_evaled_sub_query(value: &str) -> bool {
@@ -318,7 +345,9 @@ fn parse_set_allow_in_subq_to_join_and_agg(value: &str) -> bool {
 }
 
 pub(crate) fn registry_enable_no_decorrelate_in_select() -> bool {
-    parse_enable_no_decorrelate_in_select(&registry_default("tidb_opt_enable_no_decorrelate_in_select"))
+    parse_enable_no_decorrelate_in_select(&registry_default(
+        "tidb_opt_enable_no_decorrelate_in_select",
+    ))
 }
 
 fn parse_enable_no_decorrelate_in_select(value: &str) -> bool {
@@ -350,7 +379,9 @@ fn parse_constraint_check_in_place(value: &str) -> bool {
 }
 
 pub(crate) fn registry_opt_ordering_idx_sel_ratio() -> f64 {
-    parse_opt_ordering_idx_sel_ratio(&registry_default("tidb_opt_ordering_index_selectivity_ratio"))
+    parse_opt_ordering_idx_sel_ratio(&registry_default(
+        "tidb_opt_ordering_index_selectivity_ratio",
+    ))
 }
 
 fn parse_opt_ordering_idx_sel_ratio(value: &str) -> f64 {
@@ -358,7 +389,9 @@ fn parse_opt_ordering_idx_sel_ratio(value: &str) -> f64 {
 }
 
 pub(crate) fn registry_index_join_max_scan_rows_ratio() -> f64 {
-    parse_index_join_max_scan_rows_ratio(&registry_default("tidb_opt_index_join_max_scan_rows_ratio"))
+    parse_index_join_max_scan_rows_ratio(&registry_default(
+        "tidb_opt_index_join_max_scan_rows_ratio",
+    ))
 }
 
 fn parse_index_join_max_scan_rows_ratio(value: &str) -> f64 {
@@ -366,11 +399,15 @@ fn parse_index_join_max_scan_rows_ratio(value: &str) -> f64 {
 }
 
 pub(crate) fn registry_opt_ordering_idx_sel_thresh() -> f64 {
-    parse_opt_ordering_idx_sel_thresh(&registry_default("tidb_opt_ordering_index_selectivity_threshold"))
+    parse_opt_ordering_idx_sel_thresh(&registry_default(
+        "tidb_opt_ordering_index_selectivity_threshold",
+    ))
 }
 
 fn parse_opt_ordering_idx_sel_thresh(value: &str) -> f64 {
-    value.parse::<f64>().unwrap_or(tidb_vardef::defaults::DEF_TIDB_OPT_ORDERING_IDX_SEL_THRESH)
+    value
+        .parse::<f64>()
+        .unwrap_or(tidb_vardef::defaults::DEF_TIDB_OPT_ORDERING_IDX_SEL_THRESH)
 }
 
 pub(crate) fn registry_allow_projection_push_down() -> bool {
@@ -418,7 +455,9 @@ pub(crate) fn registry_limit_push_down_threshold() -> u64 {
 }
 
 fn parse_limit_push_down_threshold(value: &str) -> u64 {
-    value.parse::<u64>().unwrap_or(tidb_vardef::defaults::DEF_OPT_LIMIT_PUSH_DOWN_THRESHOLD as u64)
+    value
+        .parse::<u64>()
+        .unwrap_or(tidb_vardef::defaults::DEF_OPT_LIMIT_PUSH_DOWN_THRESHOLD as u64)
 }
 
 pub(crate) fn registry_read_staleness() -> i64 {
@@ -438,7 +477,9 @@ fn parse_index_lookup_push_down_policy(value: &str) -> String {
 }
 
 pub(crate) fn registry_tidb_opt_join_reorder_through_proj() -> bool {
-    parse_tidb_opt_join_reorder_through_proj(&registry_default("tidb_opt_join_reorder_through_proj"))
+    parse_tidb_opt_join_reorder_through_proj(&registry_default(
+        "tidb_opt_join_reorder_through_proj",
+    ))
 }
 
 fn parse_tidb_opt_join_reorder_through_proj(value: &str) -> bool {
@@ -478,7 +519,9 @@ fn parse_skip_missing_partition_stats(value: &str) -> bool {
 }
 
 pub(crate) fn registry_optimizer_enable_new_only_full_group_by_check() -> bool {
-    parse_optimizer_enable_new_only_full_group_by_check(&registry_default("tidb_enable_new_only_full_group_by_check"))
+    parse_optimizer_enable_new_only_full_group_by_check(&registry_default(
+        "tidb_enable_new_only_full_group_by_check",
+    ))
 }
 
 fn parse_optimizer_enable_new_only_full_group_by_check(value: &str) -> bool {
@@ -486,7 +529,9 @@ fn parse_optimizer_enable_new_only_full_group_by_check(value: &str) -> bool {
 }
 
 pub(crate) fn registry_enable_auto_increment_in_generated() -> bool {
-    parse_enable_auto_increment_in_generated(&registry_default("tidb_enable_auto_increment_in_generated"))
+    parse_enable_auto_increment_in_generated(&registry_default(
+        "tidb_enable_auto_increment_in_generated",
+    ))
 }
 
 fn parse_enable_auto_increment_in_generated(value: &str) -> bool {
@@ -539,7 +584,10 @@ pub(crate) fn registry_lock_wait_timeout() -> u64 {
 
 fn parse_lock_wait_timeout(value: &str) -> u64 {
     // Go `SetSession`: `s.LockWaitTimeout = lockWaitSec * 1000`.
-    value.parse::<u64>().unwrap_or(tidb_vardef::defaults::DEF_INNODB_LOCK_WAIT_TIMEOUT as u64) * 1000
+    value
+        .parse::<u64>()
+        .unwrap_or(tidb_vardef::defaults::DEF_INNODB_LOCK_WAIT_TIMEOUT as u64)
+        * 1000
 }
 
 pub(crate) fn registry_replica_closest_read_threshold() -> i64 {
@@ -551,7 +599,9 @@ fn parse_replica_closest_read_threshold(value: &str) -> i64 {
 }
 
 pub(crate) fn registry_load_based_replica_read_threshold() -> i64 {
-    parse_load_based_replica_read_threshold(&registry_default("tidb_load_based_replica_read_threshold"))
+    parse_load_based_replica_read_threshold(&registry_default(
+        "tidb_load_based_replica_read_threshold",
+    ))
 }
 
 fn parse_load_based_replica_read_threshold(value: &str) -> i64 {
@@ -579,7 +629,9 @@ pub(crate) fn registry_init_chunk_size() -> usize {
 }
 
 fn parse_init_chunk_size(value: &str) -> usize {
-    value.parse::<usize>().unwrap_or(tidb_vardef::defaults::DEF_INIT_CHUNK_SIZE as usize)
+    value
+        .parse::<usize>()
+        .unwrap_or(tidb_vardef::defaults::DEF_INIT_CHUNK_SIZE as usize)
 }
 
 pub(crate) fn registry_max_chunk_size() -> usize {
@@ -587,7 +639,9 @@ pub(crate) fn registry_max_chunk_size() -> usize {
 }
 
 fn parse_max_chunk_size(value: &str) -> usize {
-    value.parse::<usize>().unwrap_or(tidb_vardef::defaults::DEF_MAX_CHUNK_SIZE as usize)
+    value
+        .parse::<usize>()
+        .unwrap_or(tidb_vardef::defaults::DEF_MAX_CHUNK_SIZE as usize)
 }
 
 pub(crate) fn registry_metric_schema_step() -> i64 {
@@ -595,7 +649,9 @@ pub(crate) fn registry_metric_schema_step() -> i64 {
 }
 
 fn parse_metric_schema_step(value: &str) -> i64 {
-    value.parse::<i64>().unwrap_or(tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_STEP)
+    value
+        .parse::<i64>()
+        .unwrap_or(tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_STEP)
 }
 
 pub(crate) fn registry_metric_schema_range_duration() -> i64 {
@@ -603,7 +659,9 @@ pub(crate) fn registry_metric_schema_range_duration() -> i64 {
 }
 
 fn parse_metric_schema_range_duration(value: &str) -> i64 {
-    value.parse::<i64>().unwrap_or(tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_RANGE_DURATION)
+    value
+        .parse::<i64>()
+        .unwrap_or(tidb_vardef::defaults::DEF_TIDB_METRIC_SCHEMA_RANGE_DURATION)
 }
 
 pub(crate) fn registry_enable_parallel_apply() -> bool {
@@ -627,7 +685,9 @@ pub(crate) fn registry_mem_quota_apply_cache() -> i64 {
 }
 
 fn parse_mem_quota_apply_cache(value: &str) -> i64 {
-    value.parse::<i64>().unwrap_or(tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_APPLY_CACHE)
+    value
+        .parse::<i64>()
+        .unwrap_or(tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_APPLY_CACHE)
 }
 
 pub(crate) fn registry_executor_concurrency() -> usize {
@@ -635,19 +695,24 @@ pub(crate) fn registry_executor_concurrency() -> usize {
 }
 
 pub(crate) fn registry_pipelined_dml_config() -> crate::session_vars::PipelinedDmlConfig {
-    parse_pipelined_dml_resource_policy(registry_default("tidb_pipelined_dml_resource_policy").trim())
-        .unwrap_or_default()
+    parse_pipelined_dml_resource_policy(
+        registry_default("tidb_pipelined_dml_resource_policy").trim(),
+    )
+    .unwrap_or_default()
 }
 
 /// Go `setPipelinedDmlResourcePolicy`'s parse of a trimmed value: `standard`,
 /// `conservative`, or `custom{key=value, ...}` over `concurrency`,
 /// `resolve_concurrency` and `write_throttle_ratio`; `None` is Go's
 /// `ErrWrongValueForVar`.
-fn parse_pipelined_dml_resource_policy(value: &str) -> Option<crate::session_vars::PipelinedDmlConfig> {
+fn parse_pipelined_dml_resource_policy(
+    value: &str,
+) -> Option<crate::session_vars::PipelinedDmlConfig> {
     use tidb_vardef::defaults::{DEFAULT_FLUSH_CONCURRENCY, DEFAULT_RESOLVE_CONCURRENCY};
     use tidb_vardef::tidb_vars::{
-        CONSERVATIVE_FLUSH_CONCURRENCY, CONSERVATIVE_RESOLVE_CONCURRENCY, MAX_PIPELINED_DML_CONCURRENCY,
-        MIN_PIPELINED_DML_CONCURRENCY, STRATEGY_CONSERVATIVE, STRATEGY_CUSTOM, STRATEGY_STANDARD,
+        CONSERVATIVE_FLUSH_CONCURRENCY, CONSERVATIVE_RESOLVE_CONCURRENCY,
+        MAX_PIPELINED_DML_CONCURRENCY, MIN_PIPELINED_DML_CONCURRENCY, STRATEGY_CONSERVATIVE,
+        STRATEGY_CUSTOM, STRATEGY_STANDARD,
     };
     let low_val = value.to_lowercase();
     if low_val == STRATEGY_STANDARD {
@@ -679,9 +744,9 @@ fn parse_pipelined_dml_resource_policy(value: &str) -> Option<crate::session_var
         return None;
     }
     let concurrency = |text: &str| {
-        text.parse::<i64>()
-            .ok()
-            .filter(|concurrency| (MIN_PIPELINED_DML_CONCURRENCY..=MAX_PIPELINED_DML_CONCURRENCY).contains(concurrency))
+        text.parse::<i64>().ok().filter(|concurrency| {
+            (MIN_PIPELINED_DML_CONCURRENCY..=MAX_PIPELINED_DML_CONCURRENCY).contains(concurrency)
+        })
     };
     for raw_param in content.split(',') {
         let param = raw_param.trim();
@@ -689,17 +754,24 @@ fn parse_pipelined_dml_resource_policy(value: &str) -> Option<crate::session_var
             return None;
         }
         // Go `strings.FieldsFunc(param, '=' or ':')`: empty fields vanish.
-        let parts = param.split(['=', ':']).filter(|part| !part.is_empty()).collect::<Vec<_>>();
+        let parts = param
+            .split(['=', ':'])
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
         let [key, text] = parts.as_slice() else {
             return None;
         };
         let (key, text) = (key.trim(), text.trim());
         match key {
             "concurrency" => new_config.pipelined_flush_concurrency = concurrency(text)?,
-            "resolve_concurrency" => new_config.pipelined_resolve_lock_concurrency = concurrency(text)?,
+            "resolve_concurrency" => {
+                new_config.pipelined_resolve_lock_concurrency = concurrency(text)?
+            }
             "write_throttle_ratio" => {
-                new_config.pipelined_write_throttle_ratio =
-                    text.parse::<f64>().ok().filter(|ratio| (0.0..1.0).contains(ratio))?;
+                new_config.pipelined_write_throttle_ratio = text
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|ratio| (0.0..1.0).contains(ratio))?;
             }
             _ => return None,
         }
@@ -708,7 +780,11 @@ fn parse_pipelined_dml_resource_policy(value: &str) -> Option<crate::session_var
 }
 
 fn parse_executor_concurrency(value: &str) -> usize {
-    value.parse::<usize>().ok().filter(|value| *value > 0).unwrap_or(tidb_vardef::defaults::DEF_EXECUTOR_CONCURRENCY as usize)
+    value
+        .parse::<usize>()
+        .ok()
+        .filter(|value| *value > 0)
+        .unwrap_or(tidb_vardef::defaults::DEF_EXECUTOR_CONCURRENCY as usize)
 }
 
 pub(crate) fn registry_hash_agg_partial_concurrency() -> i64 {
@@ -732,7 +808,11 @@ pub(crate) fn registry_ddl_reorg_priority() -> i32 {
 }
 
 fn parse_ddl_reorg_priority(value: &str) -> i32 {
-    match value { "PRIORITY_NORMAL" => 0, "PRIORITY_HIGH" => 2, _ => 1 }
+    match value {
+        "PRIORITY_NORMAL" => 0,
+        "PRIORITY_HIGH" => 2,
+        _ => 1,
+    }
 }
 
 pub(crate) fn registry_mem_arbitrator_wait_averse() -> Option<bool> {
@@ -740,7 +820,11 @@ pub(crate) fn registry_mem_arbitrator_wait_averse() -> Option<bool> {
 }
 
 fn parse_mem_arbitrator_wait_averse(value: &str) -> Option<bool> {
-    match value { "nolimit" => None, "1" => Some(true), _ => Some(false) }
+    match value {
+        "nolimit" => None,
+        "1" => Some(true),
+        _ => Some(false),
+    }
 }
 
 pub(crate) fn registry_mem_arbitrator_query_reserved() -> i64 {
@@ -753,7 +837,10 @@ fn parse_mem_arbitrator_query_reserved(value: &str) -> i64 {
 
 impl SessionVars {
     /// Go `default_collation_for_utf8mb4`'s `SetSession`.
-    pub(crate) fn set_session_default_collation_for_utf8mb4(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_default_collation_for_utf8mb4(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.default_collation_for_utf8mb4 = parse_default_collation_for_utf8mb4(value);
         Ok(())
     }
@@ -777,7 +864,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_ordered_result_mode`'s `SetSession`.
-    pub(crate) fn set_session_enable_stable_result_mode(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_stable_result_mode(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_stable_result_mode = parse_enable_stable_result_mode(value);
         Ok(())
     }
@@ -825,7 +915,10 @@ impl SessionVars {
     }
 
     /// Go `allow_auto_random_explicit_insert`'s `SetSession`.
-    pub(crate) fn set_session_allow_auto_rand_explicit_insert(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_allow_auto_rand_explicit_insert(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.allow_auto_rand_explicit_insert = parse_allow_auto_rand_explicit_insert(value);
         Ok(())
     }
@@ -849,7 +942,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_no_backslash_escapes_in_like`'s `SetSession`.
-    pub(crate) fn set_session_enable_no_backslash_escapes_in_like(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_no_backslash_escapes_in_like(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_no_backslash_escapes_in_like = parse_enable_no_backslash_escapes_in_like(value);
         Ok(())
     }
@@ -861,7 +957,10 @@ impl SessionVars {
     }
 
     /// Go `div_precision_increment`'s `SetSession`.
-    pub(crate) fn set_session_div_precision_increment(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_div_precision_increment(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.div_precision_increment = parse_div_precision_increment(value);
         Ok(())
     }
@@ -873,7 +972,10 @@ impl SessionVars {
     }
 
     /// Go `windowing_use_high_precision`'s `SetSession`.
-    pub(crate) fn set_session_windowing_use_high_precision(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_windowing_use_high_precision(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.windowing_use_high_precision = parse_windowing_use_high_precision(value);
         Ok(())
     }
@@ -885,7 +987,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_pipelined_window_function`'s `SetSession`.
-    pub(crate) fn set_session_enable_pipelined_window_exec(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_pipelined_window_exec(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_pipelined_window_exec = parse_enable_pipelined_window_exec(value);
         Ok(())
     }
@@ -897,7 +1002,10 @@ impl SessionVars {
     }
 
     /// Go `cte_max_recursion_depth`'s `SetSession`.
-    pub(crate) fn set_session_cte_max_recursion_depth(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_cte_max_recursion_depth(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.cte_max_recursion_depth = parse_cte_max_recursion_depth(value);
         Ok(())
     }
@@ -909,7 +1017,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_join_reorder_threshold`'s `SetSession`.
-    pub(crate) fn set_session_tidb_opt_join_reorder_threshold(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tidb_opt_join_reorder_threshold(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.tidb_opt_join_reorder_threshold = parse_tidb_opt_join_reorder_threshold(value);
         Ok(())
     }
@@ -921,7 +1032,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_default_string_match_selectivity`'s `SetSession`.
-    pub(crate) fn set_session_default_str_match_selectivity(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_default_str_match_selectivity(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.default_str_match_selectivity = parse_default_str_match_selectivity(value);
         Ok(())
     }
@@ -933,7 +1047,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_pseudo_for_outdated_stats`'s `SetSession`.
-    pub(crate) fn set_session_enable_pseudo_for_outdated_stats(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_pseudo_for_outdated_stats(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_pseudo_for_outdated_stats = parse_enable_pseudo_for_outdated_stats(value);
         Ok(())
     }
@@ -957,7 +1074,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_index_prune_threshold`'s `SetSession`.
-    pub(crate) fn set_session_opt_index_prune_threshold(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_opt_index_prune_threshold(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.opt_index_prune_threshold = parse_opt_index_prune_threshold(value);
         Ok(())
     }
@@ -977,8 +1097,10 @@ impl SessionVars {
     /// Go `tidb_opt_range_max_count`'s `SetSession`:
     /// `TidbOptInt64(val, DefTiDBOptRangeMaxCount)`.
     pub(crate) fn set_session_range_max_count(&mut self, value: &str) -> Result<(), VarError> {
-        self.range_max_count =
-            crate::varsutil::tidb_opt_int64(value, tidb_vardef::defaults::DEF_TIDB_OPT_RANGE_MAX_COUNT);
+        self.range_max_count = crate::varsutil::tidb_opt_int64(
+            value,
+            tidb_vardef::defaults::DEF_TIDB_OPT_RANGE_MAX_COUNT,
+        );
         Ok(())
     }
 
@@ -995,7 +1117,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_prefix_index_single_scan`'s `SetSession`.
-    pub(crate) fn set_session_opt_prefix_index_single_scan(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_opt_prefix_index_single_scan(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.opt_prefix_index_single_scan = parse_opt_prefix_index_single_scan(value);
         Ok(())
     }
@@ -1007,7 +1132,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_prefer_range_scan`'s `SetSession`.
-    pub(crate) fn set_session_allow_prefer_range_scan(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_allow_prefer_range_scan(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.allow_prefer_range_scan = parse_allow_prefer_range_scan(value);
         Ok(())
     }
@@ -1019,7 +1147,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_use_invisible_indexes`'s `SetSession`.
-    pub(crate) fn set_session_optimizer_use_invisible_indexes(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_optimizer_use_invisible_indexes(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.optimizer_use_invisible_indexes = parse_optimizer_use_invisible_indexes(value);
         Ok(())
     }
@@ -1055,7 +1186,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_three_stage_distinct_agg`'s `SetSession`.
-    pub(crate) fn set_session_enable_3_stage_distinct_agg(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_3_stage_distinct_agg(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_3_stage_distinct_agg = parse_enable_3_stage_distinct_agg(value);
         Ok(())
     }
@@ -1067,7 +1201,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_enable_three_stage_multi_distinct_agg`'s `SetSession`.
-    pub(crate) fn set_session_enable_3_stage_multi_distinct_agg(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_3_stage_multi_distinct_agg(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_3_stage_multi_distinct_agg = parse_enable_3_stage_multi_distinct_agg(value);
         Ok(())
     }
@@ -1091,7 +1228,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_partial_ordered_index_for_topn`'s `SetSession`.
-    pub(crate) fn set_session_opt_partial_ordered_index_for_topn(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_opt_partial_ordered_index_for_topn(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.opt_partial_ordered_index_for_topn = parse_opt_partial_ordered_index_for_topn(value);
         Ok(())
     }
@@ -1103,7 +1243,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_unsafe_substitute`'s `SetSession`.
-    pub(crate) fn set_session_enable_unsafe_substitute(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_unsafe_substitute(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_unsafe_substitute = parse_enable_unsafe_substitute(value);
         Ok(())
     }
@@ -1115,7 +1258,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_force_inline_cte`'s `SetSession`.
-    pub(crate) fn set_session_enable_force_inline_cte(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_force_inline_cte(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_force_inline_cte = parse_enable_force_inline_cte(value);
         Ok(())
     }
@@ -1127,7 +1273,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_enable_mpp_shared_cte_execution`'s `SetSession`.
-    pub(crate) fn set_session_enable_mpp_shared_cte_execution(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_mpp_shared_cte_execution(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_mpp_shared_cte_execution = parse_enable_mpp_shared_cte_execution(value);
         Ok(())
     }
@@ -1139,7 +1288,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_advanced_join_hint`'s `SetSession`.
-    pub(crate) fn set_session_enable_advanced_join_hint(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_advanced_join_hint(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_advanced_join_hint = parse_enable_advanced_join_hint(value);
         Ok(())
     }
@@ -1151,7 +1303,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_enable_semi_join_rewrite`'s `SetSession`.
-    pub(crate) fn set_session_enable_semi_join_rewrite(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_semi_join_rewrite(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_semi_join_rewrite = parse_enable_semi_join_rewrite(value);
         Ok(())
     }
@@ -1163,7 +1318,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_enable_alternative_logical_plans`'s `SetSession`.
-    pub(crate) fn set_session_enable_alternative_logical_plans(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_alternative_logical_plans(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_alternative_logical_plans = parse_enable_alternative_logical_plans(value);
         Ok(())
     }
@@ -1175,7 +1333,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_enable_non_eval_scalar_subquery`'s `SetSession`.
-    pub(crate) fn set_session_explain_non_evaled_sub_query(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_explain_non_evaled_sub_query(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.explain_non_evaled_sub_query = parse_explain_non_evaled_sub_query(value);
         Ok(())
     }
@@ -1187,7 +1348,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_insubq_to_join_and_agg`'s `SetSession`.
-    pub(crate) fn set_session_set_allow_in_subq_to_join_and_agg(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_set_allow_in_subq_to_join_and_agg(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.set_allow_in_subq_to_join_and_agg = parse_set_allow_in_subq_to_join_and_agg(value);
         Ok(())
     }
@@ -1199,7 +1363,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_enable_no_decorrelate_in_select`'s `SetSession`.
-    pub(crate) fn set_session_enable_no_decorrelate_in_select(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_no_decorrelate_in_select(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_no_decorrelate_in_select = parse_enable_no_decorrelate_in_select(value);
         Ok(())
     }
@@ -1222,7 +1389,9 @@ impl SessionVars {
     /// enabled, recorded as relevant to the plan.
     #[must_use]
     pub fn enable_skip_scan(&self) -> bool {
-        crate::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_SKIP_SCAN);
+        crate::relevant_opt::record_relevant_opt_var(
+            tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_SKIP_SCAN,
+        );
         self.enable_skip_scan
     }
 
@@ -1233,7 +1402,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_skew_distinct_agg`'s `SetSession`.
-    pub(crate) fn set_session_enable_skew_distinct_agg(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_skew_distinct_agg(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_skew_distinct_agg = parse_enable_skew_distinct_agg(value);
         Ok(())
     }
@@ -1245,7 +1417,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_enable_advanced_join_reorder`'s `SetSession`.
-    pub(crate) fn set_session_enable_advanced_join_reorder(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_advanced_join_reorder(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_advanced_join_reorder = parse_enable_advanced_join_reorder(value);
         Ok(())
     }
@@ -1257,7 +1432,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_constraint_check_in_place`'s `SetSession`.
-    pub(crate) fn set_session_constraint_check_in_place(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_constraint_check_in_place(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.constraint_check_in_place = parse_constraint_check_in_place(value);
         Ok(())
     }
@@ -1269,7 +1447,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_ordering_index_selectivity_ratio`'s `SetSession`.
-    pub(crate) fn set_session_opt_ordering_idx_sel_ratio(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_opt_ordering_idx_sel_ratio(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.opt_ordering_idx_sel_ratio = parse_opt_ordering_idx_sel_ratio(value);
         Ok(())
     }
@@ -1281,7 +1462,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_index_join_max_scan_rows_ratio`'s `SetSession`.
-    pub(crate) fn set_session_index_join_max_scan_rows_ratio(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_index_join_max_scan_rows_ratio(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.index_join_max_scan_rows_ratio = parse_index_join_max_scan_rows_ratio(value);
         Ok(())
     }
@@ -1293,7 +1477,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_ordering_index_selectivity_threshold`'s `SetSession`.
-    pub(crate) fn set_session_opt_ordering_idx_sel_thresh(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_opt_ordering_idx_sel_thresh(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.opt_ordering_idx_sel_thresh = parse_opt_ordering_idx_sel_thresh(value);
         Ok(())
     }
@@ -1305,7 +1492,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_projection_push_down`'s `SetSession`.
-    pub(crate) fn set_session_allow_projection_push_down(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_allow_projection_push_down(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.allow_projection_push_down = parse_allow_projection_push_down(value);
         Ok(())
     }
@@ -1317,7 +1507,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_distinct_agg_push_down`'s `SetSession`.
-    pub(crate) fn set_session_allow_distinct_agg_push_down(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_allow_distinct_agg_push_down(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.allow_distinct_agg_push_down = parse_allow_distinct_agg_push_down(value);
         Ok(())
     }
@@ -1329,7 +1522,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_cascades_planner`'s `SetSession`.
-    pub(crate) fn set_session_enable_cascades_planner(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_cascades_planner(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_cascades_planner = parse_enable_cascades_planner(value);
         Ok(())
     }
@@ -1353,7 +1549,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_null_aware_anti_join`'s `SetSession`.
-    pub(crate) fn set_session_optimizer_enable_naaj(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_optimizer_enable_naaj(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.optimizer_enable_naaj = parse_optimizer_enable_naaj(value);
         Ok(())
     }
@@ -1365,7 +1564,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_limit_push_down_threshold`'s `SetSession`.
-    pub(crate) fn set_session_limit_push_down_threshold(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_limit_push_down_threshold(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.limit_push_down_threshold = parse_limit_push_down_threshold(value);
         Ok(())
     }
@@ -1389,7 +1591,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_index_lookup_pushdown_policy`'s `SetSession`.
-    pub(crate) fn set_session_index_lookup_push_down_policy(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_index_lookup_push_down_policy(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.index_lookup_push_down_policy = parse_index_lookup_push_down_policy(value);
         Ok(())
     }
@@ -1401,7 +1606,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_join_reorder_through_proj`'s `SetSession`.
-    pub(crate) fn set_session_tidb_opt_join_reorder_through_proj(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tidb_opt_join_reorder_through_proj(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.tidb_opt_join_reorder_through_proj = parse_tidb_opt_join_reorder_through_proj(value);
         Ok(())
     }
@@ -1413,7 +1621,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_opt_join_reorder_through_sel`'s `SetSession`.
-    pub(crate) fn set_session_tidb_opt_join_reorder_through_sel(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tidb_opt_join_reorder_through_sel(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.tidb_opt_join_reorder_through_sel = parse_tidb_opt_join_reorder_through_sel(value);
         Ok(())
     }
@@ -1425,7 +1636,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_outer_join_reorder`'s `SetSession`.
-    pub(crate) fn set_session_enable_outer_join_reorder(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_outer_join_reorder(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_outer_join_reorder = parse_enable_outer_join_reorder(value);
         Ok(())
     }
@@ -1449,7 +1663,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_skip_missing_partition_stats`'s `SetSession`.
-    pub(crate) fn set_session_skip_missing_partition_stats(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_skip_missing_partition_stats(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.skip_missing_partition_stats = parse_skip_missing_partition_stats(value);
         Ok(())
     }
@@ -1461,8 +1678,12 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_new_only_full_group_by_check`'s `SetSession`.
-    pub(crate) fn set_session_optimizer_enable_new_only_full_group_by_check(&mut self, value: &str) -> Result<(), VarError> {
-        self.optimizer_enable_new_only_full_group_by_check = parse_optimizer_enable_new_only_full_group_by_check(value);
+    pub(crate) fn set_session_optimizer_enable_new_only_full_group_by_check(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
+        self.optimizer_enable_new_only_full_group_by_check =
+            parse_optimizer_enable_new_only_full_group_by_check(value);
         Ok(())
     }
 
@@ -1473,7 +1694,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_auto_increment_in_generated`'s `SetSession`.
-    pub(crate) fn set_session_enable_auto_increment_in_generated(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_auto_increment_in_generated(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_auto_increment_in_generated = parse_enable_auto_increment_in_generated(value);
         Ok(())
     }
@@ -1509,7 +1733,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_remove_orderby_in_subquery`'s `SetSession`.
-    pub(crate) fn set_session_remove_orderby_in_subquery(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_remove_orderby_in_subquery(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.remove_orderby_in_subquery = parse_remove_orderby_in_subquery(value);
         Ok(())
     }
@@ -1533,7 +1760,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_rate_limit_action`'s `SetSession`.
-    pub(crate) fn set_session_enabled_rate_limit_action(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enabled_rate_limit_action(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enabled_rate_limit_action = parse_enabled_rate_limit_action(value);
         Ok(())
     }
@@ -1557,7 +1787,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_adaptive_closest_read_threshold`'s `SetSession`.
-    pub(crate) fn set_session_replica_closest_read_threshold(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_replica_closest_read_threshold(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.replica_closest_read_threshold = parse_replica_closest_read_threshold(value);
         Ok(())
     }
@@ -1569,7 +1802,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_load_based_replica_read_threshold`'s `SetSession`.
-    pub(crate) fn set_session_load_based_replica_read_threshold(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_load_based_replica_read_threshold(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.load_based_replica_read_threshold = parse_load_based_replica_read_threshold(value);
         Ok(())
     }
@@ -1581,7 +1817,10 @@ impl SessionVars {
     }
 
     /// Go `tikv_client_read_timeout`'s `SetSession`.
-    pub(crate) fn set_session_tikv_client_read_timeout(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tikv_client_read_timeout(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.tikv_client_read_timeout = parse_tikv_client_read_timeout(value);
         Ok(())
     }
@@ -1593,7 +1832,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_isolation_read_engines`'s `SetSession`.
-    pub(crate) fn set_session_isolation_read_engines(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_isolation_read_engines(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.isolation_read_engines = parse_isolation_read_engines(value);
         Ok(())
     }
@@ -1641,7 +1883,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_metric_query_range_duration`'s `SetSession`.
-    pub(crate) fn set_session_metric_schema_range_duration(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_metric_schema_range_duration(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.metric_schema_range_duration = parse_metric_schema_range_duration(value);
         Ok(())
     }
@@ -1653,7 +1898,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_parallel_apply`'s `SetSession`.
-    pub(crate) fn set_session_enable_parallel_apply(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_enable_parallel_apply(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_parallel_apply = parse_enable_parallel_apply(value);
         Ok(())
     }
@@ -1677,7 +1925,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_mem_quota_apply_cache`'s `SetSession`.
-    pub(crate) fn set_session_mem_quota_apply_cache(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_mem_quota_apply_cache(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.mem_quota_apply_cache = parse_mem_quota_apply_cache(value);
         Ok(())
     }
@@ -1690,14 +1941,20 @@ impl SessionVars {
 
     /// Go `setPipelinedDmlResourcePolicy`, `tidb_pipelined_dml_resource_policy`'s
     /// `SetSession`: a refused value leaves the config as it was.
-    pub(crate) fn set_session_pipelined_dml_resource_policy(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_pipelined_dml_resource_policy(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         let value = value.trim();
-        self.pipelined_dml_config = parse_pipelined_dml_resource_policy(value).ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(&crate::variable_errors::ERR_WRONG_VALUE_FOR_VAR.gen_with_stack_by_args(&[
-                tidb_vardef::tidb_vars::TIDB_PIPELINED_DML_RESOURCE_POLICY.into(),
-                value.to_owned().into(),
-            ]))
-        })?;
+        self.pipelined_dml_config =
+            parse_pipelined_dml_resource_policy(value).ok_or_else(|| {
+                tidb_terror::MysqlError::from_terror(
+                    &crate::variable_errors::ERR_WRONG_VALUE_FOR_VAR.gen_with_stack_by_args(&[
+                        tidb_vardef::tidb_vars::TIDB_PIPELINED_DML_RESOURCE_POLICY.into(),
+                        value.to_owned().into(),
+                    ]),
+                )
+            })?;
         Ok(())
     }
 
@@ -1720,7 +1977,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_hashagg_partial_concurrency`'s `SetSession`.
-    pub(crate) fn set_session_hash_agg_partial_concurrency(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_hash_agg_partial_concurrency(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.hash_agg_partial_concurrency = parse_hash_agg_partial_concurrency(value);
         Ok(())
     }
@@ -1732,7 +1992,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_hashagg_final_concurrency`'s `SetSession`.
-    pub(crate) fn set_session_hash_agg_final_concurrency(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_hash_agg_final_concurrency(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.hash_agg_final_concurrency = parse_hash_agg_final_concurrency(value);
         Ok(())
     }
@@ -1756,7 +2019,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_mem_arbitrator_wait_averse`'s `SetSession`.
-    pub(crate) fn set_session_mem_arbitrator_wait_averse(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_mem_arbitrator_wait_averse(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.mem_arbitrator_wait_averse = parse_mem_arbitrator_wait_averse(value);
         Ok(())
     }
@@ -1768,7 +2034,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_mem_arbitrator_query_reserved`'s `SetSession`.
-    pub(crate) fn set_session_mem_arbitrator_query_reserved(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_mem_arbitrator_query_reserved(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.mem_arbitrator_query_reserved = parse_mem_arbitrator_query_reserved(value);
         Ok(())
     }
@@ -1778,7 +2047,6 @@ impl SessionVars {
     pub const fn mem_arbitrator_query_reserved(&self) -> i64 {
         self.mem_arbitrator_query_reserved
     }
-
 }
 
 #[cfg(test)]
@@ -1798,11 +2066,16 @@ mod tests {
         assert_eq!(vars.mem_arbitrator_wait_averse(), Some(false));
         assert_eq!(vars.lock_wait_timeout(), 50_000);
 
-        vars.set_system("tidb_opt_agg_push_down", "ON".to_owned()).unwrap();
-        vars.set_system("cte_max_recursion_depth", "7".to_owned()).unwrap();
-        vars.set_system("tiflash_hashagg_preaggregation_mode", "auto".to_owned()).unwrap();
-        vars.set_system("tidb_mem_arbitrator_wait_averse", "nolimit".to_owned()).unwrap();
-        vars.set_system("innodb_lock_wait_timeout", "3".to_owned()).unwrap();
+        vars.set_system("tidb_opt_agg_push_down", "ON".to_owned())
+            .unwrap();
+        vars.set_system("cte_max_recursion_depth", "7".to_owned())
+            .unwrap();
+        vars.set_system("tiflash_hashagg_preaggregation_mode", "auto".to_owned())
+            .unwrap();
+        vars.set_system("tidb_mem_arbitrator_wait_averse", "nolimit".to_owned())
+            .unwrap();
+        vars.set_system("innodb_lock_wait_timeout", "3".to_owned())
+            .unwrap();
         assert!(vars.allow_agg_push_down());
         assert_eq!(vars.cte_max_recursion_depth(), 7);
         assert_eq!(vars.tiflash_pre_agg_mode(), "auto");
@@ -1810,7 +2083,8 @@ mod tests {
         assert_eq!(vars.lock_wait_timeout(), 3_000);
 
         let saved = vars.snapshot_system("cte_max_recursion_depth");
-        vars.set_system("cte_max_recursion_depth", "9".to_owned()).unwrap();
+        vars.set_system("cte_max_recursion_depth", "9".to_owned())
+            .unwrap();
         assert_eq!(vars.cte_max_recursion_depth(), 9);
         vars.restore_system(saved);
         assert_eq!(vars.cte_max_recursion_depth(), 7);
@@ -1836,10 +2110,13 @@ mod tests {
         assert!(!vars.bulk_dml_enabled());
         vars.set_system("tidb_dml_type", "bulk".to_owned()).unwrap();
         assert!(vars.bulk_dml_enabled());
-        vars.set_system("tidb_dml_type", "standard".to_owned()).unwrap();
+        vars.set_system("tidb_dml_type", "standard".to_owned())
+            .unwrap();
         assert!(!vars.bulk_dml_enabled());
         // not supported yet.
-        assert!(vars.set_system("tidb_dml_type", "bulk(10)".to_owned()).is_err());
+        assert!(vars
+            .set_system("tidb_dml_type", "bulk(10)".to_owned())
+            .is_err());
 
         // Basic policy tests
         assert_eq!(config(&vars), (128, 8, 0.0));
@@ -1862,7 +2139,11 @@ mod tests {
         set(&mut vars, "custom{concurrency:64,write_throttle_ratio:0.4}").unwrap();
         assert_eq!((config(&vars).0, config(&vars).2), (64, 0.4));
         // Test whitespace handling
-        set(&mut vars, "  custom  {  concurrency  =  64  ,  write_throttle_ratio  =  0.4  }  ").unwrap();
+        set(
+            &mut vars,
+            "  custom  {  concurrency  =  64  ,  write_throttle_ratio  =  0.4  }  ",
+        )
+        .unwrap();
         assert_eq!((config(&vars).0, config(&vars).2), (64, 0.4));
         // Test case insensitivity
         set(&mut vars, "CUSTOM{CONCURRENCY=64,WRITE_THROTTLE_RATIO=0.4}").unwrap();

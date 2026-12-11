@@ -292,10 +292,12 @@ impl ResultEncoder {
     pub fn encode_data_owned(&self, src: Vec<u8>) -> Result<Vec<u8>, ResultEncoderError> {
         Ok(match self.data_encoding()? {
             Encoding::Binary => src,
-            encoding => encoding
-                .transform_owned(src, TransformOp::ENCODE_REPLACE)
-                .into_parts()
-                .0,
+            encoding => {
+                encoding
+                    .transform_owned(src, TransformOp::ENCODE_REPLACE)
+                    .into_parts()
+                    .0
+            }
         })
     }
 

@@ -23,8 +23,8 @@
 //! `t2(a, b)` is ambiguous, while `VALUES(col)` reads the target's columns
 //! only.
 
-use tidb_planner_core_operator_physicalop::InsertSelectOutput;
 use std::collections::BTreeMap;
+use tidb_planner_core_operator_physicalop::InsertSelectOutput;
 
 use tidb_ast::{Expr, InsertStmt, QueryStmt, SelectField, SelectStmt};
 use tidb_datatype::{Datum, FieldName, FieldType, FieldTypeCode};
@@ -34,12 +34,12 @@ use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_hack::go_to_lower;
 
-use tidb_infoschema::table_source::TableSource;
 use super::insert_values::InsertTarget;
 use super::marker::MarkerKind;
 use super::{ClauseCode, PlanBuilder};
-use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalTableDual};
+use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalTableDual};
 
 pub use tidb_planner_core_operator_physicalop::OnDuplicateAssign;
 
@@ -316,7 +316,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         target_names: &[FieldName],
     ) -> Result<Option<usize>, PlanError> {
         let offset = super::find_field_name(target_names, &assignment.col).ok_or_else(|| {
-            PlanError::from(tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[tidb_hack::go_to_lower(assignment.col.join(".")).into(), "field list".into()]))
+            PlanError::from(
+                tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                    tidb_hack::go_to_lower(assignment.col.join(".")).into(),
+                    "field list".into(),
+                ]),
+            )
         })?;
         if target.generated[offset] {
             let same = match &assignment.value {
@@ -329,7 +334,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             if same {
                 return Ok(None);
             }
-            return Err(PlanError::from(tidb_plannererrors::ERR_BAD_GENERATED_COLUMN.gen_with_stack_by_args(&[(target.columns[offset].0.clone()).into(), (target.table.clone()).into()])));
+            return Err(PlanError::from(
+                tidb_plannererrors::ERR_BAD_GENERATED_COLUMN.gen_with_stack_by_args(&[
+                    (target.columns[offset].0.clone()).into(),
+                    (target.table.clone()).into(),
+                ]),
+            ));
         }
         Ok(Some(offset))
     }
@@ -366,7 +376,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         collect_references(value, &mut references);
         for path in &references.values {
             if super::find_field_name(&names[..target_len], path).is_none() {
-                return Err(PlanError::from(tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[tidb_hack::go_to_lower(path.join(".")).into(), "field list".into()])));
+                return Err(PlanError::from(
+                    tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                        tidb_hack::go_to_lower(path.join(".")).into(),
+                        "field list".into(),
+                    ]),
+                ));
             }
         }
         let saved_clause = self.cur_clause;

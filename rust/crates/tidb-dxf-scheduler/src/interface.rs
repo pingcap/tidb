@@ -37,7 +37,10 @@ pub trait TaskManager: SessionExecutor + tidb_dxf_storage::TaskCleanupInfoGetter
     ///
     /// # Errors
     /// The query failed.
-    fn get_top_no_need_resource_tasks(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>>;
+    fn get_top_no_need_resource_tasks(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<Vec<TaskBase>>;
     /// Go `GetAllTasks`.
     ///
     /// # Errors
@@ -48,7 +51,10 @@ pub trait TaskManager: SessionExecutor + tidb_dxf_storage::TaskCleanupInfoGetter
     ///
     /// # Errors
     /// The query failed.
-    fn get_active_task_counts_by_keyspace(&self, ctx: &tidb_gocontext::Context) -> Result<tidb_dxf_storage::ActiveTaskSummary>;
+    fn get_active_task_counts_by_keyspace(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<tidb_dxf_storage::ActiveTaskSummary>;
     /// Go `GetAllSubtasks`.
     ///
     /// # Errors
@@ -100,17 +106,35 @@ pub trait TaskManager: SessionExecutor + tidb_dxf_storage::TaskCleanupInfoGetter
     ///
     /// # Errors
     /// The statement failed.
-    fn fail_task(&self, ctx: &tidb_gocontext::Context, task_id: i64, current_state: &TaskState, task_err: Option<&(dyn StdError + 'static)>) -> Result<()>;
+    fn fail_task(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        current_state: &TaskState,
+        task_err: Option<&(dyn StdError + 'static)>,
+    ) -> Result<()>;
     /// Go `RevertTask`.
     ///
     /// # Errors
     /// The statement failed.
-    fn revert_task(&self, ctx: &tidb_gocontext::Context, task_id: i64, task_state: &TaskState, task_err: Option<&(dyn StdError + 'static)>) -> Result<()>;
+    fn revert_task(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        task_state: &TaskState,
+        task_err: Option<&(dyn StdError + 'static)>,
+    ) -> Result<()>;
     /// Go `AwaitingResolveTask`.
     ///
     /// # Errors
     /// The statement failed.
-    fn awaiting_resolve_task(&self, ctx: &tidb_gocontext::Context, task_id: i64, task_state: &TaskState, task_err: Option<&(dyn StdError + 'static)>) -> Result<()>;
+    fn awaiting_resolve_task(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        task_state: &TaskState,
+        task_err: Option<&(dyn StdError + 'static)>,
+    ) -> Result<()>;
     /// Go `RevertedTask`.
     ///
     /// # Errors
@@ -126,7 +150,8 @@ pub trait TaskManager: SessionExecutor + tidb_dxf_storage::TaskCleanupInfoGetter
     /// # Errors
     /// The task changed, or a statement failed.
     fn pause_task_on_error(
-        &self, ctx: &tidb_gocontext::Context,
+        &self,
+        ctx: &tidb_gocontext::Context,
         task_id: i64,
         task_state: &TaskState,
         step: Step,
@@ -156,13 +181,21 @@ pub trait TaskManager: SessionExecutor + tidb_dxf_storage::TaskCleanupInfoGetter
     ///
     /// # Errors
     /// A statement failed.
-    fn switch_task_step(&self, ctx: &tidb_gocontext::Context, task: &Task, next_state: &TaskState, next_step: Step, subtasks: &[Subtask]) -> Result<()>;
+    fn switch_task_step(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task: &Task,
+        next_state: &TaskState,
+        next_step: Step,
+        subtasks: &[Subtask],
+    ) -> Result<()>;
     /// Go `SwitchTaskStepInBatch`.
     ///
     /// # Errors
     /// The subtasks are unstable, or a statement failed.
     fn switch_task_step_in_batch(
-        &self, ctx: &tidb_gocontext::Context,
+        &self,
+        ctx: &tidb_gocontext::Context,
         task: &Task,
         next_state: &TaskState,
         next_step: Step,
@@ -172,28 +205,45 @@ pub trait TaskManager: SessionExecutor + tidb_dxf_storage::TaskCleanupInfoGetter
     ///
     /// # Errors
     /// The statement failed.
-    fn switch_task_step_after_prepare(&self, ctx: &tidb_gocontext::Context, task: &Task) -> Result<bool>;
+    fn switch_task_step_after_prepare(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task: &Task,
+    ) -> Result<bool>;
     /// Go `GetUsedSlotsOnNodes`.
     ///
     /// # Errors
     /// The query failed.
-    fn get_used_slots_on_nodes(&self, ctx: &tidb_gocontext::Context) -> Result<HashMap<String, isize>>;
+    fn get_used_slots_on_nodes(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<HashMap<String, isize>>;
     /// Go `GetActiveSubtasks`.
     ///
     /// # Errors
     /// The query failed.
-    fn get_active_subtasks(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<Vec<SubtaskBase>>;
+    fn get_active_subtasks(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+    ) -> Result<Vec<SubtaskBase>>;
     /// Go `GetSubtaskCntGroupByStates`.
     ///
     /// # Errors
     /// The query failed.
-    fn get_subtask_cnt_group_by_states(&self, ctx: &tidb_gocontext::Context, task_id: i64, step: Step) -> Result<HashMap<SubtaskState, i64>>;
+    fn get_subtask_cnt_group_by_states(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        step: Step,
+    ) -> Result<HashMap<SubtaskState, i64>>;
     /// Go `GetSubtaskStateCntAndErrorsByStep`.
     ///
     /// # Errors
     /// The query failed.
     fn get_subtask_state_cnt_and_errors_by_step(
-        &self, ctx: &tidb_gocontext::Context,
+        &self,
+        ctx: &tidb_gocontext::Context,
         task_id: i64,
         step: Step,
     ) -> Result<(HashMap<SubtaskState, i64>, Vec<SubtaskError>)>;
@@ -211,35 +261,60 @@ pub trait TaskManager: SessionExecutor + tidb_dxf_storage::TaskCleanupInfoGetter
     ///
     /// # Errors
     /// The query failed.
-    fn get_subtask_errors(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<Vec<Option<SubtaskError>>>;
+    fn get_subtask_errors(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+    ) -> Result<Vec<Option<SubtaskError>>>;
     /// Go `UpdateSubtasksExecIDs`.
     ///
     /// # Errors
     /// The transaction failed.
-    fn update_subtasks_exec_ids(&self, ctx: &tidb_gocontext::Context, subtasks: &[SubtaskBase]) -> Result<()>;
+    fn update_subtasks_exec_ids(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        subtasks: &[SubtaskBase],
+    ) -> Result<()>;
     /// Go `GetAllSubtasksByStepAndState`.
     ///
     /// # Errors
     /// The query failed.
-    fn get_all_subtasks_by_step_and_state(&self, ctx: &tidb_gocontext::Context, task_id: i64, step: Step, state: &SubtaskState) -> Result<Vec<Subtask>>;
+    fn get_all_subtasks_by_step_and_state(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        step: Step,
+        state: &SubtaskState,
+    ) -> Result<Vec<Subtask>>;
     /// Go `GetAllSubtaskSummaryByStep`.
     ///
     /// # Errors
     /// The query failed.
-    fn get_all_subtask_summary_by_step(&self, ctx: &tidb_gocontext::Context, task_id: i64, step: Step) -> Result<Vec<SubtaskSummary>>;
+    fn get_all_subtask_summary_by_step(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        step: Step,
+    ) -> Result<Vec<SubtaskSummary>>;
 }
 
 impl TaskManager for tidb_dxf_storage::TaskManager {
     fn get_top_unfinished_tasks(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>> {
         Self::get_top_unfinished_tasks(self, ctx)
     }
-    fn get_top_no_need_resource_tasks(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>> {
+    fn get_top_no_need_resource_tasks(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<Vec<TaskBase>> {
         Self::get_top_no_need_resource_tasks(self, ctx)
     }
     fn get_all_tasks(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>> {
         Self::get_all_tasks(self, ctx)
     }
-    fn get_active_task_counts_by_keyspace(&self, ctx: &tidb_gocontext::Context) -> Result<tidb_dxf_storage::ActiveTaskSummary> {
+    fn get_active_task_counts_by_keyspace(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<tidb_dxf_storage::ActiveTaskSummary> {
         Self::get_active_task_counts_by_keyspace(self, ctx)
     }
     fn get_all_subtasks(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<SubtaskBase>> {
@@ -269,13 +344,31 @@ impl TaskManager for tidb_dxf_storage::TaskManager {
     fn cancel_task(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
         Self::cancel_task(self, ctx, task_id)
     }
-    fn fail_task(&self, ctx: &tidb_gocontext::Context, task_id: i64, current_state: &TaskState, task_err: Option<&(dyn StdError + 'static)>) -> Result<()> {
+    fn fail_task(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        current_state: &TaskState,
+        task_err: Option<&(dyn StdError + 'static)>,
+    ) -> Result<()> {
         Self::fail_task(self, ctx, task_id, current_state, task_err)
     }
-    fn revert_task(&self, ctx: &tidb_gocontext::Context, task_id: i64, task_state: &TaskState, task_err: Option<&(dyn StdError + 'static)>) -> Result<()> {
+    fn revert_task(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        task_state: &TaskState,
+        task_err: Option<&(dyn StdError + 'static)>,
+    ) -> Result<()> {
         Self::revert_task(self, ctx, task_id, task_state, task_err)
     }
-    fn awaiting_resolve_task(&self, ctx: &tidb_gocontext::Context, task_id: i64, task_state: &TaskState, task_err: Option<&(dyn StdError + 'static)>) -> Result<()> {
+    fn awaiting_resolve_task(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        task_state: &TaskState,
+        task_err: Option<&(dyn StdError + 'static)>,
+    ) -> Result<()> {
         Self::awaiting_resolve_task(self, ctx, task_id, task_state, task_err)
     }
     fn reverted_task(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
@@ -285,7 +378,8 @@ impl TaskManager for tidb_dxf_storage::TaskManager {
         Self::pause_task(self, ctx, task_key)
     }
     fn pause_task_on_error(
-        &self, ctx: &tidb_gocontext::Context,
+        &self,
+        ctx: &tidb_gocontext::Context,
         task_id: i64,
         task_state: &TaskState,
         step: Step,
@@ -305,11 +399,19 @@ impl TaskManager for tidb_dxf_storage::TaskManager {
     fn succeed_task(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
         Self::succeed_task(self, ctx, task_id)
     }
-    fn switch_task_step(&self, ctx: &tidb_gocontext::Context, task: &Task, next_state: &TaskState, next_step: Step, subtasks: &[Subtask]) -> Result<()> {
+    fn switch_task_step(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task: &Task,
+        next_state: &TaskState,
+        next_step: Step,
+        subtasks: &[Subtask],
+    ) -> Result<()> {
         Self::switch_task_step(self, ctx, task, next_state, next_step, subtasks)
     }
     fn switch_task_step_in_batch(
-        &self, ctx: &tidb_gocontext::Context,
+        &self,
+        ctx: &tidb_gocontext::Context,
         task: &Task,
         next_state: &TaskState,
         next_step: Step,
@@ -317,20 +419,37 @@ impl TaskManager for tidb_dxf_storage::TaskManager {
     ) -> Result<()> {
         Self::switch_task_step_in_batch(self, ctx, task, next_state, next_step, subtasks)
     }
-    fn switch_task_step_after_prepare(&self, ctx: &tidb_gocontext::Context, task: &Task) -> Result<bool> {
+    fn switch_task_step_after_prepare(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task: &Task,
+    ) -> Result<bool> {
         Self::switch_task_step_after_prepare(self, ctx, task)
     }
-    fn get_used_slots_on_nodes(&self, ctx: &tidb_gocontext::Context) -> Result<HashMap<String, isize>> {
+    fn get_used_slots_on_nodes(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<HashMap<String, isize>> {
         Self::get_used_slots_on_nodes(self, ctx)
     }
-    fn get_active_subtasks(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<Vec<SubtaskBase>> {
+    fn get_active_subtasks(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+    ) -> Result<Vec<SubtaskBase>> {
         Self::get_active_subtasks(self, ctx, task_id)
     }
-    fn get_subtask_cnt_group_by_states(&self, ctx: &tidb_gocontext::Context, task_id: i64, step: Step) -> Result<HashMap<SubtaskState, i64>> {
+    fn get_subtask_cnt_group_by_states(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        step: Step,
+    ) -> Result<HashMap<SubtaskState, i64>> {
         Self::get_subtask_cnt_group_by_states(self, ctx, task_id, step)
     }
     fn get_subtask_state_cnt_and_errors_by_step(
-        &self, ctx: &tidb_gocontext::Context,
+        &self,
+        ctx: &tidb_gocontext::Context,
         task_id: i64,
         step: Step,
     ) -> Result<(HashMap<SubtaskState, i64>, Vec<SubtaskError>)> {
@@ -342,16 +461,35 @@ impl TaskManager for tidb_dxf_storage::TaskManager {
     fn cancel_paused_subtasks(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<()> {
         Self::cancel_paused_subtasks(self, ctx, task_id)
     }
-    fn get_subtask_errors(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<Vec<Option<SubtaskError>>> {
+    fn get_subtask_errors(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+    ) -> Result<Vec<Option<SubtaskError>>> {
         Self::get_subtask_errors(self, ctx, task_id)
     }
-    fn update_subtasks_exec_ids(&self, ctx: &tidb_gocontext::Context, subtasks: &[SubtaskBase]) -> Result<()> {
+    fn update_subtasks_exec_ids(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        subtasks: &[SubtaskBase],
+    ) -> Result<()> {
         Self::update_subtasks_exec_ids(self, ctx, subtasks)
     }
-    fn get_all_subtasks_by_step_and_state(&self, ctx: &tidb_gocontext::Context, task_id: i64, step: Step, state: &SubtaskState) -> Result<Vec<Subtask>> {
+    fn get_all_subtasks_by_step_and_state(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        step: Step,
+        state: &SubtaskState,
+    ) -> Result<Vec<Subtask>> {
         Self::get_all_subtasks_by_step_and_state(self, ctx, task_id, step, state)
     }
-    fn get_all_subtask_summary_by_step(&self, ctx: &tidb_gocontext::Context, task_id: i64, step: Step) -> Result<Vec<SubtaskSummary>> {
+    fn get_all_subtask_summary_by_step(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        step: Step,
+    ) -> Result<Vec<SubtaskSummary>> {
         Self::get_all_subtask_summary_by_step(self, ctx, task_id, step)
     }
 }
@@ -403,7 +541,11 @@ pub trait Extension: Send + Sync {
     ///
     /// # Errors
     /// The instances cannot be decided.
-    fn get_eligible_instances(&self, ctx: &tidb_gocontext::Context, task: &Task) -> std::result::Result<Vec<String>, Error>;
+    fn get_eligible_instances(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task: &Task,
+    ) -> std::result::Result<Vec<String>, Error>;
 
     /// Go `IsRetryableErr`: whether an error met in the scheduler is
     /// retryable.
@@ -434,7 +576,11 @@ pub trait Extension: Send + Sync {
     ///
     /// # Errors
     /// The modification does not apply.
-    fn modify_meta(&self, old_meta: &[u8], modifies: &[tidb_dxf::Modification]) -> std::result::Result<Vec<u8>, Error>;
+    fn modify_meta(
+        &self,
+        old_meta: &[u8],
+        modifies: &[tidb_dxf::Modification],
+    ) -> std::result::Result<Vec<u8>, Error>;
 }
 
 /// Go `Param`: what a scheduler is created with.
@@ -477,27 +623,41 @@ impl Param {
 }
 
 /// Go `schedulerFactoryFn`: creates a task type's scheduler.
-pub type SchedulerFactoryFn =
-    std::sync::Arc<dyn Fn(&tidb_gocontext::Context, Task, Param) -> std::sync::Arc<dyn crate::Scheduler> + Send + Sync>;
+pub type SchedulerFactoryFn = std::sync::Arc<
+    dyn Fn(&tidb_gocontext::Context, Task, Param) -> std::sync::Arc<dyn crate::Scheduler>
+        + Send
+        + Sync,
+>;
 
 /// Go `schedulerFactoryMap`.
-static SCHEDULER_FACTORY_MAP: std::sync::LazyLock<std::sync::RwLock<HashMap<tidb_dxf::TaskType, SchedulerFactoryFn>>> =
-    std::sync::LazyLock::new(Default::default);
+static SCHEDULER_FACTORY_MAP: std::sync::LazyLock<
+    std::sync::RwLock<HashMap<tidb_dxf::TaskType, SchedulerFactoryFn>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// Go `RegisterSchedulerFactory`: registers the scheduler factory of a task
 /// type, normally before the server starts.
 pub fn register_scheduler_factory(task_type: tidb_dxf::TaskType, ctor: SchedulerFactoryFn) {
-    SCHEDULER_FACTORY_MAP.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(task_type, ctor);
+    SCHEDULER_FACTORY_MAP
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(task_type, ctor);
 }
 
 /// Go `getSchedulerFactory`.
 pub(crate) fn get_scheduler_factory(task_type: &tidb_dxf::TaskType) -> Option<SchedulerFactoryFn> {
-    SCHEDULER_FACTORY_MAP.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(task_type).cloned()
+    SCHEDULER_FACTORY_MAP
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(task_type)
+        .cloned()
 }
 
 /// Go `ClearSchedulerFactory`: only used in test.
 pub fn clear_scheduler_factory() {
-    SCHEDULER_FACTORY_MAP.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    SCHEDULER_FACTORY_MAP
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }
 
 /// Go `Cleaner`: the cleanup of a finished task.
@@ -507,7 +667,11 @@ pub trait Cleaner: Send + Sync {
     ///
     /// # Errors
     /// The cleanup failed.
-    fn clean(&self, ctx: &tidb_gocontext::Context, task: &mut Task) -> std::result::Result<(), Error>;
+    fn clean(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task: &mut Task,
+    ) -> std::result::Result<(), Error>;
 
     /// Go's `cleaner.(BatchCleaner)` assertion.
     fn as_batch_cleaner(&self) -> Option<&dyn BatchCleaner> {
@@ -525,15 +689,20 @@ pub trait BatchCleaner: Cleaner {
     ///
     /// # Errors
     /// The cleanup failed.
-    fn batch_clean(&self, ctx: &tidb_gocontext::Context, tasks: &mut [Task]) -> std::result::Result<(), Error>;
+    fn batch_clean(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        tasks: &mut [Task],
+    ) -> std::result::Result<(), Error>;
 }
 
 /// Go `cleanerFactoryFn`.
 pub type CleanerFactoryFn = std::sync::Arc<dyn Fn() -> std::sync::Arc<dyn Cleaner> + Send + Sync>;
 
 /// Go `cleanerFactoryMap`.
-static CLEANER_FACTORY_MAP: std::sync::LazyLock<std::sync::RwLock<HashMap<tidb_dxf::TaskType, CleanerFactoryFn>>> =
-    std::sync::LazyLock::new(Default::default);
+static CLEANER_FACTORY_MAP: std::sync::LazyLock<
+    std::sync::RwLock<HashMap<tidb_dxf::TaskType, CleanerFactoryFn>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// Go `CleanUpRoutine`: the pre-`Cleaner` cleanup contract, kept for task
 /// types not yet migrated; new code implements [`Cleaner`].
@@ -542,7 +711,11 @@ pub trait CleanUpRoutine: Send + Sync {
     ///
     /// # Errors
     /// The cleanup failed.
-    fn clean_up(&self, ctx: &tidb_gocontext::Context, task: &mut Task) -> std::result::Result<(), Error>;
+    fn clean_up(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task: &mut Task,
+    ) -> std::result::Result<(), Error>;
 
     /// Go's `legacy.(BatchCleanUpRoutine)` assertion.
     fn as_batch_clean_up_routine(&self) -> Option<&dyn BatchCleanUpRoutine> {
@@ -556,25 +729,42 @@ pub trait BatchCleanUpRoutine: CleanUpRoutine {
     ///
     /// # Errors
     /// The cleanup failed.
-    fn clean_up_batch(&self, ctx: &tidb_gocontext::Context, tasks: &mut [Task]) -> std::result::Result<(), Error>;
+    fn clean_up_batch(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        tasks: &mut [Task],
+    ) -> std::result::Result<(), Error>;
 }
 
 /// Go `legacyCleanerAdapter` and `legacyBatchCleanerAdapter`.
 struct LegacyCleanerAdapter(std::sync::Arc<dyn CleanUpRoutine>);
 
 impl Cleaner for LegacyCleanerAdapter {
-    fn clean(&self, ctx: &tidb_gocontext::Context, task: &mut Task) -> std::result::Result<(), Error> {
+    fn clean(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task: &mut Task,
+    ) -> std::result::Result<(), Error> {
         self.0.clean_up(ctx, task)
     }
 
     fn as_batch_cleaner(&self) -> Option<&dyn BatchCleaner> {
-        self.0.as_batch_clean_up_routine().map(|_| self as &dyn BatchCleaner)
+        self.0
+            .as_batch_clean_up_routine()
+            .map(|_| self as &dyn BatchCleaner)
     }
 }
 
 impl BatchCleaner for LegacyCleanerAdapter {
-    fn batch_clean(&self, ctx: &tidb_gocontext::Context, tasks: &mut [Task]) -> std::result::Result<(), Error> {
-        self.0.as_batch_clean_up_routine().expect("adapted as a batch cleaner").clean_up_batch(ctx, tasks)
+    fn batch_clean(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        tasks: &mut [Task],
+    ) -> std::result::Result<(), Error> {
+        self.0
+            .as_batch_clean_up_routine()
+            .expect("adapted as a batch cleaner")
+            .clean_up_batch(ctx, tasks)
     }
 }
 
@@ -586,7 +776,9 @@ pub fn register_scheduler_clean_up_factory(
 ) {
     register_cleaner_factory(
         task_type,
-        std::sync::Arc::new(move || std::sync::Arc::new(LegacyCleanerAdapter(ctor())) as std::sync::Arc<dyn Cleaner>),
+        std::sync::Arc::new(move || {
+            std::sync::Arc::new(LegacyCleanerAdapter(ctor())) as std::sync::Arc<dyn Cleaner>
+        }),
     );
 }
 
@@ -598,15 +790,25 @@ pub fn clear_scheduler_clean_up_factory() {
 /// Go `RegisterCleanerFactory`: registers the cleaner factory of a task
 /// type.
 pub fn register_cleaner_factory(task_type: tidb_dxf::TaskType, ctor: CleanerFactoryFn) {
-    CLEANER_FACTORY_MAP.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(task_type, ctor);
+    CLEANER_FACTORY_MAP
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(task_type, ctor);
 }
 
 /// Go `getCleanerFactory`.
 pub(crate) fn get_cleaner_factory(task_type: &tidb_dxf::TaskType) -> Option<CleanerFactoryFn> {
-    CLEANER_FACTORY_MAP.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(task_type).cloned()
+    CLEANER_FACTORY_MAP
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(task_type)
+        .cloned()
 }
 
 /// Go `ClearCleanerFactory`: only used in test.
 pub fn clear_cleaner_factory() {
-    CLEANER_FACTORY_MAP.write().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    CLEANER_FACTORY_MAP
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
 }

@@ -28,14 +28,21 @@ impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for FakeEtcd {
     }
     fn get_prefix(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
         let map = self.0.lock().unwrap();
-        Ok(map.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect())
+        Ok(map
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect())
     }
     fn delete(&self, key: &str) -> Result<(), String> {
         self.0.lock().unwrap().remove(key);
         Ok(())
     }
     fn put(&self, key: &str, value: &[u8]) -> Result<(), String> {
-        self.0.lock().unwrap().insert(key.to_owned(), value.to_vec());
+        self.0
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), value.to_vec());
         Ok(())
     }
     fn delete_prefix(&self, prefix: &str) -> Result<(), String> {
@@ -45,12 +52,29 @@ impl tidb_domain_serverinfo::serverinfo_syncer::EtcdOps for FakeEtcd {
 }
 
 fn table(stack: &UnistoreClusterStack, name: &str) -> tidb_table::tables::TableCommon {
-    let info = stack.factory.catalog.get_latest().v2().unwrap().table_by_name("test", name, None).unwrap().info.clone();
+    let info = stack
+        .factory
+        .catalog
+        .get_latest()
+        .v2()
+        .unwrap()
+        .table_by_name("test", name, None)
+        .unwrap()
+        .info
+        .clone();
     let meta = info.read().clone();
-    tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).unwrap()
+    tidb_table::table_from_meta::table_from_meta(
+        &meta,
+        &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+    )
+    .unwrap()
 }
 
-fn controller(stack: &UnistoreClusterStack, path: &str, source_type: &str) -> importer::LoadDataController {
+fn controller(
+    stack: &UnistoreClusterStack,
+    path: &str,
+    source_type: &str,
+) -> importer::LoadDataController {
     let table = table(stack, "t");
     let plan = importer::Plan {
         db_name: "test".to_owned(),
@@ -67,7 +91,10 @@ fn controller(stack: &UnistoreClusterStack, path: &str, source_type: &str) -> im
 
 fn assert_pre_check_failed(result: Result<(), tidb_driver_error::DriverError>, contains: &str) {
     let error = result.unwrap_err();
-    assert!(error.equal(&tidb_exeerrors::ERR_LOAD_DATA_PRE_CHECK_FAILED), "{error:?}");
+    assert!(
+        error.equal(&tidb_exeerrors::ERR_LOAD_DATA_PRE_CHECK_FAILED),
+        "{error:?}"
+    );
     let text = error.to_mysql_error().error_string();
     assert!(text.contains(contains), "{text}");
 }

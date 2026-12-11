@@ -30,7 +30,8 @@ fn build_pb_ctx<'a>(
         expr_ctx: ctx,
         tiflash_fast_scan: ctx.tiflash_fast_scan(),
         tiflash_fine_grained_shuffle_batch_size: statement.tiflash_fine_grained_shuffle_batch_size,
-        group_concat_max_len: match tidb_exprctx::Columns::sysvar(ctx, None, "group_concat_max_len") {
+        group_concat_max_len: match tidb_exprctx::Columns::sysvar(ctx, None, "group_concat_max_len")
+        {
             Some(tidb_datatype::Datum::UInt(max_len)) => max_len,
             _ => tidb_vardef::defaults::DEF_GROUP_CONCAT_MAX_LEN,
         },
@@ -106,7 +107,9 @@ pub(crate) fn construct_dag_req(
 
 /// A plan error as Go's `errors.Trace` hands it on: a terror keeps its code
 /// and an expression error its typed identity.
-pub(crate) fn plan_exec_error(error: tidb_planner_core_base::PlanError) -> tidb_driver_error::ExecError {
+pub(crate) fn plan_exec_error(
+    error: tidb_planner_core_base::PlanError,
+) -> tidb_driver_error::ExecError {
     match error.kind() {
         tidb_planner_core_base::PlanErrorKind::Mysql(error) => {
             tidb_driver_error::ExecError::Mysql(error.clone())

@@ -18,13 +18,10 @@
 use tidb_jemalloc as _;
 
 use tidb_vardef::{
-    is_mdl_enabled, is_read_only_var_in_next_gen,
-    plan_replayer_file_retention_time, set_enable_mdl, set_plan_replayer_file_retention_time,
-    tidb_vars::TIDB_DDL_DISK_QUOTA,
-    tidb_vars::TIDB_DDL_ENABLE_FAST_REORG,
-    tidb_vars::TIDB_DDL_REORG_MAX_WRITE_SPEED,
-    tidb_vars::TIDB_ENABLE_DIST_TASK,
-    tidb_vars::TIDB_ENABLE_MDL,
+    is_mdl_enabled, is_read_only_var_in_next_gen, plan_replayer_file_retention_time,
+    set_enable_mdl, set_plan_replayer_file_retention_time, tidb_vars::TIDB_DDL_DISK_QUOTA,
+    tidb_vars::TIDB_DDL_ENABLE_FAST_REORG, tidb_vars::TIDB_DDL_REORG_MAX_WRITE_SPEED,
+    tidb_vars::TIDB_ENABLE_DIST_TASK, tidb_vars::TIDB_ENABLE_MDL,
     tidb_vars::TIDB_MAX_DIST_TASK_NODES,
 };
 

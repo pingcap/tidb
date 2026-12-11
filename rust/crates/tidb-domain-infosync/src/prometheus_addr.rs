@@ -119,7 +119,11 @@ impl PrometheusState {
     /// Go `InfoSyncer.getPrometheusAddr`.
     fn read_prometheus_addr(&mut self) -> Result<String, PrometheusAddrError> {
         // Get PD servers info.
-        let pd_addrs = self.etcd.as_ref().map(|etcd| etcd.endpoints()).unwrap_or_default();
+        let pd_addrs = self
+            .etcd
+            .as_ref()
+            .map(|etcd| etcd.endpoints())
+            .unwrap_or_default();
         let (Some(etcd), Some(pd_addr)) = (&self.etcd, pd_addrs.first()) else {
             return Err(PrometheusAddrError::Other("pd unavailable".to_owned()));
         };
@@ -170,7 +174,11 @@ fn compose_url(address: &str, path: &str, security: &ClusterSecurity) -> String 
     if address.starts_with("http://") || address.starts_with("https://") {
         return format!("{address}{path}");
     }
-    let schema = if security.is_tls_enabled() { "https" } else { "http" };
+    let schema = if security.is_tls_enabled() {
+        "https"
+    } else {
+        "http"
+    };
     format!("{schema}://{address}{path}")
 }
 
@@ -194,7 +202,10 @@ mod tests {
         }
 
         fn get(&self, key: &str, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
-            assert_eq!((key, timeout), ("/topology/prometheus", Duration::from_secs(1)));
+            assert_eq!(
+                (key, timeout),
+                ("/topology/prometheus", Duration::from_secs(1))
+            );
             self.gets.fetch_add(1, Ordering::Relaxed);
             Ok(self.value.clone())
         }
@@ -237,15 +248,27 @@ mod tests {
     #[test]
     fn a_node_without_pd_has_no_prometheus_like_go() {
         let unavailable = Err(PrometheusAddrError::Other("pd unavailable".to_owned()));
-        assert_eq!(PrometheusState::default().read_prometheus_addr(), unavailable);
-        assert_eq!(state(Vec::new(), None).0.read_prometheus_addr(), unavailable);
+        assert_eq!(
+            PrometheusState::default().read_prometheus_addr(),
+            unavailable
+        );
+        assert_eq!(
+            state(Vec::new(), None).0.read_prometheus_addr(),
+            unavailable
+        );
     }
 
     #[test]
     fn pds_metric_storage_is_the_address_and_etcd_is_not_read_like_go() {
-        let address = pd(r#"{"pd-server":{"metric-storage":"http://10.0.1.2:9090"}}"#, 1);
+        let address = pd(
+            r#"{"pd-server":{"metric-storage":"http://10.0.1.2:9090"}}"#,
+            1,
+        );
         let (mut state, etcd) = state(vec![address], Some(r#"{"ip":"1.1.1.1","port":1}"#));
-        assert_eq!(state.read_prometheus_addr().unwrap(), "http://10.0.1.2:9090");
+        assert_eq!(
+            state.read_prometheus_addr().unwrap(),
+            "http://10.0.1.2:9090"
+        );
         assert_eq!(etcd.gets.load(Ordering::Relaxed), 0);
         assert_eq!(state.prometheus_addr, "http://10.0.1.2:9090");
         assert!(state.modify_time.is_some());
@@ -258,7 +281,10 @@ mod tests {
             vec![format!("http://{address}")],
             Some(r#"{"ip":"10.0.1.3","binary_path":"/bin/prometheus","port":9091}"#),
         );
-        assert_eq!(state.read_prometheus_addr().unwrap(), "http://10.0.1.3:9091");
+        assert_eq!(
+            state.read_prometheus_addr().unwrap(),
+            "http://10.0.1.3:9091"
+        );
         let (mut v6, _) = super::tests::state(vec![address], Some(r#"{"ip":"::1","port":9091}"#));
         assert_eq!(v6.read_prometheus_addr().unwrap(), "http://[::1]:9091");
     }

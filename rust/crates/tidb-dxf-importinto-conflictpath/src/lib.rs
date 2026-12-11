@@ -19,7 +19,10 @@ pub const STORAGE_PREFIX: &str = "conflicted-rows/";
 /// not under `<task-id>/`, which the global-sort cleanup deletes.
 #[must_use]
 pub fn new_file_name_prefix(task_id: i64, subtask_id: i64) -> String {
-    format!("{STORAGE_DIR}/{task_id}/{subtask_id}-{}", uuid::Uuid::new_v4())
+    format!(
+        "{STORAGE_DIR}/{task_id}/{subtask_id}-{}",
+        uuid::Uuid::new_v4()
+    )
 }
 
 #[cfg(test)]
@@ -27,7 +30,11 @@ mod tests {
     #[test]
     fn prefix_layout() {
         let p = super::new_file_name_prefix(7, 30);
-        let rest = p.strip_prefix(super::STORAGE_PREFIX).unwrap().strip_prefix("7/30-").unwrap();
+        let rest = p
+            .strip_prefix(super::STORAGE_PREFIX)
+            .unwrap()
+            .strip_prefix("7/30-")
+            .unwrap();
         assert!(uuid::Uuid::parse_str(rest).is_ok(), "{p}");
     }
 }

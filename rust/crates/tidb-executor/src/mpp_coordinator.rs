@@ -23,8 +23,8 @@ use std::collections::VecDeque;
 
 use tidb_kv::{MppStreamResponse, QueryResponseError, QueryResultSubset};
 
-use crate::StatementMemory;
 use crate::recovery_handler::{RecoveryHandler, RecoveryInfo};
+use crate::StatementMemory;
 
 fn mpp_memory_error(memory: &StatementMemory) -> Result<(), QueryResponseError> {
     memory.check().map_err(|error| {
@@ -110,7 +110,8 @@ impl MppGatherResponse for MppTaskResponses {
 }
 
 /// Reopens a gather for a recovery attempt.
-pub type MppReopen = Box<dyn FnMut() -> Result<Box<dyn MppGatherResponse>, QueryResponseError> + Send>;
+pub type MppReopen =
+    Box<dyn FnMut() -> Result<Box<dyn MppGatherResponse>, QueryResponseError> + Send>;
 pub use crate::recovery_handler::MppRecover;
 
 /// Go `ExecutorWithRetry`: recovers an mpp error if possible and retries the
@@ -153,7 +154,12 @@ impl ExecutorWithRetry {
         #[allow(unused_mut)]
         let mut enable_mpp_recovery = disagg_tiflash_with_auto_scaler && !allow_tiflash_fallback;
 
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/mpp_recovery_test_mock_enable").is_some() && !allow_tiflash_fallback {
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/executor/internal/mpp/mpp_recovery_test_mock_enable",
+        )
+        .is_some()
+            && !allow_tiflash_fallback
+        {
             enable_mpp_recovery = true;
         }
 
@@ -195,9 +201,12 @@ impl ExecutorWithRetry {
             let mut resp = self.coord.next();
 
             // Mock recovery n times.
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/mpp_recovery_test_max_err_times")
-                .is_some_and(|force_err_cnt| i64::from(self.mpp_err_recovery.recovery_cnt()) < force_err_cnt.int())
-            {
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/executor/internal/mpp/mpp_recovery_test_max_err_times",
+            )
+            .is_some_and(|force_err_cnt| {
+                i64::from(self.mpp_err_recovery.recovery_cnt()) < force_err_cnt.int()
+            }) {
                 resp = Err(QueryResponseError::Source("mock mpp error".to_owned()));
             }
 
@@ -242,10 +251,15 @@ impl ExecutorWithRetry {
             }
         }
 
-        if let Some(num) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/mpp_recovery_test_hold_size") {
+        if let Some(num) = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/executor/internal/mpp/mpp_recovery_test_hold_size",
+        ) {
             // Note: this failpoint only execute once.
             let cur_rows = self.mpp_err_recovery.num_hold_resp();
-            assert!(cur_rows as i64 == num.int(), "unexpected holding rows, cur: {cur_rows}");
+            assert!(
+                cur_rows as i64 == num.int(),
+                "unexpected holding rows, cur: {cur_rows}"
+            );
         }
         Ok(())
     }
@@ -594,13 +608,19 @@ mod recovery_tests {
             .into(),
             node_count: 3,
         };
-        assert_eq!(streams.close(), Err(QueryResponseError::Source("first".into())));
+        assert_eq!(
+            streams.close(),
+            Err(QueryResponseError::Source("first".into()))
+        );
         assert_eq!(closed.load(SeqCst), 5);
         let mut streams = MppTaskResponses {
             streams: [failing("drained")].into(),
             node_count: 1,
         };
-        assert_eq!(streams.next(), Err(QueryResponseError::Source("drained".into())));
+        assert_eq!(
+            streams.next(),
+            Err(QueryResponseError::Source("drained".into()))
+        );
     }
 
     #[test]

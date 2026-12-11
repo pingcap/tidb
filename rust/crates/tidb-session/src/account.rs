@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use crate::*;
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 
 impl Session {
     /// Go `checkPasswordReusePolicy` reads `mysql.password_history` itself
@@ -49,9 +49,14 @@ impl Session {
     /// Go `NotifyUpdatePrivilege(users)` from an account executor: once the
     /// statement's system session commits ([`Session::with_account_service`]),
     /// or at once for an executor that writes no system session.
-    pub(crate) fn notify_update_privilege(&mut self, users: Vec<String>) -> Result<(), DriverError> {
+    pub(crate) fn notify_update_privilege(
+        &mut self,
+        users: Vec<String>,
+    ) -> Result<(), DriverError> {
         if self.account_sql.is_some() {
-            self.pending_privilege_users.get_or_insert_with(Vec::new).extend(users);
+            self.pending_privilege_users
+                .get_or_insert_with(Vec::new)
+                .extend(users);
             return Ok(());
         }
         match self.domain_services.as_ref() {
@@ -87,8 +92,8 @@ impl Session {
             },
         );
         self.append_restricted_sql_warnings();
-        let loaded =
-            loaded.map_err(|error| DriverError::unsupported(format!("FLUSH PRIVILEGES: {error}")))?;
+        let loaded = loaded
+            .map_err(|error| DriverError::unsupported(format!("FLUSH PRIVILEGES: {error}")))?;
         registry.replace_from(&tidb_privilege::load::registry_from_cluster(&loaded).registry);
         Ok(())
     }

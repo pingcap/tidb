@@ -36,10 +36,10 @@ fn json_comparison_parses_an_explicit_cast_string_as_a_document() {
     // pkg/expression/builtin_compare.go::generateCmpSigs clears
     // ParseToJSONFlag on non-column JSON operands. Therefore the explicit
     // cast contributes the JSON string "1", not the JSON number 1.
-    use tidb_exprctx::context::NoColumns;
     use crate::column_resolver::{rewrite_expr_resolved, ColumnResolver};
     use tidb_ast::{QueryStmt, SelectField, Stmt};
     use tidb_datatype::{BinaryJSON, FieldType, FieldTypeCode};
+    use tidb_exprctx::context::NoColumns;
 
     assert_eq!(chunk_e("cast('1' as json)"), "JSON:1");
 

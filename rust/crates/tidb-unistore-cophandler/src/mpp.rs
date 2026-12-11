@@ -31,10 +31,13 @@ use tidb_unistore_dbreader::DbReader;
 
 use crate::eval_context::RequestEvalContext;
 use crate::mpp_exec::{
-    AggExec, BaseMppExec, ExecDetail, ExpandExec, IndexLookUpExec, IndexScanExec, LimitExec, MppExec, ProjExec,
-    RangeCounts, SelExec, SharedPaging, TableRowDecoder, TableScanExec, TopNExec,
+    AggExec, BaseMppExec, ExecDetail, ExpandExec, IndexLookUpExec, IndexScanExec, LimitExec,
+    MppExec, ProjExec, RangeCounts, SelExec, SharedPaging, TableRowDecoder, TableScanExec,
+    TopNExec,
 };
-use crate::{convert_expr_with_context, field_type_from_pb_column, RegionAggregator, SimpleExpr, TopNSpec};
+use crate::{
+    convert_expr_with_context, field_type_from_pb_column, RegionAggregator, SimpleExpr, TopNSpec,
+};
 
 /// Go `ErrExecutorNotSupportedMsg`.
 pub(crate) const ERR_EXECUTOR_NOT_SUPPORTED_MSG: &str = "executor not supported: ";
@@ -123,7 +126,11 @@ fn body<'b, T>(body: Option<&'b T>, name: &str) -> Result<&'b T, String> {
 }
 
 impl<'a> MppExecBuilder<'a> {
-    fn base(&self, children: Vec<Box<dyn MppExec<'a> + 'a>>, field_types: Vec<FieldType>) -> BaseMppExec<'a> {
+    fn base(
+        &self,
+        children: Vec<Box<dyn MppExec<'a> + 'a>>,
+        field_types: Vec<FieldType>,
+    ) -> BaseMppExec<'a> {
         BaseMppExec {
             sctx: Arc::clone(&self.sctx),
             children,
@@ -135,7 +142,8 @@ impl<'a> MppExecBuilder<'a> {
     /// The request's session context over `child`'s output schema, which
     /// Go's builders hand `convertToExprs` / `PBToExpr`.
     fn child_ctx(&self, child: &dyn MppExec<'a>) -> Arc<RequestEvalContext> {
-        self.sctx.with_column_types(child.get_field_types().to_vec())
+        self.sctx
+            .with_column_types(child.get_field_types().to_vec())
     }
 
     /// Go `buildMPPTableScan`.
@@ -152,14 +160,20 @@ impl<'a> MppExecBuilder<'a> {
     }
 
     /// Go `buildIndexLookUp`.
-    fn build_index_look_up(&mut self, pb: &tipb::IndexLookUp) -> Result<IndexLookUpExec<'a>, String> {
+    fn build_index_look_up(
+        &mut self,
+        pb: &tipb::IndexLookUp,
+    ) -> Result<IndexLookUpExec<'a>, String> {
         self.in_build_index_look_up = true;
         let built = self.build_index_look_up_inner(pb);
         self.in_build_index_look_up = false;
         built
     }
 
-    fn build_index_look_up_inner(&mut self, pb: &tipb::IndexLookUp) -> Result<IndexLookUpExec<'a>, String> {
+    fn build_index_look_up_inner(
+        &mut self,
+        pb: &tipb::IndexLookUp,
+    ) -> Result<IndexLookUpExec<'a>, String> {
         if pb.children.len() != 2 {
             return Err("IndexLookUp should have two children".to_owned());
         }
@@ -212,7 +226,8 @@ impl<'a> MppExecBuilder<'a> {
     ) -> Result<TableScanExec<'a>, String> {
         let ranges = extract_kv_ranges(&self.key_ranges, false)?;
         let field_types = pb.columns.iter().map(field_type_from_pb_column).collect();
-        let decoder = TableRowDecoder::new(&pb.columns, &pb.primary_column_ids, self.sctx.zone.clone());
+        let decoder =
+            TableRowDecoder::new(&pb.columns, &pb.primary_column_ids, self.sctx.zone.clone());
         Ok(TableScanExec::new(
             Arc::clone(&self.sctx),
             field_types,
@@ -354,7 +369,9 @@ impl<'a> MppExecBuilder<'a> {
             .collect();
         // adding groupingID uint64|not-null as last one field types.
         let mut grouping_id_field_type = FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
-        grouping_id_field_type.set_flag(tidb_datatype::FieldTypeFlags::NOT_NULL | tidb_datatype::FieldTypeFlags::UNSIGNED);
+        grouping_id_field_type.set_flag(
+            tidb_datatype::FieldTypeFlags::NOT_NULL | tidb_datatype::FieldTypeFlags::UNSIGNED,
+        );
         mutated_field_types.push(grouping_id_field_type);
         Ok(ExpandExec {
             base: self.base(vec![child], mutated_field_types),
@@ -450,11 +467,16 @@ impl<'a> MppExecBuilder<'a> {
     }
 
     fn mpp_ctx(&self) -> Result<Arc<crate::mpp_task::MppCtx>, String> {
-        self.mpp_ctx.clone().ok_or_else(|| "an exchange runs only in an MPP task".to_owned())
+        self.mpp_ctx
+            .clone()
+            .ok_or_else(|| "an exchange runs only in an MPP task".to_owned())
     }
 
     /// Go `buildMPPExchangeSender`.
-    fn build_mpp_exchange_sender(&mut self, pb: &tipb::ExchangeSender) -> Result<crate::mpp_exec::ExchSenderExec<'a>, String> {
+    fn build_mpp_exchange_sender(
+        &mut self,
+        pb: &tipb::ExchangeSender,
+    ) -> Result<crate::mpp_exec::ExchSenderExec<'a>, String> {
         let child = self.build_mpp_executor(body(pb.child.as_deref(), "child")?)?;
         let field_types = child.get_field_types().to_vec();
         let mpp_ctx = self.mpp_ctx()?;
@@ -467,9 +489,11 @@ impl<'a> MppExecBuilder<'a> {
                 if partition_key.tp() != tipb::ExprType::ColumnRef {
                     return Err("Hash key must be column type".to_owned());
                 }
-                let (_, offset) = tidb_codec::decode_int(partition_key.val.as_deref().unwrap_or_default())
-                    .map_err(|err| format!("{err:?}"))?;
-                let offset = usize::try_from(offset).map_err(|_| "Hash key must be column type".to_owned())?;
+                let (_, offset) =
+                    tidb_codec::decode_int(partition_key.val.as_deref().unwrap_or_default())
+                        .map_err(|err| format!("{err:?}"))?;
+                let offset = usize::try_from(offset)
+                    .map_err(|_| "Hash key must be column type".to_owned())?;
                 hash_key_offsets.push(offset);
                 hash_key_types.push(field_types[offset].clone());
             }
@@ -478,8 +502,12 @@ impl<'a> MppExecBuilder<'a> {
         let mut tunnels = Vec::with_capacity(pb.encoded_task_meta.len());
         for task_meta in &pb.encoded_task_meta {
             use prost::Message;
-            let target_task = tidb_proto::mpp::TaskMeta::decode(task_meta.as_slice()).map_err(|err| err.to_string())?;
-            let tunnel = Arc::new(crate::mpp_task::ExchangerTunnel::new(mpp_ctx.task_handler.meta.clone(), target_task));
+            let target_task = tidb_proto::mpp::TaskMeta::decode(task_meta.as_slice())
+                .map_err(|err| err.to_string())?;
+            let tunnel = Arc::new(crate::mpp_task::ExchangerTunnel::new(
+                mpp_ctx.task_handler.meta.clone(),
+                target_task,
+            ));
             tunnels.push(Arc::clone(&tunnel));
             mpp_ctx.task_handler.register_tunnel(tunnel)?;
         }
@@ -494,8 +522,15 @@ impl<'a> MppExecBuilder<'a> {
     }
 
     /// Go `buildMPPExchangeReceiver`.
-    fn build_mpp_exchange_receiver(&mut self, pb: &tipb::ExchangeReceiver) -> Result<crate::mpp_exec::ExchRecvExec<'a>, String> {
-        let field_types = pb.field_types.iter().map(tidb_expr::distsql_builtin::pb_type_to_field_type).collect();
+    fn build_mpp_exchange_receiver(
+        &mut self,
+        pb: &tipb::ExchangeReceiver,
+    ) -> Result<crate::mpp_exec::ExchRecvExec<'a>, String> {
+        let field_types = pb
+            .field_types
+            .iter()
+            .map(tidb_expr::distsql_builtin::pb_type_to_field_type)
+            .collect();
         Ok(crate::mpp_exec::ExchRecvExec {
             base: self.base(Vec::new(), field_types),
             exchange_receiver: pb.clone(),
@@ -506,7 +541,11 @@ impl<'a> MppExecBuilder<'a> {
     }
 
     /// Go `buildMPPJoin`.
-    fn build_mpp_join(&mut self, pb: &tipb::Join, children: &[tipb::Executor]) -> Result<crate::mpp_exec::JoinExec<'a>, String> {
+    fn build_mpp_join(
+        &mut self,
+        pb: &tipb::Join,
+        children: &[tipb::Executor],
+    ) -> Result<crate::mpp_exec::JoinExec<'a>, String> {
         let [left, right] = children else {
             return Err("a join has two children".to_owned());
         };
@@ -531,16 +570,28 @@ impl<'a> MppExecBuilder<'a> {
             if key.tp() != tipb::ExprType::ColumnRef {
                 return Err("a join key must be a column".to_owned());
             }
-            let (_, index) = tidb_codec::decode_int(key.val.as_deref().unwrap_or_default()).map_err(|err| format!("{err:?}"))?;
+            let (_, index) = tidb_codec::decode_int(key.val.as_deref().unwrap_or_default())
+                .map_err(|err| format!("{err:?}"))?;
             usize::try_from(index).map_err(|_| "a join key must be a column".to_owned())
         };
         let left_key = column_index(pb.left_join_keys.first())?;
         let right_key = column_index(pb.right_join_keys.first())?;
-        let inner_idx = usize::try_from(pb.inner_idx()).map_err(|_| "a join's inner index".to_owned())?;
+        let inner_idx =
+            usize::try_from(pb.inner_idx()).map_err(|_| "a join's inner index".to_owned())?;
         let (build_key, probe_key, build_key_tp, probe_key_tp) = if inner_idx == 1 {
-            (right_key, left_key, right_types[right_key].clone(), left_types[left_key].clone())
+            (
+                right_key,
+                left_key,
+                right_types[right_key].clone(),
+                left_types[left_key].clone(),
+            )
         } else {
-            (left_key, right_key, left_types[left_key].clone(), right_types[right_key].clone())
+            (
+                left_key,
+                right_key,
+                left_types[left_key].clone(),
+                right_types[right_key].clone(),
+            )
         };
         let mut com_key_tp = tidb_datatype::agg_field_type(&[probe_key_tp, build_key_tp]);
         if com_key_tp.code() == tidb_datatype::FieldTypeCode::NewDecimal {
@@ -574,12 +625,12 @@ impl<'a> MppExecBuilder<'a> {
             tipb::ExecType::TypeTableScan => {
                 Box::new(self.build_mpp_table_scan(body(exec.tbl_scan.as_ref(), "tbl_scan")?)?)
             }
-            tipb::ExecType::TypeAggregation | tipb::ExecType::TypeStreamAgg => Box::new(
-                self.build_mpp_agg(body(exec.aggregation.as_deref(), "aggregation")?)?,
-            ),
-            tipb::ExecType::TypeProjection => Box::new(
-                self.build_mpp_proj(body(exec.projection.as_deref(), "projection")?)?,
-            ),
+            tipb::ExecType::TypeAggregation | tipb::ExecType::TypeStreamAgg => {
+                Box::new(self.build_mpp_agg(body(exec.aggregation.as_deref(), "aggregation")?)?)
+            }
+            tipb::ExecType::TypeProjection => {
+                Box::new(self.build_mpp_proj(body(exec.projection.as_deref(), "projection")?)?)
+            }
             tipb::ExecType::TypeSelection => {
                 Box::new(self.build_mpp_sel(body(exec.selection.as_deref(), "selection")?)?)
             }
@@ -592,23 +643,28 @@ impl<'a> MppExecBuilder<'a> {
             tipb::ExecType::TypeTopN => {
                 Box::new(self.build_top_n(body(exec.top_n.as_deref(), "topN")?)?)
             }
-            tipb::ExecType::TypePartitionTableScan => Box::new(self.build_mpp_partition_table_scan(
-                body(exec.partition_table_scan.as_ref(), "partition_table_scan")?,
+            tipb::ExecType::TypePartitionTableScan => {
+                Box::new(self.build_mpp_partition_table_scan(body(
+                    exec.partition_table_scan.as_ref(),
+                    "partition_table_scan",
+                )?)?)
+            }
+            tipb::ExecType::TypeExchangeSender => Box::new(self.build_mpp_exchange_sender(
+                body(exec.exchange_sender.as_deref(), "exchange_sender")?,
             )?),
-            tipb::ExecType::TypeExchangeSender => Box::new(
-                self.build_mpp_exchange_sender(body(exec.exchange_sender.as_deref(), "exchange_sender")?)?,
-            ),
-            tipb::ExecType::TypeExchangeReceiver => Box::new(
-                self.build_mpp_exchange_receiver(body(exec.exchange_receiver.as_ref(), "exchange_receiver")?)?,
-            ),
+            tipb::ExecType::TypeExchangeReceiver => Box::new(self.build_mpp_exchange_receiver(
+                body(exec.exchange_receiver.as_ref(), "exchange_receiver")?,
+            )?),
             tipb::ExecType::TypeJoin => {
                 let join = body(exec.join.as_ref(), "join")?;
                 Box::new(self.build_mpp_join(join, &join.children)?)
             }
-            tipb::ExecType::TypeExpand => Box::new(self.build_expand(body(exec.expand.as_deref(), "expand")?)?),
-            tipb::ExecType::TypeIndexLookUp => {
-                Box::new(self.build_index_look_up(body(exec.index_lookup.as_ref(), "index_lookup")?)?)
+            tipb::ExecType::TypeExpand => {
+                Box::new(self.build_expand(body(exec.expand.as_deref(), "expand")?)?)
             }
+            tipb::ExecType::TypeIndexLookUp => Box::new(
+                self.build_index_look_up(body(exec.index_lookup.as_ref(), "index_lookup")?)?,
+            ),
             _ => return Err(format!("{ERR_EXECUTOR_NOT_SUPPORTED_MSG}{tp:?}")),
         })
     }

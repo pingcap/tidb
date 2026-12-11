@@ -23,7 +23,9 @@ use tidb_proto::resource_manager as rmpb;
 use tidb_sqlescape::SqlArg;
 
 use crate::manager::Manager;
-use crate::syncer::{RUNAWAY_WATCH_DONE_FULL_TABLE_NAME, RUNAWAY_WATCH_FULL_TABLE_NAME, SYSTEM_SCHEMA};
+use crate::syncer::{
+    RUNAWAY_WATCH_DONE_FULL_TABLE_NAME, RUNAWAY_WATCH_FULL_TABLE_NAME, SYSTEM_SCHEMA,
+};
 use crate::{SessionPool, SqlSession};
 
 const MAX_ID_RETRIES: u64 = 3;
@@ -31,7 +33,10 @@ const MAX_ID_RETRIES: u64 = 3;
 /// Go `NullTime`: the zero `time.Time`, `0001-01-01 00:00:00 UTC`.
 pub fn null_time() -> DateTime<Utc> {
     DateTime::<Utc>::from_naive_utc_and_offset(
-        chrono::NaiveDate::from_ymd_opt(1, 1, 1).expect("year 1").and_hms_opt(0, 0, 0).expect("midnight"),
+        chrono::NaiveDate::from_ymd_opt(1, 1, 1)
+            .expect("year 1")
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight"),
         Utc,
     )
 }
@@ -98,7 +103,9 @@ pub struct RecordKey {
 }
 
 /// Go `genRunawayQueriesStmt`.
-pub fn gen_runaway_queries_stmt<'a>(records: impl IntoIterator<Item = &'a Record>) -> (String, Vec<Param>) {
+pub fn gen_runaway_queries_stmt<'a>(
+    records: impl IntoIterator<Item = &'a Record>,
+) -> (String, Vec<Param>) {
     let mut builder = String::from(
         "INSERT INTO mysql.tidb_runaway_queries (resource_group_name, start_time, match_type, action, sample_sql, sql_digest, plan_digest, tidb_server, rule, repeats) VALUES ",
     );
@@ -230,7 +237,10 @@ impl QuarantineRecord {
 
     /// Go `genDeletionStmt`.
     pub fn gen_deletion_stmt(&self) -> (String, Vec<Param>) {
-        (format!("delete from {RUNAWAY_WATCH_FULL_TABLE_NAME} where id = %?"), vec![Param::Int(self.id)])
+        (
+            format!("delete from {RUNAWAY_WATCH_FULL_TABLE_NAME} where id = %?"),
+            vec![Param::Int(self.id)],
+        )
     }
 }
 
@@ -258,7 +268,9 @@ pub fn gen_batch_insert_watch_stmt<'a>(
 }
 
 /// Go `genBatchDeleteWatchByIDStmt`.
-pub fn gen_batch_delete_watch_by_id_stmt(ids: impl IntoIterator<Item = i64>) -> (String, Vec<Param>) {
+pub fn gen_batch_delete_watch_by_id_stmt(
+    ids: impl IntoIterator<Item = i64>,
+) -> (String, Vec<Param>) {
     let mut builder = format!("delete from {RUNAWAY_WATCH_FULL_TABLE_NAME} where id in (");
     let mut params = Vec::new();
     for (index, id) in ids.into_iter().enumerate() {
@@ -284,13 +296,21 @@ impl Manager {
         }
         let mut batch_size = crate::manager::RUNAWAY_RECORD_GC_SELECT_BATCH_SIZE;
         let mut delete_size = crate::manager::RUNAWAY_RECORD_GC_BATCH_SIZE;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/resourcegroup/runaway/FastRunawayGC", |value| {
-            let expired_duration_ms = value.int().max(0) as u64;
-            expired_duration = Duration::from_millis(if expired_duration_ms == 0 { 1 } else { expired_duration_ms });
-            delete_size = 2;
-            batch_size = 5 * delete_size;
-        });
-        let expired_time = Utc::now() - chrono::Duration::from_std(expired_duration).unwrap_or(chrono::Duration::MAX);
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/resourcegroup/runaway/FastRunawayGC",
+            |value| {
+                let expired_duration_ms = value.int().max(0) as u64;
+                expired_duration = Duration::from_millis(if expired_duration_ms == 0 {
+                    1
+                } else {
+                    expired_duration_ms
+                });
+                delete_size = 2;
+                batch_size = 5 * delete_size;
+            },
+        );
+        let expired_time = Utc::now()
+            - chrono::Duration::from_std(expired_duration).unwrap_or(chrono::Duration::MAX);
         let log_error = |message: &str, error: String| {
             tidb_logutil::bg_logger().error(
                 message,
@@ -304,7 +324,10 @@ impl Manager {
             // Go: a missing table (`ErrTableNotExists`) or no schema returns.
             return;
         };
-        let col = tb_info.read().find_public_column_by_name(COL_NAME).map(|col| col.read().clone());
+        let col = tb_info
+            .read()
+            .find_public_column_by_name(COL_NAME)
+            .map(|col| col.read().clone());
         let Some(col) = col else {
             tidb_logutil::bg_logger().error(
                 "time column is not public in table",
@@ -325,11 +348,15 @@ impl Manager {
             Err(error) => return log_error("delete system table failed", error.to_string()),
         };
         // Go `time.Now().Add(-expiredDuration)`: a local-zone time.
-        let expired_time = tidb_timer::go_time::GoTime::from_instant(expired_time, &tidb_timeutil::TimeZone::Local);
-        let mut generator = match tidb_ttl::sql_builder::ScanQueryGenerator::new(&tb, &expired_time, &[], &[]) {
-            Ok(generator) => generator,
-            Err(error) => return log_error("delete system table failed", error.to_string()),
-        };
+        let expired_time = tidb_timer::go_time::GoTime::from_instant(
+            expired_time,
+            &tidb_timeutil::TimeZone::Local,
+        );
+        let mut generator =
+            match tidb_ttl::sql_builder::ScanQueryGenerator::new(&tb, &expired_time, &[], &[]) {
+                Ok(generator) => generator,
+                Err(error) => return log_error("delete system table failed", error.to_string()),
+            };
         let mut left_rows: Vec<Vec<Datum>> = Vec::new();
         loop {
             let sql = match generator.next_sql(&left_rows, batch_size as i64) {
@@ -363,7 +390,10 @@ impl Manager {
                         tidb_logutil::bg_logger().error(
                             "build delete SQL failed when deleting system table",
                             &[
-                                tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                                tidb_log::Field::new(
+                                    "error",
+                                    tidb_log::Value::Str(error.to_string()),
+                                ),
                                 tidb_log::Field::new(
                                     "table",
                                     tidb_log::Value::Str(format!("{SYSTEM_SCHEMA}.{TABLE_NAME}")),
@@ -373,7 +403,9 @@ impl Manager {
                         return;
                     }
                 };
-                if let Err(error) = exec_rc_restricted_sql(self.sys_session_pool.as_ref(), &sql, &[]) {
+                if let Err(error) =
+                    exec_rc_restricted_sql(self.sys_session_pool.as_ref(), &sql, &[])
+                {
                     tidb_logutil::bg_logger().error(
                         "delete SQL failed when deleting system table",
                         &[
@@ -413,7 +445,10 @@ impl Manager {
                         }
                         tidb_logutil::bg_logger().warn(
                             "failed to get last insert id when adding runaway watch",
-                            &[tidb_log::Field::new("error", tidb_log::Value::Str(error.clone()))],
+                            &[tidb_log::Field::new(
+                                "error",
+                                tidb_log::Value::Str(error.clone()),
+                            )],
                         );
                     }
                     match execute_internal(session, "SELECT LAST_INSERT_ID();", &[]) {
@@ -438,7 +473,11 @@ impl Manager {
     /// # Errors
     /// No watch with the ID, or whatever the statements report.
     pub fn remove_runaway_watch(&self, record_id: i64) -> Result<(), String> {
-        let _guard = self.runaway_syncer.mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self
+            .runaway_syncer
+            .mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let records = self.runaway_syncer.get_watch_record_by_id(record_id)?;
         if records.len() != 1 {
             return Err("no runaway watch with the specific ID".to_owned());
@@ -451,14 +490,19 @@ impl Manager {
     /// # Errors
     /// Whatever reading or moving the records reports.
     pub fn remove_runaway_resource_group_watch(&self, group_name: &str) -> Result<(), String> {
-        let _guard = self.runaway_syncer.mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self
+            .runaway_syncer
+            .mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let records = self
             .runaway_syncer
             .get_watch_record_by_group(group_name)
             .map_err(|error| format!("get watch records by resource group failed: {error}"))?;
         for record in &records {
-            handle_runaway_watch_done(self.sys_session_pool.as_ref(), record)
-                .map_err(|error| format!("remove watch for resource group {group_name} failed: {error}"))?;
+            handle_runaway_watch_done(self.sys_session_pool.as_ref(), record).map_err(|error| {
+                format!("remove watch for resource group {group_name} failed: {error}")
+            })?;
         }
         Ok(())
     }
@@ -475,9 +519,18 @@ fn others_ctx() -> tikv_client::trace::TraceContext {
 
 /// Go `exec.ExecuteInternal(ctx, sql, params...)` on the session's
 /// `GetSQLExecutor()`, its record set drained and closed.
-fn execute_internal(session: &dyn SqlSession, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String> {
-    tidb_sqlexec::exec_sql(&others_ctx(), session.get_sql_executor().as_ref(), sql, args)
-        .map_err(|error| error.to_string())
+fn execute_internal(
+    session: &dyn SqlSession,
+    sql: &str,
+    args: &[SqlArg<'_>],
+) -> Result<Vec<Vec<Datum>>, String> {
+    tidb_sqlexec::exec_sql(
+        &others_ctx(),
+        session.get_sql_executor().as_ref(),
+        sql,
+        args,
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// Go's `BEGIN` ... `COMMIT` / `ROLLBACK` around `body` on one session.
@@ -492,7 +545,10 @@ fn in_transaction(
             if let Err(rollback) = execute_internal(session, "ROLLBACK", &[]) {
                 tidb_logutil::bg_logger().error(
                     "encountered error",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(rollback))],
+                    &[tidb_log::Field::new(
+                        "error",
+                        tidb_log::Value::Str(rollback),
+                    )],
                 );
             }
             Err(error)
@@ -505,7 +561,10 @@ fn in_transaction(
 ///
 /// # Errors
 /// Whatever the statements report.
-pub fn handle_runaway_watch_done(pool: &dyn SessionPool, record: &QuarantineRecord) -> Result<(), String> {
+pub fn handle_runaway_watch_done(
+    pool: &dyn SessionPool,
+    record: &QuarantineRecord,
+) -> Result<(), String> {
     on_session(pool, |session| {
         in_transaction(session, |session| {
             let (sql, params) = record.gen_insertion_done_stmt();
@@ -538,13 +597,19 @@ pub(crate) fn on_session<T>(
 ///
 /// # Errors
 /// Whatever the statement reports.
-pub fn exec_rc_restricted_sql(pool: &dyn SessionPool, sql: &str, params: &[Param]) -> Result<Vec<Vec<Datum>>, String> {
+pub fn exec_rc_restricted_sql(
+    pool: &dyn SessionPool,
+    sql: &str,
+    params: &[Param],
+) -> Result<Vec<Vec<Datum>>, String> {
     on_session(pool, |session| {
         session
             .get_restricted_sql_executor()
             .exec_restricted_sql(
                 &others_ctx(),
-                &[std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session)],
+                &[std::sync::Arc::new(
+                    tidb_sqlexec::exec_option_use_cur_session,
+                )],
                 sql,
                 &args(params),
             )

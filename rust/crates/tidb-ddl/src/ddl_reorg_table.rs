@@ -65,7 +65,9 @@ pub fn init_ddl_reorg_handle(
                 ],
             );
         }
-        execute(se, &ins, "init_handle", &[]).map(drop).map_err(txn_error)
+        execute(se, &ins, "init_handle", &[])
+            .map(drop)
+            .map_err(txn_error)
     })
     .map_err(session_error)
 }
@@ -85,7 +87,8 @@ pub fn update_reorg_meta(
     if handle.start_key.is_empty() && handle.end_key.is_empty() {
         return Ok(());
     }
-    se.begin(&tidb_sqlexec::BackgroundContext).map_err(session_error)?;
+    se.begin(&tidb_sqlexec::BackgroundContext)
+        .map_err(session_error)?;
     // Go `updateDDLReorgHandle`.
     let sql = format!(
         "update mysql.tidb_ddl_reorg set ele_id = {}, ele_type = {}, start_key = {}, end_key = {}, physical_id = {} where job_id = {}",
@@ -97,7 +100,9 @@ pub fn update_reorg_meta(
         job_id,
     );
     let updated = execute(se, &sql, "update_handle", &[]).map(drop);
-    let committed = se.commit(&tidb_sqlexec::BackgroundContext).map_err(session_error);
+    let committed = se
+        .commit(&tidb_sqlexec::BackgroundContext)
+        .map_err(session_error);
     updated.and(committed)
 }
 
@@ -111,8 +116,12 @@ pub fn clean_ddl_reorg_handles(
     job_id: i64,
 ) -> Result<(), tidb_terror::MysqlError> {
     let sql = format!("delete from mysql.tidb_ddl_reorg where job_id = {job_id}");
-    se.run_in_txn(|se| execute(se, &sql, "clean_handle", &[]).map(drop).map_err(txn_error))
-        .map_err(session_error)
+    se.run_in_txn(|se| {
+        execute(se, &sql, "clean_handle", &[])
+            .map(drop)
+            .map_err(txn_error)
+    })
+    .map_err(session_error)
 }
 
 #[cfg(test)]

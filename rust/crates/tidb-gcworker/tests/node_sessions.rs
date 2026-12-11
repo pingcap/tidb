@@ -20,12 +20,12 @@ use tidb_jemalloc as _;
 
 use std::sync::Arc;
 
+use tidb_ddl::ddl_delete_range::DelRangeTask;
+use tidb_domain_core::node_config::{NodeConfig, NodeOptions};
 use tidb_gcworker::node::NodeGcSessions;
 use tidb_gcworker::seams::GcSessionFactory;
-use tidb_ddl::ddl_delete_range::DelRangeTask;
 use tidb_session::domain::cluster_session_node::DomainSessions as _;
 use tidb_session::domain::configured_user_store::ConfiguredUserStore;
-use tidb_domain_core::node_config::{NodeConfig, NodeOptions};
 use tidb_session::domain::unistore_node::{unistore_cluster_session_stack, UnistoreClusterStack};
 
 fn unistore_stack() -> UnistoreClusterStack {
@@ -53,10 +53,7 @@ fn unistore_stack() -> UnistoreClusterStack {
 #[test]
 fn gc_worker_sessions_run_gos_system_table_statements() {
     let stack = unistore_stack();
-    let sessions = NodeGcSessions::new(
-        &stack.factory,
-        Arc::new(|_| Ok(None)),
-    );
+    let sessions = NodeGcSessions::new(&stack.factory, Arc::new(|_| Ok(None)));
     let mut session = sessions.create_session();
 
     // A missing row loads as nothing; the upsert inserts, then updates.
@@ -81,8 +78,8 @@ fn gc_worker_sessions_run_gos_system_table_statements() {
         .execute_internal(
             "INSERT INTO mysql.gc_delete_range VALUES \
          (1, 2, '31', '32', 10), (3, 4, '33', '34', 10), (5, 6, '35', '36', 30)",
-    )
-    .unwrap();
+        )
+        .unwrap();
     let task = |job_id, element_id, start: &[u8], end: &[u8]| DelRangeTask {
         job_id,
         element_id,

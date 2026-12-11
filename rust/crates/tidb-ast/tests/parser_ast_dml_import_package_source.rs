@@ -15,9 +15,9 @@
 //! Behavioral tests retained from the Go source inventory.
 
 use tidb_ast::{
-    AdminStmt, Assignment, BinaryOp, ColumnOrUserVar, DmlStmt, Expr, ImportIntoStmt,
-    ImportSource, Join, LoadDataOption, NodeBox, QueryStmt, SelectField, SelectStatementKind,
-    SelectStmt, SetOprStmt, SetOprTerm, SetOprTermBody, SetOp, Stmt, TableRef, WithClause,
+    AdminStmt, Assignment, BinaryOp, ColumnOrUserVar, DmlStmt, Expr, ImportIntoStmt, ImportSource,
+    Join, LoadDataOption, NodeBox, QueryStmt, SelectField, SelectStatementKind, SelectStmt, SetOp,
+    SetOprStmt, SetOprTerm, SetOprTermBody, Stmt, TableRef, WithClause,
 };
 
 fn int(value: &str) -> Expr {
@@ -106,13 +106,15 @@ fn import_into_stmt(
     source: ImportSource,
     options: Vec<LoadDataOption>,
 ) -> Stmt {
-    Stmt::Dml(NodeBox::new(DmlStmt::ImportInto(Box::new(ImportIntoStmt {
-        table: vec!["t".to_string()],
-        columns_and_user_vars,
-        column_assignments,
-        source,
-        options,
-    }))))
+    Stmt::Dml(NodeBox::new(DmlStmt::ImportInto(Box::new(
+        ImportIntoStmt {
+            table: vec!["t".to_string()],
+            columns_and_user_vars,
+            column_assignments,
+            source,
+            options,
+        },
+    ))))
 }
 
 /// Returns the SecureText of an import statement root.
@@ -161,14 +163,13 @@ fn bare_select_body(from_table: &'static [&'static str]) -> SelectStmt {
 /// payloads of `AdminStmt` with identical restore text.
 #[test]
 fn import_actions() {
-    let jobs =
-        |raw: bool, job_id: Option<i64>, filter: Option<Expr>| {
-            let mut show = tidb_ast::ShowStmt::new(tidb_ast::ShowStmtType::ImportJobs);
-            show.import_job_raw = raw;
-            show.import_job_id = job_id;
-            show.r#where = filter;
-            admin(AdminStmt::Show(Box::new(show)))
-        };
+    let jobs = |raw: bool, job_id: Option<i64>, filter: Option<Expr>| {
+        let mut show = tidb_ast::ShowStmt::new(tidb_ast::ShowStmtType::ImportJobs);
+        show.import_job_raw = raw;
+        show.import_job_id = job_id;
+        show.r#where = filter;
+        admin(AdminStmt::Show(Box::new(show)))
+    };
 
     let cases: [(Stmt, &str); 9] = [
         (
@@ -204,7 +205,9 @@ fn import_actions() {
             "SHOW IMPORT JOBS WHERE `aa`>1",
         ),
         (
-            admin(AdminStmt::Show(Box::new(tidb_ast::ShowStmt::new(tidb_ast::ShowStmtType::ImportGroups)))),
+            admin(AdminStmt::Show(Box::new(tidb_ast::ShowStmt::new(
+                tidb_ast::ShowStmtType::ImportGroups,
+            )))),
             "SHOW IMPORT GROUPS",
         ),
         (
@@ -493,10 +496,7 @@ fn import_into_secure_text() {
         import_into_stmt(
             Vec::new(),
             Vec::new(),
-            ImportSource::File {
-                path,
-                format: None,
-            },
+            ImportSource::File { path, format: None },
             options,
         )
     };
@@ -519,7 +519,10 @@ fn import_into_secure_text() {
     let expected_plain =
         "IMPORT INTO `t` FROM 'gcs://bucket/prefix?access-key=aaaaa&secret-access-key=bbbbb'";
     assert_eq!(gcs.restore(), expected_plain);
-    assert_eq!(secure_text(&gcs), "IMPORT INTO `t` FROM 'gcs://bucket/prefix'");
+    assert_eq!(
+        secure_text(&gcs),
+        "IMPORT INTO `t` FROM 'gcs://bucket/prefix'"
+    );
 
     // Case 3: s3 path plus WITH cloud_storage_uri whose own URL also gets
     // redacted; the rewritten option restores as a plain quoted string.

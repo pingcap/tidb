@@ -90,7 +90,10 @@ impl SqlCpuCollector {
 
     /// Go `SetProcessCPUUpdater` sets the updater field.
     pub fn set_process_cpu_updater(&self, updater: Arc<dyn ProcessCpuTimeUpdater>) {
-        *self.updater.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(updater);
+        *self
+            .updater
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(updater);
     }
 
     /// Go `Start` uses to start to run SQLCPUCollector: it registers a
@@ -141,7 +144,10 @@ fn collect_sql_cpu_loop(
             tidb_cpuprofile::unregister(&profile_consumer);
         }
         if let Ok(data) = receiver.recv_timeout(DEF_COLLECT_TICKER_INTERVAL) {
-            let updater = updater.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+            let updater = updater
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             handle_profile_data(collector, updater.as_deref(), &data);
         }
     }
@@ -162,7 +168,10 @@ fn handle_profile_data(
     let p = match protos::Profile::decode(data.data.as_slice()) {
         Ok(p) => p,
         Err(error) => {
-            tidb_logutil::bg_logger().error("parse profile error", &[tidb_logutil::zap_error(error.to_string())]);
+            tidb_logutil::bg_logger().error(
+                "parse profile error",
+                &[tidb_logutil::zap_error(error.to_string())],
+            );
             return;
         }
     };
@@ -178,7 +187,10 @@ fn sample_labels(p: &protos::Profile, sample: &protos::Sample) -> HashMap<String
     let text = |id: i64| p.string_table.get(id as usize).cloned().unwrap_or_default();
     let mut labels: HashMap<String, Vec<String>> = HashMap::new();
     for label in &sample.label {
-        labels.entry(text(label.key)).or_default().push(text(label.str));
+        labels
+            .entry(text(label.key))
+            .or_default()
+            .push(text(label.str));
     }
     labels
 }
@@ -221,7 +233,10 @@ fn parse_cpu_profile_by_sql_labels(p: &protos::Profile) -> Vec<SqlCpuTimeRecord>
     let idx = p.sample_type.len().saturating_sub(1);
     for s in &p.sample {
         let labels = sample_labels(p, s);
-        let Some(digests) = labels.get(LABEL_SQL_DIGEST).filter(|digests| !digests.is_empty()) else {
+        let Some(digests) = labels
+            .get(LABEL_SQL_DIGEST)
+            .filter(|digests| !digests.is_empty())
+        else {
             continue;
         };
         let value = s.value.get(idx).copied().unwrap_or_default();
@@ -247,7 +262,10 @@ fn create_sql_stats(sql_map: HashMap<String, SqlStats>) -> Vec<SqlCpuTimeRecord>
                 tidb_logutil::bg_logger().error(
                     "decode sql digest failed",
                     &[
-                        tidb_log::Field::new("sqlDigest", tidb_log::Value::Str(hex_sql_digest.clone())),
+                        tidb_log::Field::new(
+                            "sqlDigest",
+                            tidb_log::Value::Str(hex_sql_digest.clone()),
+                        ),
                         tidb_logutil::zap_error(error.to_string()),
                     ],
                 );
@@ -261,7 +279,10 @@ fn create_sql_stats(sql_map: HashMap<String, SqlStats>) -> Vec<SqlCpuTimeRecord>
                     tidb_logutil::bg_logger().error(
                         "decode plan digest failed",
                         &[
-                            tidb_log::Field::new("planDigest", tidb_log::Value::Str(hex_plan_digest.clone())),
+                            tidb_log::Field::new(
+                                "planDigest",
+                                tidb_log::Value::Str(hex_plan_digest.clone()),
+                            ),
                             tidb_logutil::zap_error(error.to_string()),
                         ],
                     );
@@ -271,7 +292,8 @@ fn create_sql_stats(sql_map: HashMap<String, SqlStats>) -> Vec<SqlCpuTimeRecord>
             stats.push(SqlCpuTimeRecord {
                 sql_digest: sql_digest.clone(),
                 plan_digest,
-                cpu_time_ms: u32::try_from(Duration::from_nanos(val.max(0) as u64).as_millis()).unwrap_or(u32::MAX),
+                cpu_time_ms: u32::try_from(Duration::from_nanos(val.max(0) as u64).as_millis())
+                    .unwrap_or(u32::MAX),
             });
         }
     }
@@ -300,8 +322,14 @@ fn parse_cpu_profile_for_process(p: &protos::Profile, updater: &dyn ProcessCpuTi
         let value = s.value.get(idx).copied().unwrap_or_default();
         for sql_uid in sql_uids {
             let mut keys = sql_uid.split('_');
-            let conn_id = keys.next().and_then(|key| key.parse::<u64>().ok()).unwrap_or_default();
-            let sql_id = keys.next().and_then(|key| key.parse::<u64>().ok()).unwrap_or_default();
+            let conn_id = keys
+                .next()
+                .and_then(|key| key.parse::<u64>().ok())
+                .unwrap_or_default();
+            let sql_id = keys
+                .next()
+                .and_then(|key| key.parse::<u64>().ok())
+                .unwrap_or_default();
             match sql_map.get_mut(&conn_id) {
                 Some(time_record) => {
                     if sql_id < time_record.sql_id {
@@ -317,13 +345,23 @@ fn parse_cpu_profile_for_process(p: &protos::Profile, updater: &dyn ProcessCpuTi
                     }
                 }
                 None => {
-                    sql_map.insert(conn_id, ProcessCpuTimeRecord { sql_id, total: value });
+                    sql_map.insert(
+                        conn_id,
+                        ProcessCpuTimeRecord {
+                            sql_id,
+                            total: value,
+                        },
+                    );
                 }
             }
         }
     }
     for (key, val) in sql_map {
-        updater.update_process_cpu_time(key, val.sql_id, Duration::from_nanos(val.total.max(0) as u64));
+        updater.update_process_cpu_time(
+            key,
+            val.sql_id,
+            Duration::from_nanos(val.total.max(0) as u64),
+        );
     }
 }
 
@@ -335,7 +373,11 @@ pub fn ctx_with_sql_digest(ctx: Option<&LabelSet>, sql_digest: &str) -> LabelSet
 
 /// Go `CtxWithSQLAndPlanDigest` wrap the ctx with sql digest and plan digest.
 #[must_use]
-pub fn ctx_with_sql_and_plan_digest(ctx: Option<&LabelSet>, sql_digest: &str, plan_digest: &str) -> LabelSet {
+pub fn ctx_with_sql_and_plan_digest(
+    ctx: Option<&LabelSet>,
+    sql_digest: &str,
+    plan_digest: &str,
+) -> LabelSet {
     labels::with_labels(
         ctx,
         &[
@@ -359,7 +401,13 @@ mod tests {
     use super::*;
 
     fn profile(samples: &[(&[(&str, &str)], i64)]) -> protos::Profile {
-        let mut strings = vec![String::new(), "samples".to_owned(), "count".to_owned(), "cpu".to_owned(), "nanoseconds".to_owned()];
+        let mut strings = vec![
+            String::new(),
+            "samples".to_owned(),
+            "count".to_owned(),
+            "cpu".to_owned(),
+            "nanoseconds".to_owned(),
+        ];
         let mut id = |text: &str| -> i64 {
             if let Some(position) = strings.iter().position(|existing| existing == text) {
                 return position as i64;
@@ -451,7 +499,10 @@ mod tests {
         updates.sort();
         assert_eq!(
             updates,
-            [(7, 2, Duration::from_nanos(30)), (8, 4, Duration::from_nanos(3))]
+            [
+                (7, 2, Duration::from_nanos(30)),
+                (8, 4, Duration::from_nanos(3))
+            ]
         );
     }
 }

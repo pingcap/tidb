@@ -157,7 +157,14 @@ fn unlock_tables(
                 Some(next) => {
                     let mut info = stored.clone_like_go();
                     info.lock = next.map(GoShared::new);
-                    update_version_and_table_info(txn, active, target.schema_id, &info, true, start_ts)?
+                    update_version_and_table_info(
+                        txn,
+                        active,
+                        target.schema_id,
+                        &info,
+                        true,
+                        start_ts,
+                    )?
                 }
             }
         }
@@ -251,7 +258,8 @@ pub(super) fn on_lock_tables(
     };
     lock.ts = start_ts;
     info.lock = Some(GoShared::new(lock));
-    let write = update_version_and_table_info(txn, active, target.schema_id, &info, true, start_ts)?;
+    let write =
+        update_version_and_table_info(txn, active, target.schema_id, &info, true, start_ts)?;
     if finished {
         args.index_of_lock += 1;
         active.job.fill_args(Some(GoShared::new(args.clone())));

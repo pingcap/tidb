@@ -369,7 +369,11 @@ pub struct MaskingPolicyArgs {
     pub policy_name: CiString,
     /// ALTER's changed attribute; zero for jobs written before Go
     /// introduced it (a full replacement).
-    #[serde(rename = "alter_action", default, skip_serializing_if = "masking_policy_alter_action_is_zero")]
+    #[serde(
+        rename = "alter_action",
+        default,
+        skip_serializing_if = "masking_policy_alter_action_is_zero"
+    )]
     pub alter_action: crate::MaskingPolicyAlterAction,
     /// ALTER's and DROP's policy id.
     #[serde(rename = "policy_id", default)]
@@ -413,8 +417,7 @@ impl JobArgs for MaskingPolicyArgs {
         };
         let mut decoder = V1Decoder::new(job)?;
         match job.type_ {
-            ActionType::ACTION_CREATE_MASKING_POLICY
-            | ActionType::ACTION_ALTER_MASKING_POLICY => {
+            ActionType::ACTION_CREATE_MASKING_POLICY | ActionType::ACTION_ALTER_MASKING_POLICY => {
                 let policy = GoField::<Option<GoShared<crate::MaskingPolicyInfo>>>::default();
                 decoder.decode(
                     &policy,
@@ -554,7 +557,11 @@ pub struct DropSchemaArgs {
     /// Go master `HasAffinityTables` (6cc48a0c639): whether the dropped schema
     /// had any affinity table; `None` is unknown, such as a job finalized or
     /// re-encoded by an older TiDB.
-    #[serde(rename = "has_affinity_tables", default, skip_serializing_if = "field_is_default")]
+    #[serde(
+        rename = "has_affinity_tables",
+        default,
+        skip_serializing_if = "field_is_default"
+    )]
     pub has_affinity_tables: GoField<Option<bool>>,
 }
 
@@ -715,7 +722,10 @@ impl JobArgs for ModifySchemaArgs {
                 builtin_type("string", GoTypeKind::String),
             )?;
         } else if job.type_ == ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY {
-            decoder.decode(&value.read().read_only, builtin_type("bool", GoTypeKind::Bool))?;
+            decoder.decode(
+                &value.read().read_only,
+                builtin_type("bool", GoTypeKind::Bool),
+            )?;
             decoder.decode(
                 &value.read().ddl_start_ts,
                 builtin_type("uint64", GoTypeKind::Uint64),
@@ -788,7 +798,8 @@ impl JobArgs for CreateTableArgs {
             )
         };
         match job.type_ {
-            ActionType::ACTION_CREATE_TABLE | ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW => GoSharedSlice::from_vec(vec![
+            ActionType::ACTION_CREATE_TABLE
+            | ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW => GoSharedSlice::from_vec(vec![
                 table(),
                 ColumnDefaultValue::Bool(value.fk_check.get()).into(),
             ]),
@@ -810,7 +821,8 @@ impl JobArgs for CreateTableArgs {
         });
         let mut decoder = V1Decoder::new(job)?;
         match job.type_ {
-            ActionType::ACTION_CREATE_TABLE | ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW => {
+            ActionType::ACTION_CREATE_TABLE
+            | ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW => {
                 decoder.decode_pointee(&table_info, model_type("TableInfo", GoTypeKind::Struct))?;
                 decoder.decode(
                     &value.read().fk_check,

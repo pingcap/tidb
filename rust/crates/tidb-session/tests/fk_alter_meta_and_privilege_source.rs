@@ -40,7 +40,10 @@ struct ForeignKeyView {
 
 fn foreign_keys(table: &tidb_table::tables::TableCommon) -> Vec<ForeignKeyView> {
     let names = |names: Vec<tidb_ast::CiString>| -> Vec<String> {
-        names.iter().map(|name| name.original().to_owned()).collect()
+        names
+            .iter()
+            .map(|name| name.original().to_owned())
+            .collect()
     };
     table
         .meta()
@@ -74,7 +77,11 @@ fn table_info(tk: &TestKit, db: &str, table: &str) -> TableCommon {
 /// Go `getTableInfoReferredForeignKeys`: the constraints in the domain's
 /// current schema that name `db.table` as their referenced table (computed
 /// on demand here; see the sibling `fk_create_meta_info_source` module doc).
-fn referred_foreign_keys(tk: &TestKit, db: &str, table: &str) -> Vec<(String, String, ForeignKeyView)> {
+fn referred_foreign_keys(
+    tk: &TestKit,
+    db: &str,
+    table: &str,
+) -> Vec<(String, String, ForeignKeyView)> {
     let catalog = tk.info_schema();
     let mut found = Vec::new();
     for child_db in catalog.database_names() {
@@ -182,14 +189,28 @@ fn alter_add_foreign_key_lands_constraints_and_enforces_child_side() {
     );
     let table = table_info(&tk, "test", "t2");
     assert_eq!(table.indexes().len(), 4, "Go: len(tbl2Info.Indices) == 4");
-    let index_names: Vec<String> = table.indexes().iter().map(|index| index.read().name.original().to_owned()).collect();
-    assert_eq!(index_names, vec!["fk", "idx_c", "fk_d", "fk_e"], "Go's index order");
-    let names: Vec<String> = foreign_keys(&table).iter().map(|key| key.name.clone()).collect();
+    let index_names: Vec<String> = table
+        .indexes()
+        .iter()
+        .map(|index| index.read().name.original().to_owned())
+        .collect();
+    assert_eq!(
+        index_names,
+        vec!["fk", "idx_c", "fk_d", "fk_e"],
+        "Go's index order"
+    );
+    let names: Vec<String> = foreign_keys(&table)
+        .iter()
+        .map(|key| key.name.clone())
+        .collect();
     assert_eq!(names, vec!["fk", "fk_c", "fk_d", "fk_e"], "Go's FK order");
 
     // Every orphan insert fails [planner:1452] — the parent has no rows.
     for (id, column) in [("1", "b"), ("2", "c"), ("3", "d"), ("4", "e")] {
-        tk.must_get_err_code(&format!("insert into t2 (id, {column}) values ({id}, 1)"), 1452);
+        tk.must_get_err_code(
+            &format!("insert into t2 (id, {column}) values ({id}, 1)"),
+            1452,
+        );
     }
 
     // Circular dependency: t1.a=1 has no match in t2, so the ADD fails with
@@ -204,8 +225,14 @@ fn alter_add_foreign_key_lands_constraints_and_enforces_child_side() {
         "alter table t1 add foreign key fk(a) references t2(id) ON DELETE CASCADE",
         1452,
     );
-    assert!(declared(&tk, "test", "t1").is_empty(), "Go: len(tbl1Info.ForeignKeys) == 0");
-    assert!(referred_foreign_keys(&tk, "test", "t2").is_empty(), "Go: no referred FKs on t2");
+    assert!(
+        declared(&tk, "test", "t1").is_empty(),
+        "Go: len(tbl1Info.ForeignKeys) == 0"
+    );
+    assert!(
+        referred_foreign_keys(&tk, "test", "t2").is_empty(),
+        "Go: no referred FKs on t2"
+    );
 
     // The auto-create-index arm's failure: same refusal, same untouched
     // meta — this time the child has NO support index to offer.
@@ -310,7 +337,9 @@ fn a_failed_multi_add_leaves_no_constraint_behind() {
         "alter table t2 drop index idx_c, add constraint fk_c foreign key (c) references t1(b)",
         1553,
     );
-    assert!(index_names(&tk, "test", "t2").iter().any(|name| name == "idx_c"));
+    assert!(index_names(&tk, "test", "t2")
+        .iter()
+        .any(|name| name == "idx_c"));
 }
 
 // The partial-index rows of Go's TestAddForeignKey
@@ -411,10 +440,18 @@ fn change_column_renames_follow_the_constraint_meta() {
     let keys = declared(&tk, "test", "t1");
     assert_eq!(keys.len(), 1);
     // Go: RefCols and the parent's referred Cols both follow the rename.
-    assert_eq!(keys[0].ref_cols, vec!["kid".to_owned()], "Go: RefCols follow the rename");
+    assert_eq!(
+        keys[0].ref_cols,
+        vec!["kid".to_owned()],
+        "Go: RefCols follow the rename"
+    );
     let referred = referred_foreign_keys(&tk, "test", "t1");
     assert_eq!(referred.len(), 1);
-    assert_eq!(referred[0].2.ref_cols, vec!["kid".to_owned()], "Go: ReferredFKInfo.Cols follow the rename");
+    assert_eq!(
+        referred[0].2.ref_cols,
+        vec!["kid".to_owned()],
+        "Go: ReferredFKInfo.Cols follow the rename"
+    );
 
     tk.must_exec("drop table t1");
     tk.must_exec("create table t1 (id int key, b int, index(b))");
@@ -424,10 +461,18 @@ fn change_column_renames_follow_the_constraint_meta() {
     assert_eq!(referred.len(), 1);
     // Go: the parent's referred Cols are the REFERENCED columns ('b'), and
     // the child's declared Cols follow the rename to 'aa'.
-    assert_eq!(referred[0].2.ref_cols, vec!["b".to_owned()], "Go: parent's referred Cols stay 'b'");
+    assert_eq!(
+        referred[0].2.ref_cols,
+        vec!["b".to_owned()],
+        "Go: parent's referred Cols stay 'b'"
+    );
     let keys = declared(&tk, "test", "t2");
     assert_eq!(keys.len(), 1);
-    assert_eq!(keys[0].cols, vec!["aa".to_owned()], "Go: child's Cols follow the rename");
+    assert_eq!(
+        keys[0].cols,
+        vec!["aa".to_owned()],
+        "Go: child's Cols follow the rename"
+    );
     assert_eq!(keys[0].ref_cols, vec!["b".to_owned()]);
 }
 
@@ -644,16 +689,20 @@ fn drop_index_needed_by_a_foreign_key_is_refused_regardless_of_checks() {
 
     // Go case 1: single-column covers on both sides.
     tk.must_exec("create table t1 (id int key, b int, index idx (b))");
-    tk.must_exec("create table t2 (a int, b int, index idx (b), foreign key fk_b(b) references t1(b))");
-    for drop in ["alter table t1 drop index idx", "alter table t2 drop index idx"] {
+    tk.must_exec(
+        "create table t2 (a int, b int, index idx (b), foreign key fk_b(b) references t1(b))",
+    );
+    for drop in [
+        "alter table t1 drop index idx",
+        "alter table t2 drop index idx",
+    ] {
         // Even with the checks disabled, the index the constraint uses
         // cannot be dropped.
         for checks in [0, 1] {
             tk.must_exec(&format!("set @@foreign_key_checks={checks}"));
             let error = tk.must_get_err_code(drop, 1553);
             assert_eq!(
-                error.message,
-                "Cannot drop index 'idx': needed in a foreign key constraint",
+                error.message, "Cannot drop index 'idx': needed in a foreign key constraint",
                 "{drop} with checks={checks}"
             );
         }
@@ -663,8 +712,13 @@ fn drop_index_needed_by_a_foreign_key_is_refused_regardless_of_checks() {
     // still the constraint's last cover on each side.
     tk.must_exec("drop table if exists t2, t1");
     tk.must_exec("create table t1 (id int, b int, index idx (id, b))");
-    tk.must_exec("create table t2 (a int, b int, index idx (b, a), foreign key fk_b(b) references t1(id))");
-    for drop in ["alter table t1 drop index idx", "alter table t2 drop index idx"] {
+    tk.must_exec(
+        "create table t2 (a int, b int, index idx (b, a), foreign key fk_b(b) references t1(id))",
+    );
+    for drop in [
+        "alter table t1 drop index idx",
+        "alter table t2 drop index idx",
+    ] {
         tk.must_get_err_code(drop, 1553);
     }
 
@@ -680,7 +734,10 @@ fn drop_index_needed_by_a_foreign_key_is_refused_regardless_of_checks() {
         "create table t2 (a int, b int key, index idxa (a), index idxb (b), \
          foreign key fk_b(b) references t1(id))",
     );
-    for drop in ["alter table t1 drop index idxb", "alter table t2 drop index idxa"] {
+    for drop in [
+        "alter table t1 drop index idxb",
+        "alter table t2 drop index idxa",
+    ] {
         tk.must_exec(drop);
     }
 
@@ -716,7 +773,9 @@ fn add_foreign_key_rejects_orphans_when_the_referenced_key_holds_null() {
     let mut tk = TestKit::new();
     tk.must_exec("set @@foreign_key_checks=1");
     tk.must_exec("drop table if exists t1,t2");
-    tk.must_exec("create table t1 (id int key, business_key int, unique key uk_business_key(business_key));");
+    tk.must_exec(
+        "create table t1 (id int key, business_key int, unique key uk_business_key(business_key));",
+    );
     tk.must_exec("create table t2 (id int key, parent_key int, index idx_parent_key(parent_key));");
     tk.must_exec("insert into t1 values (1, 1), (2, null);");
     tk.must_exec("insert into t2 values (1, 1), (2, 2);");
@@ -735,6 +794,9 @@ fn add_foreign_key_rejects_orphans_when_the_referenced_key_holds_null() {
     tk.must_exec("create table t2 (id int key, x int, y int, index idx_xy(x, y));");
     tk.must_exec("insert into t1 values (1, 1, 1), (2, 2, null);");
     tk.must_exec("insert into t2 values (1, 1, 1), (2, 2, 2);");
-    tk.must_get_err_code("alter table t2 add constraint fk_xy foreign key (x, y) references t1(a, b)", 1452);
+    tk.must_get_err_code(
+        "alter table t2 add constraint fk_xy foreign key (x, y) references t1(a, b)",
+        1452,
+    );
     assert_eq!(declared(&tk, "test", "t2").len(), 0);
 }

@@ -240,8 +240,7 @@ pub fn build_create_sequence(
     // space are rejected with ErrWrongTableName (1103).
     if name.is_empty() || name.as_bytes().last() == Some(&b' ') {
         return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_WRONG_TABLE_NAME
-                .gen_with_stack_by_args(&[name.to_string().into()]),
+            &tidb_dbterror::ERR_WRONG_TABLE_NAME.gen_with_stack_by_args(&[name.to_string().into()]),
         ));
     }
     let mut comment = String::new();
@@ -251,12 +250,11 @@ pub fn build_create_sequence(
             tidb_ast::TableOption::Engine(_) => {}
             _ => {
                 return Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_SEQUENCE_UNSUPPORTED_TABLE_OPTION
-                        .gen_with_stack_by_args(&[(sequence_table_option_string_value(
-                            option,
-                        ))
-                        .to_string()
-                        .into()]),
+                    &tidb_dbterror::ERR_SEQUENCE_UNSUPPORTED_TABLE_OPTION.gen_with_stack_by_args(
+                        &[(sequence_table_option_string_value(option))
+                            .to_string()
+                            .into()],
+                    ),
                 ));
             }
         }
@@ -293,5 +291,3 @@ pub fn alter_sequence_options(
     });
     Ok((info, restart))
 }
-
-

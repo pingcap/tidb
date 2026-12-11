@@ -23,9 +23,11 @@
 //! The counting itself is one level down in [`super::auto_id`]; this module
 //! is the seam between that counter and a table's columns.
 
-use tidb_autoid::{self as auto_id, exceeds, AutoIdAllocator, AutoIdError, AutoIdStore, AutoIdStoreError};
 use super::TableCommon;
 use std::sync::Arc;
+use tidb_autoid::{
+    self as auto_id, exceeds, AutoIdAllocator, AutoIdError, AutoIdStore, AutoIdStoreError,
+};
 use tidb_datatype::{
     integer_signed_upper_bound, integer_unsigned_upper_bound, type_str, Datum, FieldTypeCode,
 };
@@ -192,8 +194,7 @@ impl TableCommon {
     pub fn auto_id_exhausted_error(&self) -> tidb_terror::MysqlError {
         if self.auto_id_cache() != 1 {
             return tidb_terror::MysqlError::from_terror(
-                &tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED
-                    .gen_with_stack_by_args(&[]),
+                &tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED.gen_with_stack_by_args(&[]),
             );
         }
         let unsigned = self
@@ -392,10 +393,15 @@ impl TableCommon {
         ctx: Option<&dyn tidb_tblctx::MutateContext>,
     ) -> Result<(u64, u64), AutoIdError> {
         let (increment, offset) = auto_id::get_increment_and_offset(step.0, step.1);
-        let (min, _) = self.auto_id_allocator_in(ctx).alloc_batch_in(call, n, increment, offset)?;
+        let (min, _) = self
+            .auto_id_allocator_in(ctx)
+            .alloc_batch_in(call, n, increment, offset)?;
         // "Because AutoIncrement always allocate from 1, signed and unsigned
         // value can be unified as the unsigned handle."
-        Ok((tidb_autoid::seek_to_first_auto_id_unsigned(min, increment, offset), increment))
+        Ok((
+            tidb_autoid::seek_to_first_auto_id_unsigned(min, increment, offset),
+            increment,
+        ))
     }
 
     /// The statement's cancellation scope accompanies service RPCs and backoff.

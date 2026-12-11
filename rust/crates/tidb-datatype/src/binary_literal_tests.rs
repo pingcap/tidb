@@ -222,7 +222,10 @@ fn test_binary_literal() {
         assert_eq!(BinaryLiteral::from(input).to_string(), expected);
     }
     for byte in 0..=u8::MAX {
-        assert_eq!(BinaryLiteral::from(&[byte]).to_string(), format!("0x{byte:02x}"));
+        assert_eq!(
+            BinaryLiteral::from(&[byte]).to_string(),
+            format!("0x{byte:02x}")
+        );
     }
 
     let bit_string_rows: &[(&[u8], bool, &str)] = &[

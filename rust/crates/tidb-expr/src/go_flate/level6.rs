@@ -3,7 +3,7 @@
 // Ported from Go 1.27.4 compress/flate/{level6,deflatefast}.go.
 
 use super::{
-    MAX_MATCH_LENGTH, MAX_STORE_BLOCK_SIZE, Token, WINDOW_SIZE, literal_token, match_token,
+    literal_token, match_token, Token, MAX_MATCH_LENGTH, MAX_STORE_BLOCK_SIZE, WINDOW_SIZE,
 };
 
 const TABLE_BITS: u32 = 15;

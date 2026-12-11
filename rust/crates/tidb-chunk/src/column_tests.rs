@@ -290,8 +290,14 @@ fn reconstruct_one_wire_string_preserves_capacity_on_append() {
         column.append_string(value);
     }
     let wire = bytes::Bytes::from(column.data.snapshot());
-    let offset_bytes = column.offsets.iter().flat_map(i64::to_ne_bytes).collect::<Vec<_>>();
-    column.offsets.replace_wire(bytes::Bytes::from(offset_bytes));
+    let offset_bytes = column
+        .offsets
+        .iter()
+        .flat_map(i64::to_ne_bytes)
+        .collect::<Vec<_>>();
+    column
+        .offsets
+        .replace_wire(bytes::Bytes::from(offset_bytes));
     column.data = SharedBytes::from_string_bytes(std::sync::Arc::new(wire.clone()), 0..wire.len());
     let offset_capacity = column.get_offset_cap();
     column.reconstruct(&[1]);
@@ -319,7 +325,8 @@ fn reconstruct_contiguous_wire_strings_checks_null_cell_width() {
         column.append_string("third");
         column.append_string("fourth");
         let wire = bytes::Bytes::from(column.data.snapshot());
-        column.data = SharedBytes::from_string_bytes(std::sync::Arc::new(wire.clone()), 0..wire.len());
+        column.data =
+            SharedBytes::from_string_bytes(std::sync::Arc::new(wire.clone()), 0..wire.len());
         column.reconstruct(&[1, 2]);
 
         assert!(column.is_null(0));
@@ -360,7 +367,9 @@ fn reconstruct_frozen_preserves_null_payload_and_capacity() {
                 .iter()
                 .flat_map(i64::to_ne_bytes)
                 .collect::<Vec<_>>();
-            frozen.offsets.replace_wire(bytes::Bytes::from(wire_offsets));
+            frozen
+                .offsets
+                .replace_wire(bytes::Bytes::from(wire_offsets));
             let cells = frozen.raw_cells();
             let read = cells.variable_cells();
             for row in 0..frozen.rows() {
@@ -545,7 +554,9 @@ fn append_own_range_preserves_frozen_and_retained_payloads() {
         .collect::<Vec<_>>();
     let mut frozen = source.copy_construct();
     frozen.data = SharedBytes::from_bytes(wire_data.clone());
-    frozen.offsets.replace_wire(bytes::Bytes::from(wire_offsets));
+    frozen
+        .offsets
+        .replace_wire(bytes::Bytes::from(wire_offsets));
     frozen.append_own_range(0, 3);
     assert_eq!(frozen, expected);
     assert_eq!(&wire_data[..first.len()], first.as_slice());
@@ -574,7 +585,15 @@ fn append_own_range_matches_snapshot_across_bitmap_alignments() {
                     source.append_string(format!("row{row}"));
                 }
             }
-            for (begin, end) in [(0, 0), (0, 1), (1, 18), (8, 32), (9, 27), (15, 31), (0, length)] {
+            for (begin, end) in [
+                (0, 0),
+                (0, 1),
+                (1, 18),
+                (8, 32),
+                (9, 27),
+                (15, 31),
+                (0, length),
+            ] {
                 let mut expected = source.copy_construct();
                 expected.append_range_from(&source, begin, end);
                 let mut actual = source.copy_construct();
@@ -1233,7 +1252,10 @@ fn json_reads_reuse_layout_results_for_unchanged_cells() {
 
     column.set_cell_bytes(0, &raw.encoded());
     assert_eq!(column.get_json(0).known_encoded_layout(), None);
-    assert_eq!(column.try_datum(0, &field).unwrap(), Datum::Json(raw.clone()));
+    assert_eq!(
+        column.try_datum(0, &field).unwrap(),
+        Datum::Json(raw.clone())
+    );
     assert_eq!(column.get_json(0).known_encoded_layout(), Some(true));
 
     column.with_cell_bytes_mut(0, |bytes| *bytes.last_mut().unwrap() = 0xff);
@@ -2389,7 +2411,10 @@ fn sql_json_depth_checks_the_empty_container_header() {
         column.append_json(&empty);
         assert_eq!(column.raw_cells().json_depth_for_sql(row), Ok(1));
         column.set_raw(row, &invalid);
-        assert_eq!(column.raw_cells().json_depth_for_sql(row), Err(BinaryJSONError::InvalidBinary));
+        assert_eq!(
+            column.raw_cells().json_depth_for_sql(row),
+            Err(BinaryJSONError::InvalidBinary)
+        );
     }
 }
 
@@ -2416,5 +2441,8 @@ fn sql_json_depth_cache_is_separate_and_clears_on_replacement() {
     column.reset();
     column.append_bytes(&[]);
     column.append_json(&raw);
-    assert_eq!(column.raw_cells().json_depth_for_sql(0), Err(BinaryJSONError::InvalidBinary));
+    assert_eq!(
+        column.raw_cells().json_depth_for_sql(0),
+        Err(BinaryJSONError::InvalidBinary)
+    );
 }

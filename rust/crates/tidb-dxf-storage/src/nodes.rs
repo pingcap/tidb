@@ -12,14 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `nodes.go`: the framework's managed nodes in
 //! `mysql.dist_framework_meta`, and the CPU each offers.
 
 use std::sync::RwLock;
 
 use tidb_datatype::Datum;
-use tidb_dxf::{schstatus, ManagedNode, NodeResource, SUBTASK_STATE_PENDING, SUBTASK_STATE_RUNNING};
+use tidb_dxf::{
+    schstatus, ManagedNode, NodeResource, SUBTASK_STATE_PENDING, SUBTASK_STATE_RUNNING,
+};
 use tidb_sqlescape::SqlArg;
 
 use crate::{exec_sql, Result, SessionContext, StorageError, TaskManager};
@@ -41,7 +42,9 @@ pub fn get_node_resource() -> NodeResource {
 
 /// Go `SetNodeResource`.
 pub fn set_node_resource(resource: NodeResource) {
-    *NODE_RESOURCE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resource);
+    *NODE_RESOURCE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resource);
 }
 
 /// Go `GetDXFCPUCount`: the CPU count usable to DXF.
@@ -72,7 +75,12 @@ impl TaskManager {
     ///
     /// # Errors
     /// The session or the statement failed.
-    pub fn init_meta(&self, ctx: &tidb_gocontext::Context, tidb_id: &str, role: &str) -> Result<()> {
+    pub fn init_meta(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        tidb_id: &str,
+        role: &str,
+    ) -> Result<()> {
         self.with_new_session(&mut |se| Self::init_meta_session(ctx, se, tidb_id, role))
     }
 
@@ -81,9 +89,15 @@ impl TaskManager {
     ///
     /// # Errors
     /// The statement failed.
-    pub fn init_meta_session(ctx: &tidb_gocontext::Context, se: &dyn SessionContext, exec_id: &str, role: &str) -> Result<()> {
+    pub fn init_meta_session(
+        ctx: &tidb_gocontext::Context,
+        se: &dyn SessionContext,
+        exec_id: &str,
+        role: &str,
+    ) -> Result<()> {
         let cpu_count = get_dxf_cpu_count() as i64;
-        exec_sql(ctx,
+        exec_sql(
+            ctx,
             se,
             "
 		insert into mysql.dist_framework_meta(host, role, cpu_count, keyspace_id)
@@ -106,9 +120,15 @@ impl TaskManager {
     ///
     /// # Errors
     /// The session or the statement failed.
-    pub fn recover_meta(&self, ctx: &tidb_gocontext::Context, exec_id: &str, role: &str) -> Result<()> {
+    pub fn recover_meta(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        exec_id: &str,
+        role: &str,
+    ) -> Result<()> {
         let cpu_count = get_dxf_cpu_count() as i64;
-        self.execute_sql_with_new_session(ctx, 
+        self.execute_sql_with_new_session(
+            ctx,
             "
 		insert into mysql.dist_framework_meta(host, role, cpu_count, keyspace_id)
 		values (%?, %?, %?, -1)
@@ -135,7 +155,11 @@ impl TaskManager {
         // Go formats each host as `"%s"` into the statement text.
         let delete_sql = format!(
             "delete from mysql.dist_framework_meta where host in({})",
-            nodes.iter().map(|node| format!("\"{node}\"")).collect::<Vec<_>>().join(", ")
+            nodes
+                .iter()
+                .map(|node| format!("\"{node}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         self.with_new_txn(ctx, &mut |se| exec_sql(ctx, se, &delete_sql, &[]).map(drop))
     }
@@ -153,8 +177,12 @@ impl TaskManager {
         Ok(nodes)
     }
 
-    fn get_all_nodes_with_session(ctx: &tidb_gocontext::Context, se: &dyn SessionContext) -> Result<Vec<ManagedNode>> {
-        let rows = exec_sql(ctx,
+    fn get_all_nodes_with_session(
+        ctx: &tidb_gocontext::Context,
+        se: &dyn SessionContext,
+    ) -> Result<Vec<ManagedNode>> {
+        let rows = exec_sql(
+            ctx,
             se,
             "
 		select host, role, cpu_count
@@ -178,9 +206,13 @@ impl TaskManager {
     /// The session or the statement failed.
     pub fn get_busy_nodes(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<schstatus::Node>> {
         let mut exec_ids = Vec::new();
-        let (pending, running) = (SUBTASK_STATE_PENDING.to_string(), SUBTASK_STATE_RUNNING.to_string());
+        let (pending, running) = (
+            SUBTASK_STATE_PENDING.to_string(),
+            SUBTASK_STATE_RUNNING.to_string(),
+        );
         self.with_new_session(&mut |se| {
-            let rows = exec_sql(ctx,
+            let rows = exec_sql(
+                ctx,
                 se,
                 "
 			select distinct exec_id from mysql.tidb_background_subtask
@@ -208,9 +240,16 @@ impl TaskManager {
     ///
     /// # Errors
     /// The session or the statement failed.
-    pub fn get_used_slots_on_nodes(&self, ctx: &tidb_gocontext::Context) -> Result<std::collections::HashMap<String, isize>> {
-        let (pending, running) = (SUBTASK_STATE_PENDING.to_string(), SUBTASK_STATE_RUNNING.to_string());
-        let rows = self.execute_sql_with_new_session(ctx, 
+    pub fn get_used_slots_on_nodes(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<std::collections::HashMap<String, isize>> {
+        let (pending, running) = (
+            SUBTASK_STATE_PENDING.to_string(),
+            SUBTASK_STATE_RUNNING.to_string(),
+        );
+        let rows = self.execute_sql_with_new_session(
+            ctx,
             "
 		select
 			exec_id, sum(concurrency)
@@ -249,7 +288,11 @@ impl TaskManager {
     ///
     /// # Errors
     /// No node of `role` offers CPU, or the session failed.
-    pub fn get_cpu_count_of_node_by_role(&self, ctx: &tidb_gocontext::Context, role: &str) -> Result<isize> {
+    pub fn get_cpu_count_of_node_by_role(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        role: &str,
+    ) -> Result<isize> {
         let mut count = 0;
         self.with_new_session(&mut |se| {
             count = Self::get_cpu_count_of_node_by_role_with_session(ctx, se, role, false)?;
@@ -260,7 +303,8 @@ impl TaskManager {
 
     /// Go `getCPUCountOfNodeByRole`: the CPU count of the first managed node
     /// (of `role`, unless `arbitrary`) that has one.
-    pub(crate) fn get_cpu_count_of_node_by_role_with_session(ctx: &tidb_gocontext::Context, 
+    pub(crate) fn get_cpu_count_of_node_by_role_with_session(
+        ctx: &tidb_gocontext::Context,
         se: &dyn SessionContext,
         role: &str,
         arbitrary: bool,

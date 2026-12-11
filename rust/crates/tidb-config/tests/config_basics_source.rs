@@ -86,5 +86,8 @@ fn log_timeout_action_matches_source() {
     assert_eq!(conf.log.timeout_action, "discard");
 
     conf.log.timeout_action = "invalid".to_owned();
-    assert_eq!(conf.valid().unwrap_err(), "log.timeout-action should be one of [panic, discard]");
+    assert_eq!(
+        conf.valid().unwrap_err(),
+        "log.timeout-action should be one of [panic, discard]"
+    );
 }

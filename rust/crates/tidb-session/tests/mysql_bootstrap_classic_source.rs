@@ -31,21 +31,20 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use tidb_datatype::{Time, TimeType};
+use tidb_ddl::cluster_ddl::add_index::AddIndexSubmission;
+use tidb_ddl::cluster_ddl::{plan_persisted_ddl_job_step, PersistedDdlJobPlan};
 use tidb_infoschema::cluster_catalog::{
     load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot,
 };
-use tidb_ddl::cluster_ddl::add_index::AddIndexSubmission;
-use tidb_ddl::cluster_ddl::{plan_persisted_ddl_job_step, PersistedDdlJobPlan};
+use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
+use tidb_meta::key;
+use tidb_metadef::BOOTSTRAP_TABLES;
 use tidb_session::mysql_bootstrap::{
     plan_mysql_bootstrap_with_layout, BootstrapEnvironment, BootstrapLayout, BootstrapWrite,
 };
-use tidb_meta::key;
-use tidb_metadef::BOOTSTRAP_TABLES;
-use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 
 const GO_TABLE_INFOS: &str = include_str!("data/mysql_bootstrap_classic_tableinfos.json");
 const GO_JOBS: &str = include_str!("data/mysql_bootstrap_classic_jobs.json");
-
 
 fn environment() -> BootstrapEnvironment {
     BootstrapEnvironment {
@@ -148,7 +147,8 @@ fn ids_and_versions_are_the_classic_go_ones() {
         .filter(|table| !tidb_metadef::NEXT_GEN_ONLY_BOOTSTRAP_TABLES.contains(&table.name));
     for (position, table) in created.enumerate() {
         let stored = mysql
-            .read().deprecated_tables
+            .read()
+            .deprecated_tables
             .iter_deref()
             .find(|stored| stored.read().name.lowercase() == table.name)
             .unwrap_or_else(|| panic!("mysql.{} was created", table.name));
@@ -157,11 +157,13 @@ fn ids_and_versions_are_the_classic_go_ones() {
     }
     let view = |db: &str, name: &str| {
         database(db)
-            .read().deprecated_tables
+            .read()
+            .deprecated_tables
             .iter_deref()
             .find(|table| table.read().name.lowercase() == name)
             .unwrap_or_else(|| panic!("{db}.{name} was created"))
-            .read().id
+            .read()
+            .id
     };
     assert_eq!(view("mysql", "tidb_mdl_view"), 122);
     assert_eq!(view("sys", "schema_unused_indexes"), 124);
@@ -176,9 +178,11 @@ fn ids_and_versions_are_the_classic_go_ones() {
     assert_eq!(int_key(&mut store, key::next_global_id_kv_key()), 127);
     // The next-gen-only storage-class table is not created on this kernel.
     assert!(mysql
-        .read().deprecated_tables
+        .read()
+        .deprecated_tables
         .iter_deref()
-        .all(|table| !tidb_metadef::NEXT_GEN_ONLY_BOOTSTRAP_TABLES.contains(&table.read().name.lowercase().as_ref())));
+        .all(|table| !tidb_metadef::NEXT_GEN_ONLY_BOOTSTRAP_TABLES
+            .contains(&table.read().name.lowercase().as_ref())));
     // `InitDDLTables` leaves no schema version of its own: version 1 is `sys`.
     let first_diff = store
         .get(&key::schema_diff_kv_key(1))
@@ -300,8 +304,12 @@ fn the_first_user_table_is_128() {
     let parsed = tidb_parser::parse(sql).unwrap();
     // Go `executor.CreateTable`: the table built from the statement, then
     // its job.
-    let tidb_ast::Stmt::Ddl(ddl) = &parsed else { panic!("CREATE TABLE") };
-    let tidb_ast::DdlStmt::CreateTable(create) = &**ddl else { panic!("CREATE TABLE") };
+    let tidb_ast::Stmt::Ddl(ddl) = &parsed else {
+        panic!("CREATE TABLE")
+    };
+    let tidb_ast::DdlStmt::CreateTable(create) = &**ddl else {
+        panic!("CREATE TABLE")
+    };
     let build =
         tidb_ddl::cluster_ddl::CreateTableBuild::new(create, "test", &ddl_context(&context))
             .unwrap();
@@ -325,11 +333,16 @@ fn the_first_user_table_is_128() {
     // Go `GenGIDAndInsertJobsWithRetry`: the IDs, then `insertDDLJobs2Table`
     // on the submitting session.
     let sessions = tidb_session::ddl_session_pool::recorded::RecordedDdlSession::new(
-        &mut store, row_ids.clone(),
-    ).unwrap();
+        &mut store,
+        row_ids.clone(),
+    )
+    .unwrap();
     let mut mutations =
-        tidb_ddl_jobsubmit::plan_assign_global_ids(&mut store, std::slice::from_mut(&mut spec)).unwrap();
-    sessions.insert_jobs(467_996_279_696_262_000, std::slice::from_mut(&mut spec)).unwrap();
+        tidb_ddl_jobsubmit::plan_assign_global_ids(&mut store, std::slice::from_mut(&mut spec))
+            .unwrap();
+    sessions
+        .insert_jobs(467_996_279_696_262_000, std::slice::from_mut(&mut spec))
+        .unwrap();
     sessions.append_mutations(&mut mutations).unwrap();
     drop(sessions);
     apply_mutations(&mut store, &mutations);
@@ -337,8 +350,10 @@ fn the_first_user_table_is_128() {
     let mut version = 0;
     for tick in 1..=2 {
         let sessions = tidb_session::ddl_session_pool::recorded::RecordedDdlSession::new(
-            &mut store, row_ids.clone(),
-        ).unwrap();
+            &mut store,
+            row_ids.clone(),
+        )
+        .unwrap();
         let state = sessions.schema_state(129, true).unwrap();
         let plan = plan_persisted_ddl_job_step(
             &mut store,
@@ -357,7 +372,9 @@ fn the_first_user_table_is_128() {
     }
     assert_eq!(version, 64);
     let catalog = load_info_schema(&mut store).unwrap();
-    let (database, table) = catalog.table_info_by_name("test", "t1").expect("t1 was created");
+    let (database, table) = catalog
+        .table_info_by_name("test", "t1")
+        .expect("t1 was created");
     let table = table.read();
     assert_eq!((database.read().id, table.id), (126, 128));
 }
@@ -369,12 +386,17 @@ fn a_keyspace_of_either_layout_is_served_by_name() {
     for layout in [BootstrapLayout::Classic, BootstrapLayout::NextGen] {
         let (mut store, _) = bootstrapped_with(layout);
         let catalog = load_info_schema(&mut store).expect("the catalog loads");
-        catalog.table_info_by_name("mysql", "tidb_ddl_job").expect("mysql.tidb_ddl_job");
-        catalog.table_info_by_name("mysql", "tidb_ddl_history").expect("mysql.tidb_ddl_history");
+        catalog
+            .table_info_by_name("mysql", "tidb_ddl_job")
+            .expect("mysql.tidb_ddl_job");
+        catalog
+            .table_info_by_name("mysql", "tidb_ddl_history")
+            .expect("mysql.tidb_ddl_history");
 
-        let table = tidb_syssession::advisory_locks::find_system_table(&mut store, "advisory_locks")
-            .unwrap()
-            .expect("mysql.advisory_locks");
+        let table =
+            tidb_syssession::advisory_locks::find_system_table(&mut store, "advisory_locks")
+                .unwrap()
+                .expect("mysql.advisory_locks");
         if layout == BootstrapLayout::Classic {
             assert_eq!(table.id, 66);
         } else {

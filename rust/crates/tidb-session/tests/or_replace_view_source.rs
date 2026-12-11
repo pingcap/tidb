@@ -11,7 +11,9 @@ fn or_replace_redefines_the_view() {
     let mut session = Session::new();
     session.run("create table t (a int)").unwrap();
     session.run("insert into t values (1), (2), (3)").unwrap();
-    session.run("create view v as select a from t where a > 2").unwrap();
+    session
+        .run("create view v as select a from t where a > 2")
+        .unwrap();
     assert_eq!(rows(&mut session, "select * from v"), "Int(3)");
 
     session

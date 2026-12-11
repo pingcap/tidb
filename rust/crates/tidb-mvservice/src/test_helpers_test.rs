@@ -23,7 +23,9 @@ use crossbeam_channel::Receiver;
 use tidb_timer::go_time::GoTime;
 
 use crate::executor::TaskExecutor;
-use crate::time_proxy::{install_mock_time_module_for_test, mvs_after, MockTimeGuard, MockTimeModule};
+use crate::time_proxy::{
+    install_mock_time_module_for_test, mvs_after, MockTimeGuard, MockTimeModule,
+};
 
 /// Go `testEventuallyWait`.
 pub(crate) const TEST_EVENTUALLY_WAIT: Duration = Duration::from_secs(1);
@@ -34,7 +36,9 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 /// One test at a time over the process-wide clock.
 pub(crate) fn serial() -> MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Go `installMockTimeForTest`: a mock clock for the rest of the test.
@@ -115,6 +119,15 @@ pub(crate) fn assert_task_executor_metrics(
             g.waiting_count.load(SeqCst),
             g.timed_out_running_count.load(SeqCst),
         ],
-        [submitted, finished, failed, timeout, rejected, running, waiting, timed_out_running]
+        [
+            submitted,
+            finished,
+            failed,
+            timeout,
+            rejected,
+            running,
+            waiting,
+            timed_out_running
+        ]
     );
 }

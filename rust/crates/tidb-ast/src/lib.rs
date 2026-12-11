@@ -41,11 +41,11 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod ast_errors;
 #[path = "stmt/admin.rs"]
 mod admin;
 #[path = "stmt/analyze.rs"]
 mod analyze;
+pub mod ast_errors;
 mod base;
 #[path = "stmt/binding.rs"]
 mod binding;
@@ -71,9 +71,9 @@ mod load_data;
 mod masking;
 #[path = "stmt/misc.rs"]
 mod misc;
+mod model;
 #[path = "stmt/mview.rs"]
 mod mview;
-mod model;
 #[path = "stmt/placement.rs"]
 mod placement;
 mod procedure;
@@ -102,12 +102,13 @@ mod visitor;
 
 pub use admin::{
     AdminAlterDdlJobOption, AdminAlterDdlJobsStmt, AdminBindingControlKind, AdminCheckHandleRange,
-    AdminCheckStmt, AdminChecksumStmt, CleanupTableLockStmt, AdminDdlJobControlKind,
-    AdminDdlJobControlStmt, AdminPlanCacheScope, AdminRecoverIndexStmt, AdminReloadKind,
-    AdminShowDdlJobQueriesStmt, AdminShowDdlJobsStmt, AdminShowNextRowIdStmt, AdminShowSlowMode,
-    AdminShowSlowStmt, AdminShowSlowTopScope, AdminStmt, BdrRole, DropStatsStmt, GrantLevel,
-    ObjectTypeType, GrantPrivilege, GrantProxyStmt, GrantRoleStmt, GrantStmt, LoadStatsStmt,
-    PlanReplayerStmt, PlanReplayerTarget, RevokeRoleStmt, RevokeStmt, };
+    AdminCheckStmt, AdminChecksumStmt, AdminDdlJobControlKind, AdminDdlJobControlStmt,
+    AdminPlanCacheScope, AdminRecoverIndexStmt, AdminReloadKind, AdminShowDdlJobQueriesStmt,
+    AdminShowDdlJobsStmt, AdminShowNextRowIdStmt, AdminShowSlowMode, AdminShowSlowStmt,
+    AdminShowSlowTopScope, AdminStmt, BdrRole, CleanupTableLockStmt, DropStatsStmt, GrantLevel,
+    GrantPrivilege, GrantProxyStmt, GrantRoleStmt, GrantStmt, LoadStatsStmt, ObjectTypeType,
+    PlanReplayerStmt, PlanReplayerTarget, RevokeRoleStmt, RevokeStmt,
+};
 pub use analyze::{
     AnalyzeIncrementalStmt, AnalyzeOption, AnalyzeOptionKind, AnalyzeTableStmt, AnalyzeTarget,
     HistogramOperation,
@@ -116,7 +117,7 @@ pub use base::{NodeBox, NodeText};
 pub use binding::{
     BindingScope, BindingStatementTarget, BindingStatus, BindingValue, CreateBindingSource,
     CreateBindingStmt, DropBindingStmt, DropBindingTarget, SetBindingStmt, SetBindingTarget,
-    };
+};
 pub use brie::{BrieKind, BrieOption, BrieOptionLevel, BrieOptionValue, BrieStmt};
 pub use ddl::*;
 pub use ddl_stmt::{
@@ -129,7 +130,6 @@ pub use explain::{ExplainStmt, ExplainTarget, StatsLockStmt, StatsLockTable};
 pub use expr::*;
 pub use flush::{FlushLogType, FlushStmt, FlushStmtType};
 pub use format::RestoreContext;
-use tidb_parser_format::RestoreFlags;
 pub use load_data::{
     ColumnOrUserVar, LoadDataFields, LoadDataLines, LoadDataOnDuplicate, LoadDataOption,
     LoadDataStmt,
@@ -154,7 +154,6 @@ pub use mview::{
     RefreshMaterializedViewObserveType, RefreshMaterializedViewStmt,
     CANCEL_MATERIALIZED_VIEW_REFRESH_JOB_COMMAND,
 };
-use tidb_parser_opcode::Op;
 pub use placement::{
     AlterPlacementPolicyStmt, CreatePlacementPolicyStmt, DropPlacementPolicyStmt, PlacementOption,
     PlacementRestoreMode,
@@ -178,10 +177,11 @@ pub use session::{
     SetRoleSelection, SetRoleStmt,
 };
 pub use set::{
-    SetResourceGroupStmt, SetSessionStatesStmt, SetStmt, VariableAssignment, SET_CHARSET,
-    SET_NAMES,
+    SetResourceGroupStmt, SetSessionStatesStmt, SetStmt, VariableAssignment, SET_CHARSET, SET_NAMES,
 };
 pub use show::{ShowProfileType, ShowStmt, ShowStmtType};
+use tidb_parser_format::RestoreFlags;
+use tidb_parser_opcode::Op;
 pub use traffic::{
     RefreshStatsMode, RefreshStatsStmt, StatsObject, TrafficCaptureOption, TrafficReplayOption,
     TrafficStmt,
@@ -278,11 +278,7 @@ impl Stmt {
     }
 
     /// Replaces the statement's original source text.
-    pub fn set_text(
-        &mut self,
-        encoding: Option<tidb_charset::Encoding>,
-        text: impl Into<Vec<u8>>,
-    ) {
+    pub fn set_text(&mut self, encoding: Option<tidb_charset::Encoding>, text: impl Into<Vec<u8>>) {
         self.node_text_mut().set_text(encoding, text);
     }
 

@@ -170,24 +170,24 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
+use tidb_charset::Collation;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::mutrow::MutRow;
 use tidb_datatype::{Datum, FieldType, FieldTypeFlags};
-use tidb_charset::Collation;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
-use tidb_tablecodec::table_key::encode_row_key_with_handle;
 use tidb_kv::Key;
+use tidb_tablecodec::table_key::encode_row_key_with_handle;
 
 use crate::bad_null::get_zero_value;
-use tidb_table::column::cast_value;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_driver_error::ExecError;
-use tidb_executor_join::joiner::eval_bool;
-use tidb_table::tables::TableHandle;
 use crate::mem_reader::{MemReaderError, MemRowsIter, RowComparator};
 use crate::StmtContext;
+use tidb_driver_error::ExecError;
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+use tidb_executor_join::joiner::eval_bool;
+use tidb_table::column::cast_value;
+use tidb_table::tables::TableHandle;
 
 /// Go's `err` from a memory-reader call, as an [`ExecError`].
 ///
@@ -367,8 +367,9 @@ pub struct UnionScanExec<C: Columns> {
 /// (`pkg/executor/builder.go:1473` `buildUnionScanExec`) fills the same set.
 /// Go `UnionScanExec.open`'s `buildMem*Reader(us, x).getMemRowsIter(ctx)`
 /// over the reader `x` below the union scan.
-pub type BuildAddedRows =
-    Box<dyn FnMut(&mut dyn Executor, &CompareExec) -> Result<Box<dyn MemRowsIter>, ExecError> + Send>;
+pub type BuildAddedRows = Box<
+    dyn FnMut(&mut dyn Executor, &CompareExec) -> Result<Box<dyn MemRowsIter>, ExecError> + Send,
+>;
 
 pub struct UnionScanSpec<C: Columns> {
     /// Go `exec.NewBaseExecutor(sctx, v.Schema(), v.ID(), reader)`.
@@ -606,9 +607,8 @@ impl<C: Columns> UnionScanExec<C> {
                 ExecError::internal("union scan: virtual column index outside column list")
             })?;
             // :167. Go passes `returnErr=false, forceIgnoreTruncate=true`.
-            let mut cast_datum =
-                cast_value(datum, &info.field_type, &info.name, &self.stmt, true)
-                    .map_err(|error| ExecError::Mysql(error.to_mysql_error()))?;
+            let mut cast_datum = cast_value(datum, &info.field_type, &info.name, &self.stmt, true)
+                .map_err(|error| ExecError::Mysql(error.to_mysql_error()))?;
             // :172-174. A NOT NULL (or PreventNullInsert) column that cast to
             // NULL takes its type's zero value instead.
             let flags = info.field_type.flags();
@@ -818,9 +818,14 @@ mod tests {
 
     /// Column 0 is the handle: Go's `PKIsHandle` shape.
     fn first_column_handle() -> tidb_planner_util::handle_cols::HandleCols {
-        let mut col = tidb_expr::column::Column::new(0, FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+        let mut col = tidb_expr::column::Column::new(
+            0,
+            FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+        );
         col.index = 0;
-        tidb_planner_util::handle_cols::HandleCols::Int(tidb_planner_util::handle_cols::IntHandleCols { col })
+        tidb_planner_util::handle_cols::HandleCols::Int(
+            tidb_planner_util::handle_cols::IntHandleCols { col },
+        )
     }
 
     /// The membuffer keys this transaction has written.

@@ -14,7 +14,6 @@
 //! Thin builtin-family routing plus the non-family control functions and the
 //! `[NOT] IN (list)` predicate. Called from `crate::eval_in`.
 
-
 use crate::{Columns, Datum, EvalError};
 
 /// Go `builtinBenchmarkSig.evalInt`'s first-argument `EvalInt` boundary.
@@ -73,8 +72,6 @@ mod tests {
     use super::*;
 
     use std::cell::RefCell;
-
-    
 
     #[derive(Default)]
     struct PacketLimit {
@@ -150,4 +147,3 @@ mod tests {
         );
     }
 }
-

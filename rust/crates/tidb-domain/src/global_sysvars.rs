@@ -33,12 +33,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
-use tidb_variable::sysvar::{alias_of, get_sys_var, SysVarDef, SCOPE_GLOBAL, SCOPE_INSTANCE};
 use tidb_fixcontrol::OptimizerFixControl;
-use tidb_variable::vars::{
-    global_get_hook, validation_var_error,
-    PdRegionPolicy, ResolvedGlobals,
-};
+use tidb_variable::sysvar::{alias_of, get_sys_var, SysVarDef, SCOPE_GLOBAL, SCOPE_INSTANCE};
+use tidb_variable::vars::{global_get_hook, validation_var_error, PdRegionPolicy, ResolvedGlobals};
 use tidb_variable::VarError;
 
 /// The node's global variable accessor every session of one
@@ -137,9 +134,10 @@ struct AtomicGlobalSettings {
 impl Default for AtomicGlobalSettings {
     fn default() -> Self {
         Self {
-            oom_action_is_log: std::sync::atomic::AtomicBool::new(
-                matches!(tidb_vardef::OomAction::default(), tidb_vardef::OomAction::Log),
-            ),
+            oom_action_is_log: std::sync::atomic::AtomicBool::new(matches!(
+                tidb_vardef::OomAction::default(),
+                tidb_vardef::OomAction::Log
+            )),
             tmp_storage_on_oom: std::sync::atomic::AtomicBool::new(true),
             check_mb4_value_in_utf8: std::sync::atomic::AtomicBool::new(true),
             enable_check_constraint: std::sync::atomic::AtomicBool::new(false),
@@ -163,7 +161,6 @@ enum InstanceMutation {
     Set(String, String),
     Reset(String),
 }
-
 
 /// Go `SetGlobal`: `TidbOptInt64(val, DefTiDBLowResolutionTSOUpdateInterval)`
 /// milliseconds.
@@ -203,46 +200,53 @@ fn install_pd_client_dynamic_option(policy: Arc<RwLock<Option<Arc<dyn PdRegionPo
             .unwrap_or_else(|| Arc::new(NoPdClient))
     };
     let pd_for = current.clone();
-    tidb_variable::domain_slots::set_pd_client_dynamic_option(Arc::new(move |name: &str, value: &str| {
-        let pd = pd_for();
-        let on = tidb_vardef::option_values::tidb_opt_on(value);
-        match name {
-            TIDB_TSO_CLIENT_BATCH_MAX_WAIT_TIME => {
-                let millis = value.parse::<f64>().map_err(|error| VarError::unknown(error.to_string()))?;
-                pd.set_tso_batch_wait(tso_batch_wait(value));
-                tidb_vardef::MAX_TSO_BATCH_WAIT_INTERVAL.store(millis.to_bits(), SeqCst);
-            }
-            TIDB_ENABLE_TSO_FOLLOWER_PROXY => {
-                pd.set_tso_follower_proxy(on);
-                tidb_vardef::ENABLE_TSO_FOLLOWER_PROXY.store(on, SeqCst);
-            }
-            // Note: EnableFollowerHandle is only used for region API now.
-            PD_ENABLE_FOLLOWER_HANDLE_REGION => {
-                pd.set_follower_handle(on);
-                tidb_vardef::ENABLE_PD_FOLLOWER_HANDLE_REGION.store(on, SeqCst);
-            }
-            TIDB_TSO_CLIENT_RPC_MODE => {
-                let concurrency = tidb_vardef::tidb_vars::tso_client_rpc_mode_to_concurrency(value);
-                if concurrency == 0 {
-                    return Err(tidb_terror::MysqlError::from_terror(
-                        &tidb_variable::variable_errors::ERR_WRONG_VALUE_FOR_VAR
-                            .gen_with_stack_by_args(&[name.into(), value.into()]),
-                    ));
+    tidb_variable::domain_slots::set_pd_client_dynamic_option(Arc::new(
+        move |name: &str, value: &str| {
+            let pd = pd_for();
+            let on = tidb_vardef::option_values::tidb_opt_on(value);
+            match name {
+                TIDB_TSO_CLIENT_BATCH_MAX_WAIT_TIME => {
+                    let millis = value
+                        .parse::<f64>()
+                        .map_err(|error| VarError::unknown(error.to_string()))?;
+                    pd.set_tso_batch_wait(tso_batch_wait(value));
+                    tidb_vardef::MAX_TSO_BATCH_WAIT_INTERVAL.store(millis.to_bits(), SeqCst);
                 }
-                pd.set_tso_rpc_concurrency(concurrency);
+                TIDB_ENABLE_TSO_FOLLOWER_PROXY => {
+                    pd.set_tso_follower_proxy(on);
+                    tidb_vardef::ENABLE_TSO_FOLLOWER_PROXY.store(on, SeqCst);
+                }
+                // Note: EnableFollowerHandle is only used for region API now.
+                PD_ENABLE_FOLLOWER_HANDLE_REGION => {
+                    pd.set_follower_handle(on);
+                    tidb_vardef::ENABLE_PD_FOLLOWER_HANDLE_REGION.store(on, SeqCst);
+                }
+                TIDB_TSO_CLIENT_RPC_MODE => {
+                    let concurrency =
+                        tidb_vardef::tidb_vars::tso_client_rpc_mode_to_concurrency(value);
+                    if concurrency == 0 {
+                        return Err(tidb_terror::MysqlError::from_terror(
+                            &tidb_variable::variable_errors::ERR_WRONG_VALUE_FOR_VAR
+                                .gen_with_stack_by_args(&[name.into(), value.into()]),
+                        ));
+                    }
+                    pd.set_tso_rpc_concurrency(concurrency);
+                }
+                TIDB_ENABLE_BATCH_QUERY_REGION => {
+                    pd.set_enable_router_client(on);
+                    tidb_vardef::ENABLE_BATCH_QUERY_REGION.store(on, SeqCst);
+                }
+                _ => {}
             }
-            TIDB_ENABLE_BATCH_QUERY_REGION => {
-                pd.set_enable_router_client(on);
-                tidb_vardef::ENABLE_BATCH_QUERY_REGION.store(on, SeqCst);
-            }
-            _ => {}
-        }
-        Ok(())
-    }));
-    tidb_variable::domain_slots::set_low_resolution_tso_update_interval_func(Arc::new(move |interval| {
-        current().set_low_resolution_tso_update_interval(interval);
-        Ok(())
-    }));
+            Ok(())
+        },
+    ));
+    tidb_variable::domain_slots::set_low_resolution_tso_update_interval_func(Arc::new(
+        move |interval| {
+            current().set_low_resolution_tso_update_interval(interval);
+            Ok(())
+        },
+    ));
 }
 
 /// Go `SysVar.SetGlobal` registered by a package outside the variable
@@ -273,11 +277,15 @@ impl std::fmt::Debug for GetGlobalHooks {
 
 impl Default for GlobalSysvars {
     fn default() -> Self {
-        tidb_variable::cloud_storage::install_validator(tidb_planner_extstore::validate_cloud_storage_uri);
+        tidb_variable::cloud_storage::install_validator(
+            tidb_planner_extstore::validate_cloud_storage_uri,
+        );
         Self {
             set_global_hooks: SetGlobalHooks::default(),
             get_global_hooks: GetGlobalHooks::default(),
-            get_global_hook_bits: Arc::new(std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0))),
+            get_global_hook_bits: Arc::new(std::array::from_fn(|_| {
+                std::sync::atomic::AtomicU64::new(0)
+            })),
             get_global_hook_unknown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pd_region_policy: Arc::default(),
             cache: Arc::default(),
@@ -444,8 +452,6 @@ fn runtime_instance_value(globals: &GlobalSysvars, def: &'static SysVarDef) -> O
     None
 }
 
-
-
 impl GlobalSysvars {
     /// This table with `other`'s registered `SetGlobal` hooks: Go's hooks
     /// live in the process-wide variable registry, not in one value table,
@@ -590,7 +596,8 @@ impl GlobalSysvars {
     /// variable the cache does not hold falls back to its registry value, as
     /// Go's accessor does once its table probe also misses.
     fn cached_global(&self, def: &'static SysVarDef) -> String {
-        let value = self.cache
+        let value = self
+            .cache
             .get_global_var(&SysVarCacheRebuild(self), def.name)
             .unwrap_or_else(|_| self.registry_value(def));
         // Go session.GetGlobalSysVar: the cache retains the stored value;
@@ -623,8 +630,15 @@ impl GlobalSysvars {
 
     /// Go `Domain.sysSessionPool`: bind this live cache to the domain's SQL
     /// executor. Scratch tables retain their own table as their source.
-    pub fn set_restricted_sql_executor(&self, executor: Arc<dyn tidb_sqlexec::RestrictedSqlExecutor>) {
-        *self.restricted_executor.0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(executor);
+    pub fn set_restricted_sql_executor(
+        &self,
+        executor: Arc<dyn tidb_sqlexec::RestrictedSqlExecutor>,
+    ) {
+        *self
+            .restricted_executor
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(executor);
     }
 
     /// Installs the node's PD policy and applies the current persisted/default value.
@@ -636,14 +650,17 @@ impl GlobalSysvars {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let value = |name| {
-            let index = tidb_variable::sysvar::sys_var_index_lookup(name).expect("PD policy is registered");
+            let index =
+                tidb_variable::sysvar::sys_var_index_lookup(name).expect("PD policy is registered");
             resolved
                 .values
                 .get(index)
                 .and_then(|slot| slot.as_deref())
                 .map(str::to_owned)
                 .unwrap_or_else(|| {
-                    tidb_variable::sysvar::effective_default(tidb_variable::sysvar::sys_var_at(index))
+                    tidb_variable::sysvar::effective_default(tidb_variable::sysvar::sys_var_at(
+                        index,
+                    ))
                 })
         };
         let enabled = |name| {
@@ -812,7 +829,9 @@ impl GlobalSysvars {
             .iter()
         {
             if let Some(index) = tidb_variable::sysvar::sys_var_index_lookup(name) {
-                if slots[index].is_none() && !tidb_variable::sysvar::sys_var_at(index).has_global_scope() {
+                if slots[index].is_none()
+                    && !tidb_variable::sysvar::sys_var_at(index).has_global_scope()
+                {
                     slots[index] = Some(Arc::from(value.as_str()));
                 }
             }
@@ -824,12 +843,13 @@ impl GlobalSysvars {
                 .as_deref()
                 .map(str::to_owned)
                 .unwrap_or_else(|| {
-                    tidb_variable::sysvar::effective_default(tidb_variable::sysvar::sys_var_at(index))
+                    tidb_variable::sysvar::effective_default(tidb_variable::sysvar::sys_var_at(
+                        index,
+                    ))
                 })
         };
-        let oom_action = tidb_vardef::OomAction::parse(&effective(
-            tidb_vardef::tidb_vars::TIDB_MEM_OOM_ACTION,
-        ));
+        let oom_action =
+            tidb_vardef::OomAction::parse(&effective(tidb_vardef::tidb_vars::TIDB_MEM_OOM_ACTION));
         let tmp_storage = effective(tidb_vardef::tidb_vars::TIDB_ENABLE_TMP_STORAGE_ON_OOM);
         let tmp_storage_on_oom = !(tmp_storage.eq_ignore_ascii_case("off") || tmp_storage == "0");
         let check_mb4 = effective(tidb_vardef::tidb_vars::TIDB_CHECK_MB4_VALUE_IN_UTF8);
@@ -838,17 +858,13 @@ impl GlobalSysvars {
         let enable_check_constraint =
             check_constraint.eq_ignore_ascii_case("on") || check_constraint == "1";
         let rc_enabled = effective(tidb_vardef::tidb_vars::TIDB_ENABLE_RESOURCE_CONTROL);
-        let resource_control_enabled =
-            rc_enabled.eq_ignore_ascii_case("on") || rc_enabled == "1";
+        let resource_control_enabled = rc_enabled.eq_ignore_ascii_case("on") || rc_enabled == "1";
         let rc_strict = effective(tidb_vardef::tidb_vars::TIDB_RESOURCE_CONTROL_STRICT_MODE);
-        let resource_control_strict_mode =
-            rc_strict.eq_ignore_ascii_case("on") || rc_strict == "1";
+        let resource_control_strict_mode = rc_strict.eq_ignore_ascii_case("on") || rc_strict == "1";
         let inst_pc = effective("tidb_enable_instance_plan_cache");
-        let enable_instance_plan_cache =
-            inst_pc.eq_ignore_ascii_case("on") || inst_pc == "1";
+        let enable_instance_plan_cache = inst_pc.eq_ignore_ascii_case("on") || inst_pc == "1";
         let noop_vars = effective(tidb_vardef::tidb_vars::TIDB_ENABLE_NOOP_VARIABLES);
-        let enable_noop_variables =
-            noop_vars.eq_ignore_ascii_case("on") || noop_vars == "1";
+        let enable_noop_variables = noop_vars.eq_ignore_ascii_case("on") || noop_vars == "1";
         let query_log_max_len = effective(tidb_vardef::tidb_vars::TIDB_QUERY_LOG_MAX_LEN)
             .parse::<i64>()
             .map_or(4096, |v| i32::try_from(v).unwrap_or(i32::MAX));
@@ -1214,9 +1230,17 @@ impl GlobalSysvars {
         let stored_value = validated.value;
         if key == tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_URI {
             if self.publishes_runtime_settings {
-                tidb_variable::cloud_storage::set_cloud_storage_uri(&tidb_gocontext::Context::background(), &stored_value).map_err(VarError::unknown)?;
+                tidb_variable::cloud_storage::set_cloud_storage_uri(
+                    &tidb_gocontext::Context::background(),
+                    &stored_value,
+                )
+                .map_err(VarError::unknown)?;
             } else {
-                tidb_variable::cloud_storage::validate_cloud_storage_uri(&tidb_gocontext::Context::background(), &stored_value).map_err(VarError::unknown)?;
+                tidb_variable::cloud_storage::validate_cloud_storage_uri(
+                    &tidb_gocontext::Context::background(),
+                    &stored_value,
+                )
+                .map_err(VarError::unknown)?;
             }
         }
         // Go's `tidb_super_read_only` Validation (`sysvar.go:999`): turning
@@ -1607,7 +1631,13 @@ struct SysVarCacheRebuild<'a>(&'a GlobalSysvars);
 impl crate::sysvar_cache::SysVarCacheDeps for SysVarCacheRebuild<'_> {
     fn restricted_sql_executor(&self) -> Box<dyn tidb_sqlexec::RestrictedSqlExecutor + '_> {
         Box::new(GlobalVariablesExecutor {
-            executor: self.0.restricted_executor.0.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
+            executor: self
+                .0
+                .restricted_executor
+                .0
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
             table: Arc::clone(&self.0.table),
         })
     }
@@ -1649,16 +1679,18 @@ impl crate::sysvar_cache::SysVarCacheDeps for SysVarCacheRebuild<'_> {
             .map_or_else(|| value.to_owned(), |validated| validated.value)
     }
 
-    fn set_global(
-        &self,
-        sv: &crate::sysvar_cache::SysVarSpec,
-        value: &str,
-    ) -> Result<(), String> {
+    fn set_global(&self, sv: &crate::sysvar_cache::SysVarSpec, value: &str) -> Result<(), String> {
         if sv.name == tidb_vardef::tidb_vars::TIDB_CLOUD_STORAGE_URI
             && self.0.publishes_runtime_settings
-            && self.0.domain_hooks.load(std::sync::atomic::Ordering::SeqCst)
+            && self
+                .0
+                .domain_hooks
+                .load(std::sync::atomic::Ordering::SeqCst)
         {
-            tidb_variable::cloud_storage::set_cloud_storage_uri(&tidb_gocontext::Context::background(), value)?;
+            tidb_variable::cloud_storage::set_cloud_storage_uri(
+                &tidb_gocontext::Context::background(),
+                value,
+            )?;
         }
         self.0.apply_set_global_hook(&sv.name, value);
         Ok(())

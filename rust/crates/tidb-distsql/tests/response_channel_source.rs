@@ -14,13 +14,13 @@
 
 //! Source-derived response-channel ordering, error, and close lifecycle tests.
 
+use tidb_context::Warning;
+use tidb_context::WarningClass;
+use tidb_context::WarningLevel;
 use tidb_copr::response_channel::ResponseChannel;
 use tidb_copr::response_channel::ResponseChannelError;
 use tidb_copr::response_channel::ResponseChannelEvent;
 use tidb_copr::response_channel::ResponseChannelState;
-use tidb_context::WarningLevel;
-use tidb_context::WarningClass;
-use tidb_context::Warning;
 
 #[test]
 fn go_fetch_response_preserves_result_warning_and_close_order() {

@@ -17,9 +17,6 @@
 //! `DeleteAnalyzeJobs` and the corrupted-job cleanups, plus the
 //! `dataForAnalyzeStatusHelper` read.
 
-
-
-
 /// One persisted `mysql.analyze_jobs` identifier.
 pub type AnalyzeJobId = u64;
 
@@ -77,7 +74,11 @@ impl<C: ?Sized + 'static> StatsAnalyzeJobs<C> {
         instance: String,
         process_id: u64,
     ) -> Self {
-        Self { pool, instance, process_id }
+        Self {
+            pool,
+            instance,
+            process_id,
+        }
     }
 }
 
@@ -86,9 +87,16 @@ where
     C: tidb_stats_handle_util::StatsSessionContext + ?Sized + 'static,
 {
     /// Go `statsutil.CallWithSCtx(pool, f)` without a wrapping transaction.
-    fn call_with_sctx(&self, f: impl FnOnce(&C) -> Result<(), tidb_sqlexec::SqlExecError>) -> Result<(), String> {
-        let pool = self.pool.as_ref().ok_or_else(|| "the node's domain is closed".to_owned())?;
-        tidb_stats_handle_util::call_with_sctx(pool.as_ref(), f, &[]).map_err(|error| error.to_string())
+    fn call_with_sctx(
+        &self,
+        f: impl FnOnce(&C) -> Result<(), tidb_sqlexec::SqlExecError>,
+    ) -> Result<(), String> {
+        let pool = self
+            .pool
+            .as_ref()
+            .ok_or_else(|| "the node's domain is closed".to_owned())?;
+        tidb_stats_handle_util::call_with_sctx(pool.as_ref(), f, &[])
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -99,21 +107,31 @@ fn zap_error(error: impl std::fmt::Display) -> tidb_log::Field {
 /// Go `failpoint.Inject("DebugAnalyzeJobOperations", ...)`: logs the job
 /// operation when the failpoint's value is true.
 fn debug_analyze_job_operation(message: &str, fields: impl FnOnce() -> Vec<tidb_log::Field>) {
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/DebugAnalyzeJobOperations", |value| {
-        if value.bool() {
-            tidb_logutil::bg_logger().info(message, &fields());
-        }
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/statistics/handle/autoanalyze/DebugAnalyzeJobOperations",
+        |value| {
+            if value.bool() {
+                tidb_logutil::bg_logger().info(message, &fields());
+            }
+        },
+    );
 }
 
 fn str_field(key: &str, value: &str) -> tidb_log::Field {
     tidb_log::Field::new(key, tidb_log::Value::Str(value.to_owned()))
 }
 
-fn log_update_analyze_job_failed(logger: &tidb_logutil::Logger, update: String, error: impl std::fmt::Display) {
+fn log_update_analyze_job_failed(
+    logger: &tidb_logutil::Logger,
+    update: String,
+    error: impl std::fmt::Display,
+) {
     logger.warn(
         "failed to update analyze job",
-        &[tidb_log::Field::new("update", tidb_log::Value::Str(update)), zap_error(error)],
+        &[
+            tidb_log::Field::new("update", tidb_log::Value::Str(update)),
+            zap_error(error),
+        ],
     );
 }
 
@@ -156,8 +174,17 @@ where
                         str_field("table_schema", &spec.schema),
                         str_field("table_name", &spec.table),
                         str_field("partition_name", &spec.partition),
-                        str_field("job_info", &String::from_utf8_lossy(&spec.job_info.as_bytes()[..spec.job_info.len().min(TEXT_MAX_LENGTH)])),
-                        tidb_log::Field::new("job_id", tidb_log::Value::U64(job_id.unwrap_or_default())),
+                        str_field(
+                            "job_info",
+                            &String::from_utf8_lossy(
+                                &spec.job_info.as_bytes()
+                                    [..spec.job_info.len().min(TEXT_MAX_LENGTH)],
+                            ),
+                        ),
+                        tidb_log::Field::new(
+                            "job_id",
+                            tidb_log::Value::U64(job_id.unwrap_or_default()),
+                        ),
                     ]
                 });
                 job_id
@@ -191,7 +218,10 @@ where
             );
         }
         debug_analyze_job_operation("StartAnalyzeJob", || {
-            vec![str_field("start_time", &start_time), tidb_log::Field::new("job id", tidb_log::Value::U64(job_id))]
+            vec![
+                str_field("start_time", &start_time),
+                tidb_log::Field::new("job id", tidb_log::Value::U64(job_id)),
+            ]
         });
     }
 
@@ -216,7 +246,10 @@ where
         }
         debug_analyze_job_operation("UpdateAnalyzeJobProgress", || {
             vec![
-                tidb_log::Field::new("increase processed_rows", tidb_log::Value::I64(processed_rows)),
+                tidb_log::Field::new(
+                    "increase processed_rows",
+                    tidb_log::Value::I64(processed_rows),
+                ),
                 tidb_log::Field::new("job id", tidb_log::Value::U64(job_id)),
             ]
         });
@@ -277,14 +310,27 @@ where
         });
         if let Err(error) = result {
             // Go `finishAnalyzeJob`, through the plain logger.
-            let state = if failure.is_some() { ANALYZE_FAILED } else { ANALYZE_FINISHED };
-            log_update_analyze_job_failed(&tidb_logutil::bg_logger(), format!("{ANALYZE_RUNNING}->{state}"), error);
+            let state = if failure.is_some() {
+                ANALYZE_FAILED
+            } else {
+                ANALYZE_FINISHED
+            };
+            log_update_analyze_job_failed(
+                &tidb_logutil::bg_logger(),
+                format!("{ANALYZE_RUNNING}->{state}"),
+                error,
+            );
         }
         debug_analyze_job_operation("FinishAnalyzeJob", || {
-            let mut fields =
-                vec![str_field("end_time", &end_time), tidb_log::Field::new("job id", tidb_log::Value::U64(job_id))];
+            let mut fields = vec![
+                str_field("end_time", &end_time),
+                tidb_log::Field::new("job id", tidb_log::Value::U64(job_id)),
+            ];
             if kind == tidb_stats_handle_types::analyze_jobs::AnalyzeJobKind::Table {
-                fields.push(tidb_log::Field::new("increase processed_rows", tidb_log::Value::I64(processed_rows)));
+                fields.push(tidb_log::Field::new(
+                    "increase processed_rows",
+                    tidb_log::Value::I64(processed_rows),
+                ));
             }
             if let Some(failure) = failure {
                 fields.push(zap_error(failure));

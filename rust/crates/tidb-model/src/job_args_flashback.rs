@@ -39,13 +39,21 @@ pub struct FlashbackClusterArgs {
     pub flashback_ts: u64,
     /// PD's schedule configuration before the job closed it. A nil map and
     /// an empty one differ in the v1 argument list only.
-    #[serde(rename = "pd_schedule_value", default, skip_serializing_if = "map_is_empty")]
+    #[serde(
+        rename = "pd_schedule_value",
+        default,
+        skip_serializing_if = "map_is_empty"
+    )]
     pub pd_schedule_value: Option<BTreeMap<String, serde_json::Value>>,
     /// Whether GC ran before the job.
     #[serde(rename = "enable_gc", default, skip_serializing_if = "is_false")]
     pub enable_gc: bool,
     /// `tidb_enable_auto_analyze` before the job.
-    #[serde(rename = "enable_auto_analyze", default, skip_serializing_if = "is_false")]
+    #[serde(
+        rename = "enable_auto_analyze",
+        default,
+        skip_serializing_if = "is_false"
+    )]
     pub enable_auto_analyze: bool,
     /// `tidb_ttl_job_enable` before the job.
     #[serde(rename = "enable_ttl_job", default, skip_serializing_if = "is_false")]
@@ -54,7 +62,11 @@ pub struct FlashbackClusterArgs {
     #[serde(rename = "super_read_only", default, skip_serializing_if = "is_false")]
     pub super_read_only: bool,
     /// Regions the prepare step locked.
-    #[serde(rename = "locked_region_cnt", default, skip_serializing_if = "is_zero_u64")]
+    #[serde(
+        rename = "locked_region_cnt",
+        default,
+        skip_serializing_if = "is_zero_u64"
+    )]
     pub locked_region_cnt: u64,
     /// The flashback's start timestamp.
     #[serde(rename = "start_ts", default, skip_serializing_if = "is_zero_u64")]
@@ -63,7 +75,11 @@ pub struct FlashbackClusterArgs {
     #[serde(rename = "commit_ts", default, skip_serializing_if = "is_zero_u64")]
     pub commit_ts: u64,
     /// The key ranges the flashback covers.
-    #[serde(rename = "key_ranges", default, skip_serializing_if = "ranges_are_empty")]
+    #[serde(
+        rename = "key_ranges",
+        default,
+        skip_serializing_if = "ranges_are_empty"
+    )]
     pub flashback_key_ranges: Option<Vec<KeyRange>>,
 }
 

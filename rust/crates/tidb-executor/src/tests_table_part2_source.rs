@@ -30,15 +30,16 @@
 
 #![cfg(test)]
 
-
-
 /// `partition_test.go:284::TestPartitionGetPhysicalID`.
 #[test]
 fn partition_get_physical_id_preserves_definition_ids() {
     let pi = partition_fixture();
     let definitions = pi.definitions.snapshot();
     assert_eq!(
-        definitions.iter().map(|definition| definition.id).collect::<Vec<_>>(),
+        definitions
+            .iter()
+            .map(|definition| definition.id)
+            .collect::<Vec<_>>(),
         vec![101, 102, 103]
     );
     for definition in &definitions {

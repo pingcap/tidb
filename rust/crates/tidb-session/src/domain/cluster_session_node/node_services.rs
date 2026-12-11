@@ -73,20 +73,31 @@ impl NodeServices {
 
     /// Shares the diagnostics gRPC client with every SQL session.
     #[must_use]
-    pub fn with_cluster_diagnostics_client(mut self, client: Arc<ClusterDiagnosticsClient>) -> Self {
+    pub fn with_cluster_diagnostics_client(
+        mut self,
+        client: Arc<ClusterDiagnosticsClient>,
+    ) -> Self {
         self.cluster_diagnostics = Some(client);
         self
     }
 
     /// The node's ANALYZE client.
     pub fn analyze(&self) -> Arc<dyn ClusterAnalyze> {
-        Arc::clone(&self.analyze.read().unwrap_or_else(std::sync::PoisonError::into_inner))
+        Arc::clone(
+            &self
+                .analyze
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// Replaces the node's ANALYZE client.
     #[cfg(any(test, feature = "test-util"))]
     pub fn set_analyze(&self, analyze: Arc<dyn ClusterAnalyze>) {
-        *self.analyze.write().unwrap_or_else(std::sync::PoisonError::into_inner) = analyze;
+        *self
+            .analyze
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = analyze;
     }
 
     /// Binds these services to `domain`; a node binds them once, as it is built.

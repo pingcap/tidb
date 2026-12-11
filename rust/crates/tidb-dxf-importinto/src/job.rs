@@ -44,7 +44,9 @@ pub fn submit_task(ctx: &Context, plan: &Plan, stmt: &str) -> Result<(i64, TaskB
 /// gives faster validation feedback.
 #[must_use]
 pub fn should_use_async_prepare(plan: &Plan) -> bool {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/importinto/mockDisableAsyncPrepare").is_some() {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/importinto/mockDisableAsyncPrepare")
+        .is_some()
+    {
         return false;
     }
     plan.query_source.is_none()
@@ -85,7 +87,10 @@ fn do_submit_task(
         logical.prepare_mode = tidb_dxf::PREPARE_MODE_REQUIRED;
         (thread_cnt, max_node_cnt) = (1, 1);
     }
-    let table = plan.table_info.as_ref().ok_or_else(|| plain("import plan has no table info"))?;
+    let table = plan
+        .table_info
+        .as_ref()
+        .ok_or_else(|| plain("import plan has no table info"))?;
     let parameters = plan.parameters.clone().unwrap_or_default();
     let mut job_id = 0;
     let mut task_id = 0;
@@ -93,8 +98,12 @@ fn do_submit_task(
     // Go `kv.IsUserKS(se.GetStore())`.
     let keyspace = tidb_keyspace::get_keyspace_name_by_settings();
     let running_on_user_ks = tidb_kv::is_user_keyspace(kernel_type(), &keyspace);
-    let in_job_txn = !tidb_config_kerneltype::is_next_gen() || tidb_kv::is_system_keyspace(kernel_type(), &keyspace);
-    let submit = |se: &dyn tidb_dxf_storage::SessionContext, job_id: i64, logical: &mut LogicalPlan, manager: &tidb_dxf_storage::TaskManager| {
+    let in_job_txn = !tidb_config_kerneltype::is_next_gen()
+        || tidb_kv::is_system_keyspace(kernel_type(), &keyspace);
+    let submit = |se: &dyn tidb_dxf_storage::SessionContext,
+                  job_id: i64,
+                  logical: &mut LogicalPlan,
+                  manager: &tidb_dxf_storage::TaskManager| {
         logical.job_id = job_id;
         let plan_ctx = tidb_dxf_planner::PlanCtx {
             ctx: ctx.clone(),
@@ -106,7 +115,9 @@ fn do_submit_task(
             keyspace: plan.keyspace.clone(),
             ..Default::default()
         };
-        tidb_dxf_planner::Planner::new().run(&plan_ctx, &*logical, manager).map_err(crate::planner::unbox)
+        tidb_dxf_planner::Planner::new()
+            .run(&plan_ctx, &*logical, manager)
+            .map_err(crate::planner::unbox)
     };
     let result = task_manager.with_new_txn(&ctx, &mut |se| {
         let attempt = (|| -> Result<(), Error> {
@@ -130,7 +141,10 @@ fn do_submit_task(
                     target_mode: tidb_model::TableMode::IMPORT,
                     ..Default::default()
                 };
-                se.sql_server().get_runtime().alter_table_mode(&ctx, &target).map_err(plain)?;
+                se.sql_server()
+                    .get_runtime()
+                    .alter_table_mode(&ctx, &target)
+                    .map_err(plain)?;
             }
             // In a classic kernel or the SYSTEM keyspace, the task is
             // submitted in the job's transaction.
@@ -157,20 +171,25 @@ fn do_submit_task(
             "github.com/pingcap/tidb/pkg/dxf/importinto/afterUserImportJobCreatedBeforeDXFTask",
             &mut job_id.clone(),
         );
-        dxf_task_mgr = tidb_dxf_storage::get_dxf_svc_task_mgr().map_err(|e| Arc::new(e) as Error)?;
+        dxf_task_mgr =
+            tidb_dxf_storage::get_dxf_svc_task_mgr().map_err(|e| Arc::new(e) as Error)?;
         let result = dxf_task_mgr.with_new_txn(&ctx, &mut |se| {
-            submit(se, job_id, &mut logical, &dxf_task_mgr).map(|id| task_id = id).map_err(|e| {
-                let text = e.to_string();
-                failure = Some(e);
-                tidb_dxf_storage::StorageError::Other(text)
-            })
+            submit(se, job_id, &mut logical, &dxf_task_mgr)
+                .map(|id| task_id = id)
+                .map_err(|e| {
+                    let text = e.to_string();
+                    failure = Some(e);
+                    tidb_dxf_storage::StorageError::Other(text)
+                })
         });
         if let Err(e) = result {
             return Err(failure.unwrap_or_else(|| Arc::new(e)));
         }
     }
     tidb_dxf_handle::notify_task_change();
-    let task = dxf_task_mgr.get_task_base_by_id(&ctx, task_id).map_err(|e| Arc::new(e) as Error)?;
+    let task = dxf_task_mgr
+        .get_task_base_by_id(&ctx, task_id)
+        .map_err(|e| Arc::new(e) as Error)?;
     let mut fields = vec![
         tidb_log::Field::new("job-id", tidb_log::Value::I64(job_id)),
         tidb_log::Field::new("task-key", tidb_log::Value::Str(task.key.clone())),
@@ -182,10 +201,15 @@ fn do_submit_task(
         fields.extend([
             tidb_log::Field::new(
                 "data-size",
-                tidb_log::Value::Str(tidb_config_configtypes::bytes_size(plan.total_file_size as f64)),
+                tidb_log::Value::Str(tidb_config_configtypes::bytes_size(
+                    plan.total_file_size as f64,
+                )),
             ),
             tidb_log::Field::new("thread-cnt", tidb_log::Value::I64(plan.thread_cnt as i64)),
-            tidb_log::Field::new("max-node-cnt", tidb_log::Value::I64(plan.max_node_cnt as i64)),
+            tidb_log::Field::new(
+                "max-node-cnt",
+                tidb_log::Value::I64(plan.max_node_cnt as i64),
+            ),
         ]);
     }
     tidb_logutil::bg_logger().info("job submitted to task queue", &fields);
@@ -212,7 +236,9 @@ pub fn cancel_and_wait_import_job(ctx: &Context, job_id: i64) -> Result<(), Erro
     match manager.get_task_base_by_key_with_history(&ctx, &key) {
         Ok(_) => {
             manager
-                .with_new_txn(&ctx, &mut |se| tidb_dxf_storage::TaskManager::cancel_task_by_key_session(&ctx, se, &key))
+                .with_new_txn(&ctx, &mut |se| {
+                    tidb_dxf_storage::TaskManager::cancel_task_by_key_session(&ctx, se, &key)
+                })
                 .map_err(|e| Arc::new(e) as Error)?;
             tidb_dxf_handle::wait_task_done_by_key(&ctx, &key).map_err(|e| Arc::new(e) as Error)
         }
@@ -252,15 +278,21 @@ fn cancel_dangling_import_job(ctx: &Context, job_id: i64) -> Result<(), Error> {
     let manager = tidb_dxf_storage::get_task_manager().map_err(|e| Arc::new(e) as Error)?;
     let mut failure: Option<Error> = None;
     let result = manager.with_new_session(&mut |se| {
-        let attempt = tidb_executor_importer::job::cancel_pending_job(ctx, se.sql_executor().as_ref(), job_id)
-            .map_err(crate::driver)
-            .and_then(|()| {
-                if se.affected_rows() == 0 {
-                    Err(plain("job state changed during cancel, please try again later"))
-                } else {
-                    Ok(())
-                }
-            });
+        let attempt = tidb_executor_importer::job::cancel_pending_job(
+            ctx,
+            se.sql_executor().as_ref(),
+            job_id,
+        )
+        .map_err(crate::driver)
+        .and_then(|()| {
+            if se.affected_rows() == 0 {
+                Err(plain(
+                    "job state changed during cancel, please try again later",
+                ))
+            } else {
+                Ok(())
+            }
+        });
         attempt.map_err(|e| {
             let text = e.to_string();
             failure = Some(e);
@@ -274,7 +306,10 @@ fn cancel_dangling_import_job(ctx: &Context, job_id: i64) -> Result<(), Error> {
 ///
 /// # Errors
 /// The cluster config cannot be read.
-pub fn is_raft_kv2(ctx: &Context, se: &dyn tidb_dxf_storage::SessionContext) -> Result<bool, Error> {
+pub fn is_raft_kv2(
+    ctx: &Context,
+    se: &dyn tidb_dxf_storage::SessionContext,
+) -> Result<bool, Error> {
     let rows = tidb_dxf_storage::exec_sql(
         ctx,
         se,
@@ -283,7 +318,10 @@ pub fn is_raft_kv2(ctx: &Context, se: &dyn tidb_dxf_storage::SessionContext) -> 
     )
     .map_err(|e| Arc::new(e) as Error)?;
     // All nodes have the same engine.
-    let engine = rows.first().and_then(|r| r.first()).and_then(|d| d.sql_string().ok());
+    let engine = rows
+        .first()
+        .and_then(|r| r.first())
+        .and_then(|d| d.sql_string().ok());
     Ok(engine.as_deref() == Some("raft-kv2"))
 }
 
@@ -299,7 +337,10 @@ mod tests {
     /// import from files.
     #[test]
     fn async_prepare_only_for_next_gen_global_sort_files() {
-        let mut plan = tidb_executor_importer::Plan { cloud_storage_uri: "s3://b/p".into(), ..Default::default() };
+        let mut plan = tidb_executor_importer::Plan {
+            cloud_storage_uri: "s3://b/p".into(),
+            ..Default::default()
+        };
         let next_gen = tidb_config_kerneltype::is_next_gen();
         assert_eq!(super::should_use_async_prepare(&plan), next_gen);
         plan.query_source = Some(tidb_executor_importer::query_source::QuerySource::default());

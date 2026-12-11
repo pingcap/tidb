@@ -60,7 +60,10 @@ pub fn new_client(
         None => ("http://", reqwest::blocking::Client::builder()),
     };
     Box::new(ManagerClient {
-        http_client: builder.timeout(DEFAULT_TIMEOUT).build().expect("the manager HTTP client"),
+        http_client: builder
+            .timeout(DEFAULT_TIMEOUT)
+            .build()
+            .expect("the manager HTTP client"),
         manager_addr: format!("{scheme}{}", addr.trim_end_matches('/')),
         pod_name: pod_name.to_owned(),
         pod_ip: pod_ip.to_owned(),
@@ -89,14 +92,19 @@ impl Client for ManagerClient {
             .map_err(|error| format!("free request failed: {error}"))?;
         let status = response.status();
         if status != reqwest::StatusCode::OK {
-            let status = format!("{} {}", status.as_u16(), status.canonical_reason().unwrap_or(""));
+            let status = format!(
+                "{} {}",
+                status.as_u16(),
+                status.canonical_reason().unwrap_or("")
+            );
             return match response.bytes() {
-                Ok(body) => {
-                    Err(format!("free response failed: {status}, err: {}", String::from_utf8_lossy(body.as_ref())))
-                }
-                Err(error) => {
-                    Err(format!("free response failed: {status}, read body failed: {error}, partial body: "))
-                }
+                Ok(body) => Err(format!(
+                    "free response failed: {status}, err: {}",
+                    String::from_utf8_lossy(body.as_ref())
+                )),
+                Err(error) => Err(format!(
+                    "free response failed: {status}, read body failed: {error}, partial body: "
+                )),
             };
         }
         Ok(())
@@ -119,7 +127,11 @@ mod tests {
             let mut buf = [0_u8; 4096];
             let n = stream.read(&mut buf).unwrap();
             stream.write_all(response.as_bytes()).unwrap();
-            String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_owned()
+            String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned()
         });
         (addr, handle)
     }
@@ -127,12 +139,20 @@ mod tests {
     /// Go `TestFree`.
     #[test]
     fn test_free() {
-        let (addr, server) = serve_once("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        let (addr, server) =
+            serve_once("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
         let client = new_client(&format!("{addr}/"), None, "tidb-0", "10.0.0.1", "ns");
-        client.free(DEFAULT_TIMEOUT, "received exit request").unwrap();
+        client
+            .free(DEFAULT_TIMEOUT, "received exit request")
+            .unwrap();
         let line = server.join().unwrap();
         assert!(line.starts_with("PUT /api/tidb/free?"), "{line}");
-        for part in ["pod_name=tidb-0", "pod_ip=10.0.0.1", "ns=ns", "normal_restart_log=received+exit+request"] {
+        for part in [
+            "pod_name=tidb-0",
+            "pod_ip=10.0.0.1",
+            "ns=ns",
+            "normal_restart_log=received+exit+request",
+        ] {
             assert!(line.contains(part), "{line}");
         }
     }
@@ -146,7 +166,10 @@ mod tests {
         let client = new_client(&addr, None, "tidb-0", "10.0.0.1", "ns");
         let error = client.free(DEFAULT_TIMEOUT, "").unwrap_err();
         server.join().unwrap();
-        assert_eq!(error, "free response failed: 500 Internal Server Error, err: boom");
+        assert_eq!(
+            error,
+            "free response failed: 500 Internal Server Error, err: boom"
+        );
     }
 
     /// Go `TestFreeReturnsBodyReadError`.
@@ -158,6 +181,10 @@ mod tests {
         let client = new_client(&addr, None, "tidb-0", "10.0.0.1", "ns");
         let error = client.free(DEFAULT_TIMEOUT, "").unwrap_err();
         server.join().unwrap();
-        assert!(error.starts_with("free response failed: 500 Internal Server Error, read body failed: "), "{error}");
+        assert!(
+            error
+                .starts_with("free response failed: 500 Internal Server Error, read body failed: "),
+            "{error}"
+        );
     }
 }

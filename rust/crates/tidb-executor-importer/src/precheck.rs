@@ -8,7 +8,9 @@ use tidb_sqlexec::{ExecutionContext, SqlExecutor};
 use super::LoadDataController;
 
 fn pre_check_failed(reason: &str) -> DriverError {
-    DriverError::from(tidb_exeerrors::ERR_LOAD_DATA_PRE_CHECK_FAILED.fast_gen_by_args(&[reason.into()]))
+    DriverError::from(
+        tidb_exeerrors::ERR_LOAD_DATA_PRE_CHECK_FAILED.fast_gen_by_args(&[reason.into()]),
+    )
 }
 
 /// What Go's prechecks reach through the session: its SQL executor and,
@@ -27,7 +29,11 @@ const PITR_TASK_PREFIX: &str = "/tidb/br-stream/info/";
 
 impl LoadDataController {
     /// Go `CheckRequirements`.
-    pub fn check_requirements(&self, go_ctx: &tidb_gocontext::Context, se: &PrecheckSession<'_>) -> Result<(), DriverError> {
+    pub fn check_requirements(
+        &self,
+        go_ctx: &tidb_gocontext::Context,
+        se: &PrecheckSession<'_>,
+    ) -> Result<(), DriverError> {
         self.check_requirements_inner(go_ctx, se, true)
     }
 
@@ -51,14 +57,27 @@ impl LoadDataController {
         se: &PrecheckSession<'_>,
         check_total_file_size: bool,
     ) -> Result<(), DriverError> {
-        let meta = self.plan.table_info.clone().unwrap_or_else(|| self.table.meta().read().clone());
+        let meta = self
+            .plan
+            .table_info
+            .clone()
+            .unwrap_or_else(|| self.table.meta().read().clone());
         if meta.ttl_info.as_ref().is_some_and(|ttl| ttl.read().enable) {
-            return Err(pre_check_failed("target table has TTL enabled, please disable TTL before IMPORT INTO"));
+            return Err(pre_check_failed(
+                "target table has TTL enabled, please disable TTL before IMPORT INTO",
+            ));
         }
         if self.plan.data_source_type == "file" || tidb_config_kerneltype::is_next_gen() {
-            let cnt = super::job::get_active_job_cnt(se.ctx, se.conn, &self.plan.db_name, meta.name.lowercase())?;
+            let cnt = super::job::get_active_job_cnt(
+                se.ctx,
+                se.conn,
+                &self.plan.db_name,
+                meta.name.lowercase(),
+            )?;
             if cnt > 0 {
-                return Err(pre_check_failed("there is active job on the target table already"));
+                return Err(pre_check_failed(
+                    "there is active job on the target table already",
+                ));
             }
         }
         if check_total_file_size && self.plan.data_source_type == "file" {
@@ -89,7 +108,10 @@ impl LoadDataController {
         if !tidb_config_deploymode::is_starter() {
             return Ok(());
         }
-        let max = tidb_config::config_tree::config::get_global_config().starter_params.max_import_data_size.0;
+        let max = tidb_config::config_tree::config::get_global_config()
+            .starter_params
+            .max_import_data_size
+            .0;
         if max == 0 || self.total_real_size <= 0 || self.total_real_size as u64 <= max {
             return Ok(());
         }
@@ -119,21 +141,36 @@ impl LoadDataController {
 
     /// Go `checkGlobalSortStorePrivilege`: the sort store can be read,
     /// listed, written and deleted.
-    fn check_global_sort_store_privilege(&self, go_ctx: &tidb_gocontext::Context) -> Result<(), DriverError> {
+    fn check_global_sort_store_privilege(
+        &self,
+        go_ctx: &tidb_gocontext::Context,
+    ) -> Result<(), DriverError> {
         use tidb_objstore::storeapi::Permission;
         let target = "cloud storage";
         let mut u = tidb_objstore::parse_raw_url(&self.plan.cloud_storage_uri).map_err(|e| {
-            DriverError::from(tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.gen_with_stack_by_args(&[target.into(), e.into()]))
+            DriverError::from(
+                tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI
+                    .gen_with_stack_by_args(&[target.into(), e.into()]),
+            )
         })?;
         let backend = tidb_objstore::parse_backend_from_url(&mut u, None).map_err(|e| {
-            DriverError::from(tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.gen_with_stack_by_args(&[target.into(), e.into()]))
+            DriverError::from(
+                tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI
+                    .gen_with_stack_by_args(&[target.into(), e.into()]),
+            )
         })?;
         if !super::import::is_supported_cloud_storage_backend(&backend) {
             let scheme = String::from_utf8_lossy(&u.scheme).into_owned();
-            return Err(pre_check_failed(&format!("unsupported cloud storage uri scheme: {scheme}")));
+            return Err(pre_check_failed(&format!(
+                "unsupported cloud storage uri scheme: {scheme}"
+            )));
         }
         let opt = tidb_objstore::storeapi::Options {
-            check_permissions: vec![Permission::GetObject, Permission::ListObjects, Permission::PutAndDeleteObject],
+            check_permissions: vec![
+                Permission::GetObject,
+                Permission::ListObjects,
+                Permission::PutAndDeleteObject,
+            ],
             ..Default::default()
         };
         tidb_objstore::new(go_ctx, &backend, Some(&opt))
@@ -145,15 +182,22 @@ impl LoadDataController {
 /// Go `checkCDCPiTRTasks`: no PiTR log task and no running changefeed.
 fn check_cdc_pitr_tasks(se: &PrecheckSession<'_>) -> Result<(), DriverError> {
     let Some(etcd) = se.etcd else { return Ok(()) };
-    let tasks = etcd.get_prefix(PITR_TASK_PREFIX).map_err(super::import::plain)?;
+    let tasks = etcd
+        .get_prefix(PITR_TASK_PREFIX)
+        .map_err(super::import::plain)?;
     if !tasks.is_empty() {
         let mut names = Vec::with_capacity(tasks.len());
         for (_, value) in &tasks {
-            let info = <tidb_proto::backup::StreamBackupTaskInfo as prost::Message>::decode(value.as_slice())
-                .map_err(|e| super::import::plain(e.to_string()))?;
+            let info = <tidb_proto::backup::StreamBackupTaskInfo as prost::Message>::decode(
+                value.as_slice(),
+            )
+            .map_err(|e| super::import::plain(e.to_string()))?;
             names.push(info.name);
         }
-        return Err(pre_check_failed(&format!("found PiTR log streaming task(s): [{}],", names.join(" "))));
+        return Err(pre_check_failed(&format!(
+            "found PiTR log streaming task(s): [{}],",
+            names.join(" ")
+        )));
     }
     let name_set = tidb_cdcutil::get_running_changefeeds(etcd).map_err(super::import::plain)?;
     if !name_set.is_empty() {

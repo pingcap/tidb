@@ -51,57 +51,90 @@ fn interval(name: &str, default: Duration) -> Duration {
 
 /// Go `getCheckJobInterval`.
 pub fn get_check_job_interval() -> Duration {
-    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/check-job-interval", JOB_MANAGER_LOOP_TICKER_INTERVAL)
+    interval(
+        "github.com/pingcap/tidb/pkg/ttl/ttlworker/check-job-interval",
+        JOB_MANAGER_LOOP_TICKER_INTERVAL,
+    )
 }
 
 /// Go `getHeartbeatInterval`.
 pub fn get_heartbeat_interval() -> Duration {
-    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/heartbeat-interval", JOB_MANAGER_LOOP_TICKER_INTERVAL)
+    interval(
+        "github.com/pingcap/tidb/pkg/ttl/ttlworker/heartbeat-interval",
+        JOB_MANAGER_LOOP_TICKER_INTERVAL,
+    )
 }
 
 /// Go `getJobManagerLoopSyncTimerInterval`.
 pub fn get_job_manager_loop_sync_timer_interval() -> Duration {
-    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/sync-timer", Duration::from_secs(1))
+    interval(
+        "github.com/pingcap/tidb/pkg/ttl/ttlworker/sync-timer",
+        Duration::from_secs(1),
+    )
 }
 
 /// Go `getUpdateInfoSchemaCacheInterval`.
 pub fn get_update_info_schema_cache_interval() -> Duration {
-    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/update-info-schema-cache-interval", UPDATE_INFO_SCHEMA_CACHE_INTERVAL)
+    interval(
+        "github.com/pingcap/tidb/pkg/ttl/ttlworker/update-info-schema-cache-interval",
+        UPDATE_INFO_SCHEMA_CACHE_INTERVAL,
+    )
 }
 
 /// Go `getUpdateTTLTableStatusCacheInterval`.
 pub fn get_update_ttl_table_status_cache_interval() -> Duration {
-    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/update-status-table-cache-interval", UPDATE_TTL_TABLE_STATUS_CACHE_INTERVAL)
+    interval(
+        "github.com/pingcap/tidb/pkg/ttl/ttlworker/update-status-table-cache-interval",
+        UPDATE_TTL_TABLE_STATUS_CACHE_INTERVAL,
+    )
 }
 
 /// Go `getResizeWorkersInterval`.
 pub fn get_resize_workers_interval() -> Duration {
-    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/resize-workers-interval", RESIZE_WORKERS_INTERVAL)
+    interval(
+        "github.com/pingcap/tidb/pkg/ttl/ttlworker/resize-workers-interval",
+        RESIZE_WORKERS_INTERVAL,
+    )
 }
 
 /// Go `getTaskManagerLoopCheckTaskInterval`.
 pub fn get_task_manager_loop_check_task_interval() -> Duration {
-    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/check-task-interval", Duration::from_secs(5))
+    interval(
+        "github.com/pingcap/tidb/pkg/ttl/ttlworker/check-task-interval",
+        Duration::from_secs(5),
+    )
 }
 
 /// Go `getTaskManagerLoopTickerInterval`.
 pub fn get_task_manager_loop_ticker_interval() -> Duration {
-    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/task-manager-loop-interval", TASK_MANAGER_LOOP_TICKER_INTERVAL)
+    interval(
+        "github.com/pingcap/tidb/pkg/ttl/ttlworker/task-manager-loop-interval",
+        TASK_MANAGER_LOOP_TICKER_INTERVAL,
+    )
 }
 
 /// Go `getTaskManagerHeartBeatInterval`.
 pub fn get_task_manager_heart_beat_interval() -> Duration {
-    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/task-manager-heartbeat-interval", TTL_TASK_HEART_BEAT_TICKER_INTERVAL)
+    interval(
+        "github.com/pingcap/tidb/pkg/ttl/ttlworker/task-manager-heartbeat-interval",
+        TTL_TASK_HEART_BEAT_TICKER_INTERVAL,
+    )
 }
 
 /// Go `getCheckJobTriggeredInterval`.
 pub fn get_check_job_triggered_interval() -> Duration {
-    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/check-job-triggered-interval", Duration::from_secs(2))
+    interval(
+        "github.com/pingcap/tidb/pkg/ttl/ttlworker/check-job-triggered-interval",
+        Duration::from_secs(2),
+    )
 }
 
 /// Go `getTTLGCInterval`.
 pub fn get_ttl_gc_interval() -> Duration {
-    interval("github.com/pingcap/tidb/pkg/ttl/ttlworker/gc-interval", TTL_GC_INTERVAL)
+    interval(
+        "github.com/pingcap/tidb/pkg/ttl/ttlworker/gc-interval",
+        TTL_GC_INTERVAL,
+    )
 }
 
 /// Go `getScanSplitCnt`: at least `splitScanCount`, or one range per TiKV

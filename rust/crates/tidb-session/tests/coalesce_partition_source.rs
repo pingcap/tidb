@@ -17,22 +17,35 @@ fn coalesce_rehashes_rows() {
     session
         .run("create table t (id int primary key) partition by hash(id) partitions 4")
         .unwrap();
-    session.run("insert into t values (1), (2), (3), (4)").unwrap();
+    session
+        .run("insert into t values (1), (2), (3), (4)")
+        .unwrap();
 
     session.run("alter table t coalesce partition 2").unwrap();
 
     // Two partitions remain; rows re-hash under id % 2.
     assert_eq!(rows(&mut session, "select count(*) from t"), "Int(4)");
-    assert_eq!(rows(&mut session, "select id from t order by id"), "Int(1);Int(2);Int(3);Int(4)");
+    assert_eq!(
+        rows(&mut session, "select id from t order by id"),
+        "Int(1);Int(2);Int(3);Int(4)"
+    );
     // id=1 -> 1%2=1 -> p1; id=2 -> p0.
-    assert_eq!(rows(&mut session, "select count(*) from t partition (p1)"), "Int(2)");
-    assert_eq!(rows(&mut session, "select count(*) from t partition (p0)"), "Int(2)");
+    assert_eq!(
+        rows(&mut session, "select count(*) from t partition (p1)"),
+        "Int(2)"
+    );
+    assert_eq!(
+        rows(&mut session, "select count(*) from t partition (p0)"),
+        "Int(2)"
+    );
 }
 
 #[test]
 fn coalesce_refusals() {
     let mut session = Session::new();
-    session.run("create table plain (id int primary key)").unwrap();
+    session
+        .run("create table plain (id int primary key)")
+        .unwrap();
     assert_eq!(
         error(&mut session, "alter table plain coalesce partition 2"),
         "Partition management on a not partitioned table is not possible"

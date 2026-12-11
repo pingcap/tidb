@@ -203,8 +203,8 @@ mod tests {
 
     use super::ConcurrentBitmap;
     use crossbeam_channel::bounded;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
     use std::thread;
 
     #[test]

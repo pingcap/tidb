@@ -20,23 +20,25 @@
 //! write conflict like Go's `kv.RunInNewTxn(..., retryable=true, ...)`.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use tidb_model::JobState;
 use tidb_kv::transaction::BufferMutation;
+use tidb_model::JobState;
 
+use super::backfilling::{
+    write_physical_table_record, BackfillExecutor, BatchStep, TableRecordOutcome,
+};
 use super::*;
-use tidb_infoschema::cluster_catalog::PagedMetaSnapshot;
 use crate::cluster_ddl::add_index::{
     AddIndexReorg, ReorgHandle, ReorgOutcome, ReorgResult, ReorgStageRequest, COLUMN_ELEMENT_KEY,
     INDEX_ELEMENT_KEY, TEMP_INDEX_PREFIX,
 };
-use super::backfilling::{write_physical_table_record, BackfillExecutor, BatchStep, TableRecordOutcome};
+use tidb_infoschema::cluster_catalog::PagedMetaSnapshot;
 
+#[path = "backfilling_dist.rs"]
+pub(crate) mod dist;
 #[path = "backfilling_ingest.rs"]
 pub(crate) mod ingest;
 #[path = "backfilling_operators.rs"]
 pub mod operators;
-#[path = "backfilling_dist.rs"]
-pub(crate) mod dist;
 
 /// Runs what `reorg` asks for and answers its outcome. A storage or owner
 /// failure is the caller's error; a SQL failure of the reorganization itself
@@ -54,16 +56,21 @@ where
     S: StoreClient,
 {
     // Go `w.sessPool`: every reorg-handle statement runs on its sessions.
-    let sess_pool = backfiller.session_pool().ok_or_else(||
-        ClusterDdlError::backfill_message("the DDL worker has no session pool".to_owned()))?;
+    let sess_pool = backfiller.session_pool().ok_or_else(|| {
+        ClusterDdlError::backfill_message("the DDL worker has no session pool".to_owned())
+    })?;
     let mut warnings = Vec::new();
     let result = match &reorg.stage {
-        ReorgStageRequest::Init => match init_reorg(opener, timeout, backfiller, sess_pool.as_ref(), reorg) {
-            // Go `getReorgInfo`'s error is the job step's error, which
-            // `countForError` counts, not a retry of this owner's.
-            Err(error) if check_owner().is_ok() => ReorgResult::StepError(reorg_fn_error(error)),
-            result => result?,
-        },
+        ReorgStageRequest::Init => {
+            match init_reorg(opener, timeout, backfiller, sess_pool.as_ref(), reorg) {
+                // Go `getReorgInfo`'s error is the job step's error, which
+                // `countForError` counts, not a retry of this owner's.
+                Err(error) if check_owner().is_ok() => {
+                    ReorgResult::StepError(reorg_fn_error(error))
+                }
+                result => result?,
+            }
+        }
         ReorgStageRequest::Run(handle) => {
             // Go `jobCtx.initStepCtx`: a step a reorg timeout ended leaves
             // its context to the next.
@@ -104,16 +111,21 @@ where
             })?
         }
         ReorgStageRequest::Check(check) => {
-            reorg_transaction(opener, timeout, &crate::job_ctx::internal_ddl_source(), |_, snapshot, buffer, _| {
-                let answer = backfiller.reorg_add_index(
-                    reorg,
-                    AddIndexReorgWork::CheckColumn(check),
-                    snapshot,
-                    buffer,
-                );
-                buffer.reset();
-                Ok((answer, Vec::new()))
-            })
+            reorg_transaction(
+                opener,
+                timeout,
+                &crate::job_ctx::internal_ddl_source(),
+                |_, snapshot, buffer, _| {
+                    let answer = backfiller.reorg_add_index(
+                        reorg,
+                        AddIndexReorgWork::CheckColumn(check),
+                        snapshot,
+                        buffer,
+                    );
+                    buffer.reset();
+                    Ok((answer, Vec::new()))
+                },
+            )
             .and_then(|answer| match answer {
                 Ok(AddIndexReorgAnswer::Checked(found)) => Ok(ReorgResult::Checked(
                     found.map(|error| (error.code, error.message)),
@@ -123,19 +135,22 @@ where
                 )),
                 // Go: a failure to run the check is retried, not the job's
                 // error.
-                Err(error) => Err(ClusterDdlError::Backfill(crate::cluster_ddl::reorg_failure(
-                    error.code,
-                    &error.message,
-                    error.identity,
-                ))),
+                Err(error) => Err(ClusterDdlError::Backfill(
+                    crate::cluster_ddl::reorg_failure(error.code, &error.message, error.identity),
+                )),
             })?
         }
         ReorgStageRequest::CheckForeignKey(check) => {
-            reorg_transaction(opener, timeout, &crate::job_ctx::internal_ddl_source(), |_, snapshot, buffer, _| {
-                let answer = backfiller.stage_foreign_key_check(check, snapshot, buffer);
-                buffer.reset();
-                Ok((answer, Vec::new()))
-            })
+            reorg_transaction(
+                opener,
+                timeout,
+                &crate::job_ctx::internal_ddl_source(),
+                |_, snapshot, buffer, _| {
+                    let answer = backfiller.stage_foreign_key_check(check, snapshot, buffer);
+                    buffer.reset();
+                    Ok((answer, Vec::new()))
+                },
+            )
             // Go `onCreateForeignKey` rolls the job back on any error the
             // check returns.
             .map(|answer| {
@@ -148,28 +163,39 @@ where
             // Go `w.isReorgRunnable(ctx, false)`, whose context the job's
             // cancellation (or pause) ends.
             let is_reorg_runnable = || -> Result<(), tidb_terror::MysqlError> {
-                check_owner().map_err(|_| tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_NOT_OWNER))?;
+                check_owner().map_err(|_| {
+                    tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_NOT_OWNER)
+                })?;
                 match latest_job(sess_pool.as_ref(), build.job_id) {
-                    Ok(Some(job)) if matches!(job.state, JobState::CANCELLING | JobState::CANCELLED) => {
-                        Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_CANCELLED_DDL_JOB))
+                    Ok(Some(job))
+                        if matches!(job.state, JobState::CANCELLING | JobState::CANCELLED) =>
+                    {
+                        Err(tidb_terror::MysqlError::from_terror(
+                            &tidb_dbterror::ERR_CANCELLED_DDL_JOB,
+                        ))
                     }
                     Ok(Some(job)) if matches!(job.state, JobState::PAUSING | JobState::PAUSED) => {
-                        Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_PAUSED_DDL_JOB))
+                        Err(tidb_terror::MysqlError::from_terror(
+                            &tidb_dbterror::ERR_PAUSED_DDL_JOB,
+                        ))
                     }
                     _ => Ok(()),
                 }
             };
-            match crate::cluster_ddl::materialized_view::build_create_materialized_view_data(sess_pool.as_ref(), build)
-                .and_then(|read_ts| {
-                    // Go master `finishCreateMaterializedViewBuild` (5c04db44fbc).
-                    crate::cluster_ddl::materialized_view::finish_create_materialized_view_build(
-                        sess_pool.as_ref(),
-                        build,
-                        read_ts,
-                        &is_reorg_runnable,
-                    )
-                    .map(|()| read_ts)
-                }) {
+            match crate::cluster_ddl::materialized_view::build_create_materialized_view_data(
+                sess_pool.as_ref(),
+                build,
+            )
+            .and_then(|read_ts| {
+                // Go master `finishCreateMaterializedViewBuild` (5c04db44fbc).
+                crate::cluster_ddl::materialized_view::finish_create_materialized_view_build(
+                    sess_pool.as_ref(),
+                    build,
+                    read_ts,
+                    &is_reorg_runnable,
+                )
+                .map(|()| read_ts)
+            }) {
                 Ok(read_ts) => ReorgResult::Built(read_ts),
                 Err(error) => ReorgResult::Failed {
                     code: error.code,
@@ -180,11 +206,16 @@ where
             }
         }
         ReorgStageRequest::CheckExchangePartition(check) => {
-            reorg_transaction(opener, timeout, &crate::job_ctx::internal_ddl_source(), |_, snapshot, buffer, _| {
-                let answer = backfiller.stage_exchange_partition_check(check, snapshot, buffer);
-                buffer.reset();
-                Ok((answer, Vec::new()))
-            })
+            reorg_transaction(
+                opener,
+                timeout,
+                &crate::job_ctx::internal_ddl_source(),
+                |_, snapshot, buffer, _| {
+                    let answer = backfiller.stage_exchange_partition_check(check, snapshot, buffer);
+                    buffer.reset();
+                    Ok((answer, Vec::new()))
+                },
+            )
             // Go `onExchangeTablePartition` rolls the job back on any error
             // the validation returns.
             .map(|answer| {
@@ -227,7 +258,9 @@ pub(super) fn clean_ddl_reorg_handles(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     job_id: i64,
 ) -> Result<(), ClusterDdlError> {
-    let se = sess_pool.open_sql_session().map_err(DdlPlanError::from_mysql_error)?;
+    let se = sess_pool
+        .open_sql_session()
+        .map_err(DdlPlanError::from_mysql_error)?;
     crate::ddl_reorg_table::clean_ddl_reorg_handles(&se, job_id)
         .map_err(DdlPlanError::from_mysql_error)?;
     Ok(())
@@ -296,16 +329,20 @@ where
 {
     let mut attempt: u32 = 0;
     loop {
-        let mut options = tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions::from(
-            tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-        )
-        .with_request_source(source.clone());
+        let mut options =
+            tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions::from(
+                tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
+            )
+            .with_request_source(source.clone());
         // Go `updateTxnEntrySizeLimitIfNeeded`: the GLOBAL limit, not the
         // session's, bounds a backfill transaction's entries.
-        let options_entry_limit = tidb_vardef::TXN_ENTRY_SIZE_LIMIT.load(std::sync::atomic::Ordering::SeqCst);
+        let options_entry_limit =
+            tidb_vardef::TXN_ENTRY_SIZE_LIMIT.load(std::sync::atomic::Ordering::SeqCst);
         options.entry_size_limit = options_entry_limit;
         let transaction = match start_ts {
-            Some(start_ts) => SessionTransaction::begin_at(Arc::clone(opener), start_ts, timeout, options)?,
+            Some(start_ts) => {
+                SessionTransaction::begin_at(Arc::clone(opener), start_ts, timeout, options)?
+            }
             None => SessionTransaction::begin(Arc::clone(opener), timeout, options)?,
         };
         let start_ts = transaction.start_ts();
@@ -315,12 +352,11 @@ where
         transaction.bind_mutation_buffer(&buffer);
         let staged = (|| {
             let slot = Arc::new(SwappableSnapshot::new());
-            slot
-                .bind(
-                    transaction
-                        .snapshot()
-                        .map_err(|error| ClusterDdlError::backfill_storage(error))?,
-                );
+            slot.bind(
+                transaction
+                    .snapshot()
+                    .map_err(|error| ClusterDdlError::backfill_storage(error))?,
+            );
             let handle: Arc<dyn ClusterSnapshot> = slot;
             let mut meta = SnapshotMetaSnapshot::new(
                 transaction
@@ -362,7 +398,11 @@ where
 
 /// Go `tablecodec.TempIndexPrefix | id`'s seek key in `physical_id`.
 fn temp_index_seek_key(physical_id: i64, index_id: i64) -> Vec<u8> {
-    tidb_tablecodec::table_key::encode_index_seek_key(physical_id, TEMP_INDEX_PREFIX | index_id, &[])
+    tidb_tablecodec::table_key::encode_index_seek_key(
+        physical_id,
+        TEMP_INDEX_PREFIX | index_id,
+        &[],
+    )
 }
 
 /// Go `tablecodec.GetTableIndexKeyRange` of an index's temporary entries.
@@ -433,90 +473,106 @@ fn init_reorg<S>(
 where
     S: StoreClient,
 {
-    let (first_index, element_type) = reorg_element(reorg)
-        .ok_or_else(|| ClusterDdlError::backfill_message("ADD INDEX reorg names no index".to_owned()))?;
+    let (first_index, element_type) = reorg_element(reorg).ok_or_else(|| {
+        ClusterDdlError::backfill_message("ADD INDEX reorg names no index".to_owned())
+    })?;
     let last_index = *reorg.index_ids.last().unwrap_or(&first_index);
-    let first_physical = *reorg
-        .physical_ids
-        .first()
-        .ok_or_else(|| ClusterDdlError::backfill_message("ADD INDEX reorg names no table".to_owned()))?;
+    let first_physical = *reorg.physical_ids.first().ok_or_else(|| {
+        ClusterDdlError::backfill_message("ADD INDEX reorg names no table".to_owned())
+    })?;
     crate::job_ctx::attach_reorg_skip_check(&reorg.query.to_utf8_lossy_go());
     let mut initialized = None;
     // Go `getReorgInfo` / `getReorgInfoFromPartitions`: `delayForAsyncCommit`
     // before the reorganization's version, which is this transaction's
     // start timestamp.
     crate::delay_for_async_commit();
-    let result = reorg_transaction(opener, timeout, &crate::job_ctx::backfill_request_source(reorg.job_id), |meta, snapshot, buffer, start_ts| {
-        let handle = if reorg.merging {
-            // Go `checkIfTempIndexReorgWorkCanSkip`.
-            let empty = match tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/skipReorgWorkForTempIndex") {
-                Some(value) => value.bool(),
-                None => {
-                    let mut empty = true;
-                    for physical_id in &reorg.physical_ids {
-                        for index_id in &reorg.index_ids {
-                            let (start, end) = temp_index_range(*physical_id, *index_id);
-                            if !meta.scan_page(&start, &end, 1).map_err(DdlPlanError::from)?.is_empty() {
-                                empty = false;
+    let result = reorg_transaction(
+        opener,
+        timeout,
+        &crate::job_ctx::backfill_request_source(reorg.job_id),
+        |meta, snapshot, buffer, start_ts| {
+            let handle = if reorg.merging {
+                // Go `checkIfTempIndexReorgWorkCanSkip`.
+                let empty = match tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/ddl/skipReorgWorkForTempIndex",
+                ) {
+                    Some(value) => value.bool(),
+                    None => {
+                        let mut empty = true;
+                        for physical_id in &reorg.physical_ids {
+                            for index_id in &reorg.index_ids {
+                                let (start, end) = temp_index_range(*physical_id, *index_id);
+                                if !meta
+                                    .scan_page(&start, &end, 1)
+                                    .map_err(DdlPlanError::from)?
+                                    .is_empty()
+                                {
+                                    empty = false;
+                                }
                             }
                         }
+                        empty
                     }
-                    empty
+                };
+                if empty {
+                    return Ok((ReorgResult::Skipped, Vec::new()));
+                }
+                let mut end = temp_index_seek_key(first_physical, last_index);
+                end.push(255);
+                ReorgHandle {
+                    element_id: first_index,
+                    element_type: INDEX_ELEMENT_KEY.to_vec(),
+                    start_key: temp_index_seek_key(first_physical, first_index),
+                    end_key: end,
+                    physical_id: first_physical,
+                }
+            } else {
+                let mut first_range = None;
+                let mut empty = true;
+                for (offset, physical_id) in reorg.physical_ids.iter().enumerate() {
+                    let range = match table_range(
+                        backfiller,
+                        reorg,
+                        *physical_id,
+                        Arc::clone(&snapshot),
+                        buffer,
+                    )? {
+                        Ok(range) => range,
+                        Err(error) => {
+                            return Ok((sql_failure(&error, reorg.row_count), Vec::new()))
+                        }
+                    };
+                    empty &= range.is_none();
+                    if offset == 0 {
+                        first_range = range;
+                    }
+                }
+                if empty {
+                    return Ok((ReorgResult::Skipped, Vec::new()));
+                }
+                let (start_key, end_key) = first_range.unwrap_or_default();
+                ReorgHandle {
+                    element_id: first_index,
+                    element_type: element_type.to_vec(),
+                    start_key,
+                    end_key,
+                    physical_id: first_physical,
                 }
             };
-            if empty {
-                return Ok((ReorgResult::Skipped, Vec::new()));
-            }
-            let mut end = temp_index_seek_key(first_physical, last_index);
-            end.push(255);
-            ReorgHandle {
-                element_id: first_index,
-                element_type: INDEX_ELEMENT_KEY.to_vec(),
-                start_key: temp_index_seek_key(first_physical, first_index),
-                end_key: end,
-                physical_id: first_physical,
-            }
-        } else {
-            let mut first_range = None;
-            let mut empty = true;
-            for (offset, physical_id) in reorg.physical_ids.iter().enumerate() {
-                let range = match table_range(
-                    backfiller,
-                    reorg,
-                    *physical_id,
-                    Arc::clone(&snapshot),
-                    buffer,
-                )? {
-                    Ok(range) => range,
-                    Err(error) => return Ok((sql_failure(&error, reorg.row_count), Vec::new())),
-                };
-                empty &= range.is_none();
-                if offset == 0 {
-                    first_range = range;
-                }
-            }
-            if empty {
-                return Ok((ReorgResult::Skipped, Vec::new()));
-            }
-            let (start_key, end_key) = first_range.unwrap_or_default();
-            ReorgHandle {
-                element_id: first_index,
-                element_type: element_type.to_vec(),
-                start_key,
-                end_key,
-                physical_id: first_physical,
-            }
-        };
-        initialized = Some(handle);
-        Ok((ReorgResult::Initialized(start_ts), Vec::new()))
-    })?;
+            initialized = Some(handle);
+            Ok((ReorgResult::Initialized(start_ts), Vec::new()))
+        },
+    )?;
     if let Some(handle) = initialized {
         // Go `getReorgInfo`, before `InitDDLReorgHandle`.
         if !reorg.merging
             && reorg.partition_phase.is_none()
-            && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/errorUpdateReorgHandle").is_some()
+            && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/errorUpdateReorgHandle")
+                .is_some()
         {
-            return Err(ClusterDdlError::backfill_message("occur an error when update reorg handle".to_owned()));
+            return Err(ClusterDdlError::backfill_message(
+                "occur an error when update reorg handle".to_owned(),
+            ));
         }
         let se = sess_pool
             .open_sql_session()
@@ -585,13 +641,18 @@ pub(crate) struct ReorgSlot(Mutex<Option<ReorgCtx>>);
 
 impl ReorgSlot {
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<ReorgCtx>> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Go `jobContext.initStepCtx`: the running reorganization's step
     /// context, or a new one.
     fn step_ctx(&self) -> Arc<AtomicBool> {
-        self.lock().as_ref().map_or_else(|| Arc::new(AtomicBool::new(false)), |ctx| Arc::clone(&ctx.step_cancelled))
+        self.lock().as_ref().map_or_else(
+            || Arc::new(AtomicBool::new(false)),
+            |ctx| Arc::clone(&ctx.step_cancelled),
+        )
     }
 
     /// Go `jobContext.cleanStepCtx(dbterror.ErrCancelledDDLJob)` of a job
@@ -613,7 +674,10 @@ impl ReorgSlot {
         step_cancelled: &Arc<AtomicBool>,
         row_count: i64,
         warnings: &mut Vec<(u16, String, i64)>,
-        reorg_fn: impl FnOnce(Arc<AtomicI64>, Arc<Mutex<Vec<(u16, String, i64)>>>) -> Result<ReorgResult, ClusterDdlError>
+        reorg_fn: impl FnOnce(
+                Arc<AtomicI64>,
+                Arc<Mutex<Vec<(u16, String, i64)>>>,
+            ) -> Result<ReorgResult, ClusterDdlError>
             + Send
             + 'static,
     ) -> Result<ReorgResult, ClusterDdlError> {
@@ -623,16 +687,30 @@ impl ReorgSlot {
                 let (done_tx, done) = crossbeam_channel::bounded(1);
                 let rows = Arc::new(AtomicI64::new(row_count));
                 let reorg_warnings = Arc::new(Mutex::new(Vec::new()));
-                let (thread_rows, thread_warnings) = (Arc::clone(&rows), Arc::clone(&reorg_warnings));
+                let (thread_rows, thread_warnings) =
+                    (Arc::clone(&rows), Arc::clone(&reorg_warnings));
                 std::thread::spawn(tidb_cpuprofile::labels::inherit(move || {
                     let _ = done_tx.send(reorg_fn(thread_rows, thread_warnings));
                 }));
-                ReorgCtx { step_cancelled: Arc::clone(step_cancelled), done, row_count: rows, warnings: reorg_warnings }
+                ReorgCtx {
+                    step_cancelled: Arc::clone(step_cancelled),
+                    done,
+                    row_count: rows,
+                    warnings: reorg_warnings,
+                }
             });
-            (ctx.done.clone(), Arc::clone(&ctx.row_count), Arc::clone(&ctx.warnings))
+            (
+                ctx.done.clone(),
+                Arc::clone(&ctx.row_count),
+                Arc::clone(&ctx.warnings),
+            )
         };
         let take_warnings = |warnings: &mut Vec<(u16, String, i64)>| {
-            let part = std::mem::take(&mut *reorg_warnings.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            let part = std::mem::take(
+                &mut *reorg_warnings
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             super::backfilling::merge_warnings(warnings, part);
         };
         match done.recv_timeout(update_progress_interval()) {
@@ -643,22 +721,29 @@ impl ReorgSlot {
                 // is, and every caller answers `ErrWaitReorgTimeout` as its
                 // own wait timing out: the job keeps its state and re-runs.
                 result.map(|result| match result {
-                    ReorgResult::Failed { rows, identity: Some(identity), .. }
-                        if identity == tidb_dbterror::ERR_WAIT_REORG_TIMEOUT.identity() =>
-                    {
+                    ReorgResult::Failed {
+                        rows,
+                        identity: Some(identity),
+                        ..
+                    } if identity == tidb_dbterror::ERR_WAIT_REORG_TIMEOUT.identity() => {
                         ReorgResult::Progress(rows)
                     }
                     result => result,
                 })
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onRunReorgJobTimeout", &mut ());
+                tidb_failpoint::inject_call(
+                    "github.com/pingcap/tidb/pkg/ddl/onRunReorgJobTimeout",
+                    &mut (),
+                );
                 take_warnings(warnings);
                 Ok(ReorgResult::Progress(rows.load(Ordering::SeqCst)))
             }
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 self.lock().take();
-                Err(ClusterDdlError::backfill_message("the reorganization ended without a result".to_owned()))
+                Err(ClusterDdlError::backfill_message(
+                    "the reorganization ended without a result".to_owned(),
+                ))
             }
         }
     }
@@ -690,10 +775,16 @@ fn check_job_cancelled(
                 // Go injects the step's job before it reads the latest; this
                 // checker holds only the job's id, so it passes the job it
                 // read.
-                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/checkJobCancelled", &mut job.clone());
+                tidb_failpoint::inject_call(
+                    "github.com/pingcap/tidb/pkg/ddl/checkJobCancelled",
+                    &mut job.clone(),
+                );
                 if matches!(
                     job.state,
-                    JobState::CANCELLING | JobState::CANCELLED | JobState::PAUSING | JobState::PAUSED
+                    JobState::CANCELLING
+                        | JobState::CANCELLED
+                        | JobState::PAUSING
+                        | JobState::PAUSED
                 ) {
                     step_cancelled.store(true, Ordering::SeqCst);
                     return;
@@ -716,10 +807,12 @@ pub(crate) fn latest_job(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     job_id: i64,
 ) -> Result<Option<tidb_model::Job>, ClusterDdlError> {
-    let pool = sess_pool.sess_pool().ok_or_else(||
-        ClusterDdlError::backfill_message("the DDL session pool has no sessions".to_owned()))?;
+    let pool = sess_pool.sess_pool().ok_or_else(|| {
+        ClusterDdlError::backfill_message("the DDL session pool has no sessions".to_owned())
+    })?;
     match tidb_ddl_systable::Manager::get_job_by_id(
-        &tidb_ddl_systable::SystemTableManager::new(pool), job_id,
+        &tidb_ddl_systable::SystemTableManager::new(pool),
+        job_id,
     ) {
         Ok(job) => Ok(job.job.map(|job| job.read().clone())),
         Err(tidb_ddl_systable::SystemTableManagerError::NotFound) => Ok(None),
@@ -749,89 +842,130 @@ where
     // Go `addTableIndex`: an ingest job with a distributed reorg runs both
     // its read step and its temp-index merge as a DXF task; a local ingest
     // reads through the backend and merges as the transactional path does.
-    let ingest_job = if reorg.column.is_none() && !reorg.clean_up_global_index && reorg.partition_phase.is_none() {
+    let ingest_job = if reorg.column.is_none()
+        && !reorg.clean_up_global_index
+        && reorg.partition_phase.is_none()
+    {
         latest_job(sess_pool, reorg.job_id)?
             .map(|job| {
                 reorg
                     .sub_job
                     .and_then(|sequence| {
                         job.multi_schema_info.as_ref().and_then(|multi| {
-                            multi.read().sub_jobs.get(sequence as usize).map(|sub| sub.read().to_proxy_job(&job, sequence as i64))
+                            multi
+                                .read()
+                                .sub_jobs
+                                .get(sequence as usize)
+                                .map(|sub| sub.read().to_proxy_job(&job, sequence as i64))
                         })
                     })
                     .unwrap_or(job)
             })
-            .filter(|job| job.reorg_meta.as_ref().is_some_and(|meta| meta.read().reorg_type == tidb_model::ReorgType::INGEST))
+            .filter(|job| {
+                job.reorg_meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.read().reorg_type == tidb_model::ReorgType::INGEST)
+            })
     } else {
         None
     };
-    let (opener, sess_pool, reorg, step_cancelled) =
-        (Arc::clone(opener), Arc::clone(sess_pool_arc), reorg.clone(), Arc::clone(step_cancelled_arc));
-    if let Some(job) = ingest_job.clone().filter(|job| job.reorg_meta.as_ref().is_some_and(|m| m.read().is_dist_reorg)) {
+    let (opener, sess_pool, reorg, step_cancelled) = (
+        Arc::clone(opener),
+        Arc::clone(sess_pool_arc),
+        reorg.clone(),
+        Arc::clone(step_cancelled_arc),
+    );
+    if let Some(job) = ingest_job.clone().filter(|job| {
+        job.reorg_meta
+            .as_ref()
+            .is_some_and(|m| m.read().is_dist_reorg)
+    }) {
         let row_count = reorg.row_count;
         return reorg_slot.run(step_cancelled_arc, row_count, warnings, move |_, _| {
             // Go `isReorgRunnable(stepCtx, true)`: a distributed
             // reorganization does not check the ownership.
-            dist::execute_dist_task(&opener, timeout, sess_pool.as_ref(), &reorg, &job, &|| Ok(()), &step_cancelled)
+            dist::execute_dist_task(
+                &opener,
+                timeout,
+                sess_pool.as_ref(),
+                &reorg,
+                &job,
+                &|| Ok(()),
+                &step_cancelled,
+            )
         });
     }
     // Go's local `reorgFn` (the txn backfill, the local ingest, the temp
     // index merge) on the job's `reorgCtx`; `isReorgRunnable(ctx, false)`
     // checks the worker's ownership.
     let (backfiller, handle, row_count) = (backfiller.shared(), handle.clone(), reorg.row_count);
-    reorg_slot.run(step_cancelled_arc, row_count, warnings, move |total, warnings| {
-        let check_owner = || backfiller.check_owner();
-        let reorg_fn = || {
-            // Go `reorgPartitionDataAndIndex`: after the rows are copied,
-            // before the indexes are built.
-            if reorg.partition_phase == Some(crate::cluster_ddl::add_index::PartitionReorgPhase::AddingIndexes)
-                && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartitionAfterDataCopy").is_some_and(|val| val.bool())
-            {
-                panic!("panic test in reorgPartitionAfterDataCopy");
-            }
-            // Go `modifyTableColumn`'s `mockInfiniteReorgLogic`: the
-            // column rewrite signals it runs and waits for its step context
-            // to be cancelled.
-            if reorg.column.is_some()
-                && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockInfiniteReorgLogic").is_some()
-            {
-                let _ = TEST_REORG_GOROUTINE_RUNNING.0.send(());
-                while !step_cancelled.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(10));
+    reorg_slot.run(
+        step_cancelled_arc,
+        row_count,
+        warnings,
+        move |total, warnings| {
+            let check_owner = || backfiller.check_owner();
+            let reorg_fn = || {
+                // Go `reorgPartitionDataAndIndex`: after the rows are copied,
+                // before the indexes are built.
+                if reorg.partition_phase
+                    == Some(crate::cluster_ddl::add_index::PartitionReorgPhase::AddingIndexes)
+                    && tidb_failpoint::eval(
+                        "github.com/pingcap/tidb/pkg/ddl/reorgPartitionAfterDataCopy",
+                    )
+                    .is_some_and(|val| val.bool())
+                {
+                    panic!("panic test in reorgPartitionAfterDataCopy");
                 }
-                // Job is cancelled. So it can't be done.
-                let error = tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_CANCELLED_DDL_JOB.gen_with_stack_by_args(&[]),
-                );
-                return Ok(sql_failure(&error.into(), total.load(Ordering::SeqCst)));
+                // Go `modifyTableColumn`'s `mockInfiniteReorgLogic`: the
+                // column rewrite signals it runs and waits for its step context
+                // to be cancelled.
+                if reorg.column.is_some()
+                    && tidb_failpoint::eval(
+                        "github.com/pingcap/tidb/pkg/ddl/mockInfiniteReorgLogic",
+                    )
+                    .is_some()
+                {
+                    let _ = TEST_REORG_GOROUTINE_RUNNING.0.send(());
+                    while !step_cancelled.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    // Job is cancelled. So it can't be done.
+                    let error = tidb_terror::MysqlError::from_terror(
+                        &tidb_dbterror::ERR_CANCELLED_DDL_JOB.gen_with_stack_by_args(&[]),
+                    );
+                    return Ok(sql_failure(&error.into(), total.load(Ordering::SeqCst)));
+                }
+                run_local_reorg(
+                    &opener,
+                    timeout,
+                    backfiller.as_ref(),
+                    &sess_pool,
+                    &reorg,
+                    &handle,
+                    ingest_job,
+                    &check_owner,
+                    &step_cancelled,
+                    &total,
+                    &warnings,
+                )
+            };
+            if reorg.partition_phase.is_none() {
+                return reorg_fn();
             }
-            run_local_reorg(
-                &opener,
-                timeout,
-                backfiller.as_ref(),
-                &sess_pool,
-                &reorg,
-                &handle,
-                ingest_job,
-                &check_owner,
-                &step_cancelled,
-                &total,
-                &warnings,
-            )
-        };
-        if reorg.partition_phase.is_none() {
-            return reorg_fn();
-        }
-        // Go `doPartitionReorgWork`'s `reorgFn` recovers a panic as
-        // `ErrCancelledDDLJob`, which rolls the job back.
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(reorg_fn)).unwrap_or_else(|_| {
-            let error = tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_CANCELLED_DDL_JOB.gen_with_stack(format!(
-                "reorganize partition for table `{}` panic",
-                reorg.table.name.original()
-            )));
-            Ok(sql_failure(&error.into(), total.load(Ordering::SeqCst)))
-        })
-    })
+            // Go `doPartitionReorgWork`'s `reorgFn` recovers a panic as
+            // `ErrCancelledDDLJob`, which rolls the job back.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(reorg_fn)).unwrap_or_else(|_| {
+                let error = tidb_terror::MysqlError::from_terror(
+                    &tidb_dbterror::ERR_CANCELLED_DDL_JOB.gen_with_stack(format!(
+                        "reorganize partition for table `{}` panic",
+                        reorg.table.name.original()
+                    )),
+                );
+                Ok(sql_failure(&error.into(), total.load(Ordering::SeqCst)))
+            })
+        },
+    )
 }
 
 /// Go `TestReorgGoroutineRunning` (`ddl/column.go`): only used in test to
@@ -865,7 +999,9 @@ where
     let warnings = &mut step_warnings;
     let flush_warnings = |warnings: &mut Vec<(u16, String, i64)>| {
         super::backfilling::merge_warnings(
-            &mut shared_warnings.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            &mut shared_warnings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
             std::mem::take(warnings),
         );
     };
@@ -905,22 +1041,33 @@ where
         } else {
             // Go `getNextPartitionInfo`: a test moves the cached txn safe
             // point to now before the next partition is read.
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockUpdateCachedSafePoint", |val| {
-                if val.bool() {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |since| since.as_millis() as u64);
-                    opener.store().store().update_txn_safe_point_cache(now << 18, std::time::Instant::now());
-                    std::thread::sleep(Duration::from_secs(3));
-                }
-            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/ddl/mockUpdateCachedSafePoint",
+                |val| {
+                    if val.bool() {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |since| since.as_millis() as u64);
+                        opener
+                            .store()
+                            .store()
+                            .update_txn_safe_point_cache(now << 18, std::time::Instant::now());
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                },
+            );
             // Go `updateReorgInfo`: the next partition's range, persisted.
-            let range = reorg_transaction(opener, timeout, &crate::job_ctx::backfill_request_source(reorg.job_id), |_, snapshot, buffer, _| {
-                Ok((
-                    table_range(backfiller, reorg, *physical_id, snapshot, buffer)?,
-                    Vec::new(),
-                ))
-            })?;
+            let range = reorg_transaction(
+                opener,
+                timeout,
+                &crate::job_ctx::backfill_request_source(reorg.job_id),
+                |_, snapshot, buffer, _| {
+                    Ok((
+                        table_range(backfiller, reorg, *physical_id, snapshot, buffer)?,
+                        Vec::new(),
+                    ))
+                },
+            )?;
             match range {
                 Ok(Some((start, end))) => items.push((None, start, end)),
                 // Go `getTableRange` of an empty table: no start, no end.
@@ -937,7 +1084,10 @@ where
                 _ => (Vec::new(), Vec::new()),
             };
             let next = ReorgHandle {
-                element_id: items.first().and_then(|item| item.0).unwrap_or(current.element_id),
+                element_id: items
+                    .first()
+                    .and_then(|item| item.0)
+                    .unwrap_or(current.element_id),
                 element_type: element_type.to_vec(),
                 start_key: start,
                 end_key: end,
@@ -959,24 +1109,55 @@ where
             }
             // Go `writePhysicalTableRecord`, before it picks local ingest or
             // the txn backfill.
-            if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/MockCaseWhenParseFailure") {
+            if let Some(value) =
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/MockCaseWhenParseFailure")
+            {
                 if value.bool() {
-                    let error_count = latest_job(sess_pool, reorg.job_id)?.map_or(0, |job| job.error_count);
+                    let error_count =
+                        latest_job(sess_pool, reorg.job_id)?.map_or(0, |job| job.error_count);
                     return Err(ClusterDdlError::backfill_message(format!(
                         "job.ErrCount:{error_count}, mock unknown type: ast.whenClause."
                     )));
                 }
             }
             let handle = current.clone();
-            if let Some(job)=&ingest_job {
-                let pool=backfiller.session_pool().ok_or_else(||ClusterDdlError::backfill_message("ingest requires the DDL session pool"))?;
-                update_reorg_meta(sess_pool,reorg,&handle);
-                let result = ingest::add_index_with_local_ingest(opener,timeout,backfiller,pool,reorg,job,&handle,check_owner,step_cancelled,warnings);
+            if let Some(job) = &ingest_job {
+                let pool = backfiller.session_pool().ok_or_else(|| {
+                    ClusterDdlError::backfill_message("ingest requires the DDL session pool")
+                })?;
+                update_reorg_meta(sess_pool, reorg, &handle);
+                let result = ingest::add_index_with_local_ingest(
+                    opener,
+                    timeout,
+                    backfiller,
+                    pool,
+                    reorg,
+                    job,
+                    &handle,
+                    check_owner,
+                    step_cancelled,
+                    warnings,
+                );
                 flush_warnings(warnings);
                 match result? {
-                    ReorgResult::Done(rows)=>{total.fetch_add(rows,Ordering::SeqCst);continue;},
-                    ReorgResult::Failed{code,message,rows,identity}=>return Ok(ReorgResult::Failed{code,message,rows:total.load(Ordering::SeqCst)+rows,identity}),
-                    other=>return Ok(other),
+                    ReorgResult::Done(rows) => {
+                        total.fetch_add(rows, Ordering::SeqCst);
+                        continue;
+                    }
+                    ReorgResult::Failed {
+                        code,
+                        message,
+                        rows,
+                        identity,
+                    } => {
+                        return Ok(ReorgResult::Failed {
+                            code,
+                            message,
+                            rows: total.load(Ordering::SeqCst) + rows,
+                            identity,
+                        })
+                    }
+                    other => return Ok(other),
                 }
             }
             let backfill_data = |start: &[u8], end: &[u8], batch_size: usize| match index_id {
@@ -1010,52 +1191,65 @@ where
             // Go `reorgInfo.UpdateConfigFromSysTbl`.
             let reload_config = || {
                 latest_job(sess_pool, reorg.job_id)
-                .map(|job| {
-                    // Go `writePhysicalTableRecord`'s config tick.
-                    if let Some(job) = &job {
-                        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/checkReorgWorkerCnt", &mut job.clone());
-                    }
-                    job.filter(|job| job.state == JobState::RUNNING && job.is_alterable())
-                        .map(|job| {
-                            (
-                                crate::cluster_ddl::add_index::job_concurrency(&job),
-                                crate::cluster_ddl::add_index::job_batch_size(&job),
-                            )
-                        })
-                })
-                .inspect_err(|error| {
-                    tidb_ddl_logutil::ddl_logger().warn(
-                        "failed to get latest job from system table",
-                        &[
-                            tidb_log::Field::new("jobID", tidb_log::Value::I64(reorg.job_id)),
-                            tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-                        ],
-                    );
-                })
-                .ok()
-                .flatten()
+                    .map(|job| {
+                        // Go `writePhysicalTableRecord`'s config tick.
+                        if let Some(job) = &job {
+                            tidb_failpoint::inject_call(
+                                "github.com/pingcap/tidb/pkg/ddl/checkReorgWorkerCnt",
+                                &mut job.clone(),
+                            );
+                        }
+                        job.filter(|job| job.state == JobState::RUNNING && job.is_alterable())
+                            .map(|job| {
+                                (
+                                    crate::cluster_ddl::add_index::job_concurrency(&job),
+                                    crate::cluster_ddl::add_index::job_batch_size(&job),
+                                )
+                            })
+                    })
+                    .inspect_err(|error| {
+                        tidb_ddl_logutil::ddl_logger().warn(
+                            "failed to get latest job from system table",
+                            &[
+                                tidb_log::Field::new("jobID", tidb_log::Value::I64(reorg.job_id)),
+                                tidb_log::Field::new(
+                                    "error",
+                                    tidb_log::Value::Str(error.to_string()),
+                                ),
+                            ],
+                        );
+                    })
+                    .ok()
+                    .flatten()
             };
             let range_end_key = |start: &[u8], end: &[u8]| {
-                reorg_transaction(opener, timeout, &crate::job_ctx::backfill_request_source(reorg.job_id), |_, snapshot, buffer, _| {
-                    let answer = backfiller.reorg_add_index(
-                        reorg,
-                        AddIndexReorgWork::RangeEndKey { start, end },
-                        snapshot,
-                        buffer,
-                    );
-                    buffer.reset();
-                    Ok((answer, Vec::new()))
-                })
+                reorg_transaction(
+                    opener,
+                    timeout,
+                    &crate::job_ctx::backfill_request_source(reorg.job_id),
+                    |_, snapshot, buffer, _| {
+                        let answer = backfiller.reorg_add_index(
+                            reorg,
+                            AddIndexReorgWork::RangeEndKey { start, end },
+                            snapshot,
+                            buffer,
+                        );
+                        buffer.reset();
+                        Ok((answer, Vec::new()))
+                    },
+                )
                 .and_then(|answer| match answer {
                     Ok(AddIndexReorgAnswer::EndKey(key)) => Ok(key),
                     Ok(_) => Err(ClusterDdlError::backfill_message(
                         "a range-end request answered something else".to_owned(),
                     )),
-                    Err(error) => Err(ClusterDdlError::Backfill(crate::cluster_ddl::reorg_failure(
-                    error.code,
-                    &error.message,
-                    error.identity,
-                ))),
+                    Err(error) => Err(ClusterDdlError::Backfill(
+                        crate::cluster_ddl::reorg_failure(
+                            error.code,
+                            &error.message,
+                            error.identity,
+                        ),
+                    )),
                 })
             };
             let update_reorg_meta = |next_key: &[u8]| {
@@ -1092,14 +1286,22 @@ where
                     );
                 }
             }
-            let written = write_physical_table_record(&exec, &current.start_key, &current.end_key, total, warnings);
+            let written = write_physical_table_record(
+                &exec,
+                &current.start_key,
+                &current.end_key,
+                total,
+                warnings,
+            );
             flush_warnings(warnings);
             let (outcome, next_key) = written?;
             current.start_key = next_key;
             match outcome {
                 TableRecordOutcome::Done => {}
                 TableRecordOutcome::Interrupted => return Ok(ReorgResult::Interrupted),
-                TableRecordOutcome::Failed(error) => return Ok(sql_failure(&error, total.load(Ordering::SeqCst))),
+                TableRecordOutcome::Failed(error) => {
+                    return Ok(sql_failure(&error, total.load(Ordering::SeqCst)))
+                }
             }
         }
     }
@@ -1152,78 +1354,108 @@ where
     if merge_index.is_none()
         && reorg.partition_phase.is_none()
         && reorg.column.is_none()
-        && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/errorMockPanic").is_some_and(|val| val.bool())
+        && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/errorMockPanic")
+            .is_some_and(|val| val.bool())
     {
         panic!("panic test");
     }
     let source = crate::job_ctx::backfill_request_source(reorg.job_id);
-    let step = run_in_new_txn(opener, timeout, &source, None, merge_index.is_none(), |_, snapshot, buffer, _| {
-        if !reorg_runnable(step_cancelled, check_owner)? {
-            return Ok((BatchStep::Interrupted, Vec::new()));
-        }
-        let work = match merge_index {
-            Some(index_id) => AddIndexReorgWork::Merge {
-                index_id,
-                physical_id,
-                start,
-                end,
-                batch_size,
-            },
-            None if reorg.partition_phase
-                == Some(crate::cluster_ddl::add_index::PartitionReorgPhase::CopyRows) =>
-            {
-                AddIndexReorgWork::PartitionCopy { physical_id, start, end, batch_size }
+    let step = run_in_new_txn(
+        opener,
+        timeout,
+        &source,
+        None,
+        merge_index.is_none(),
+        |_, snapshot, buffer, _| {
+            if !reorg_runnable(step_cancelled, check_owner)? {
+                return Ok((BatchStep::Interrupted, Vec::new()));
             }
-            None if reorg.clean_up_global_index => {
-                AddIndexReorgWork::CleanUpGlobalIndex { physical_id, start, end, batch_size }
+            let work = match merge_index {
+                Some(index_id) => AddIndexReorgWork::Merge {
+                    index_id,
+                    physical_id,
+                    start,
+                    end,
+                    batch_size,
+                },
+                None if reorg.partition_phase
+                    == Some(crate::cluster_ddl::add_index::PartitionReorgPhase::CopyRows) =>
+                {
+                    AddIndexReorgWork::PartitionCopy {
+                        physical_id,
+                        start,
+                        end,
+                        batch_size,
+                    }
+                }
+                None if reorg.clean_up_global_index => AddIndexReorgWork::CleanUpGlobalIndex {
+                    physical_id,
+                    start,
+                    end,
+                    batch_size,
+                },
+                None if reorg.column.is_some() => AddIndexReorgWork::UpdateColumn {
+                    physical_id,
+                    start,
+                    end,
+                    batch_size,
+                },
+                None => AddIndexReorgWork::Backfill {
+                    physical_id,
+                    start,
+                    end,
+                    batch_size,
+                },
+            };
+            let batch = match backfiller.reorg_add_index(reorg, work, snapshot, buffer) {
+                Ok(AddIndexReorgAnswer::Batch(batch)) => batch,
+                Ok(_) => {
+                    return Err(ClusterDdlError::backfill_message(
+                        "a batch request answered something else".to_owned(),
+                    ))
+                }
+                Err(error) => {
+                    // Nothing of a failed batch is kept (Go's txn rolls back).
+                    buffer.reset();
+                    return Ok((BatchStep::Failed(error), Vec::new()));
+                }
+            };
+            let mut mutations = Vec::with_capacity(batch.locks.len());
+            for key in &batch.locks {
+                mutations.push(
+                    BufferMutation::lock_only(key.clone())
+                        .map_err(|error| ClusterDdlError::backfill(&error))?,
+                );
             }
-            None if reorg.column.is_some() => {
-                AddIndexReorgWork::UpdateColumn { physical_id, start, end, batch_size }
-            }
-            None => AddIndexReorgWork::Backfill { physical_id, start, end, batch_size },
-        };
-        let batch = match backfiller.reorg_add_index(reorg, work, snapshot, buffer) {
-            Ok(AddIndexReorgAnswer::Batch(batch)) => batch,
-            Ok(_) => {
-                return Err(ClusterDdlError::backfill_message(
-                    "a batch request answered something else".to_owned(),
-                ))
-            }
-            Err(error) => {
-                // Nothing of a failed batch is kept (Go's txn rolls back).
-                buffer.reset();
-                return Ok((BatchStep::Failed(error), Vec::new()));
-            }
-        };
-        let mut mutations = Vec::with_capacity(batch.locks.len());
-        for key in &batch.locks {
-            mutations.push(
-                BufferMutation::lock_only(key.clone())
-                    .map_err(|error| ClusterDdlError::backfill(&error))?,
-            );
-        }
-        Ok((
-            BatchStep::Advanced {
-                next_key: batch.next_key,
-                done: batch.done,
-                scanned: batch.scanned,
-                added: batch.added,
-                batch_warnings: batch.warnings,
-            },
-            mutations,
-        ))
-    });
+            Ok((
+                BatchStep::Advanced {
+                    next_key: batch.next_key,
+                    done: batch.done,
+                    scanned: batch.scanned,
+                    added: batch.added,
+                    batch_warnings: batch.warnings,
+                },
+                mutations,
+            ))
+        },
+    );
     // Go's workers' `BackfillData`, after the batch's transaction.
     if merge_index.is_none() && reorg.partition_phase.is_none() {
         if reorg.clean_up_global_index {
             // Go `cleanUpIndexWorker.BackfillData`.
             crate::index::inject_mock_dml_execution();
         } else if reorg.column.is_some() {
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/mockUpdateColumnWorkerStuck", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/mockUpdateColumnWorkerStuck",
+                &mut (),
+            );
         } else {
             // Go `addIndexTxnWorker.BackfillData`.
             crate::index::inject_mock_dml_execution();
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/mockAddIndexTxnWorkerStuck", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/mockAddIndexTxnWorkerStuck",
+                &mut (),
+            );
         }
     }
     step
@@ -1306,7 +1538,8 @@ fn update_reorg_meta(
     reorg: &AddIndexReorg,
     next: &ReorgHandle,
 ) {
-    let updated = sess_pool.open_sql_session()
+    let updated = sess_pool
+        .open_sql_session()
         .and_then(|se| crate::ddl_reorg_table::update_reorg_meta(&se, reorg.job_id, next));
     if let Err(error) = updated {
         tidb_ddl_logutil::ddl_logger().warn(
@@ -1367,7 +1600,9 @@ mod tests {
         ] {
             let answers = vec![
                 Ok(Some(job_in(JobState::RUNNING))),
-                Err(ClusterDdlError::backfill_message("get job failed".to_owned())),
+                Err(ClusterDdlError::backfill_message(
+                    "get job failed".to_owned(),
+                )),
                 Ok(Some(job_in(state))),
                 Ok(Some(job_in(JobState::RUNNING))),
             ];
@@ -1383,7 +1618,10 @@ mod tests {
         ] {
             assert_eq!(run(vec![Ok(Some(job_in(state)))]), (false, 2), "{state:?}");
         }
-        assert_eq!(run(vec![Ok(None), Ok(Some(job_in(JobState::CANCELLING)))]), (false, 1));
+        assert_eq!(
+            run(vec![Ok(None), Ok(Some(job_in(JobState::CANCELLING)))]),
+            (false, 1)
+        );
 
         let owner_asked = std::sync::atomic::AtomicUsize::new(0);
         let check_owner = || {
@@ -1403,8 +1641,10 @@ mod tests {
     /// moved to the job; a later step answers its result.
     #[test]
     fn a_reorganization_outlives_the_steps_that_wait_for_it() {
-        let _interval =
-            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/updateProgressIntervalInMs", "return(1000)");
+        let _interval = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/updateProgressIntervalInMs",
+            "return(1000)",
+        );
         let slot = ReorgSlot::default();
         let step_cancelled = slot.step_ctx();
         let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1414,14 +1654,19 @@ mod tests {
             move |rows: Arc<AtomicI64>, warnings: Arc<Mutex<Vec<(u16, String, i64)>>>| {
                 started.fetch_add(1, Ordering::SeqCst);
                 rows.fetch_add(7, Ordering::SeqCst);
-                warnings.lock().unwrap().push((1366, "bad value".to_owned(), 2));
+                warnings
+                    .lock()
+                    .unwrap()
+                    .push((1366, "bad value".to_owned(), 2));
                 let _ = finished.recv();
                 rows.fetch_add(3, Ordering::SeqCst);
                 Ok(ReorgResult::Done(rows.load(Ordering::SeqCst)))
             }
         };
         let mut warnings = Vec::new();
-        let first = slot.run(&step_cancelled, 10, &mut warnings, reorg_fn.clone()).unwrap();
+        let first = slot
+            .run(&step_cancelled, 10, &mut warnings, reorg_fn.clone())
+            .unwrap();
         assert!(matches!(first, ReorgResult::Progress(17)), "{first:?}");
         assert_eq!(warnings, [(1366, "bad value".to_owned(), 2)]);
         // The next step joins the running reorganization: no second start.
@@ -1430,9 +1675,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
             let _ = finish_later.send(());
         });
-        let second = slot.run(&step_cancelled, 17, &mut warnings, reorg_fn).unwrap();
+        let second = slot
+            .run(&step_cancelled, 17, &mut warnings, reorg_fn)
+            .unwrap();
         assert!(matches!(second, ReorgResult::Done(20)), "{second:?}");
         assert_eq!(started.load(Ordering::SeqCst), 1);
-        assert!(slot.lock().is_none(), "a finished reorganization leaves the slot");
+        assert!(
+            slot.lock().is_none(),
+            "a finished reorganization leaves the slot"
+        );
     }
 }

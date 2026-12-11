@@ -103,7 +103,10 @@ impl EncodedJSONLayout {
         matches!(
             self.0,
             BinaryLayout::Canonical
-                | BinaryLayout::Validated(ValidatedLayout { canonical: true, .. })
+                | BinaryLayout::Validated(ValidatedLayout {
+                    canonical: true,
+                    ..
+                })
         )
     }
 
@@ -169,7 +172,12 @@ impl PackedObjectKeys {
             last_start = start;
             next = start + width;
         }
-        (next == end).then_some(Self { data_start, last_start, previous_start, fixed_width })
+        (next == end).then_some(Self {
+            data_start,
+            last_start,
+            previous_start,
+            fixed_width,
+        })
     }
 
     fn matches(&self, prefix: &[u8], cell: &[u8]) -> bool {
@@ -179,7 +187,8 @@ impl PackedObjectKeys {
         if current.starts_with(&prefix[..self.last_start]) {
             let key = &current[self.last_start..];
             return key == &prefix[self.last_start..]
-                || (is_valid_json_text(key) && &current[self.previous_start..self.last_start] < key);
+                || (is_valid_json_text(key)
+                    && &current[self.previous_start..self.last_start] < key);
         }
         if !current.starts_with(&prefix[..self.data_start]) {
             return false;
@@ -189,15 +198,24 @@ impl PackedObjectKeys {
         let previous = &prefix[self.data_start..];
         let (chunks, _) = current.as_chunks::<32>();
         let (old_chunks, _) = previous.as_chunks::<32>();
-        let matched = chunks.iter().zip(old_chunks).take_while(|(a, b)| a == b).count() * 32;
-        let Some(difference) = current[matched..].iter().zip(&previous[matched..])
-            .position(|(a, b)| a != b) else {
+        let matched = chunks
+            .iter()
+            .zip(old_chunks)
+            .take_while(|(a, b)| a == b)
+            .count()
+            * 32;
+        let Some(difference) = current[matched..]
+            .iter()
+            .zip(&previous[matched..])
+            .position(|(a, b)| a != b)
+        else {
             return true;
         };
         let difference = matched + difference;
         let count = (self.data_start - 1 - HEADER_SIZE) / (KEY_ENTRY_SIZE + VALUE_ENTRY_SIZE);
         let entries = prefix[1 + HEADER_SIZE..1 + HEADER_SIZE + count * KEY_ENTRY_SIZE]
-            .as_chunks::<KEY_ENTRY_SIZE>().0;
+            .as_chunks::<KEY_ENTRY_SIZE>()
+            .0;
         let offset = |&[a, b, c, d, ..]: &[u8; KEY_ENTRY_SIZE]| {
             1 + u32::from_le_bytes([a, b, c, d]) as usize - self.data_start
         };
@@ -236,11 +254,14 @@ impl PackedObjectKeys {
             return current.chunks_exact(width).is_sorted_by(|a, b| a < b);
         }
         let mut remaining = current;
-        entries.iter().map(|&[_, _, _, _, low, high]| {
-            let (key, rest) = remaining.split_at(usize::from(u16::from_le_bytes([low, high])));
-            remaining = rest;
-            key
-        }).is_sorted_by(|a, b| a < b)
+        entries
+            .iter()
+            .map(|&[_, _, _, _, low, high]| {
+                let (key, rest) = remaining.split_at(usize::from(u16::from_le_bytes([low, high])));
+                remaining = rest;
+                key
+            })
+            .is_sorted_by(|a, b| a < b)
     }
 }
 
@@ -326,14 +347,18 @@ impl CheckedChildRun {
     #[cold]
     fn find(parent: JSONContainer<'_>) -> Option<Box<Self>> {
         let end = parent.value_entries + parent.count * VALUE_ENTRY_SIZE;
-        let entries = parent.value[parent.value_entries..end].as_chunks::<VALUE_ENTRY_SIZE>().0;
+        let entries = parent.value[parent.value_entries..end]
+            .as_chunks::<VALUE_ENTRY_SIZE>()
+            .0;
         let first = entries.first()?;
         if !matches!(first[0], JSON_TYPE_CODE_OBJECT | JSON_TYPE_CODE_ARRAY)
             || entries.last()?[0] != first[0]
         {
             return None;
         }
-        let (PayloadCheck::ChildWithValues(proof), _) = PayloadCheck::for_child(parent, 0, first, 128)? else {
+        let (PayloadCheck::ChildWithValues(proof), _) =
+            PayloadCheck::for_child(parent, 0, first, 128)?
+        else {
             return None;
         };
         let ChildValueChecks::FloatAndString { number, text } = proof.checks else {
@@ -405,7 +430,10 @@ impl CheckedChildRun {
         let values = &parent.value[start..start + size * self.count];
         let mut checked_text = None::<&[u8]>;
         let mut matched = self.count;
-        let mut layout = ValidatedLayout { canonical: true, depth: 1 };
+        let mut layout = ValidatedLayout {
+            canonical: true,
+            depth: 1,
+        };
         for (index, child) in values.chunks_exact(size).enumerate() {
             if !same_layout(child) {
                 let current = Self::validate_changed_child(parent, index)?;
@@ -442,7 +470,9 @@ impl CheckedChildRun {
         parent: JSONContainer<'_>,
         index: usize,
     ) -> Result<ValidatedLayout, BinaryJSONError> {
-        parent.child_payload(index)?.validate_layout_at::<true>(1, false)
+        parent
+            .child_payload(index)?
+            .validate_layout_at::<true>(1, false)
     }
 }
 
@@ -458,18 +488,30 @@ impl PayloadCheck {
         entry: &[u8; VALUE_ENTRY_SIZE],
         budget: usize,
     ) -> Option<(Self, usize)> {
-        let child = parent.child_from_entry(entry).ok()?.container_payload(false).ok()?;
+        let child = parent
+            .child_from_entry(entry)
+            .ok()?
+            .container_payload(false)
+            .ok()?;
         let end = child.value_entries + child.count * VALUE_ENTRY_SIZE;
-        let entries = child.value[child.value_entries..end].as_chunks::<VALUE_ENTRY_SIZE>().0;
+        let entries = child.value[child.value_entries..end]
+            .as_chunks::<VALUE_ENTRY_SIZE>()
+            .0;
         let mut values = Vec::new();
         for entry in entries {
             let offset = value_entry_offset(entry);
             match entry[0] {
-                JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64
-                | JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP
+                JSON_TYPE_CODE_INT64
+                | JSON_TYPE_CODE_UINT64
+                | JSON_TYPE_CODE_DATE
+                | JSON_TYPE_CODE_DATETIME
+                | JSON_TYPE_CODE_TIMESTAMP
                     if offset <= child.value.len() - 8 => {}
                 JSON_TYPE_CODE_LITERAL
-                    if matches!(entry[1], JSON_LITERAL_NULL | JSON_LITERAL_FALSE | JSON_LITERAL_TRUE) => {}
+                    if matches!(
+                        entry[1],
+                        JSON_LITERAL_NULL | JSON_LITERAL_FALSE | JSON_LITERAL_TRUE
+                    ) => {}
                 JSON_TYPE_CODE_FLOAT64 if offset <= child.value.len() - 8 => {
                     values.push(ChildValueCheck::Float(offset));
                 }
@@ -480,7 +522,9 @@ impl PayloadCheck {
             }
         }
         let prefix_end = child.checked_key_prefix(budget.min(128))?;
-        let keys = child.value[HEADER_SIZE..child.value_entries].as_chunks::<KEY_ENTRY_SIZE>().0;
+        let keys = child.value[HEADER_SIZE..child.value_entries]
+            .as_chunks::<KEY_ENTRY_SIZE>()
+            .0;
         let last_key = if keys.is_empty() {
             None
         } else {
@@ -521,7 +565,10 @@ impl PayloadCheck {
                 size: child.value.len(),
                 checks: match values.as_slice() {
                     [ChildValueCheck::Float(number), ChildValueCheck::String(text)] => {
-                        ChildValueChecks::FloatAndString { number: *number, text: *text }
+                        ChildValueChecks::FloatAndString {
+                            number: *number,
+                            text: *text,
+                        }
                     }
                     _ => ChildValueChecks::General(values.into_boxed_slice()),
                 },
@@ -554,7 +601,9 @@ impl CheckedChildValues {
                         return Err(BinaryJSONError::InvalidBinary);
                     }
                 }
-                ChildValueCheck::String(offset) => validate_string_payload::<false>(&value[offset..])?,
+                ChildValueCheck::String(offset) => {
+                    validate_string_payload::<false>(&value[offset..])?
+                }
             }
         }
         Ok(())
@@ -617,7 +666,10 @@ impl WidePrefixProbe {
         let middle_start = (encoded.len() / width / 2) * width;
         let middle = &encoded[middle_start..middle_start + width];
         let last = &encoded[encoded.len() - width..];
-        if [first, middle, last].iter().any(|cell| !cell.starts_with(&self.length.encoded)) {
+        if [first, middle, last]
+            .iter()
+            .any(|cell| !cell.starts_with(&self.length.encoded))
+        {
             return;
         }
         let Some(prefix) = long_text_prefix(&first[2..]).map(str::as_bytes) else {
@@ -690,7 +742,8 @@ impl PackedWideStringLengths {
             if matches!(self.text, WideStringText::ThreeBytePrefix) {
                 return self.lengths.validate_cells(encoded, 0, |text, _| {
                     is_valid_json_text(
-                        text.strip_prefix(prefix).unwrap_or_else(|| after_three_byte_prefix(text)),
+                        text.strip_prefix(prefix)
+                            .unwrap_or_else(|| after_three_byte_prefix(text)),
                     )
                 });
             }
@@ -715,12 +768,14 @@ impl PackedWideStringLengths {
                 self.lengths.validate_with_prefix(encoded, prefix)
             }
             #[cfg(target_arch = "aarch64")]
-            WideStringText::ThreeBytePrefix => self.lengths.validate_cells(encoded, 0, |text, _| {
-                is_valid_json_text(after_three_byte_prefix(text))
-            }),
-            WideStringText::General => self.lengths.validate_cells(encoded, 0, |text, _| {
-                is_valid_wide_json_text(text)
-            }),
+            WideStringText::ThreeBytePrefix => {
+                self.lengths.validate_cells(encoded, 0, |text, _| {
+                    is_valid_json_text(after_three_byte_prefix(text))
+                })
+            }
+            WideStringText::General => self
+                .lengths
+                .validate_cells(encoded, 0, |text, _| is_valid_wide_json_text(text)),
         }
     }
 
@@ -737,7 +792,10 @@ impl PackedWideStringLengths {
             &encoded[middle + 2..middle + width],
             &encoded[encoded.len() - width + 2..],
         ];
-        if !samples.iter().all(|text| valid_mixed_pair::<FOUR_FIRST>(text.first_chunk().unwrap())) {
+        if !samples
+            .iter()
+            .all(|text| valid_mixed_pair::<FOUR_FIRST>(text.first_chunk().unwrap()))
+        {
             return None;
         }
         if samples.iter().all(|text| text[..6] == text[6..12]) {
@@ -825,7 +883,10 @@ impl WideStringLengths {
             Self::Varying(lengths) => {
                 for field in lengths {
                     let (cell, remaining) = encoded.split_at(field.length.width());
-                    if !field.length.validate(cell, usize::from(field.prefix_len), &valid_text)? {
+                    if !field
+                        .length
+                        .validate(cell, usize::from(field.prefix_len), &valid_text)?
+                    {
                         return Ok(false);
                     }
                     encoded = remaining;
@@ -874,7 +935,10 @@ fn after_three_byte_prefix(mut text: &[u8]) -> &[u8] {
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn validate_mixed_text<const RESUME: bool>(text: &[u8], peel_pairs: impl Fn(&[u8]) -> &[u8]) -> bool {
+fn validate_mixed_text<const RESUME: bool>(
+    text: &[u8],
+    peel_pairs: impl Fn(&[u8]) -> &[u8],
+) -> bool {
     let tail = if text[0] & 0xf0 == 0xe0 {
         after_three_byte_prefix(text)
     } else {
@@ -908,8 +972,11 @@ fn mixed_pair<const FOUR_FIRST: bool>(pair: &[u8; 6]) -> [u8; 6] {
 fn valid_mixed_pair<const FOUR_FIRST: bool>(pair: &[u8; 6]) -> bool {
     let [a, b, c, d, e, f] = mixed_pair::<FOUR_FIRST>(pair);
     let continuations = ((b ^ 0x80) | (d ^ 0x80) | (e ^ 0x80) | (f ^ 0x80)) & 0xc0;
-    a.wrapping_sub(0xc2) < 30 && c.wrapping_sub(0xf0) < 5 && continuations == 0
-        && (c != 0xf0 || d >= 0x90) && (c != 0xf4 || d < 0x90)
+    a.wrapping_sub(0xc2) < 30
+        && c.wrapping_sub(0xf0) < 5
+        && continuations == 0
+        && (c != 0xf0 || d >= 0x90)
+        && (c != 0xf4 || d < 0x90)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -931,7 +998,9 @@ fn mixed_pair_mismatch(words: &[[u8; 2]], start: usize) -> u16 {
 #[inline]
 fn after_mixed_pairs<const FOUR_FIRST: bool, const BATCHED: bool>(mut text: &[u8]) -> &[u8] {
     if FOUR_FIRST {
-        let Some(pair) = text.first_chunk::<6>() else { return text };
+        let Some(pair) = text.first_chunk::<6>() else {
+            return text;
+        };
         if !valid_mixed_pair::<true>(pair) {
             return text;
         }
@@ -944,8 +1013,7 @@ fn after_mixed_pairs<const FOUR_FIRST: bool, const BATCHED: bool>(mut text: &[u8
     }
     while let Some((group, rest)) = text.split_first_chunk::<48>() {
         let words = group.as_chunks::<2>().0;
-        let invalid: [u16; 8] =
-            std::array::from_fn(|index| mixed_pair_mismatch(words, 3 * index));
+        let invalid: [u16; 8] = std::array::from_fn(|index| mixed_pair_mismatch(words, 3 * index));
         if invalid.iter().fold(0, |bits, error| bits | error) != 0 {
             if BATCHED {
                 // The earlier lanes already prove complete pairs.
@@ -988,21 +1056,26 @@ fn after_mixed_pair_batches(text: &[u8]) -> &[u8] {
     };
     let mut consumed = 0;
     for batch in words.as_chunks::<{ MIXED_PAIR_BATCH_BYTES / 2 }>().0 {
-        let valid = batch.as_chunks::<3>().0.iter().fold(true, |valid, &[two, four, tail]| {
-            let two = two.to_le();
-            let four = four.to_le();
-            let tail = tail.to_le();
-            // Each lead selects four ranges of the second byte. F0 owns
-            // ranges 1–3, F1 through F3 own 4–15, and F4 owns 16.
-            let four_range = ((four & 7) << 2) | ((four >> 12) & 3);
-            // A bitwise reduction allows every pair in the batch to be
-            // checked without a branch per character.
-            valid & (two & 0xc0e0 == 0x80c0)
-                & (two & 0x001e != 0)
-                & (four & 0xc0f8 == 0x80f0)
-                & (four_range.wrapping_sub(1) < 16)
-                & (tail & 0xc0c0 == 0x8080)
-        });
+        let valid = batch
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .fold(true, |valid, &[two, four, tail]| {
+                let two = two.to_le();
+                let four = four.to_le();
+                let tail = tail.to_le();
+                // Each lead selects four ranges of the second byte. F0 owns
+                // ranges 1–3, F1 through F3 own 4–15, and F4 owns 16.
+                let four_range = ((four & 7) << 2) | ((four >> 12) & 3);
+                // A bitwise reduction allows every pair in the batch to be
+                // checked without a branch per character.
+                valid
+                    & (two & 0xc0e0 == 0x80c0)
+                    & (two & 0x001e != 0)
+                    & (four & 0xc0f8 == 0x80f0)
+                    & (four_range.wrapping_sub(1) < 16)
+                    & (tail & 0xc0c0 == 0x8080)
+            });
         if !valid {
             break;
         }
@@ -1026,22 +1099,24 @@ fn after_shifted_mixed_pair_batches(text: &[u8]) -> &[u8] {
     let mut consumed = 0;
     for batch in words.as_chunks::<{ MIXED_PAIR_BATCH_BYTES / 2 }>().0 {
         let pairs = batch.as_chunks::<3>().0;
-        let valid = pairs.iter().enumerate().fold(
-            true,
-            |valid, (index, &[first, middle, last])| {
-                // After skipping the first lead, the words contain the
-                // bytes [b,c], [d,e], [f,next_a] of a,b,c,d,e,f pairs.
-                let first = first.to_le();
-                let middle = middle.to_le();
-                let last = last.to_le();
-                let four = (first & 0xff00) | (middle & 0x00ff);
-                valid & (four.wrapping_sub(0xf090) <= 0x03ff)
-                    & (first & 0x00c0 == 0x0080)
-                    & (middle & 0xc0c0 == 0x8080)
-                    & (last & 0x00c0 == 0x0080)
-                    & ((index + 1 == pairs.len()) | (last.wrapping_sub(0xc200) <= 0x1dff))
-            },
-        );
+        let valid =
+            pairs
+                .iter()
+                .enumerate()
+                .fold(true, |valid, (index, &[first, middle, last])| {
+                    // After skipping the first lead, the words contain the
+                    // bytes [b,c], [d,e], [f,next_a] of a,b,c,d,e,f pairs.
+                    let first = first.to_le();
+                    let middle = middle.to_le();
+                    let last = last.to_le();
+                    let four = (first & 0xff00) | (middle & 0x00ff);
+                    valid
+                        & (four.wrapping_sub(0xf090) <= 0x03ff)
+                        & (first & 0x00c0 == 0x0080)
+                        & (middle & 0xc0c0 == 0x8080)
+                        & (last & 0x00c0 == 0x0080)
+                        & ((index + 1 == pairs.len()) | (last.wrapping_sub(0xc200) <= 0x1dff))
+                });
         if !valid {
             break;
         }
@@ -1071,8 +1146,10 @@ fn after_repeated_pair<const FOUR_FIRST: bool>(mut text: &[u8]) -> &[u8] {
     let third = (pair >> 16) | (pair << 32) | (pair << 80);
     while let Some((group, rest)) = text.split_first_chunk::<48>() {
         let words = group.as_chunks::<16>().0;
-        if (u128::from_le_bytes(words[0]) ^ first) | (u128::from_le_bytes(words[1]) ^ second)
-            | (u128::from_le_bytes(words[2]) ^ third) != 0
+        if (u128::from_le_bytes(words[0]) ^ first)
+            | (u128::from_le_bytes(words[1]) ^ second)
+            | (u128::from_le_bytes(words[2]) ^ third)
+            != 0
         {
             return text;
         }
@@ -1128,10 +1205,17 @@ impl PackedStringRun {
         let lengths = match fixed_length {
             Some(length) => PackedStringLengths::Fixed(length),
             None => PackedStringLengths::Varying(
-                entries[..count].iter().map(|entry| value[value_entry_offset(entry)]).collect(),
+                entries[..count]
+                    .iter()
+                    .map(|entry| value[value_entry_offset(entry)])
+                    .collect(),
             ),
         };
-        Some(Self { start, end, lengths })
+        Some(Self {
+            start,
+            end,
+            lengths,
+        })
     }
 
     #[cold]
@@ -1153,10 +1237,19 @@ impl PackedStringRun {
                 break;
             }
             if length != first && varying.is_empty() {
-                varying.resize(count, WideStringCell { length: first, prefix_len: 0 });
+                varying.resize(
+                    count,
+                    WideStringCell {
+                        length: first,
+                        prefix_len: 0,
+                    },
+                );
             }
             if !varying.is_empty() {
-                varying.push(WideStringCell { length, prefix_len: 0 });
+                varying.push(WideStringCell {
+                    length,
+                    prefix_len: 0,
+                });
             }
             if length.length > longest.length {
                 (longest_start, longest) = (end, length);
@@ -1182,7 +1275,9 @@ impl PackedStringRun {
                     let next = offset + field.length.width();
                     let text = &value[offset + 2..next];
                     // `str::get` checks the code-point boundary for shorter fields.
-                    let candidate = text.iter().rposition(|b| !b.is_ascii())
+                    let candidate = text
+                        .iter()
+                        .rposition(|b| !b.is_ascii())
                         .and_then(|last| prefix.get(..=last));
                     if let Some(candidate) = candidate.filter(|p| text.starts_with(p.as_bytes())) {
                         field.prefix_len = candidate.len() as u16;
@@ -1192,19 +1287,22 @@ impl PackedStringRun {
                 }
                 matches >= 2
             });
-            (WideStringLengths::Varying(varying.into_boxed_slice()), shared)
+            (
+                WideStringLengths::Varying(varying.into_boxed_slice()),
+                shared,
+            )
         };
         let adaptive_prefix = match &lengths {
             WideStringLengths::Fixed(length) if shared_prefix.is_none() => {
                 let width = length.width();
                 (!value[start + 2..start + width].is_ascii()
                     && !value[start + width + 2..start + 2 * width].is_ascii())
-                    .then_some(WidePrefixProbe {
-                        length: *length,
-                        prefix: None,
-                        rows_until_probe: 0,
-                        interval: 1,
-                    })
+                .then_some(WidePrefixProbe {
+                    length: *length,
+                    prefix: None,
+                    rows_until_probe: 0,
+                    interval: 1,
+                })
             }
             _ => None,
         };
@@ -1249,7 +1347,9 @@ impl PackedStringRun {
     #[inline]
     fn count(&self) -> usize {
         match &self.lengths {
-            PackedStringLengths::Fixed(length) => (self.end - self.start) / (usize::from(*length) + 1),
+            PackedStringLengths::Fixed(length) => {
+                (self.end - self.start) / (usize::from(*length) + 1)
+            }
             PackedStringLengths::Varying(lengths) => lengths.len(),
             PackedStringLengths::Wide(wide) => match &wide.lengths {
                 WideStringLengths::Fixed(length) => (self.end - self.start) / length.width(),
@@ -1262,7 +1362,10 @@ impl PackedStringRun {
         let encoded = &value[self.start..self.end];
         match &mut self.lengths {
             PackedStringLengths::Fixed(length) => {
-                if !encoded.chunks_exact(usize::from(*length) + 1).all(|cell| cell[0] == *length) {
+                if !encoded
+                    .chunks_exact(usize::from(*length) + 1)
+                    .all(|cell| cell[0] == *length)
+                {
                     return Ok(false);
                 }
             }
@@ -1290,7 +1393,12 @@ impl CheckedJSONKeys {
         let [JSON_TYPE_CODE_OBJECT, value @ ..] = cell else {
             return None;
         };
-        let object = BinaryJSONRef { type_code: JSON_TYPE_CODE_OBJECT, value }.container().ok()?;
+        let object = BinaryJSONRef {
+            type_code: JSON_TYPE_CODE_OBJECT,
+            value,
+        }
+        .container()
+        .ok()?;
         Self::from_object(cell, object)
     }
 
@@ -1300,10 +1408,15 @@ impl CheckedJSONKeys {
         }
         let value = object.value;
         let end = object.checked_key_prefix(8191)?;
-        let keys = value[HEADER_SIZE..object.value_entries].as_chunks::<KEY_ENTRY_SIZE>().0;
+        let keys = value[HEADER_SIZE..object.value_entries]
+            .as_chunks::<KEY_ENTRY_SIZE>()
+            .0;
         let value_checks = match CheckedChildRun::find(object) {
             Some(run) => PayloadChecks::Run(run),
-            None => object.payload_checks().ok()?.map_or(PayloadChecks::General, PayloadChecks::Fields),
+            None => object
+                .payload_checks()
+                .ok()?
+                .map_or(PayloadChecks::General, PayloadChecks::Fields),
         };
         Some(Self {
             packed_keys: PackedObjectKeys::new(
@@ -1322,12 +1435,21 @@ impl CheckedJSONKeys {
         let [JSON_TYPE_CODE_OBJECT, value @ ..] = cell else {
             return None;
         };
-        let object = BinaryJSONRef { type_code: JSON_TYPE_CODE_OBJECT, value }.container().ok()?;
+        let object = BinaryJSONRef {
+            type_code: JSON_TYPE_CODE_OBJECT,
+            value,
+        }
+        .container()
+        .ok()?;
         let end = object.value_entries + object.count * VALUE_ENTRY_SIZE;
-        let entries = value[object.value_entries..end].as_chunks::<VALUE_ENTRY_SIZE>().0;
+        let entries = value[object.value_entries..end]
+            .as_chunks::<VALUE_ENTRY_SIZE>()
+            .0;
         if !entries.iter().any(|entry| {
             entry[0] == JSON_TYPE_CODE_STRING
-                && value.get(value_entry_offset(entry)).is_some_and(|&length| length >= 128)
+                && value
+                    .get(value_entry_offset(entry))
+                    .is_some_and(|&length| length >= 128)
         }) {
             return None;
         }
@@ -1335,10 +1457,18 @@ impl CheckedJSONKeys {
         let PayloadChecks::Fields(checks) = &keys.value_checks else {
             return None;
         };
-        checks.iter().any(|check| matches!(
-            check,
-            PayloadCheck::Strings(PackedStringRun { lengths: PackedStringLengths::Wide(_), .. })
-        )).then_some(keys)
+        checks
+            .iter()
+            .any(|check| {
+                matches!(
+                    check,
+                    PayloadCheck::Strings(PackedStringRun {
+                        lengths: PackedStringLengths::Wide(_),
+                        ..
+                    })
+                )
+            })
+            .then_some(keys)
     }
 
     /// Returns the validated prefix length.
@@ -1358,14 +1488,20 @@ impl CheckedJSONKeys {
         if !keys_valid {
             return None;
         }
-        let view = BinaryJSONRef { type_code: JSON_TYPE_CODE_OBJECT, value: &cell[1..] };
-        Some(EncodedJSONLayout::from_validation(view.container().and_then(|container| {
-            match &mut self.value_checks {
-                PayloadChecks::Fields(indices) => container.validate_payloads(indices),
-                PayloadChecks::Run(run) => run.validate(container),
-                PayloadChecks::General => view.validate_container_layout::<true>(container, 0, true),
-            }
-        })))
+        let view = BinaryJSONRef {
+            type_code: JSON_TYPE_CODE_OBJECT,
+            value: &cell[1..],
+        };
+        Some(EncodedJSONLayout::from_validation(
+            view.container()
+                .and_then(|container| match &mut self.value_checks {
+                    PayloadChecks::Fields(indices) => container.validate_payloads(indices),
+                    PayloadChecks::Run(run) => run.validate(container),
+                    PayloadChecks::General => {
+                        view.validate_container_layout::<true>(container, 0, true)
+                    }
+                }),
+        ))
     }
 }
 
@@ -1393,7 +1529,8 @@ impl Hash for BinaryJSON {
 
 impl fmt::Debug for BinaryJSON {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("BinaryJSON")
+        formatter
+            .debug_struct("BinaryJSON")
             .field("type_code", &self.type_code)
             .field("value", &self.value.as_ref())
             .finish()
@@ -1708,7 +1845,10 @@ impl BinaryJSON {
         let (&type_code, value) = encoded.split_first().ok_or(fmt::Error)?;
         let view = BinaryJSONRef { type_code, value };
         let mut output = BytesWriter(output);
-        if view.validate_layout_at::<true>(0, true).is_ok_and(|layout| layout.canonical) {
+        if view
+            .validate_layout_at::<true>(0, true)
+            .is_ok_and(|layout| layout.canonical)
+        {
             format_json_root(view, &mut output)
         } else {
             fmt::Write::write_fmt(&mut output, format_args!("{}", view.copy()))
@@ -1785,14 +1925,22 @@ impl BinaryJSON {
         let [JSON_TYPE_CODE_OBJECT, value @ ..] = cell else {
             return None;
         };
-        let container = BinaryJSONRef { type_code: JSON_TYPE_CODE_OBJECT, value }.container().ok()?;
+        let container = BinaryJSONRef {
+            type_code: JSON_TYPE_CODE_OBJECT,
+            value,
+        }
+        .container()
+        .ok()?;
         if container.count == 0 {
             return None;
         }
         let value_end = container.value_entries + container.count * VALUE_ENTRY_SIZE;
         let entries = value[container.value_entries..value_end]
-            .as_chunks::<VALUE_ENTRY_SIZE>().0;
-        let keys = value[HEADER_SIZE..container.value_entries].as_chunks::<KEY_ENTRY_SIZE>().0;
+            .as_chunks::<VALUE_ENTRY_SIZE>()
+            .0;
+        let keys = value[HEADER_SIZE..container.value_entries]
+            .as_chunks::<KEY_ENTRY_SIZE>()
+            .0;
         let first = keys.first()?;
         let first_len = u16::from_le_bytes([first[4], first[5]]);
         let layout = EncodedJSONLayout(BinaryLayout::Validated(ValidatedLayout {
@@ -1800,12 +1948,17 @@ impl BinaryJSON {
             depth: 2,
         }));
         if container.count >= 16 {
-            if let Some(end) = check_packed_integer_object(value, keys, entries, value_end, first_len) {
+            if let Some(end) =
+                check_packed_integer_object(value, keys, entries, value_end, first_len)
+            {
                 return Some((layout, Some(1 + end)));
             }
         }
         if !(1..=16).contains(&first_len)
-            || matches!(entries.last()?[0], JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT)
+            || matches!(
+                entries.last()?[0],
+                JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT
+            )
         {
             return None;
         }
@@ -1877,14 +2030,21 @@ impl BinaryJSON {
     /// Whether the container has enough traversal work to amortize a cache lookup.
     #[doc(hidden)]
     pub fn should_cache_encoded_depth(cell: &[u8]) -> bool {
-        let Some(&[type_code @ (JSON_TYPE_CODE_OBJECT | JSON_TYPE_CODE_ARRAY), a, b, c, d]) = cell.first_chunk::<5>() else {
+        let Some(&[type_code @ (JSON_TYPE_CODE_OBJECT | JSON_TYPE_CODE_ARRAY), a, b, c, d]) =
+            cell.first_chunk::<5>()
+        else {
             return false;
         };
         match u32::from_le_bytes([a, b, c, d]) {
             0 => false,
             1 => {
-                let entry = 1 + HEADER_SIZE + usize::from(type_code == JSON_TYPE_CODE_OBJECT) * KEY_ENTRY_SIZE;
-                matches!(cell.get(entry), Some(&JSON_TYPE_CODE_ARRAY | &JSON_TYPE_CODE_OBJECT))
+                let entry = 1
+                    + HEADER_SIZE
+                    + usize::from(type_code == JSON_TYPE_CODE_OBJECT) * KEY_ENTRY_SIZE;
+                matches!(
+                    cell.get(entry),
+                    Some(&JSON_TYPE_CODE_ARRAY | &JSON_TYPE_CODE_OBJECT)
+                )
             }
             _ => true,
         }
@@ -1945,10 +2105,10 @@ impl BinaryJSON {
     }
 
     /// Wraps already validated canonical values, preserving the depth check.
-    pub(crate) fn array_from_views(
-        values: &[BinaryJSONRef<'_>],
-    ) -> Result<Self, BinaryJSONError> {
-        encode_view_array(values.iter().copied())?.finish_edit(false)?.validate_layout()
+    pub(crate) fn array_from_views(values: &[BinaryJSONRef<'_>]) -> Result<Self, BinaryJSONError> {
+        encode_view_array(values.iter().copied())?
+            .finish_edit(false)?
+            .validate_layout()
     }
 
     /// Finalizes a wire edit assembled from previously validated values.
@@ -2050,13 +2210,15 @@ impl BinaryJSON {
             type_code: right_type,
             value: right_value,
         };
-        Some(compare_json_views(left, right, left_is_canonical, right_is_canonical).unwrap_or_else(
-            || {
-                let left = Self::from_encoded_parts(left.type_code, left.value);
-                let right = Self::from_encoded_parts(right.type_code, right.value);
-                compare_binary_json_fallback(&left, &right)
-            },
-        ))
+        Some(
+            compare_json_views(left, right, left_is_canonical, right_is_canonical).unwrap_or_else(
+                || {
+                    let left = Self::from_encoded_parts(left.type_code, left.value);
+                    let right = Self::from_encoded_parts(right.type_code, right.value);
+                    compare_binary_json_fallback(&left, &right)
+                },
+            ),
+        )
     }
 
     /// Compares a packed left cell with this value using its exact layout result.
@@ -2142,9 +2304,7 @@ fn check_packed_integer_object(
     width: u16,
 ) -> Option<usize> {
     let kind = entries.first()?[0];
-    if !(1..=8).contains(&width)
-        || !matches!(kind, JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64)
-    {
+    if !(1..=8).contains(&width) || !matches!(kind, JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64) {
         return None;
     }
     let key_end = key_start.checked_add(keys.len().checked_mul(usize::from(width))?)?;
@@ -2156,7 +2316,11 @@ fn check_packed_integer_object(
     let first_key = key_start as u64 | (u64::from(width) << 32);
     let first_value = u64::from(kind) | ((key_end as u64) << 8);
     if !check_packed_entries::<KEY_ENTRY_SIZE, 12>(keys.as_flattened(), first_key, u64::from(width))
-        || !check_packed_entries::<VALUE_ENTRY_SIZE, 15>(entries.as_flattened(), first_value, 8 << 8)
+        || !check_packed_entries::<VALUE_ENTRY_SIZE, 15>(
+            entries.as_flattened(),
+            first_value,
+            8 << 8,
+        )
     {
         return None;
     }
@@ -2192,7 +2356,12 @@ fn check_packed_entries<const ENTRY: usize, const BLOCK: usize>(
     }
     let (blocks, tail) = bytes.as_chunks::<BLOCK>();
     for block in blocks {
-        if *block != *expected.to_le_bytes().first_chunk::<BLOCK>().expect("block fits in a word") {
+        if *block
+            != *expected
+                .to_le_bytes()
+                .first_chunk::<BLOCK>()
+                .expect("block fits in a word")
+        {
             return false;
         }
         expected += increment;
@@ -2264,14 +2433,23 @@ fn is_valid_other_short_json_unicode(text: &[u8]) -> bool {
     // text. E0, ED, F0 and F4 have additional bounds on the next byte.
     let tail = match text {
         [lead @ 0xe0..=0xef, a, b, tail @ ..]
-            if continuation(*a) && continuation(*b)
+            if continuation(*a)
+                && continuation(*b)
                 && (*lead != 0xe0 || *a >= 0xa0)
-                && (*lead != 0xed || *a < 0xa0) => tail,
+                && (*lead != 0xed || *a < 0xa0) =>
+        {
+            tail
+        }
         [0xc2..=0xdf, a, tail @ ..] if continuation(*a) => tail,
         [lead @ 0xf0..=0xf4, a, b, c, tail @ ..]
-            if continuation(*a) && continuation(*b) && continuation(*c)
+            if continuation(*a)
+                && continuation(*b)
+                && continuation(*c)
                 && (*lead != 0xf0 || *a >= 0x90)
-                && (*lead != 0xf4 || *a < 0x90) => tail,
+                && (*lead != 0xf4 || *a < 0x90) =>
+        {
+            tail
+        }
         _ => return std::str::from_utf8(text).is_ok(),
     };
     tail.is_ascii() || std::str::from_utf8(tail).is_ok()
@@ -2296,7 +2474,10 @@ fn check_flat_keys<const MAX_WIDTH: usize>(
             (u64::from_be_bytes(*word) & (u64::MAX << (8 * (8 - len))), 0)
         } else {
             let tail = u64::from_be_bytes(*remaining.first_chunk::<8>()?);
-            (u64::from_be_bytes(*word), tail & (u64::MAX << (8 * (16 - len))))
+            (
+                u64::from_be_bytes(*word),
+                tail & (u64::MAX << (8 * (16 - len))),
+            )
         };
         let key = (head, tail, len);
         if (head | tail) & 0x8080_8080_8080_8080 != 0 || key <= previous {
@@ -2313,14 +2494,20 @@ fn check_flat_values(value: &[u8], entries: &[[u8; VALUE_ENTRY_SIZE]]) -> Option
     for entry in entries {
         integer_only &= matches!(entry[0], JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64);
         match entry[0] {
-            JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64
-            | JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP => {
+            JSON_TYPE_CODE_INT64
+            | JSON_TYPE_CODE_UINT64
+            | JSON_TYPE_CODE_DATE
+            | JSON_TYPE_CODE_DATETIME
+            | JSON_TYPE_CODE_TIMESTAMP => {
                 if value_entry_offset(entry) > max_offset {
                     return None;
                 }
             }
             JSON_TYPE_CODE_LITERAL => {
-                if !matches!(entry[1], JSON_LITERAL_NULL | JSON_LITERAL_FALSE | JSON_LITERAL_TRUE) {
+                if !matches!(
+                    entry[1],
+                    JSON_LITERAL_NULL | JSON_LITERAL_FALSE | JSON_LITERAL_TRUE
+                ) {
                     return None;
                 }
             }
@@ -2340,9 +2527,13 @@ fn check_flat_values(value: &[u8], entries: &[[u8; VALUE_ENTRY_SIZE]]) -> Option
 }
 
 #[inline]
-fn validate_string_payload<const CHECK_WIDE_ASCII: bool>(payload: &[u8]) -> Result<(), BinaryJSONError> {
+fn validate_string_payload<const CHECK_WIDE_ASCII: bool>(
+    payload: &[u8],
+) -> Result<(), BinaryJSONError> {
     if let [length @ 0..=127, text @ ..] = payload {
-        let text = text.get(..usize::from(*length)).ok_or(BinaryJSONError::InvalidBinary)?;
+        let text = text
+            .get(..usize::from(*length))
+            .ok_or(BinaryJSONError::InvalidBinary)?;
         let valid = if CHECK_WIDE_ASCII {
             is_valid_json_text(text)
         } else {
@@ -2355,14 +2546,20 @@ fn validate_string_payload<const CHECK_WIDE_ASCII: bool>(payload: &[u8]) -> Resu
     }
     if CHECK_WIDE_ASCII {
         if let Some(length) = WideStringLength::read(payload) {
-            let text = payload.get(2..length.width()).ok_or(BinaryJSONError::InvalidBinary)?;
+            let text = payload
+                .get(2..length.width())
+                .ok_or(BinaryJSONError::InvalidBinary)?;
             if !is_valid_wide_json_text(text) {
                 return Err(BinaryJSONError::InvalidBinary);
             }
             return Ok(());
         }
     }
-    BinaryJSONRef { type_code: JSON_TYPE_CODE_STRING, value: payload }.validate_scalar_payload::<true>(false)
+    BinaryJSONRef {
+        type_code: JSON_TYPE_CODE_STRING,
+        value: payload,
+    }
+    .validate_scalar_payload::<true>(false)
 }
 
 fn read_opaque(value: &[u8]) -> Result<(u8, &[u8]), BinaryJSONError> {
@@ -2411,7 +2608,9 @@ impl BinaryJSONRef<'_> {
                 _ => &const { JSONTypeName::new("OPAQUE") },
             },
             JSON_TYPE_CODE_DATE => &const { JSONTypeName::new("DATE") },
-            JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP => &const { JSONTypeName::new("DATETIME") },
+            JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP => {
+                &const { JSONTypeName::new("DATETIME") }
+            }
             JSON_TYPE_CODE_DURATION => &const { JSONTypeName::new("TIME") },
             _ => return Err(BinaryJSONError::InvalidBinary),
         })
@@ -2430,7 +2629,9 @@ fn copy_json_text(mut bytes: &[u8]) -> Result<String, BinaryJSONError> {
             end += 1;
         }
         let (head, tail) = bytes.split_at(end);
-        output.push_str(simdutf8::basic::from_utf8(head).map_err(|_| BinaryJSONError::InvalidBinary)?);
+        output.push_str(
+            simdutf8::basic::from_utf8(head).map_err(|_| BinaryJSONError::InvalidBinary)?,
+        );
         bytes = tail;
     }
     output.push_str(simdutf8::basic::from_utf8(bytes).map_err(|_| BinaryJSONError::InvalidBinary)?);
@@ -2549,10 +2750,19 @@ impl JSONKeyArray<'_> {
         let data_start = HEADER_SIZE + count * VALUE_ENTRY_SIZE;
         let (entries, data) = output.split_at_mut(data_start);
         let keys = self.object.value[HEADER_SIZE..self.object.value_entries]
-            .as_chunks::<KEY_ENTRY_SIZE>().0;
+            .as_chunks::<KEY_ENTRY_SIZE>()
+            .0;
         let mut offset = 0;
-        for (entry, key_entry) in entries[HEADER_SIZE..].as_chunks_mut::<VALUE_ENTRY_SIZE>().0.iter_mut().zip(keys) {
-            let key = self.object.key_from_entry(key_entry).expect("checked JSON key entry");
+        for (entry, key_entry) in entries[HEADER_SIZE..]
+            .as_chunks_mut::<VALUE_ENTRY_SIZE>()
+            .0
+            .iter_mut()
+            .zip(keys)
+        {
+            let key = self
+                .object
+                .key_from_entry(key_entry)
+                .expect("checked JSON key entry");
             entry[0] = JSON_TYPE_CODE_STRING;
             entry[1..].copy_from_slice(&((data_start + offset) as u32).to_le_bytes());
             let mut len = key.len();
@@ -2571,12 +2781,17 @@ impl JSONKeyArray<'_> {
 
 impl<'a> BinaryJSONRef<'a> {
     #[inline]
-    fn depth_from_framing(self, known_layout: Option<BinaryLayout>) -> Result<usize, BinaryJSONError> {
+    fn depth_from_framing(
+        self,
+        known_layout: Option<BinaryLayout>,
+    ) -> Result<usize, BinaryJSONError> {
         match known_layout {
             Some(BinaryLayout::Canonical) => self.container_depth(),
             Some(BinaryLayout::Validated(layout)) => Ok(usize::from(layout.depth)),
             // A rejected layout may contain invalid text that depth ignores.
-            _ => self.framed_container_depth(self.container()?, 0).map(usize::from),
+            _ => self
+                .framed_container_depth(self.container()?, 0)
+                .map(usize::from),
         }
     }
 
@@ -2603,7 +2818,8 @@ impl<'a> BinaryJSONRef<'a> {
         let child_depth = if container.count == 0 {
             1
         } else {
-            self.validate_container_entries::<false>(container, depth, false)?.depth
+            self.validate_container_entries::<false>(container, depth, false)?
+                .depth
         };
         Ok((depth - start_depth) as u8 + child_depth)
     }
@@ -2662,7 +2878,10 @@ impl<'a> BinaryJSONRef<'a> {
         if (exact && size != self.value.len()) || tables_size > size {
             return Err(BinaryJSONError::InvalidBinary);
         }
-        let value = self.value.get(..size).ok_or(BinaryJSONError::InvalidBinary)?;
+        let value = self
+            .value
+            .get(..size)
+            .ok_or(BinaryJSONError::InvalidBinary)?;
         Ok(JSONContainer {
             value,
             count,
@@ -2710,11 +2929,16 @@ impl<'a> BinaryJSONRef<'a> {
     ) -> Result<ValidatedLayout, BinaryJSONError> {
         let value_end = container.value_entries + container.count * VALUE_ENTRY_SIZE;
         let keys = container.value[HEADER_SIZE..container.value_entries]
-            .as_chunks::<KEY_ENTRY_SIZE>().0;
+            .as_chunks::<KEY_ENTRY_SIZE>()
+            .0;
         // A successful scan proves that no key check can fail. On a miss,
         // keep checking each key before its value to preserve error order.
-        let keys = if !CHECK_TEXT || keys_checked || (keys.len() >= 8
-            && container.check_short_keys(keys, container.value.len()).is_some())
+        let keys = if !CHECK_TEXT
+            || keys_checked
+            || (keys.len() >= 8
+                && container
+                    .check_short_keys(keys, container.value.len())
+                    .is_some())
         {
             &[]
         } else {
@@ -2726,15 +2950,20 @@ impl<'a> BinaryJSONRef<'a> {
             .0;
         if depth < MAX_JSON_DEPTH && self.type_code == JSON_TYPE_CODE_ARRAY && values.len() >= 8 {
             let flat = match values[0][0] {
-                JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64 => values.iter().fold(true, |valid, entry| {
-                    valid
-                        & matches!(entry[0], JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64)
-                        & (value_entry_offset(entry) <= container.value.len() - 8)
-                }),
+                JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64 => {
+                    values.iter().fold(true, |valid, entry| {
+                        valid
+                            & matches!(entry[0], JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64)
+                            & (value_entry_offset(entry) <= container.value.len() - 8)
+                    })
+                }
                 JSON_TYPE_CODE_LITERAL => values.iter().fold(true, |valid, entry| {
                     valid
                         & (entry[0] == JSON_TYPE_CODE_LITERAL)
-                        & matches!(entry[1], JSON_LITERAL_NULL | JSON_LITERAL_TRUE | JSON_LITERAL_FALSE)
+                        & matches!(
+                            entry[1],
+                            JSON_LITERAL_NULL | JSON_LITERAL_TRUE | JSON_LITERAL_FALSE
+                        )
                 }),
                 _ => false,
             };
@@ -2782,7 +3011,11 @@ impl<'a> BinaryJSONRef<'a> {
                             _ if child.value.starts_with(EMPTY_JSON_CONTAINER) => continue,
                             _ => {
                                 let container = child.container_payload(false)?;
-                                let layout = child.validate_container_layout::<CHECK_TEXT>(container, depth + 1, false)?;
+                                let layout = child.validate_container_layout::<CHECK_TEXT>(
+                                    container,
+                                    depth + 1,
+                                    false,
+                                )?;
                                 // A miss after the first child ends the probe.
                                 let size = container.value.len();
                                 let prefix = if CHECK_TEXT {
@@ -2839,7 +3072,10 @@ impl<'a> BinaryJSONRef<'a> {
         self.validate_scalar_payload::<true>(true)
     }
 
-    fn validate_scalar_payload<const CHECK_TEXT: bool>(self, exact: bool) -> Result<(), BinaryJSONError> {
+    fn validate_scalar_payload<const CHECK_TEXT: bool>(
+        self,
+        exact: bool,
+    ) -> Result<(), BinaryJSONError> {
         let payload = |size: usize| {
             if exact && size != self.value.len() {
                 return Err(BinaryJSONError::InvalidBinary);
@@ -2862,7 +3098,9 @@ impl<'a> BinaryJSONRef<'a> {
                     Some(index) => &bytes[index * 128..],
                     None => tail,
                 };
-                is_valid_json_text(text).then_some(()).ok_or(BinaryJSONError::InvalidBinary)
+                is_valid_json_text(text)
+                    .then_some(())
+                    .ok_or(BinaryJSONError::InvalidBinary)
             }
             JSON_TYPE_CODE_LITERAL => match payload(1)?[0] {
                 JSON_LITERAL_NULL | JSON_LITERAL_FALSE | JSON_LITERAL_TRUE => Ok(()),
@@ -2919,11 +3157,16 @@ impl<'a> JSONContainer<'a> {
     }
 
     pub(crate) fn encode_keys(self) -> Result<BinaryJSON, BinaryJSONError> {
-        self.checked_key_array::<false>().map(JSONKeyArray::into_json)
+        self.checked_key_array::<false>()
+            .map(JSONKeyArray::into_json)
     }
 
-    pub(crate) fn checked_key_array<const CHECK_KEYS: bool>(self) -> Result<JSONKeyArray<'a>, BinaryJSONError> {
-        let keys = self.value[HEADER_SIZE..self.value_entries].as_chunks::<KEY_ENTRY_SIZE>().0;
+    pub(crate) fn checked_key_array<const CHECK_KEYS: bool>(
+        self,
+    ) -> Result<JSONKeyArray<'a>, BinaryJSONError> {
+        let keys = self.value[HEADER_SIZE..self.value_entries]
+            .as_chunks::<KEY_ENTRY_SIZE>()
+            .0;
         let values_end = self.value_entries + self.count * VALUE_ENTRY_SIZE;
         let data_start = HEADER_SIZE + self.count * VALUE_ENTRY_SIZE;
         let mut size = data_start;
@@ -2947,7 +3190,11 @@ impl<'a> JSONContainer<'a> {
 
     pub(crate) fn key(self, index: usize) -> Result<&'a [u8], BinaryJSONError> {
         let entry = HEADER_SIZE + index * KEY_ENTRY_SIZE;
-        self.key_from_entry(self.value[entry..entry + KEY_ENTRY_SIZE].try_into().unwrap())
+        self.key_from_entry(
+            self.value[entry..entry + KEY_ENTRY_SIZE]
+                .try_into()
+                .unwrap(),
+        )
     }
 
     fn check_short_keys(self, keys: &[[u8; KEY_ENTRY_SIZE]], key_end: usize) -> Option<()> {
@@ -2961,7 +3208,9 @@ impl<'a> JSONContainer<'a> {
     }
 
     fn checked_key_prefix(self, limit: usize) -> Option<usize> {
-        let keys = self.value[HEADER_SIZE..self.value_entries].as_chunks::<KEY_ENTRY_SIZE>().0;
+        let keys = self.value[HEADER_SIZE..self.value_entries]
+            .as_chunks::<KEY_ENTRY_SIZE>()
+            .0;
         let mut end = self.value_entries + self.count * VALUE_ENTRY_SIZE;
         if let Some(&[a, b, c, d, e, f]) = keys.last() {
             let offset = u32::from_le_bytes([a, b, c, d]) as usize;
@@ -2971,7 +3220,10 @@ impl<'a> JSONContainer<'a> {
             return None;
         }
         if !keys.is_empty() && self.check_short_keys(keys, end).is_none() {
-            let prefix = Self { value: &self.value[..end], ..self };
+            let prefix = Self {
+                value: &self.value[..end],
+                ..self
+            };
             let mut previous = None;
             for entry in keys {
                 let key = prefix.key_from_entry(entry).ok()?;
@@ -3002,34 +3254,49 @@ impl<'a> JSONContainer<'a> {
             return Ok(child);
         }
         let len = value_length(child.type_code, child.value)?;
-        let value = child.value.get(..len).ok_or(BinaryJSONError::InvalidBinary)?;
+        let value = child
+            .value
+            .get(..len)
+            .ok_or(BinaryJSONError::InvalidBinary)?;
         Ok(BinaryJSONRef { value, ..child })
     }
 
     fn child_payload(self, index: usize) -> Result<BinaryJSONRef<'a>, BinaryJSONError> {
         let entry = self.value_entries + index * VALUE_ENTRY_SIZE;
-        self.child_from_entry(self.value[entry..entry + VALUE_ENTRY_SIZE].try_into().unwrap())
+        self.child_from_entry(
+            self.value[entry..entry + VALUE_ENTRY_SIZE]
+                .try_into()
+                .unwrap(),
+        )
     }
 
     fn payload_checks(self) -> Result<Option<Vec<PayloadCheck>>, BinaryJSONError> {
         const MAX_PAYLOAD_CHECKS: usize = 32;
         let end = self.value_entries + self.count * VALUE_ENTRY_SIZE;
-        let entries = self.value[self.value_entries..end].as_chunks::<VALUE_ENTRY_SIZE>().0;
+        let entries = self.value[self.value_entries..end]
+            .as_chunks::<VALUE_ENTRY_SIZE>()
+            .0;
         let mut checks = Vec::new();
         let mut child_budget = 8192;
         let mut dynamic_checks = 0;
         let mut index = 0;
         while let Some(entry) = entries.get(index) {
             let check = match entry[0] {
-                JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64
-                | JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP => {
+                JSON_TYPE_CODE_INT64
+                | JSON_TYPE_CODE_UINT64
+                | JSON_TYPE_CODE_DATE
+                | JSON_TYPE_CODE_DATETIME
+                | JSON_TYPE_CODE_TIMESTAMP => {
                     if value_entry_offset(entry) > self.value.len() - 8 {
                         return Err(BinaryJSONError::InvalidBinary);
                     }
                     None
                 }
                 JSON_TYPE_CODE_LITERAL => {
-                    if !matches!(entry[1], JSON_LITERAL_NULL | JSON_LITERAL_FALSE | JSON_LITERAL_TRUE) {
+                    if !matches!(
+                        entry[1],
+                        JSON_LITERAL_NULL | JSON_LITERAL_FALSE | JSON_LITERAL_TRUE
+                    ) {
                         return Err(BinaryJSONError::InvalidBinary);
                     }
                     None
@@ -3067,32 +3334,45 @@ impl<'a> JSONContainer<'a> {
         Ok(Some(checks))
     }
 
-    fn validate_payloads(self, checks: &mut [PayloadCheck]) -> Result<ValidatedLayout, BinaryJSONError> {
+    fn validate_payloads(
+        self,
+        checks: &mut [PayloadCheck],
+    ) -> Result<ValidatedLayout, BinaryJSONError> {
         let mut canonical = true;
         let mut deepest = 1;
         for check in checks {
             let layout = match check {
-                PayloadCheck::Value(index) => self.child_payload(*index)?.validate_layout_at::<true>(1, false)?,
+                PayloadCheck::Value(index) => self
+                    .child_payload(*index)?
+                    .validate_layout_at::<true>(1, false)?,
                 PayloadCheck::Child(child) => {
                     // The root proof fixes the offset and the available length.
                     // The child prefix fixes its bounds, entries, and keys.
                     if child.matches(&self.value[child.offset..]) {
-                        ValidatedLayout { canonical: true, depth: child.depth }
+                        ValidatedLayout {
+                            canonical: true,
+                            depth: child.depth,
+                        }
                     } else {
                         let index = child.index;
                         *check = PayloadCheck::Value(index);
-                        self.child_payload(index)?.validate_layout_at::<true>(1, false)?
+                        self.child_payload(index)?
+                            .validate_layout_at::<true>(1, false)?
                     }
                 }
                 PayloadCheck::ChildWithValues(child) => {
                     let value = &self.value[child.layout.offset..];
                     if child.layout.matches(value) {
                         child.validate_values(value)?;
-                        ValidatedLayout { canonical: true, depth: child.layout.depth }
+                        ValidatedLayout {
+                            canonical: true,
+                            depth: child.layout.depth,
+                        }
                     } else {
                         let index = child.layout.index;
                         *check = PayloadCheck::Value(index);
-                        self.child_payload(index)?.validate_layout_at::<true>(1, false)?
+                        self.child_payload(index)?
+                            .validate_layout_at::<true>(1, false)?
                     }
                 }
                 PayloadCheck::Strings(run) => {
@@ -3109,7 +3389,10 @@ impl<'a> JSONContainer<'a> {
             canonical &= layout.canonical;
             deepest = deepest.max(layout.depth);
         }
-        Ok(ValidatedLayout { canonical, depth: deepest + 1 })
+        Ok(ValidatedLayout {
+            canonical,
+            depth: deepest + 1,
+        })
     }
 
     // A single string's length prefix and the enclosing size prove its
@@ -3157,7 +3440,11 @@ impl<'a> JSONContainer<'a> {
                     .string_bytes()
                     .ok_or(BinaryJSONError::InvalidBinary)?;
             }
-            _ => return self.child_from_entry(entry)?.validate_scalar_payload::<CHECK_TEXT>(false),
+            _ => {
+                return self
+                    .child_from_entry(entry)?
+                    .validate_scalar_payload::<CHECK_TEXT>(false)
+            }
         }
         Ok(())
     }
@@ -3171,7 +3458,9 @@ impl<'a> JSONContainer<'a> {
             &entry[1..2]
         } else {
             let offset = value_entry_offset(entry);
-            self.value.get(offset..).ok_or(BinaryJSONError::InvalidBinary)?
+            self.value
+                .get(offset..)
+                .ok_or(BinaryJSONError::InvalidBinary)?
         };
         Ok(BinaryJSONRef { type_code, value })
     }
@@ -3373,7 +3662,8 @@ fn typed_payload_size(
             let size = typed_container_size(values.values(), entries, depth, normalized)?;
             let size = values.keys().try_fold(size, |size, key| {
                 u16::try_from(key.len()).map_err(|_| BinaryJSONError::KeyTooLong)?;
-                size.checked_add(key.len()).ok_or(BinaryJSONError::InvalidBinary)
+                size.checked_add(key.len())
+                    .ok_or(BinaryJSONError::InvalidBinary)
             })?;
             u32::try_from(size).map_err(|_| BinaryJSONError::InvalidBinary)?;
             size
@@ -3383,7 +3673,8 @@ fn typed_payload_size(
 }
 
 fn typed_container_entries(count: usize, width: usize) -> Result<usize, BinaryJSONError> {
-    count.checked_mul(width)
+    count
+        .checked_mul(width)
         .and_then(|bytes| bytes.checked_add(HEADER_SIZE))
         .ok_or(BinaryJSONError::InvalidBinary)
 }
@@ -3399,7 +3690,8 @@ fn typed_container_size<'a>(
         if typed_literal(value).is_some() {
             Ok(size)
         } else {
-            size.checked_add(bytes).ok_or(BinaryJSONError::InvalidBinary)
+            size.checked_add(bytes)
+                .ok_or(BinaryJSONError::InvalidBinary)
         }
     })
 }
@@ -3444,7 +3736,9 @@ fn typed_number(value: &str) -> Result<(u8, u64), BinaryJSONError> {
     } else if let Ok(value) = value.parse::<u64>() {
         Ok((JSON_TYPE_CODE_UINT64, value))
     } else {
-        let value = value.parse::<f64>().map_err(|_| BinaryJSONError::InvalidText)?;
+        let value = value
+            .parse::<f64>()
+            .map_err(|_| BinaryJSONError::InvalidText)?;
         Ok((JSON_TYPE_CODE_FLOAT64, typed_float(value)?))
     }
 }
@@ -3859,7 +4153,8 @@ pub fn json_marshal_string_bytes_to(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(bytes.len() + 2);
     output.push('"');
     for chunk in bytes.utf8_chunks() {
-        write_json_string_content(chunk.valid(), &mut output).expect("writing to a String succeeds");
+        write_json_string_content(chunk.valid(), &mut output)
+            .expect("writing to a String succeeds");
         for _ in chunk.invalid() {
             output.push('\u{fffd}');
         }
@@ -3878,11 +4173,14 @@ fn write_short_json_string(text: &str, output: &mut impl fmt::Write) -> fmt::Res
     let bytes = text.as_bytes();
     let (blocks, tail) = bytes.as_chunks::<16>();
     if blocks.iter().all(|&block| !may_contain_escape(block))
-        && tail.iter().all(|&byte| byte >= 0x20 && !matches!(byte, b'"' | b'\\' | 0xe2))
+        && tail
+            .iter()
+            .all(|&byte| byte >= 0x20 && !matches!(byte, b'"' | b'\\' | 0xe2))
     {
         let mut quoted = [b'"'; 98];
         quoted[1..1 + bytes.len()].copy_from_slice(bytes);
-        let quoted = simdutf8::basic::from_utf8(&quoted[..2 + bytes.len()]).map_err(|_| fmt::Error)?;
+        let quoted =
+            simdutf8::basic::from_utf8(&quoted[..2 + bytes.len()]).map_err(|_| fmt::Error)?;
         return output.write_str(quoted);
     }
 
@@ -4273,10 +4571,15 @@ fn compare_json_views(
     right_is_canonical: impl FnOnce() -> Option<bool>,
 ) -> Option<Ordering> {
     if left.type_code == JSON_TYPE_CODE_STRING && right.type_code == JSON_TYPE_CODE_STRING {
-        return Some(compare_string_payloads(left.value, right.value, |left, right| {
-            left_is_canonical().unwrap_or_else(|| simdutf8::basic::from_utf8(left).is_ok())
-                && right_is_canonical().unwrap_or_else(|| simdutf8::basic::from_utf8(right).is_ok())
-        }));
+        return Some(compare_string_payloads(
+            left.value,
+            right.value,
+            |left, right| {
+                left_is_canonical().unwrap_or_else(|| simdutf8::basic::from_utf8(left).is_ok())
+                    && right_is_canonical()
+                        .unwrap_or_else(|| simdutf8::basic::from_utf8(right).is_ok())
+            },
+        ));
     }
     let rank = json_precedence(left).cmp(&json_precedence(right));
     if !rank.is_eq() {
@@ -4337,7 +4640,9 @@ pub(crate) fn compare_json_refs(left: BinaryJSONRef<'_>, right: BinaryJSONRef<'_
             }
             for index in 0..left.count.min(right.count) {
                 if is_object {
-                    let key = left.key(index).expect("validated JSON key")
+                    let key = left
+                        .key(index)
+                        .expect("validated JSON key")
                         .cmp(right.key(index).expect("validated JSON key"));
                     if !key.is_eq() {
                         return key;
@@ -4371,7 +4676,8 @@ pub(crate) fn compare_json_refs(left: BinaryJSONRef<'_>, right: BinaryJSONRef<'_
         }
         (JSON_TYPE_CODE_OPAQUE, JSON_TYPE_CODE_OPAQUE) => {
             let (_, left_prefix) = decode_uvarint(&left.value[1..]).expect("validated JSON opaque");
-            let (_, right_prefix) = decode_uvarint(&right.value[1..]).expect("validated JSON opaque");
+            let (_, right_prefix) =
+                decode_uvarint(&right.value[1..]).expect("validated JSON opaque");
             left.value[1 + left_prefix..].cmp(&right.value[1 + right_prefix..])
         }
         (JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP, _) => {
@@ -4619,7 +4925,10 @@ fn encode_node(node: &JSONNode, depth: usize) -> Result<BinaryJSON, BinaryJSONEr
     }
 }
 
-pub(crate) fn decode_node(value: BinaryJSONRef<'_>, depth: usize) -> Result<JSONNode, BinaryJSONError> {
+pub(crate) fn decode_node(
+    value: BinaryJSONRef<'_>,
+    depth: usize,
+) -> Result<JSONNode, BinaryJSONError> {
     if depth > MAX_JSON_DEPTH {
         return Err(BinaryJSONError::TooDeep);
     }
@@ -4686,7 +4995,11 @@ pub(crate) fn encode_view_array<'a>(
 fn encode_binary_object(values: &[(&str, BinaryJSON)]) -> Result<BinaryJSON, BinaryJSONError> {
     let mut values = values.to_vec();
     values.sort_unstable_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
-    encode_sorted_object_views(values.iter().map(|(key, value)| (key.as_bytes(), value.view())))
+    encode_sorted_object_views(
+        values
+            .iter()
+            .map(|(key, value)| (key.as_bytes(), value.view())),
+    )
 }
 
 pub(crate) fn encode_sorted_object_views<'a>(
@@ -5058,11 +5371,15 @@ fn value_length(type_code: u8, bytes: &[u8]) -> Result<usize, BinaryJSONError> {
         JSON_TYPE_CODE_OPAQUE => {
             let payload = bytes.get(1..).ok_or(BinaryJSONError::InvalidBinary)?;
             let (length, prefix) = decode_uvarint(payload)?;
-            length.checked_add(prefix + 1).ok_or(BinaryJSONError::InvalidBinary)
+            length
+                .checked_add(prefix + 1)
+                .ok_or(BinaryJSONError::InvalidBinary)
         }
         JSON_TYPE_CODE_STRING => {
             let (length, prefix) = decode_uvarint(bytes)?;
-            length.checked_add(prefix).ok_or(BinaryJSONError::InvalidBinary)
+            length
+                .checked_add(prefix)
+                .ok_or(BinaryJSONError::InvalidBinary)
         }
         _ => fixed_payload_len(type_code).ok_or(BinaryJSONError::InvalidBinary),
     }
@@ -5075,8 +5392,12 @@ fn value_entry_offset(&[_, a, b, c, d]: &[u8; VALUE_ENTRY_SIZE]) -> usize {
 pub(crate) fn fixed_payload_len(type_code: u8) -> Option<usize> {
     match type_code {
         JSON_TYPE_CODE_LITERAL => Some(1),
-        JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64 | JSON_TYPE_CODE_FLOAT64
-        | JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP => Some(8),
+        JSON_TYPE_CODE_INT64
+        | JSON_TYPE_CODE_UINT64
+        | JSON_TYPE_CODE_FLOAT64
+        | JSON_TYPE_CODE_DATE
+        | JSON_TYPE_CODE_DATETIME
+        | JSON_TYPE_CODE_TIMESTAMP => Some(8),
         JSON_TYPE_CODE_DURATION => Some(12),
         _ => None,
     }
@@ -5168,7 +5489,11 @@ fn format_node(value: &JSONNode) -> String {
             "{{{}}}",
             values
                 .iter()
-                .map(|(key, value)| format!("{}: {}", json_marshal_string_to(key), format_node(value)))
+                .map(|(key, value)| format!(
+                    "{}: {}",
+                    json_marshal_string_to(key),
+                    format_node(value)
+                ))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -5184,11 +5509,21 @@ mod tests {
     #[test]
     fn test_marshal_float_in_container() {
         for (input, expected) in [
-            (r#"["1234567e-0", 1.2345678e20]"#, r#"["1234567e-0", 1.2345678e20]"#),
+            (
+                r#"["1234567e-0", 1.2345678e20]"#,
+                r#"["1234567e-0", 1.2345678e20]"#,
+            ),
             (r#"["ae-0x", 1.5e-20]"#, r#"["ae-0x", 1.5e-20]"#),
-            (r#"{"e-0": 1e-20, "k": [1e20, -1.5e-20]}"#, r#"{"e-0": 1e-20, "k": [1e20, -1.5e-20]}"#),
+            (
+                r#"{"e-0": 1e-20, "k": [1e20, -1.5e-20]}"#,
+                r#"{"e-0": 1e-20, "k": [1e20, -1.5e-20]}"#,
+            ),
         ] {
-            assert_eq!(BinaryJSON::parse(input).unwrap().to_string(), expected, "{input}");
+            assert_eq!(
+                BinaryJSON::parse(input).unwrap().to_string(),
+                expected,
+                "{input}"
+            );
         }
         // The float is rendered after the other content in the buffer, and
         // the content before it should not affect the result.
@@ -5204,7 +5539,9 @@ mod tests {
 
     fn encoded_test_object(entries: impl Iterator<Item = String>) -> Vec<u8> {
         let members = entries.collect::<Vec<_>>().join(",");
-        BinaryJSON::parse(&format!("{{{members}}}")).unwrap().encoded()
+        BinaryJSON::parse(&format!("{{{members}}}"))
+            .unwrap()
+            .encoded()
     }
 
     #[test]
@@ -5231,7 +5568,10 @@ mod tests {
         for &prefix in prefixes {
             for &tail in tails {
                 let text = [prefix, tail].concat();
-                assert_eq!(is_valid_child_json_text(&text), std::str::from_utf8(&text).is_ok());
+                assert_eq!(
+                    is_valid_child_json_text(&text),
+                    std::str::from_utf8(&text).is_ok()
+                );
             }
         }
     }
@@ -5251,9 +5591,16 @@ mod tests {
         let mut changed = cell.clone();
         *changed.last_mut().unwrap() = 0xff;
         assert!(!keys.check_layout(&changed).unwrap().is_valid());
-        assert!(!keys.check_layout(&cell[..cell.len() - 1]).unwrap().is_valid());
+        assert!(!keys
+            .check_layout(&cell[..cell.len() - 1])
+            .unwrap()
+            .is_valid());
 
-        let first_key = 1 + u32::from_le_bytes(cell[1 + HEADER_SIZE..1 + HEADER_SIZE + 4].try_into().unwrap()) as usize;
+        let first_key = 1 + u32::from_le_bytes(
+            cell[1 + HEADER_SIZE..1 + HEADER_SIZE + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
         changed = cell;
         changed[first_key] = b'a';
         assert!(keys.check_layout(&changed).unwrap().is_canonical());
@@ -5271,7 +5618,11 @@ mod tests {
         };
         let original = object(&[]);
         let mut keys = CheckedJSONKeys::new(&original).unwrap();
-        let PackedObjectKeys { last_start, data_start, .. } = *keys.packed_keys.as_ref().unwrap();
+        let PackedObjectKeys {
+            last_start,
+            data_start,
+            ..
+        } = *keys.packed_keys.as_ref().unwrap();
         for changed in [&[0][..], &[15], &[31], &[0, 15, 31]] {
             assert!(keys.check_layout(&object(changed)).unwrap().is_canonical());
         }
@@ -5311,13 +5662,19 @@ mod tests {
         assert!(!keys.check_layout(&malformed).unwrap().is_valid());
 
         let mut unordered = updated;
-        assert!(matches!(keys.value_checks.as_deref().unwrap()[39], PayloadCheck::Value(39)));
+        assert!(matches!(
+            keys.value_checks.as_deref().unwrap()[39],
+            PayloadCheck::Value(39)
+        ));
 
         let key_offset = 1 + offset + prefix_len - 2;
         unordered[key_offset] = b'z';
         let layout = keys.check_layout(&unordered).unwrap();
         assert!(layout.is_valid() && !layout.is_canonical());
-        assert_eq!(BinaryJSON::encoded_element_depth(&unordered, || Some(layout)), Ok(3));
+        assert_eq!(
+            BinaryJSON::encoded_element_depth(&unordered, || Some(layout)),
+            Ok(3)
+        );
     }
 
     #[test]
@@ -5339,7 +5696,10 @@ mod tests {
         let key_start = 1 + child.offset + child.prefix.len() - 3;
         for key in ["fog", "zap"] {
             assert!(keys.check_layout(&record(key)).unwrap().is_canonical());
-            assert!(matches!(keys.value_checks.as_deref(), Some([PayloadCheck::Child(_)])));
+            assert!(matches!(
+                keys.value_checks.as_deref(),
+                Some([PayloadCheck::Child(_)])
+            ));
         }
 
         let mut invalid = record("fog");
@@ -5351,7 +5711,10 @@ mod tests {
         let mut keys = CheckedJSONKeys::new(&original).unwrap();
         let layout = keys.check_layout(&unordered).unwrap();
         assert!(layout.is_valid() && !layout.is_canonical());
-        assert!(matches!(keys.value_checks.as_deref(), Some([PayloadCheck::Value(_)])));
+        assert!(matches!(
+            keys.value_checks.as_deref(),
+            Some([PayloadCheck::Value(_)])
+        ));
     }
 
     #[test]
@@ -5361,9 +5724,11 @@ mod tests {
                 .map(|index| format!(r#""k{index:02}":{index}"#))
                 .collect::<Vec<_>>()
                 .join(",");
-            BinaryJSON::parse(&format!(r#"{{"child":{{"number":{number},"{key}":"{text}"}},{members}}}"#))
-                .unwrap()
-                .encoded()
+            BinaryJSON::parse(&format!(
+                r#"{{"child":{{"number":{number},"{key}":"{text}"}},{members}}}"#
+            ))
+            .unwrap()
+            .encoded()
         };
         let mut keys = CheckedJSONKeys::new(&record(1.5, "abc", "text")).unwrap();
         let [PayloadCheck::ChildWithValues(child)] = keys.value_checks.as_deref().unwrap() else {
@@ -5376,7 +5741,10 @@ mod tests {
         let text = 1 + child.layout.offset + text;
         let current = record(2.5, "雪", "term");
         assert!(keys.check_layout(&current).unwrap().is_canonical());
-        assert!(matches!(keys.value_checks.as_deref(), Some([PayloadCheck::ChildWithValues(_)])));
+        assert!(matches!(
+            keys.value_checks.as_deref(),
+            Some([PayloadCheck::ChildWithValues(_)])
+        ));
 
         let mut nonfinite = current.clone();
         nonfinite[number..number + 8].copy_from_slice(&f64::NAN.to_le_bytes());
@@ -5397,9 +5765,11 @@ mod tests {
                 .map(|index| format!(r#""k{index:02}":{index}"#))
                 .collect::<Vec<_>>()
                 .join(",");
-            BinaryJSON::parse(&format!(r#"{{"child":{{"number":1.5,"{key}":"{text}"}},{members}}}"#))
-                .unwrap()
-                .encoded()
+            BinaryJSON::parse(&format!(
+                r#"{{"child":{{"number":1.5,"{key}":"{text}"}},{members}}}"#
+            ))
+            .unwrap()
+            .encoded()
         };
         let original = record("字é0", "読🙂");
         let changed = record("字ñ1", "読𐀀");
@@ -5501,7 +5871,8 @@ mod tests {
 
         let mut changed = record(32);
         let first_entry = 1 + HEADER_SIZE + 129 * KEY_ENTRY_SIZE;
-        changed[first_entry + 1..first_entry + VALUE_ENTRY_SIZE].copy_from_slice(&u32::MAX.to_le_bytes());
+        changed[first_entry + 1..first_entry + VALUE_ENTRY_SIZE]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(keys.check_layout(&changed).is_none());
         assert!(CheckedJSONKeys::new(&changed).is_none());
     }
@@ -5511,14 +5882,21 @@ mod tests {
         const FIRST: &str = "雪abc";
         for varying in [false, true] {
             let cell = encoded_test_object((0..40).map(|index| {
-                let text = if varying && index % 2 != 0 { "x" } else { FIRST };
+                let text = if varying && index % 2 != 0 {
+                    "x"
+                } else {
+                    FIRST
+                };
                 format!(r#""k{index:02}":"{text}""#)
             }));
             let mut keys = CheckedJSONKeys::new(&cell).unwrap();
             let Some([PayloadCheck::Strings(run)]) = keys.value_checks.as_deref() else {
                 panic!("expected one packed string run");
             };
-            assert_eq!(matches!(run.lengths, PackedStringLengths::Varying(_)), varying);
+            assert_eq!(
+                matches!(run.lengths, PackedStringLengths::Varying(_)),
+                varying
+            );
             assert_eq!(run.count(), 40);
             let start = 1 + run.start;
             assert!(keys.check_layout(&cell).unwrap().is_canonical());
@@ -5622,7 +6000,9 @@ mod tests {
         text[600..606].copy_from_slice("é値a".as_bytes());
         let (missed, remaining) = peel(&text).split_first_chunk::<6>().unwrap();
         assert!(std::str::from_utf8(missed).is_ok());
-        assert!(remaining.first_chunk().is_some_and(valid_mixed_pair::<false>));
+        assert!(remaining
+            .first_chunk()
+            .is_some_and(valid_mixed_pair::<false>));
         assert!(validate_mixed_text::<true>(&text, peel));
         for index in [601, 1020] {
             let mut invalid = text.clone();
@@ -5662,7 +6042,10 @@ mod tests {
         bytes.copy_within(0..388, 1);
         let unaligned = &bytes[1..389];
         assert_eq!(after_mixed_pair_batches(unaligned), b"tail");
-        assert_eq!(after_mixed_pair_batches(&unaligned[..384]), &unaligned[192..384]);
+        assert_eq!(
+            after_mixed_pair_batches(&unaligned[..384]),
+            &unaligned[192..384]
+        );
         assert_eq!(after_mixed_pairs::<false, true>(unaligned), b"tail");
 
         for index in [192, 383] {
@@ -5690,7 +6073,11 @@ mod tests {
                     let delta = if repeated { 0 } else { index };
                     let two = char::from_u32(0x100 + delta).unwrap();
                     let four = if range_edges {
-                        if index % 2 == 0 { '\u{10000}' } else { '\u{10ffff}' }
+                        if index % 2 == 0 {
+                            '\u{10000}'
+                        } else {
+                            '\u{10ffff}'
+                        }
                     } else {
                         char::from_u32(0x1f600 + delta).unwrap()
                     };
@@ -5768,7 +6155,10 @@ mod tests {
                 let text = if shared {
                     common.clone()
                 } else {
-                    char::from_u32(0x4e00 + index).unwrap().to_string().repeat(50)
+                    char::from_u32(0x4e00 + index)
+                        .unwrap()
+                        .to_string()
+                        .repeat(50)
                 };
                 format!(r#""k{index:02}":"{text}0123""#)
             }))
@@ -5789,7 +6179,10 @@ mod tests {
         let PackedStringLengths::Wide(wide) = &run.lengths else {
             panic!("expected wide string lengths");
         };
-        assert_eq!(wide.adaptive_prefix.as_ref().unwrap().prefix.as_deref(), Some(common.as_bytes()));
+        assert_eq!(
+            wide.adaptive_prefix.as_ref().unwrap().prefix.as_deref(),
+            Some(common.as_bytes())
+        );
         let start = 1 + run.start;
         assert!(keys.check_layout(&original).unwrap().is_canonical());
 
@@ -5816,9 +6209,10 @@ mod tests {
         for count in [16, 17, 18] {
             for width in 1..=8 {
                 let padding = "x".repeat(width - 1);
-                let cell = encoded_test_object(
-                    (0..count).map(|index| format!(r#""{padding}\u{:04x}":{index}"#, b'A' as usize + index)),
-                );
+                let cell =
+                    encoded_test_object((0..count).map(|index| {
+                        format!(r#""{padding}\u{:04x}":{index}"#, b'A' as usize + index)
+                    }));
                 let value_entries = 1 + HEADER_SIZE + count * KEY_ENTRY_SIZE;
                 let key_start = value_entries + count * VALUE_ENTRY_SIZE;
                 let (layout, prefix) = BinaryJSON::check_flat_object_layout(&cell).unwrap();
@@ -5838,7 +6232,8 @@ mod tests {
 
                 let mut invalid_offset = cell;
                 let last_offset = value_entries + (count - 1) * VALUE_ENTRY_SIZE + 1;
-                invalid_offset[last_offset..last_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+                invalid_offset[last_offset..last_offset + 4]
+                    .copy_from_slice(&u32::MAX.to_le_bytes());
                 assert!(BinaryJSON::check_flat_object_layout(&invalid_offset).is_none());
                 assert!(!BinaryJSON::check_encoded_layout(&invalid_offset).is_valid());
             }
@@ -5857,12 +6252,17 @@ mod tests {
         let value_entries = 1 + HEADER_SIZE + 4 * KEY_ENTRY_SIZE;
         let entry = |index: usize| value_entries + index * VALUE_ENTRY_SIZE;
         let value_offset = |index| {
-            1 + value_entry_offset(cell[entry(index)..entry(index) + VALUE_ENTRY_SIZE].try_into().unwrap())
+            1 + value_entry_offset(
+                cell[entry(index)..entry(index) + VALUE_ENTRY_SIZE]
+                    .try_into()
+                    .unwrap(),
+            )
         };
         let mut invalid_text = cell.clone();
         invalid_text[value_offset(1) + 1] = 0xff;
         let mut invalid_float = cell.clone();
-        invalid_float[value_offset(2)..value_offset(2) + 8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+        invalid_float[value_offset(2)..value_offset(2) + 8]
+            .copy_from_slice(&f64::INFINITY.to_le_bytes());
         let mut invalid_literal = cell;
         invalid_literal[entry(3) + 1] = 0xff;
         for invalid in [invalid_text, invalid_float, invalid_literal] {
@@ -5890,10 +6290,7 @@ mod tests {
                 "{prefix}\u{2028}€\u{2029}\"\n"
             )))
             .unwrap();
-            assert_eq!(
-                value.to_string(),
-                format!(r#""{prefix}\u2028€\u2029\"\n""#)
-            );
+            assert_eq!(value.to_string(), format!(r#""{prefix}\u2028€\u2029\"\n""#));
         }
     }
 
@@ -6128,7 +6525,10 @@ mod tests {
         bytes.pop();
         write_header(&mut bytes, 8).unwrap();
         let truncated = BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_ARRAY, bytes.as_slice());
-        assert_eq!(truncated.get_elem_depth(), Err(BinaryJSONError::InvalidBinary));
+        assert_eq!(
+            truncated.get_elem_depth(),
+            Err(BinaryJSONError::InvalidBinary)
+        );
     }
 
     #[test]
@@ -6501,10 +6901,11 @@ mod tests {
         }
         assert!(!BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_INT64, vec![0; 7]).is_zero());
         assert!(!BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_UINT64, vec![0; 9]).is_zero());
-        assert!(
-            !BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_FLOAT64, f64::NAN.to_le_bytes().to_vec())
-                .is_zero()
-        );
+        assert!(!BinaryJSON::from_encoded_parts(
+            JSON_TYPE_CODE_FLOAT64,
+            f64::NAN.to_le_bytes().to_vec()
+        )
+        .is_zero());
     }
 
     #[test]

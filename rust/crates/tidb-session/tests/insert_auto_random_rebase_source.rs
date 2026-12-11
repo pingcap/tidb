@@ -29,5 +29,8 @@ fn alter_auto_random_base_past_the_incremental_bits_overflows() {
         "alter auto_random_base to {overflow} overflows the incremental bits, max allowed base is {}",
         (1i64 << (64 - 16)) - 1
     );
-    tk.must_contain_err_msg(&format!("alter table ar auto_random_base = {overflow}"), &err_msg);
+    tk.must_contain_err_msg(
+        &format!("alter table ar auto_random_base = {overflow}"),
+        &err_msg,
+    );
 }

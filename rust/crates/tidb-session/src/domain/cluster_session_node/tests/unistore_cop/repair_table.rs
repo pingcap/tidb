@@ -42,7 +42,11 @@ impl Drop for RepairMode {
 fn create_broken(session: &mut Session, list: &str, create: &str) {
     REPAIR_INFO.set_repair_mode(true);
     REPAIR_INFO.set_repair_table_list(vec![list.to_owned()]);
-    tidb_failpoint::enable("github.com/pingcap/tidb/pkg/infoschema/repairFetchCreateTable", "return(true)").unwrap();
+    tidb_failpoint::enable(
+        "github.com/pingcap/tidb/pkg/infoschema/repairFetchCreateTable",
+        "return(true)",
+    )
+    .unwrap();
     rows(session, create);
     tidb_failpoint::disable("github.com/pingcap/tidb/pkg/infoschema/repairFetchCreateTable");
 }
@@ -300,7 +304,11 @@ fn admin_repair_table_keeps_partition_ids_like_go() {
     rows(&mut session, "drop table if exists origin");
     let _repair_mode = RepairMode::enter();
     REPAIR_INFO.set_repair_table_list(vec!["test.origin".to_owned()]);
-    tidb_failpoint::enable("github.com/pingcap/tidb/pkg/infoschema/repairFetchCreateTable", "return(true)").unwrap();
+    tidb_failpoint::enable(
+        "github.com/pingcap/tidb/pkg/infoschema/repairFetchCreateTable",
+        "return(true)",
+    )
+    .unwrap();
     let range = |name: &str, partitions: &[&str]| {
         format!(
             "create table {name} (a int not null) partition by RANGE(a) ({})",
@@ -317,12 +325,18 @@ fn admin_repair_table_keeps_partition_ids_like_go() {
     // Domain reload the tableInfo and add it into repairInfo.
     rows(
         &mut session,
-        &range("origin", &["p10 10", "p30 30", "p50 50", "p70 70", "p90 90"]),
+        &range(
+            "origin",
+            &["p10 10", "p30 30", "p50 50", "p70 70", "p90 90"],
+        ),
     );
     // Some old partition has lost, some partition changed the condition,
     // some partition changed the partition name.
     for (partitions, lost) in [
-        (["p10 10", "p30 30", "p50 50", "p90 90", "p100 100"].as_slice(), "p100"),
+        (
+            ["p10 10", "p30 30", "p50 50", "p90 90", "p100 100"].as_slice(),
+            "p100",
+        ),
         (["p10 10", "p20 25", "p50 50", "p90 90"].as_slice(), "p20"),
         (["p10 10", "p30 30", "pNew 50", "p90 90"].as_slice(), "pnew"),
     ] {

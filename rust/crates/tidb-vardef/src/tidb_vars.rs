@@ -140,7 +140,8 @@ pub const TIDB_MLOG_PURGE_HIST_TIME: &str = "tidb_mlog_purge_hist_time";
 /// Go `TiDBMViewMaintainMemQuota`: the memory quota of MV maintenance sessions.
 pub const TIDB_MVIEW_MAINTAIN_MEM_QUOTA: &str = "tidb_mview_maintain_mem_quota";
 /// Go `TiDBMViewMaintainIsolationReadEngines`: the isolation read engines of MV maintenance sessions.
-pub const TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES: &str = "tidb_mview_maintain_isolation_read_engines";
+pub const TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES: &str =
+    "tidb_mview_maintain_isolation_read_engines";
 /// Go `TiDBMViewMaintainImportThreads`: the threads of the MV initial build's IMPORT INTO.
 pub const TIDB_MVIEW_MAINTAIN_IMPORT_THREADS: &str = "tidb_mview_maintain_import_threads";
 /// Go `TiDBMViewMaintainImportDiskQuota`: the disk quota of the MV initial build's IMPORT INTO.
@@ -795,16 +796,19 @@ pub const TIDB_ENABLE_SHARED_LOCK_UPGRADE: &str = "tidb_enable_shared_lock_upgra
 
 /// Go master `TiDBEnableTiKVShortCircuitExpression` (bb80c86a127): whether
 /// TiKV evaluates pushed-down expressions with short circuits.
-pub const TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION: &str = "tidb_enable_tikv_short_circuit_expression";
+pub const TIDB_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION: &str =
+    "tidb_enable_tikv_short_circuit_expression";
 
 /// Go `TiDBStorageClassTransitionHistorySize`: the number of ended
 /// storage-class transitions retained in the system history table.
-pub const TIDB_STORAGE_CLASS_TRANSITION_HISTORY_SIZE: &str = "tidb_storage_class_transition_history_size";
+pub const TIDB_STORAGE_CLASS_TRANSITION_HISTORY_SIZE: &str =
+    "tidb_storage_class_transition_history_size";
 
 /// Go master `TiDBStorageClassIntervalRecalcPeriod` (74567244061): how often
 /// the DDL owner re-evaluates storage class `less_than` interval selectors.
 /// 0 disables the recalculation.
-pub const TIDB_STORAGE_CLASS_INTERVAL_RECALC_PERIOD: &str = "tidb_storage_class_interval_recalc_period";
+pub const TIDB_STORAGE_CLASS_INTERVAL_RECALC_PERIOD: &str =
+    "tidb_storage_class_interval_recalc_period";
 /// TiDBStmtSummaryMaxStmtCount indicates the max number of statements kept in memory.
 /// Go `TiDBStmtSummaryMaxStmtCount`.
 pub const TIDB_STMT_SUMMARY_MAX_STMT_COUNT: &str = "tidb_stmt_summary_max_stmt_count";
@@ -1908,9 +1912,18 @@ mod tso_client_rpc_mode_tests {
     #[test]
     fn tso_client_rpc_mode_to_concurrency_like_go() {
         use super::*;
-        assert_eq!(tso_client_rpc_mode_to_concurrency(TSO_CLIENT_RPC_MODE_DEFAULT), 1);
-        assert_eq!(tso_client_rpc_mode_to_concurrency(TSO_CLIENT_RPC_MODE_PARALLEL), 2);
-        assert_eq!(tso_client_rpc_mode_to_concurrency(TSO_CLIENT_RPC_MODE_PARALLEL_FAST), 4);
+        assert_eq!(
+            tso_client_rpc_mode_to_concurrency(TSO_CLIENT_RPC_MODE_DEFAULT),
+            1
+        );
+        assert_eq!(
+            tso_client_rpc_mode_to_concurrency(TSO_CLIENT_RPC_MODE_PARALLEL),
+            2
+        );
+        assert_eq!(
+            tso_client_rpc_mode_to_concurrency(TSO_CLIENT_RPC_MODE_PARALLEL_FAST),
+            4
+        );
         assert_eq!(tso_client_rpc_mode_to_concurrency("parallel"), 0);
         assert_eq!(tso_client_rpc_mode_to_concurrency(""), 0);
     }

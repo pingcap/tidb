@@ -49,7 +49,10 @@ struct Done {
 impl Default for Done {
     fn default() -> Self {
         let (tx, rx) = crossbeam_channel::bounded(0);
-        Self { closed: rx, close: Arc::new(Mutex::new(Some(tx))) }
+        Self {
+            closed: rx,
+            close: Arc::new(Mutex::new(Some(tx))),
+        }
     }
 }
 
@@ -74,13 +77,21 @@ impl Done {
 
 /// Go `ctx.Err()` once `ctx.Done()` fired.
 fn ctx_err(ctx: &Context) -> String {
-    ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled).to_string()
+    ctx.err()
+        .unwrap_or(tidb_gocontext::CtxError::Canceled)
+        .to_string()
 }
 
 /// Go `sessionManagerFactory`: creates the keyspace's runtime; cancellation
 /// is checked before each store-open attempt and after a successful open.
-pub trait CreateSessionManager<C: ?Sized>: FnOnce(&Context, &str) -> Result<Arc<dyn SessionManager<C>>, String> {}
-impl<C: ?Sized, F: FnOnce(&Context, &str) -> Result<Arc<dyn SessionManager<C>>, String>> CreateSessionManager<C> for F {}
+pub trait CreateSessionManager<C: ?Sized>:
+    FnOnce(&Context, &str) -> Result<Arc<dyn SessionManager<C>>, String>
+{
+}
+impl<C: ?Sized, F: FnOnce(&Context, &str) -> Result<Arc<dyn SessionManager<C>>, String>>
+    CreateSessionManager<C> for F
+{
+}
 
 /// Go `runtimeEntry`: the runtime of one keyspace, guarded by the manager's
 /// lock. `id` is Go's entry pointer identity.
@@ -143,20 +154,33 @@ impl<C: ?Sized + 'static> Manager<C> {
     pub fn new(store_keyspace: String) -> Self {
         Self {
             store_keyspace,
-            state: Mutex::new(ManagerState { runtimes: HashMap::new(), closed: false, next_id: 0 }),
+            state: Mutex::new(ManagerState {
+                runtimes: HashMap::new(),
+                closed: false,
+                next_id: 0,
+            }),
         }
     }
 
     /// Go `Manager.GetAllKeyspace`: the visible runtimes.
     pub fn get_all_keyspace(&self) -> Vec<String> {
         let state = self.state.lock().unwrap();
-        state.runtimes.iter().filter(|(_, entry)| entry.visible()).map(|(ks, _)| ks.clone()).collect()
+        state
+            .runtimes
+            .iter()
+            .filter(|(_, entry)| entry.visible())
+            .map(|(ks, _)| ks.clone())
+            .collect()
     }
 
     /// Go `Manager.get`.
     fn get(&self, ks: &str) -> Option<Arc<dyn SessionManager<C>>> {
         let state = self.state.lock().unwrap();
-        state.runtimes.get(ks).filter(|entry| entry.visible()).and_then(|entry| entry.sess_mgr.clone())
+        state
+            .runtimes
+            .get(ks)
+            .filter(|entry| entry.visible())
+            .and_then(|entry| entry.sess_mgr.clone())
     }
 
     /// Go `Manager.validateTargetKS`.
@@ -189,7 +213,12 @@ impl<C: ?Sized + 'static> Manager<C> {
         holder_id: &str,
         create_session_manager: impl CreateSessionManager<C>,
     ) -> Result<Arc<dyn KsRuntimeHandle<C>>, String> {
-        self.acquire_with_context(&Context::background(), ks, holder_id, create_session_manager)
+        self.acquire_with_context(
+            &Context::background(),
+            ks,
+            holder_id,
+            create_session_manager,
+        )
     }
 
     /// Go `Manager.AcquireWithContext`: honors cancellation while waiting for
@@ -208,13 +237,17 @@ impl<C: ?Sized + 'static> Manager<C> {
             return Err("cross keyspace runtime holderID must not be empty".into());
         }
         self.validate_target_ks(ks)?;
-        let (sess_mgr, entry_id, holder_count) = self.acquire_entry(ctx, ks, holder_id, create_session_manager)?;
+        let (sess_mgr, entry_id, holder_count) =
+            self.acquire_entry(ctx, ks, holder_id, create_session_manager)?;
         tidb_logutil::bg_logger().info(
             "acquire cross keyspace runtime",
             &[
                 tidb_log::Field::new("targetKS", tidb_log::Value::Str(ks.to_owned())),
                 tidb_log::Field::new("holderID", tidb_log::Value::Str(holder_id.to_owned())),
-                tidb_log::Field::new("activeHolderCount", tidb_log::Value::I64(holder_count as i64)),
+                tidb_log::Field::new(
+                    "activeHolderCount",
+                    tidb_log::Value::I64(holder_count as i64),
+                ),
             ],
         );
         Ok(Arc::new(RuntimeHandle {
@@ -248,7 +281,12 @@ impl<C: ?Sized + 'static> Manager<C> {
     /// Go `Manager.lookupOrReserveEntry`: a raw lookup (empty holder) may use
     /// a published runtime while its workers start or drain; a holder can
     /// only enter a ready runtime.
-    fn lookup_or_reserve_entry(&self, ctx: &Context, ks: &str, holder_id: &str) -> Result<EntryLookup<C>, String> {
+    fn lookup_or_reserve_entry(
+        &self,
+        ctx: &Context,
+        ks: &str,
+        holder_id: &str,
+    ) -> Result<EntryLookup<C>, String> {
         let mut state = self.state.lock().unwrap();
         if let Some(error) = ctx.err() {
             return Err(error.to_string());
@@ -261,10 +299,16 @@ impl<C: ?Sized + 'static> Manager<C> {
             if closed {
                 return Err(ERR_MANAGER_CLOSED.to_owned());
             }
-            return Ok(EntryLookup::Initialize(Self::new_initializing_entry(&mut state, ks)));
+            return Ok(EntryLookup::Initialize(Self::new_initializing_entry(
+                &mut state, ks,
+            )));
         };
         if holder_id.is_empty() && entry.visible() {
-            return Ok(EntryLookup::Found(entry.sess_mgr.clone().unwrap(), entry.id, 0));
+            return Ok(EntryLookup::Found(
+                entry.sess_mgr.clone().unwrap(),
+                entry.id,
+                0,
+            ));
         }
         if !holder_id.is_empty() && entry.state == RuntimeState::Ready {
             let holder_count = entry.active_holders.len();
@@ -272,9 +316,18 @@ impl<C: ?Sized + 'static> Manager<C> {
                 return Ok(EntryLookup::Duplicate(holder_count));
             }
             entry.active_holders.insert(holder_id.to_owned());
-            return Ok(EntryLookup::Found(entry.sess_mgr.clone().unwrap(), entry.id, holder_count + 1));
+            return Ok(EntryLookup::Found(
+                entry.sess_mgr.clone().unwrap(),
+                entry.id,
+                holder_count + 1,
+            ));
         }
-        Ok(EntryLookup::Wait(entry.done.clone().expect("a transitioning runtime has a completion signal")))
+        Ok(EntryLookup::Wait(
+            entry
+                .done
+                .clone()
+                .expect("a transitioning runtime has a completion signal"),
+        ))
     }
 
     /// Go `Manager.getOrCreateRawEntry`: may return a published runtime while
@@ -291,7 +344,9 @@ impl<C: ?Sized + 'static> Manager<C> {
             match self.lookup_or_reserve_entry(&background, ks, "")? {
                 EntryLookup::Initialize(id) => {
                     let create = create.take().expect("one initialization per lookup loop");
-                    return self.initialize_entry(&background, ks, id, "", create).map(|(mgr, _)| mgr);
+                    return self
+                        .initialize_entry(&background, ks, id, "", create)
+                        .map(|(mgr, _)| mgr);
                 }
                 EntryLookup::Found(mgr, _, _) => return Ok(mgr),
                 EntryLookup::Wait(done) => {
@@ -319,7 +374,8 @@ impl<C: ?Sized + 'static> Manager<C> {
             match self.lookup_or_reserve_entry(ctx, ks, holder_id)? {
                 EntryLookup::Initialize(id) => {
                     let create = create.take().expect("one initialization per lookup loop");
-                    let (mgr, holder_count) = self.initialize_entry(ctx, ks, id, holder_id, create)?;
+                    let (mgr, holder_count) =
+                        self.initialize_entry(ctx, ks, id, holder_id, create)?;
                     return Ok((mgr, id, holder_count));
                 }
                 EntryLookup::Wait(done) => {
@@ -334,8 +390,14 @@ impl<C: ?Sized + 'static> Manager<C> {
                         "cross keyspace runtime already acquired",
                         &[
                             tidb_log::Field::new("targetKS", tidb_log::Value::Str(ks.to_owned())),
-                            tidb_log::Field::new("holderID", tidb_log::Value::Str(holder_id.to_owned())),
-                            tidb_log::Field::new("activeHolderCount", tidb_log::Value::I64(holder_count as i64)),
+                            tidb_log::Field::new(
+                                "holderID",
+                                tidb_log::Value::Str(holder_id.to_owned()),
+                            ),
+                            tidb_log::Field::new(
+                                "activeHolderCount",
+                                tidb_log::Value::I64(holder_count as i64),
+                            ),
                         ],
                     );
                     return Err(format!(
@@ -365,7 +427,11 @@ impl<C: ?Sized + 'static> Manager<C> {
         if state.closed {
             return false;
         }
-        let entry = state.runtimes.get_mut(ks).filter(|entry| entry.id == id).expect("the initializing placeholder");
+        let entry = state
+            .runtimes
+            .get_mut(ks)
+            .filter(|entry| entry.id == id)
+            .expect("the initializing placeholder");
         entry.sess_mgr = Some(Arc::clone(mgr));
         true
     }
@@ -373,13 +439,23 @@ impl<C: ?Sized + 'static> Manager<C> {
     /// Go `Manager.finishInitializingEntry`: admits the creator before
     /// waking waiters, which could otherwise acquire and eagerly release the
     /// runtime before its first holder is registered.
-    fn finish_initializing_entry(&self, ctx: &Context, ks: &str, id: u64, holder_id: &str) -> (usize, Result<(), String>) {
+    fn finish_initializing_entry(
+        &self,
+        ctx: &Context,
+        ks: &str,
+        id: u64,
+        holder_id: &str,
+    ) -> (usize, Result<(), String>) {
         let mut state = self.state.lock().unwrap();
         let mut err = ctx.err().map(|error| error.to_string());
         if state.closed {
             err = Some(ERR_MANAGER_CLOSED.to_owned());
         }
-        let entry = state.runtimes.get_mut(ks).filter(|entry| entry.id == id).expect("the initializing placeholder");
+        let entry = state
+            .runtimes
+            .get_mut(ks)
+            .filter(|entry| entry.id == id)
+            .expect("the initializing placeholder");
         if err.is_none() && !holder_id.is_empty() {
             entry.active_holders.insert(holder_id.to_owned());
         } else if err.is_some() {
@@ -422,7 +498,11 @@ impl<C: ?Sized + 'static> Manager<C> {
     }
 
     /// Go `Manager.releaseEntry`.
-    fn release_entry(&self, handle: &RuntimeHandle<C>, close_if_idle: bool) -> Option<(usize, bool)> {
+    fn release_entry(
+        &self,
+        handle: &RuntimeHandle<C>,
+        close_if_idle: bool,
+    ) -> Option<(usize, bool)> {
         let mut state = self.state.lock().unwrap();
         // The runtime is already closed, and a replacement may have reused
         // the same holder ID.
@@ -452,7 +532,10 @@ impl<C: ?Sized + 'static> Manager<C> {
             &[
                 tidb_log::Field::new("targetKS", tidb_log::Value::Str(handle.target_ks.clone())),
                 tidb_log::Field::new("holderID", tidb_log::Value::Str(handle.holder_id.clone())),
-                tidb_log::Field::new("activeHolderCount", tidb_log::Value::I64(holder_count as i64)),
+                tidb_log::Field::new(
+                    "activeHolderCount",
+                    tidb_log::Value::I64(holder_count as i64),
+                ),
             ],
         );
         if should_close {
@@ -507,7 +590,11 @@ impl<C: ?Sized + 'static> Manager<C> {
     fn close_entry(&self, ks: &str, id: u64) {
         let sess_mgr = {
             let state = self.state.lock().unwrap();
-            state.runtimes.get(ks).filter(|entry| entry.id == id).and_then(|entry| entry.sess_mgr.clone())
+            state
+                .runtimes
+                .get(ks)
+                .filter(|entry| entry.id == id)
+                .and_then(|entry| entry.sess_mgr.clone())
         };
         if let Some(sess_mgr) = sess_mgr {
             sess_mgr.close(Some(&|| self.mark_entry_closing(ks, id)));

@@ -21,7 +21,8 @@ use std::sync::{Arc, Mutex};
 use tidb_infoschema::TableEntry;
 use tidb_model::{ActionType, SchemaState};
 
-const LEFTOVER_INDEX_TABLE_SQL: &str = "create table t (id bigint not null, a int, s int, ct int not null,
+const LEFTOVER_INDEX_TABLE_SQL: &str =
+    "create table t (id bigint not null, a int, s int, ct int not null,
 	unique key uk_id (id, ct),
 	key idx_l (s),
 	key idx_g (a, s, ct) global)
@@ -75,28 +76,37 @@ fn test_reorg_partition_cancel_non_unique_global_index() {
     let last_rollback_states = Arc::new(Mutex::new(Vec::<SchemaState>::new()));
     let observer = Mutex::new(tk.new_tk());
     let canceller = Mutex::new(tk.new_tk());
-    let (cancel_at, rollback_states) = (Arc::clone(&cancel_state), Arc::clone(&last_rollback_states));
-    let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
-        let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
-        if job.type_ != ActionType::ACTION_REORGANIZE_PARTITION && job.type_ != ActionType::ACTION_ALTER_TABLE_PARTITIONING {
-            return;
-        }
-        if job.is_rollingback() {
-            let states = indices(&observer.lock().unwrap())
-                .into_iter()
-                .map(|(_, state)| state)
-                .filter(|state| *state != SchemaState::PUBLIC)
-                .collect();
-            *rollback_states.lock().unwrap() = states;
-            return;
-        }
-        let mut cancel_at = cancel_at.lock().unwrap();
-        if *cancel_at == SchemaState::NONE || job.schema_state != *cancel_at {
-            return;
-        }
-        *cancel_at = SchemaState::NONE;
-        canceller.lock().unwrap().must_exec(&format!("admin cancel ddl jobs {}", job.id));
-    });
+    let (cancel_at, rollback_states) =
+        (Arc::clone(&cancel_state), Arc::clone(&last_rollback_states));
+    let _hook = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        move |arg| {
+            let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+            if job.type_ != ActionType::ACTION_REORGANIZE_PARTITION
+                && job.type_ != ActionType::ACTION_ALTER_TABLE_PARTITIONING
+            {
+                return;
+            }
+            if job.is_rollingback() {
+                let states = indices(&observer.lock().unwrap())
+                    .into_iter()
+                    .map(|(_, state)| state)
+                    .filter(|state| *state != SchemaState::PUBLIC)
+                    .collect();
+                *rollback_states.lock().unwrap() = states;
+                return;
+            }
+            let mut cancel_at = cancel_at.lock().unwrap();
+            if *cancel_at == SchemaState::NONE || job.schema_state != *cancel_at {
+                return;
+            }
+            *cancel_at = SchemaState::NONE;
+            canceller
+                .lock()
+                .unwrap()
+                .must_exec(&format!("admin cancel ddl jobs {}", job.id));
+        },
+    );
 
     for ddl in [
         "alter table t reorganize partition pMax into (partition p2 values less than (30), partition pMax values less than (maxvalue))",
@@ -146,21 +156,32 @@ fn test_reorg_partition_global_index_copy_shared_columns() {
     tk.must_exec("insert into t values (1, 1, 5), (2, 2, 15), (3, 3, 25)");
     let check = |tk: &mut TestKit| {
         tk.must_exec("admin check table t");
-        tk.must_query("show columns from t where Field = 'a'").check_at(&[3], ["MUL"]);
-        tk.must_query("select count(*) from t use index(idx_e) where a + 1 > 2").check(["2"]);
+        tk.must_query("show columns from t where Field = 'a'")
+            .check_at(&[3], ["MUL"]);
+        tk.must_query("select count(*) from t use index(idx_e) where a + 1 > 2")
+            .check(["2"]);
     };
 
     let cancel_at_write_reorg = Mutex::new(true);
     let canceller = Mutex::new(tk.new_tk());
-    let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
-        let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
-        let mut cancel = cancel_at_write_reorg.lock().unwrap();
-        if !*cancel || job.type_ != ActionType::ACTION_REORGANIZE_PARTITION || job.schema_state != SchemaState::WRITE_REORGANIZATION {
-            return;
-        }
-        *cancel = false;
-        canceller.lock().unwrap().must_exec(&format!("admin cancel ddl jobs {}", job.id));
-    });
+    let _hook = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        move |arg| {
+            let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+            let mut cancel = cancel_at_write_reorg.lock().unwrap();
+            if !*cancel
+                || job.type_ != ActionType::ACTION_REORGANIZE_PARTITION
+                || job.schema_state != SchemaState::WRITE_REORGANIZATION
+            {
+                return;
+            }
+            *cancel = false;
+            canceller
+                .lock()
+                .unwrap()
+                .must_exec(&format!("admin cancel ddl jobs {}", job.id));
+        },
+    );
     let ddl = "alter table t reorganize partition pMax into (partition p1 values less than (20), partition pMax values less than (maxvalue))";
     tk.must_get_err_code(ddl, ERR_CANCELLED_DDL_JOB);
     check(&mut tk);

@@ -73,9 +73,7 @@ pub fn unregister_statistics(statistics: &Arc<dyn Statistics>) {
 
 /// Go `GetStatusVars`: every registered provider's statuses; a later
 /// provider's status replaces an earlier one of the same name.
-pub fn get_status_vars(
-    vars: Option<&SessionVars>,
-) -> Result<BTreeMap<String, StatusVal>, String> {
+pub fn get_status_vars(vars: Option<&SessionVars>) -> Result<BTreeMap<String, StatusVal>, String> {
     let list = STATISTICS_LIST
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -137,7 +135,11 @@ const DEFAULT_STATUS: [(&str, u8, &str); 7] = [
         SCOPE_GLOBAL,
         "0",
     ),
-    ("Performance_schema_session_connect_attrs_lost", SCOPE_GLOBAL, "0"),
+    (
+        "Performance_schema_session_connect_attrs_lost",
+        SCOPE_GLOBAL,
+        "0",
+    ),
     ("tidb_keys_examined", SCOPE_SESSION, "0"),
 ];
 
@@ -167,7 +169,9 @@ impl Statistics for DefaultStatusStat {
         );
         status_vars.insert(
             "Performance_schema_session_connect_attrs_lost".to_owned(),
-            tidb_vardef::CONNECT_ATTRS_LOST.load(Ordering::Relaxed).to_string(),
+            tidb_vardef::CONNECT_ATTRS_LOST
+                .load(Ordering::Relaxed)
+                .to_string(),
         );
         if let Some(vars) = vars {
             status_vars.insert(
@@ -235,18 +239,26 @@ mod tests {
         vars.keys_examined = 20;
         let plain = get_status_vars(Some(&vars)).unwrap();
         let value = |statuses: &BTreeMap<String, StatusVal>, name: &str| {
-            statuses.get(name).map(|status| (status.value.clone(), status.scope))
+            statuses
+                .get(name)
+                .map(|status| (status.value.clone(), status.scope))
         };
         assert_eq!(value(&plain, "Ssl_cipher"), Some((String::new(), 3)));
         assert_eq!(value(&plain, "Ssl_verify_mode"), Some(("0".to_owned(), 3)));
-        assert_eq!(value(&plain, "tidb_keys_examined"), Some(("20".to_owned(), 2)));
+        assert_eq!(
+            value(&plain, "tidb_keys_examined"),
+            Some(("20".to_owned(), 2))
+        );
         assert_eq!(
             value(&plain, "Performance_schema_session_connect_attrs_lost").map(|v| v.1),
             Some(1)
         );
         // `vars` may be nil: the defaults.
         let detached = get_status_vars(None).unwrap();
-        assert_eq!(value(&detached, "tidb_keys_examined"), Some(("0".to_owned(), 2)));
+        assert_eq!(
+            value(&detached, "tidb_keys_examined"),
+            Some(("0".to_owned(), 2))
+        );
 
         vars.tls_connection_state = Some(TlsConnectionState {
             version: 0x0304,

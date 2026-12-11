@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/extension`: the registry of extensions (`registry.go`), each
 //! one's manifest (`manifest.go`) and the set up extensions
 //! (`extensions.go`); a custom SQL function's definition (`function.go`),
@@ -39,7 +38,9 @@ mod registry;
 mod util;
 
 pub use extensions::Extensions;
-pub use function::{EvalIntFunc, EvalStringFunc, FunctionContext, FunctionDef, RequireDynamicPrivileges};
+pub use function::{
+    EvalIntFunc, EvalStringFunc, FunctionContext, FunctionDef, RequireDynamicPrivileges,
+};
 pub use manifest::{
     with_close, with_custom_access_check, with_custom_auth_plugins, with_custom_dyn_privs,
     with_custom_functions, with_custom_sys_variables, with_session_handler_factory,

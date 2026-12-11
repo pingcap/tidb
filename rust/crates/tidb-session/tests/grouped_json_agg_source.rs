@@ -29,7 +29,9 @@ fn try_sql(session: &mut Session, sql: &str) -> String {
 
 fn setup(session: &mut Session) {
     session.run("create table t (g int, v int)").unwrap();
-    session.run("insert into t values (1, 10), (1, 20), (2, 30)").unwrap();
+    session
+        .run("insert into t values (1, 10), (1, 20), (2, 30)")
+        .unwrap();
 }
 
 #[test]

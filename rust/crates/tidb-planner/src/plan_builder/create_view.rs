@@ -60,13 +60,13 @@ use tidb_hack::GoToLower;
 use super::aggregation::{
     has_window_flag, is_aggregate_call, resolve_from_select_fields, visit_exprs,
 };
-use tidb_infoschema::table_source::TableSource;
 use super::marker::{MarkerKind, PlanMarker};
 use super::{
     find_field_name, lower_name_matches, snapshot_schema_and_names, PlanBuilder, ProjectionField,
 };
-use tidb_planner_core_operator_logicalop::LogicalPlan;
+use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::LogicalPlan;
 
 /// The writes Go's `buildSelect` makes into one `*ast.SelectStmt` while it
 /// builds a `CREATE VIEW` body.

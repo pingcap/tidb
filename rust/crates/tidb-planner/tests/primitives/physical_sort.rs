@@ -90,7 +90,10 @@ fn deep_clone_keeps_sort_items_independent() {
 #[test]
 fn sort_identity_partial_flag_and_stream_count_live_on_the_physical_tree() {
     let plan = sort(
-        vec![SortItem::from_unique_id(1, false), SortItem::from_unique_id(2, true)],
+        vec![
+            SortItem::from_unique_id(1, false),
+            SortItem::from_unique_id(2, true),
+        ],
         true,
         4,
         8,

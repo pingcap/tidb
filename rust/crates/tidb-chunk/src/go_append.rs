@@ -25,7 +25,9 @@ use tidb_goruntime::go_runtime::{go_64_next_slice_capacity_for_element, GoSliceE
 /// The capacity Go's `append` of `additional` elements to a slice of `len`
 /// and `capacity` leaves.
 fn next_capacity<T>(len: usize, capacity: usize, additional: usize) -> usize {
-    let needed = len.checked_add(additional).expect("Go slice length overflow");
+    let needed = len
+        .checked_add(additional)
+        .expect("Go slice length overflow");
     if needed <= capacity {
         return capacity;
     }

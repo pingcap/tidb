@@ -20,8 +20,8 @@
 use std::sync::Arc;
 
 use crate::cluster_stack::{cluster_session_stack, ClusterStack};
-use tidb_domain_core::node_config::NodeConfig;
 use crate::process_shutdown::run_with_process_shutdown;
+use tidb_domain_core::node_config::NodeConfig;
 use tidb_session::domain::real_tikv_node::RunConfiguredNodeError;
 
 use crate::sql_node::ConcurrentSqlNode;
@@ -45,7 +45,13 @@ pub fn run_cluster_session_node(config: NodeConfig) -> Result<(), RunConfiguredN
 /// The store, the bootstrap or the DXF loop failed to start.
 pub fn realtikv_test_stack(
     config: &tidb_domain_core::node_config::NodeConfig,
-) -> Result<(ClusterStack, tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority), RunConfiguredNodeError> {
+) -> Result<
+    (
+        ClusterStack,
+        tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority,
+    ),
+    RunConfiguredNodeError,
+> {
     // Go `config.UpdateGlobal` (`Store = tikv`), as `run_configured_node`
     // installs the node's config before anything reads it.
     crate::install_process_globals(config);
@@ -71,7 +77,9 @@ fn install_brie_node(
     tidb_executor::brie::set_brie_node(Some(Arc::new(crate::brie_node::TikvBrieNode::new(
         authority.tikv_store().clone(),
         authority.transaction_opener(),
-        Arc::new(tidb_copr::cop_client::CopClient::new(authority.transport_factory())),
+        Arc::new(tidb_copr::cop_client::CopClient::new(
+            authority.transport_factory(),
+        )),
         Arc::clone(&stack.factory),
     ))));
 }
@@ -102,7 +110,10 @@ fn setup_auto_id_service(
         Ok(service) => {
             tidb_logutil::bg_logger().info(
                 "register auto service at",
-                &[tidb_log::Field::new("addr", tidb_log::Value::Str(self_addr))],
+                &[tidb_log::Field::new(
+                    "addr",
+                    tidb_log::Value::Str(self_addr),
+                )],
             );
             Some(service)
         }
@@ -149,15 +160,21 @@ pub(crate) fn run_cluster_session_node_with_spill(
     tidb_session::import_query::register_import_query_runner();
     // Go `handle.GetCloudStorageURI` reads the cluster ID from the store.
     tidb_dxf_handle::set_cluster_id(authority.tikv_store().cluster_id());
-    tidb_dxf_importinto::set_import_store(Some(Arc::new(crate::import_store::TikvImportStore::new(
-        authority.tikv_store().clone(),
-        Arc::clone(&stack.factory),
-    ))));
+    tidb_dxf_importinto::set_import_store(Some(Arc::new(
+        crate::import_store::TikvImportStore::new(
+            authority.tikv_store().clone(),
+            Arc::clone(&stack.factory),
+        ),
+    )));
     install_brie_node(&stack, &authority);
     // Go `main`: `if deploymode.IsStarter() { externalWorkloadManager :=
     // initExternalWorkloadManager(ctx, storage); defer close... }`.
     let _external_workload_manager = tidb_config_deploymode::is_starter()
-        .then(|| crate::standby_node::init_external_workload_manager(authority.tikv_store().store().keyspace_meta()))
+        .then(|| {
+            crate::standby_node::init_external_workload_manager(
+                authority.tikv_store().store().keyspace_meta(),
+            )
+        })
         .flatten()
         .map(crate::standby_node::ExternalWorkloadManagerGuard);
     // Go `BootstrapSession` ends with `dom.InitDistTaskLoop()`; the loop
@@ -175,13 +192,17 @@ pub(crate) fn run_cluster_session_node_with_spill(
         authority.tikv_store(),
         Arc::new(authority.transaction_opener()),
     );
-    let gc_resolve_locks: Option<crate::http_status::GcResolveLocks> = Some(Arc::new(move |safe_point| {
-        tidb_gcworker::run_resolve_locks(gc_deps.clone(), safe_point, "testGCWorker", 3).map_err(|error| error.to_string())
-    }));
+    let gc_resolve_locks: Option<crate::http_status::GcResolveLocks> =
+        Some(Arc::new(move |safe_point| {
+            tidb_gcworker::run_resolve_locks(gc_deps.clone(), safe_point, "testGCWorker", 3)
+                .map_err(|error| error.to_string())
+        }));
     // Go `repository.SetupRepository(dom)` in the server's main; the worker
     // retires last of the workers, and `StopRepository` stops it first.
     let workload_repository = tidb_workloadrepo::node::setup_repository(&stack.factory);
-    stack.workers.push(Box::new(Arc::clone(&workload_repository)));
+    stack
+        .workers
+        .push(Box::new(Arc::clone(&workload_repository)));
     // Go `startStatusServerAndRPCServer`'s `setupAutoIDService`: a TiKV
     // node with a status port serves the AutoID service.
     let auto_id = if config.report_status {
@@ -216,8 +237,8 @@ pub(crate) fn run_cluster_session_node_with_spill(
         let metrics_profile = Some(crate::node_status::metrics_profile_session(&factory));
         crate::node_status::setup_top_profiling(&factory);
         let keyspace_domain = Some(Arc::clone(&factory));
-        let node =
-            ConcurrentSqlNode::bind(&config, factory, Arc::clone(&users)).map_err(|error| {
+        let node = ConcurrentSqlNode::bind(&config, factory, Arc::clone(&users))
+            .map_err(|error| {
                 tidb_session::domain::real_tikv_node::emit_connections_startup_failure(&error);
                 RunConfiguredNodeError::Node(Box::new(error))
             })?
@@ -251,11 +272,15 @@ pub(crate) fn run_cluster_session_node_with_spill(
             keyspace_domain,
             auto_id.clone(),
         )
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
+        .map_err(|error| {
+            RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string()))
+        })?;
         // Go `Server.Run`: the warning-only advertised status endpoint check,
         // cancelled when the run ends.
         let _endpoint_check = crate::advertised_status::start(&crate::advertised_status::Options {
-            status_port: _status_server.as_ref().map(|server| server.local_addr().port()),
+            status_port: _status_server
+                .as_ref()
+                .map(|server| server.local_addr().port()),
             advertise_address: &config.advertise_address,
             local_id: &local_id,
             report_status: config.report_status,
@@ -282,7 +307,9 @@ pub(crate) fn run_cluster_session_node_with_spill(
             stack.stats_receipt.loaded,
             stack.stats_receipt.pseudo,
         );
-        let outcome = node.run().map_err(|error| RunConfiguredNodeError::Node(Box::new(error)));
+        let outcome = node
+            .run()
+            .map_err(|error| RunConfiguredNodeError::Node(Box::new(error)));
         // Go `Server.closeListener`: `if !deploymode.IsStarter() ||
         // s.StandbyController == nil { s.AutoIDServiceClose() }` -- the
         // standby shutdown closed it already.
@@ -377,7 +404,10 @@ fn start_cluster_status(
         },
     ) {
         Ok(server) => {
-            crate::http_status::init_mpp_coordinator_server_addr(&config.status_host, config.status_port);
+            crate::http_status::init_mpp_coordinator_server_addr(
+                &config.status_host,
+                config.status_port,
+            );
             Ok(Some(server))
         }
         Err(error) => {
@@ -411,13 +441,14 @@ mod status_tests {
         ])
         .unwrap();
         let tracker = Arc::new(crate::sql_node::ConnectionTracker::default());
-        let schema: crate::http_status::SchemaSource =
-            Arc::new(|| tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos(
+        let schema: crate::http_status::SchemaSource = Arc::new(|| {
+            tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos(
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 1,
-            ));
+            )
+        });
         assert!(start_cluster_status(
             &config,
             Arc::clone(&tracker),
@@ -429,14 +460,51 @@ mod status_tests {
             None,
             None,
             None,
-            None, None, None, None, None, None, None, None, None, None, None, None, None
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None
         )
         .unwrap()
         .is_none());
         let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         config.report_status = true;
         config.status_port = occupied.local_addr().unwrap().port();
-        assert!(start_cluster_status(&config, tracker, schema, test_settings(), None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None).is_err());
+        assert!(start_cluster_status(
+            &config,
+            tracker,
+            schema,
+            test_settings(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None
+        )
+        .is_err());
     }
 
     /// Go `setupAutoIDService`: the AutoID service answers on the status
@@ -445,7 +513,10 @@ mod status_tests {
     fn cluster_status_serves_the_auto_id_service() {
         struct StatusLeader(String);
         impl tidb_autoid::auto_id_client::AutoIdLeader for StatusLeader {
-            fn leader(&self) -> Result<Option<String>, tidb_autoid::service_rpc::AutoIdServiceRpcError> {
+            fn leader(
+                &self,
+            ) -> Result<Option<String>, tidb_autoid::service_rpc::AutoIdServiceRpcError>
+            {
                 Ok(Some(self.0.clone()))
             }
         }
@@ -457,17 +528,43 @@ mod status_tests {
         ])
         .unwrap();
         let tracker = Arc::new(crate::sql_node::ConnectionTracker::default());
-        let schema = Arc::new(|| tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            1,
-        ));
+        let schema = Arc::new(|| {
+            tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                1,
+            )
+        });
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
         let service = tidb_autoid_service::Service::mock_for_test(Arc::new(opener), u32::MAX);
-        let server = start_cluster_status(&config, tracker, schema, test_settings(), None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, Some(service))
-            .unwrap()
-            .unwrap();
+        let server = start_cluster_status(
+            &config,
+            tracker,
+            schema,
+            test_settings(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(service),
+        )
+        .unwrap()
+        .unwrap();
         let client = tidb_autoid::auto_id_client::AutoIdClient::new(
             Arc::new(StatusLeader(server.local_addr().to_string())),
             config.cluster_security.clone(),
@@ -498,15 +595,41 @@ mod status_tests {
         ])
         .unwrap();
         let tracker = Arc::new(crate::sql_node::ConnectionTracker::default());
-        let schema = Arc::new(|| tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            1,
-        ));
-        let server = start_cluster_status(&config, tracker, schema, test_settings(), None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None)
-            .unwrap()
-            .expect("cluster startup must bind the advertised status service like Go");
+        let schema = Arc::new(|| {
+            tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                1,
+            )
+        });
+        let server = start_cluster_status(
+            &config,
+            tracker,
+            schema,
+            test_settings(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("cluster startup must bind the advertised status service like Go");
         for path in ["/status", "/metrics", "/settings", "/config", "/schema"] {
             let mut stream = std::net::TcpStream::connect(server.local_addr()).unwrap();
             stream
@@ -533,4 +656,3 @@ mod status_tests {
         }
     }
 }
-

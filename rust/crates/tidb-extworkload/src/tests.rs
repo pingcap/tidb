@@ -44,7 +44,12 @@ impl Client for Fake {
     fn ping(&self, ctx: CallContext) -> Result<(), ClientError> {
         self.record("Ping".to_owned(), ctx)
     }
-    fn register_gcv2(&self, ctx: CallContext, safe_point: u64, gc_life_time: i64) -> Result<(), ClientError> {
+    fn register_gcv2(
+        &self,
+        ctx: CallContext,
+        safe_point: u64,
+        gc_life_time: i64,
+    ) -> Result<(), ClientError> {
         self.record(format!("RegisterGCV2({safe_point}, {gc_life_time})"), ctx)
     }
     fn recycle_gcv2(&self, ctx: CallContext, safe_point: u64) -> Result<(), ClientError> {
@@ -53,16 +58,32 @@ impl Client for Fake {
     fn update_gc_life_time(&self, ctx: CallContext, gc_life_time: i64) -> Result<(), ClientError> {
         self.record(format!("UpdateGCLifeTime({gc_life_time})"), ctx)
     }
-    fn register_ttl_task(&self, ctx: CallContext, table_id: i64, ttl_job_enable: bool) -> Result<(), ClientError> {
-        self.record(format!("RegisterTTLTask({table_id}, {ttl_job_enable})"), ctx)
+    fn register_ttl_task(
+        &self,
+        ctx: CallContext,
+        table_id: i64,
+        ttl_job_enable: bool,
+    ) -> Result<(), ClientError> {
+        self.record(
+            format!("RegisterTTLTask({table_id}, {ttl_job_enable})"),
+            ctx,
+        )
     }
     fn delete_ttl_table_info(&self, ctx: CallContext, table_id: i64) -> Result<(), ClientError> {
         self.record(format!("DeleteTTLTableInfo({table_id})"), ctx)
     }
-    fn recycle_ttl_task(&self, ctx: CallContext, completed_job_create_time: u64) -> Result<(), ClientError> {
+    fn recycle_ttl_task(
+        &self,
+        ctx: CallContext,
+        completed_job_create_time: u64,
+    ) -> Result<(), ClientError> {
         self.record(format!("RecycleTTLTask({completed_job_create_time})"), ctx)
     }
-    fn update_ttl_job_enable(&self, ctx: CallContext, ttl_job_enable: bool) -> Result<(), ClientError> {
+    fn update_ttl_job_enable(
+        &self,
+        ctx: CallContext,
+        ttl_job_enable: bool,
+    ) -> Result<(), ClientError> {
         self.record(format!("UpdateTTLJobEnable({ttl_job_enable})"), ctx)
     }
     fn register_auto_analyze(&self, ctx: CallContext, task_id: u64) -> Result<(), ClientError> {
@@ -74,9 +95,22 @@ impl Client for Fake {
 }
 
 fn manager(role: &str, fail: Option<&'static str>) -> (Box<dyn Manager>, Arc<FakeClient>) {
-    let fake = Arc::new(FakeClient { fail, ..Default::default() });
-    let meta = KeyspaceMeta { name: "ks".to_owned(), ..Default::default() };
-    (new_manager_with_client(Box::new(Fake(Arc::clone(&fake))), ExternalWorkloadRole(role.to_owned()), meta), fake)
+    let fake = Arc::new(FakeClient {
+        fail,
+        ..Default::default()
+    });
+    let meta = KeyspaceMeta {
+        name: "ks".to_owned(),
+        ..Default::default()
+    };
+    (
+        new_manager_with_client(
+            Box::new(Fake(Arc::clone(&fake))),
+            ExternalWorkloadRole(role.to_owned()),
+            meta,
+        ),
+        fake,
+    )
 }
 
 #[test]
@@ -100,7 +134,12 @@ fn test_role_predicates_dedicated() {
         let mgr = Some(mgr.as_ref());
         assert!(is_enabled(mgr));
         assert_eq!(
-            [is_master(mgr), is_gcv2_worker(mgr), is_ttl_task_worker(mgr), is_auto_analyze_worker(mgr)],
+            [
+                is_master(mgr),
+                is_gcv2_worker(mgr),
+                is_ttl_task_worker(mgr),
+                is_auto_analyze_worker(mgr)
+            ],
             expected,
             "{role}"
         );
@@ -116,17 +155,28 @@ fn test_abort_gcv2_for_upgrade() {
 
     let (mgr, fake) = manager(ROLE_GCV2_WORKER, None);
     assert_eq!(abort_gcv2_for_upgrade(Some(mgr.as_ref())), Ok(true));
-    assert_eq!(fake.calls.lock().unwrap()[0].0, format!("RecycleGCV2({})", u64::MAX));
+    assert_eq!(
+        fake.calls.lock().unwrap()[0].0,
+        format!("RecycleGCV2({})", u64::MAX)
+    );
 
     let (mgr, _) = manager(ROLE_GCV2_WORKER, Some("boom"));
-    assert_eq!(abort_gcv2_for_upgrade(Some(mgr.as_ref())).unwrap_err().to_string(), "boom");
+    assert_eq!(
+        abort_gcv2_for_upgrade(Some(mgr.as_ref()))
+            .unwrap_err()
+            .to_string(),
+        "boom"
+    );
 }
 
 #[test]
 fn test_new_manager_disabled_and_nil_meta() {
     let disabled = ExternalWorkload::default();
     assert!(new_manager(None, &disabled, None).unwrap().is_none());
-    let enabled = ExternalWorkload { enable: true, ..Default::default() };
+    let enabled = ExternalWorkload {
+        enable: true,
+        ..Default::default()
+    };
     assert_eq!(
         new_manager(None, &enabled, None).err().unwrap().to_string(),
         "external workload controller requires a non-nil keyspace meta"
@@ -155,19 +205,39 @@ fn test_manager_methods_set_deadline_and_metrics() {
     mgr.close().unwrap();
 
     let calls = fake.calls.lock().unwrap();
-    let labelled = |worker_type, action| Some(CallLabels { worker_type, action });
+    let labelled = |worker_type, action| {
+        Some(CallLabels {
+            worker_type,
+            action,
+        })
+    };
     let expected = [
         ("RegisterGCV2(0, 600)".to_owned(), labelled("gcv2", "init")),
-        (format!("RecycleGCV2({})", u64::MAX), labelled("gcv2", "abort")),
-        ("RegisterGCV2(42, 600)".to_owned(), labelled("gcv2", "register")),
+        (
+            format!("RecycleGCV2({})", u64::MAX),
+            labelled("gcv2", "abort"),
+        ),
+        (
+            "RegisterGCV2(42, 600)".to_owned(),
+            labelled("gcv2", "register"),
+        ),
         ("RecycleGCV2(42)".to_owned(), labelled("gcv2", "recycle")),
         ("UpdateGCLifeTime(600)".to_owned(), None),
-        ("RegisterTTLTask(9, true)".to_owned(), labelled("ttl", "register")),
+        (
+            "RegisterTTLTask(9, true)".to_owned(),
+            labelled("ttl", "register"),
+        ),
         ("DeleteTTLTableInfo(9)".to_owned(), None),
         ("RecycleTTLTask(100)".to_owned(), labelled("ttl", "recycle")),
         ("UpdateTTLJobEnable(false)".to_owned(), None),
-        ("RegisterAutoAnalyze(5)".to_owned(), labelled("auto-analyze", "register")),
-        ("RecycleAutoAnalyze(5)".to_owned(), labelled("auto-analyze", "recycle")),
+        (
+            "RegisterAutoAnalyze(5)".to_owned(),
+            labelled("auto-analyze", "register"),
+        ),
+        (
+            "RecycleAutoAnalyze(5)".to_owned(),
+            labelled("auto-analyze", "recycle"),
+        ),
     ];
     assert_eq!(calls.len(), expected.len());
     for ((call, ctx), (want_call, want_labels)) in calls.iter().zip(&expected) {

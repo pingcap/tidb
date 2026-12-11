@@ -16,15 +16,15 @@
 //! transport, not only client-rust's separate mocktikv implementation.
 
 // Runs on jemalloc, as the server binary does.
-use tidb_jemalloc as _;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
 use std::time::Duration;
+use tidb_jemalloc as _;
 use tidb_kv::driver::tikv_store::TikvStore;
-use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
 use tidb_kv::Key;
+use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
 use tidb_unistore::mock::StorePdClient;
 use tikv_client::proto::kvrpcpb;
 use tikv_client::TimestampExt;
@@ -56,7 +56,10 @@ impl Store {
         }
     }
     /// Go `store.Begin()`: a transaction at a fresh oracle timestamp.
-    fn begin(&self, pessimistic: bool) -> tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient> {
+    fn begin(
+        &self,
+        pessimistic: bool,
+    ) -> tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient> {
         let options = if pessimistic {
             tikv_client::TransactionOptions::new_pessimistic()
         } else {
@@ -66,7 +69,10 @@ impl Store {
             .tikv_store
             .block_on(self.tikv_store.store().begin_with_options(options))
             .unwrap();
-        tidb_store_driver_txn::transaction::client::TikvTxn::new_tikv_txn(&self.tikv_store, transaction)
+        tidb_store_driver_txn::transaction::client::TikvTxn::new_tikv_txn(
+            &self.tikv_store,
+            transaction,
+        )
     }
     fn facade(&self) -> tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient> {
         tidb_store_driver_txn::transaction::client::TikvTxn::new_opened(
@@ -157,7 +163,16 @@ fn shared_engine_detects_first_committer_wins() {
         .set(Key::from(b"a".to_vec()), b"second".to_vec())
         .unwrap();
     second.kv_commit().unwrap();
-    let error = first.commit_mutations(Vec::new(), &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(5)).0).unwrap_err();
+    let error = first
+        .commit_mutations(
+            Vec::new(),
+            &tidb_gocontext::Context::with_timeout(
+                &tidb_gocontext::Context::background(),
+                Duration::from_secs(5),
+            )
+            .0,
+        )
+        .unwrap_err();
     assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*error)), "{error}");
     assert_eq!(store.get(b"a"), Some(b"second".to_vec()));
 }
@@ -167,24 +182,41 @@ fn shared_engine_owns_pessimistic_locks_until_transaction_end() {
     let store = Store::new();
     let key = Key::from(b"a".to_vec());
     let mut writer = store.begin(true);
-    writer.lock_keys(
-        &mut tikv_client::kv::LockContext::new(writer.start_ts(), i64::MAX, std::time::SystemTime::now()),
-        &[key.clone()].map(|key| key.as_bytes().to_vec()),
-    ).unwrap();
+    writer
+        .lock_keys(
+            &mut tikv_client::kv::LockContext::new(
+                writer.start_ts(),
+                i64::MAX,
+                std::time::SystemTime::now(),
+            ),
+            &[key.clone()].map(|key| key.as_bytes().to_vec()),
+        )
+        .unwrap();
     writer.set(key.clone(), b"committed".to_vec()).unwrap();
     writer.kv_commit().unwrap();
     assert_eq!(store.get(b"a"), Some(b"committed".to_vec()));
     let mut writer = store.begin(true);
-    writer.lock_keys(
-        &mut tikv_client::kv::LockContext::new(writer.start_ts(), i64::MAX, std::time::SystemTime::now()),
-        &[key.clone()].map(|key| key.as_bytes().to_vec()),
-    ).unwrap();
+    writer
+        .lock_keys(
+            &mut tikv_client::kv::LockContext::new(
+                writer.start_ts(),
+                i64::MAX,
+                std::time::SystemTime::now(),
+            ),
+            &[key.clone()].map(|key| key.as_bytes().to_vec()),
+        )
+        .unwrap();
     writer.kv_rollback().unwrap();
     let mut next = store.begin(true);
     next.lock_keys(
-        &mut tikv_client::kv::LockContext::new(next.start_ts(), i64::MAX, std::time::SystemTime::now()),
+        &mut tikv_client::kv::LockContext::new(
+            next.start_ts(),
+            i64::MAX,
+            std::time::SystemTime::now(),
+        ),
         &[key].map(|key| key.as_bytes().to_vec()),
-    ).unwrap();
+    )
+    .unwrap();
     next.kv_rollback().unwrap();
 }
 
@@ -240,8 +272,20 @@ fn shared_engine_never_rolls_back_an_ambiguous_primary() {
     txn.set(Key::from(b"a".to_vec()), b"committed".to_vec())
         .unwrap();
     // Go `ToTiDBErr`'s `ErrResultUndetermined`.
-    let error = txn.commit_mutations(Vec::new(), &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(5)).0).unwrap_err();
-    assert!(tidb_terror::ERR_RESULT_UNDETERMINED.equal(Some(&*error)), "{error}");
+    let error = txn
+        .commit_mutations(
+            Vec::new(),
+            &tidb_gocontext::Context::with_timeout(
+                &tidb_gocontext::Context::background(),
+                Duration::from_secs(5),
+            )
+            .0,
+        )
+        .unwrap_err();
+    assert!(
+        tidb_terror::ERR_RESULT_UNDETERMINED.equal(Some(&*error)),
+        "{error}"
+    );
     assert_eq!(store.get(b"a"), Some(b"committed".to_vec()));
     assert_eq!(rollbacks.load(Ordering::SeqCst), 0);
 }
@@ -250,7 +294,10 @@ fn shared_engine_never_rolls_back_an_ambiguous_primary() {
 fn store_facade_cancellation_before_dispatch_does_not_publish() {
     use tidb_kv::transaction::BufferMutation;
     let store = Store::new();
-    let (call, cancel) = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(1));
+    let (call, cancel) = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(1),
+    );
     cancel.cancel();
     let txn = store.facade();
     // Go's committer fails the prewrite on the cancelled context: a
@@ -275,9 +322,7 @@ fn shared_engine_fast_commit_permissions_preserve_results() {
     {
         let mut txn = store.begin(false);
         txn.kv_txn.inner_mut().set_enable_one_pc(one_pc);
-        txn.kv_txn
-            .inner_mut()
-            .set_enable_async_commit(async_commit);
+        txn.kv_txn.inner_mut().set_enable_async_commit(async_commit);
         let key = format!("key{i}").into_bytes();
         txn.set(Key::from(key.clone()), b"value".to_vec()).unwrap();
         txn.kv_commit().unwrap();
@@ -293,9 +338,14 @@ fn shared_engine_statement_cleanup_retains_ordinary_pessimistic_locks() {
     let mut txn = store.begin(true);
     let key = Key::from(b"a".to_vec());
     txn.lock_keys(
-        &mut tikv_client::kv::LockContext::new(txn.start_ts(), i64::MAX, std::time::SystemTime::now()),
+        &mut tikv_client::kv::LockContext::new(
+            txn.start_ts(),
+            i64::MAX,
+            std::time::SystemTime::now(),
+        ),
         &[key.clone()].map(|key| key.as_bytes().to_vec()),
-    ).unwrap();
+    )
+    .unwrap();
     let stage = txn.staging();
     txn.set(key.clone(), b"discarded".to_vec()).unwrap();
     txn.cleanup(stage);
@@ -311,9 +361,14 @@ fn shared_engine_fair_statement_cancel_keeps_prior_locks() {
     let prior = Key::from(b"a".to_vec());
     let current = Key::from(b"b".to_vec());
     txn.lock_keys(
-        &mut tikv_client::kv::LockContext::new(txn.start_ts(), i64::MAX, std::time::SystemTime::now()),
+        &mut tikv_client::kv::LockContext::new(
+            txn.start_ts(),
+            i64::MAX,
+            std::time::SystemTime::now(),
+        ),
         &[prior.clone()].map(|key| key.as_bytes().to_vec()),
-    ).unwrap();
+    )
+    .unwrap();
     txn.start_statement_locking();
     txn.lock_statement_keys(&[current], false, txn.start_ts(), -1, None)
         .unwrap();
@@ -326,7 +381,11 @@ fn shared_engine_fair_statement_cancel_keeps_prior_locks() {
 fn store_facade_preserves_snapshot_and_commit_timestamps() {
     use tidb_kv::transaction::BufferMutation;
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let old = store.facade();
     assert_eq!(old.snapshot_get(b"a", &call).unwrap().value, None);
     let writer = store.facade();
@@ -370,7 +429,11 @@ fn store_facade_preserves_schema_error_and_never_publishes_invalid_schema() {
     let outcome = txn
         .commit_mutations(
             vec![BufferMutation::set(b"a".to_vec(), b"invalid".to_vec()).unwrap()],
-            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0,
+            &tidb_gocontext::Context::with_timeout(
+                &tidb_gocontext::Context::background(),
+                Duration::from_secs(2),
+            )
+            .0,
         )
         .unwrap_err();
     // Go `checkSchemaValid` returns the checker's own error (8028).
@@ -387,22 +450,24 @@ fn store_facade_preserves_schema_error_and_never_publishes_invalid_schema() {
 fn store_facade_fair_retry_and_statement_cancel_keep_transaction_locks() {
     use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let mut txn = pessimistic(&store);
-    lock_keys_plain(&mut txn, &[b"prior".to_vec()], LockWaitTime::NoWait, &call)
-        .unwrap();
+    lock_keys_plain(&mut txn, &[b"prior".to_vec()], LockWaitTime::NoWait, &call).unwrap();
     txn.set_fair_locking(true);
-    lock_keys_plain(&mut txn, &[b"stale".to_vec()], LockWaitTime::NoWait, &call)
-        .unwrap();
+    lock_keys_plain(&mut txn, &[b"stale".to_vec()], LockWaitTime::NoWait, &call).unwrap();
     update_for_update_ts(&store, &mut txn);
-    lock_keys_plain(&mut txn, &[b"wanted".to_vec()], LockWaitTime::NoWait, &call)
-        .unwrap();
+    lock_keys_plain(&mut txn, &[b"wanted".to_vec()], LockWaitTime::NoWait, &call).unwrap();
     txn.finish_statement(true).unwrap();
     assert_eq!(
         txn.locked_keys(),
         vec![b"prior".to_vec(), b"wanted".to_vec()]
     );
-    lock_keys_plain(&mut txn,
+    lock_keys_plain(
+        &mut txn,
         &[b"cancelled".to_vec()],
         LockWaitTime::NoWait,
         &call,
@@ -420,21 +485,27 @@ fn store_facade_fair_retry_and_statement_cancel_keep_transaction_locks() {
 fn store_facade_lock_values_distinguish_missing_and_previously_locked_keys() {
     use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let mut txn = pessimistic(&store);
-    let result = lock_keys_rv(&mut txn,
-            &[b"missing".to_vec()],
-            LockWaitTime::NoWait,
-            &call,
-        )
-        .unwrap();
+    let result = lock_keys_rv(
+        &mut txn,
+        &[b"missing".to_vec()],
+        LockWaitTime::NoWait,
+        &call,
+    )
+    .unwrap();
     assert_eq!(result.values.get(b"missing".as_slice()), Some(&None));
-    let result = lock_keys_rv(&mut txn,
-            &[b"missing".to_vec()],
-            LockWaitTime::NoWait,
-            &call,
-        )
-        .unwrap();
+    let result = lock_keys_rv(
+        &mut txn,
+        &[b"missing".to_vec()],
+        LockWaitTime::NoWait,
+        &call,
+    )
+    .unwrap();
     assert!(result.values.is_empty(), "a held key returns no value");
     txn.rollback_statement_and_txn(&call).unwrap();
 }
@@ -442,7 +513,11 @@ fn store_facade_lock_values_distinguish_missing_and_previously_locked_keys() {
 #[test]
 fn store_facade_scan_regions_uses_actual_serving_responses() {
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let mut writer = store.begin(false);
     writer
         .set(Key::from(b"a".to_vec()), b"one".to_vec())
@@ -508,7 +583,11 @@ fn store_facade_scan_regions_serves_a_row_its_scan_found_locked() {
         "{commit:?}"
     );
 
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let mut txn = store.facade();
     let regions = txn.snapshot_scan_regions(b"a", b"z", &call).unwrap();
     assert_eq!(regions.len(), 1);
@@ -614,7 +693,11 @@ fn lock_keys_with(
     call: &tidb_gocontext::Context,
     return_values: bool,
 ) -> Result<tidb_kv::transaction::AcquiredLocks, Box<dyn std::error::Error + Send + Sync>> {
-    let mut lock_ctx = tidb_kv::LockCtx::new(txn.for_update_ts(), wait.lock_wait_time(), std::time::SystemTime::now());
+    let mut lock_ctx = tidb_kv::LockCtx::new(
+        txn.for_update_ts(),
+        wait.lock_wait_time(),
+        std::time::SystemTime::now(),
+    );
     if return_values {
         lock_ctx.init_return_values(keys.len());
     }
@@ -651,7 +734,9 @@ fn update_for_update_ts(
     timestamp
 }
 
-fn pessimistic(store: &Store) -> tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient> {
+fn pessimistic(
+    store: &Store,
+) -> tidb_store_driver_txn::transaction::client::TikvTxn<StorePdClient> {
     let mut transaction = store.facade();
     transaction.set_pessimistic(true);
     transaction
@@ -664,7 +749,11 @@ fn pessimistic(store: &Store) -> tidb_store_driver_txn::transaction::client::Tik
 fn every_read_and_the_prewrite_carry_the_transactions_one_start_ts() {
     use tidb_kv::transaction::BufferMutation;
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let (sent, recorder) = record_requests();
     let mut txn = store.facade();
     txn.add_rpc_interceptor(recorder);
@@ -705,7 +794,11 @@ fn every_read_and_the_prewrite_carry_the_transactions_one_start_ts() {
 fn a_commit_newer_than_the_start_ts_makes_the_prewrite_a_write_conflict() {
     use tidb_kv::transaction::BufferMutation;
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let loser = store.facade();
     assert_eq!(loser.snapshot_get(b"a", &call).unwrap().value, None);
     let winner = store.facade();
@@ -735,7 +828,11 @@ fn a_commit_newer_than_the_start_ts_makes_the_prewrite_a_write_conflict() {
 fn a_racing_commit_on_another_key_does_not_refuse_the_prewrite() {
     use tidb_kv::transaction::BufferMutation;
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let first = store.facade();
     assert_eq!(first.snapshot_get(b"a", &call).unwrap().value, None);
     let other = store.facade();
@@ -766,7 +863,11 @@ fn txn_resource_group_is_attached_to_prewrite_and_commit_rpc_contexts() {
     use tidb_kv::transaction::BufferMutation;
     use tidb_kv::TxnResourceGroup;
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let (sent, recorder) = record_requests();
     let mut txn = store.facade();
     txn.add_rpc_interceptor(recorder);
@@ -797,17 +898,16 @@ fn txn_resource_group_is_attached_to_pessimistic_lock_rpc_context() {
     use tidb_kv::transaction::LockWaitTime;
     use tidb_kv::TxnResourceGroup;
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let (sent, recorder) = record_requests();
     let mut txn = pessimistic(&store);
     txn.add_rpc_interceptor(recorder);
     txn.set_resource_group_name("analytics");
-    lock_keys_plain(&mut txn,
-        &[b"a".to_vec()],
-        LockWaitTime::AlwaysWait,
-        &call,
-    )
-    .unwrap();
+    lock_keys_plain(&mut txn, &[b"a".to_vec()], LockWaitTime::AlwaysWait, &call).unwrap();
     let sent = sent.lock().unwrap();
     assert!(!sent.locks.is_empty());
     for lock in &sent.locks {
@@ -824,7 +924,11 @@ fn txn_resource_group_is_attached_to_pessimistic_lock_rpc_context() {
 fn a_presumed_absent_key_carries_the_not_exists_assertion() {
     use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let (sent, recorder) = record_requests();
     let mut txn = pessimistic(&store);
     txn.add_rpc_interceptor(recorder);
@@ -832,7 +936,8 @@ fn a_presumed_absent_key_carries_the_not_exists_assertion() {
     // presumed `a` absent with its write (`SetPresumeKeyNotExists`).
     txn.mem_buffer()
         .update_flags(b"a", &[tikv_client::kv::FlagsOp::SetPresumeKeyNotExists]);
-    lock_keys_plain(&mut txn,
+    lock_keys_plain(
+        &mut txn,
         &[b"a".to_vec(), b"b".to_vec()],
         LockWaitTime::AlwaysWait,
         &call,
@@ -858,11 +963,16 @@ fn a_presumed_absent_key_carries_the_not_exists_assertion() {
 fn commit_declares_a_pessimistic_check_only_for_keys_it_actually_locked() {
     use tidb_kv::transaction::{BufferMutation, LockWaitTime};
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let (sent, recorder) = record_requests();
     let mut txn = pessimistic(&store);
     txn.add_rpc_interceptor(recorder);
-    lock_keys_plain(&mut txn,
+    lock_keys_plain(
+        &mut txn,
         &[b"locked".to_vec()],
         LockWaitTime::AlwaysWait,
         &call,
@@ -919,7 +1029,11 @@ fn commit_declares_a_pessimistic_check_only_for_keys_it_actually_locked() {
 fn a_returning_value_lock_carries_the_rows_answer() {
     use tidb_kv::transaction::{BufferMutation, LockWaitTime};
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     store
         .facade()
         .commit_mutations(
@@ -930,12 +1044,13 @@ fn a_returning_value_lock_carries_the_rows_answer() {
     let (sent, recorder) = record_requests();
     let mut txn = pessimistic(&store);
     txn.add_rpc_interceptor(recorder);
-    let acquired = lock_keys_rv(&mut txn,
-            &[b"row".to_vec(), b"absent".to_vec()],
-            LockWaitTime::AlwaysWait,
-            &call,
-        )
-        .unwrap();
+    let acquired = lock_keys_rv(
+        &mut txn,
+        &[b"row".to_vec(), b"absent".to_vec()],
+        LockWaitTime::AlwaysWait,
+        &call,
+    )
+    .unwrap();
     assert_eq!(
         acquired.values.get(b"row".as_slice()).map(|v| v.as_deref()),
         Some(Some(b"row-value".as_slice()))
@@ -960,11 +1075,16 @@ fn a_returning_value_lock_carries_the_rows_answer() {
 fn a_plain_lock_still_omits_return_values() {
     use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let (sent, recorder) = record_requests();
     let mut txn = pessimistic(&store);
     txn.add_rpc_interceptor(recorder);
-    lock_keys_plain(&mut txn,
+    lock_keys_plain(
+        &mut txn,
         &[b"row".to_vec()],
         LockWaitTime::AlwaysWait,
         &call,
@@ -980,7 +1100,11 @@ fn a_plain_lock_still_omits_return_values() {
 #[test]
 fn snapshot_read_options_reach_native_requests_and_reset() {
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let (sent, recorder) = record_requests();
     let mut txn = store.facade();
     txn.add_rpc_interceptor(recorder);
@@ -1025,7 +1149,11 @@ fn snapshot_read_options_reach_native_requests_and_reset() {
 #[test]
 fn reader_snapshot_runtime_stats_collect_only_while_installed() {
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let mut txn = store.facade();
     let stats = Arc::new(tikv_client::SnapshotRuntimeStats::default());
     txn.set_snapshot_read_options(&tidb_kv::SnapshotReadOptions {
@@ -1059,14 +1187,23 @@ fn reader_snapshot_runtime_stats_collect_only_while_installed() {
 fn nowait_fails_immediately_rather_than_queueing_behind_a_live_owner() {
     use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(5)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(5),
+    )
+    .0;
     let mut owner = pessimistic(&store);
-    lock_keys_plain(&mut owner, &[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
-        .unwrap();
+    lock_keys_plain(
+        &mut owner,
+        &[b"k".to_vec()],
+        LockWaitTime::AlwaysWait,
+        &call,
+    )
+    .unwrap();
     let mut waiter = pessimistic(&store);
     let started = std::time::Instant::now();
-    let failure = lock_keys_plain(&mut waiter, &[b"k".to_vec()], LockWaitTime::NoWait, &call)
-        .unwrap_err();
+    let failure =
+        lock_keys_plain(&mut waiter, &[b"k".to_vec()], LockWaitTime::NoWait, &call).unwrap_err();
     // Go `ToTiDBErr`'s `ErrLockAcquireFailAndNoWaitSet`.
     assert!(
         tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.equal(Some(&*failure)),
@@ -1083,19 +1220,32 @@ fn nowait_fails_immediately_rather_than_queueing_behind_a_live_owner() {
 fn an_exhausted_lock_wait_budget_reports_a_timeout() {
     use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(5)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(5),
+    )
+    .0;
     let mut owner = pessimistic(&store);
-    lock_keys_plain(&mut owner, &[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
-        .unwrap();
+    lock_keys_plain(
+        &mut owner,
+        &[b"k".to_vec()],
+        LockWaitTime::AlwaysWait,
+        &call,
+    )
+    .unwrap();
     let mut waiter = pessimistic(&store);
-    let failure = lock_keys_plain(&mut waiter,
-            &[b"k".to_vec()],
-            LockWaitTime::Timeout(Duration::from_millis(100)),
-            &call,
-        )
-        .unwrap_err();
+    let failure = lock_keys_plain(
+        &mut waiter,
+        &[b"k".to_vec()],
+        LockWaitTime::Timeout(Duration::from_millis(100)),
+        &call,
+    )
+    .unwrap_err();
     // Go `ToTiDBErr`'s `ErrLockWaitTimeout`.
-    assert!(tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT.equal(Some(&*failure)), "{failure}");
+    assert!(
+        tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT.equal(Some(&*failure)),
+        "{failure}"
+    );
     waiter.rollback_statement_and_txn(&call).unwrap();
     owner.rollback_statement_and_txn(&call).unwrap();
 }
@@ -1107,7 +1257,11 @@ fn an_exhausted_lock_wait_budget_reports_a_timeout() {
 fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
     use tidb_kv::transaction::{BufferMutation, LockWaitTime};
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(5)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(5),
+    )
+    .0;
     let mut txn = pessimistic(&store);
     store
         .facade()
@@ -1116,12 +1270,15 @@ fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
             &call,
         )
         .unwrap();
-    let failure = lock_keys_rv(&mut txn, &[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
-        .unwrap_err();
-    assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*failure)), "{failure}");
+    let failure =
+        lock_keys_rv(&mut txn, &[b"k".to_vec()], LockWaitTime::AlwaysWait, &call).unwrap_err();
+    assert!(
+        tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*failure)),
+        "{failure}"
+    );
     update_for_update_ts(&store, &mut txn);
-    let acquired = lock_keys_rv(&mut txn, &[b"k".to_vec()], LockWaitTime::AlwaysWait, &call)
-        .unwrap();
+    let acquired =
+        lock_keys_rv(&mut txn, &[b"k".to_vec()], LockWaitTime::AlwaysWait, &call).unwrap();
     assert_eq!(
         acquired.values.get(b"k".as_slice()).map(|v| v.as_deref()),
         Some(Some(b"newer".as_slice()))
@@ -1137,17 +1294,32 @@ fn a_write_conflict_is_statement_scoped_and_a_newer_timestamp_retries() {
 fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
     use tidb_kv::transaction::LockWaitTime;
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(10)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(10),
+    )
+    .0;
     let mut first = pessimistic(&store);
     let mut second = pessimistic(&store);
-    lock_keys_plain(&mut first, &[b"k1".to_vec()], LockWaitTime::AlwaysWait, &call)
-        .unwrap();
-    lock_keys_plain(&mut second, &[b"k2".to_vec()], LockWaitTime::AlwaysWait, &call)
-        .unwrap();
+    lock_keys_plain(
+        &mut first,
+        &[b"k1".to_vec()],
+        LockWaitTime::AlwaysWait,
+        &call,
+    )
+    .unwrap();
+    lock_keys_plain(
+        &mut second,
+        &[b"k2".to_vec()],
+        LockWaitTime::AlwaysWait,
+        &call,
+    )
+    .unwrap();
     let waiter = std::thread::spawn({
         let call = call.clone();
         move || {
-            let result = lock_keys_plain(&mut first,
+            let result = lock_keys_plain(
+                &mut first,
                 &[b"k2".to_vec()],
                 LockWaitTime::AlwaysWait,
                 &call,
@@ -1157,8 +1329,13 @@ fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
     });
     // The first transaction waits on k2 before the second closes the cycle.
     std::thread::sleep(Duration::from_millis(200));
-    let failure = lock_keys_plain(&mut second, &[b"k1".to_vec()], LockWaitTime::AlwaysWait, &call)
-        .unwrap_err();
+    let failure = lock_keys_plain(
+        &mut second,
+        &[b"k1".to_vec()],
+        LockWaitTime::AlwaysWait,
+        &call,
+    )
+    .unwrap_err();
     // Go `errors.Cause(err).(*tikverr.ErrDeadlock)`.
     assert!(
         tikv_client::error::chain(&*failure).any(|e| e.is::<tikv_client::DeadlockError>()),
@@ -1169,8 +1346,13 @@ fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
     let woken = result.unwrap_err();
     assert!(tidb_kv::ERR_WRITE_CONFLICT.equal(Some(&*woken)), "{woken}");
     update_for_update_ts(&store, &mut first);
-    lock_keys_plain(&mut first, &[b"k2".to_vec()], LockWaitTime::AlwaysWait, &call)
-        .unwrap();
+    lock_keys_plain(
+        &mut first,
+        &[b"k2".to_vec()],
+        LockWaitTime::AlwaysWait,
+        &call,
+    )
+    .unwrap();
     first.rollback_statement_and_txn(&call).unwrap();
 }
 
@@ -1180,24 +1362,35 @@ fn a_detected_deadlock_aborts_the_statement_that_closes_the_cycle() {
 /// type (`txn.SetOption(kv.RequestSourceType, ...)`).
 #[test]
 fn store_facade_requests_carry_the_transactions_request_source() {
-    use tidb_store_driver_txn::session_commit_protocol::{bootstrap_commit_protocol, SessionTransactionOptions};
     use tidb_kv::transaction::BufferMutation;
+    use tidb_store_driver_txn::session_commit_protocol::{
+        bootstrap_commit_protocol, SessionTransactionOptions,
+    };
     use tikv_client::proto::kvrpcpb::PrewriteRequest;
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let prewrite_source = |statement_type: Option<&str>, key: &[u8]| {
         let sources = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = sources.clone();
         let mut writer = store.facade();
-        writer.add_rpc_interceptor(tikv_client::new_rpc_interceptor("request-source", move |_, request, next| {
-            if let Some(prewrite) = request.as_any().downcast_ref::<PrewriteRequest>() {
-                observed
-                    .lock()
-                    .unwrap()
-                    .push(prewrite.context.as_ref().map(|context| context.request_source.clone()));
-            }
-            Box::pin(async move { next().await })
-        }));
+        writer.add_rpc_interceptor(tikv_client::new_rpc_interceptor(
+            "request-source",
+            move |_, request, next| {
+                if let Some(prewrite) = request.as_any().downcast_ref::<PrewriteRequest>() {
+                    observed.lock().unwrap().push(
+                        prewrite
+                            .context
+                            .as_ref()
+                            .map(|context| context.request_source.clone()),
+                    );
+                }
+                Box::pin(async move { next().await })
+            },
+        ));
         let kv_context = tidb_kv::StatementKvContextCell::default();
         SessionTransactionOptions::from(bootstrap_commit_protocol())
             .with_request_source(tidb_kv::RequestSource {
@@ -1214,13 +1407,18 @@ fn store_facade_requests_carry_the_transactions_request_source() {
             });
         }
         writer
-            .commit_mutations(vec![BufferMutation::set(key.to_vec(), b"v".to_vec()).unwrap()], &call)
+            .commit_mutations(
+                vec![BufferMutation::set(key.to_vec(), b"v".to_vec()).unwrap()],
+                &call,
+            )
             .unwrap();
         let sources = sources.lock().unwrap().clone();
         assert!(!sources.is_empty(), "the commit prewrote");
         sources
     };
-    assert!(prewrite_source(None, b"a").iter().all(|source| source.as_deref() == Some("internal_ddl")));
+    assert!(prewrite_source(None, b"a")
+        .iter()
+        .all(|source| source.as_deref() == Some("internal_ddl")));
     assert!(prewrite_source(Some("ddl_add_index"), b"b")
         .iter()
         .all(|source| source.as_deref() == Some("internal_ddl_add_index")));
@@ -1230,26 +1428,35 @@ fn store_facade_requests_carry_the_transactions_request_source() {
 /// statement kv context carries reaches the transaction's requests.
 #[test]
 fn store_facade_requests_carry_the_published_resource_group() {
-    use tidb_store_driver_txn::session_commit_protocol::{bootstrap_commit_protocol, SessionTransactionOptions};
     use tidb_kv::transaction::BufferMutation;
+    use tidb_store_driver_txn::session_commit_protocol::{
+        bootstrap_commit_protocol, SessionTransactionOptions,
+    };
     use tikv_client::proto::kvrpcpb::PrewriteRequest;
     let store = Store::new();
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(2),
+    )
+    .0;
     let groups = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed = groups.clone();
     let mut writer = store.facade();
-    writer.add_rpc_interceptor(tikv_client::new_rpc_interceptor("resource-group", move |_, request, next| {
-        if let Some(prewrite) = request.as_any().downcast_ref::<PrewriteRequest>() {
-            observed.lock().unwrap().push(
-                prewrite
-                    .context
-                    .as_ref()
-                    .and_then(|context| context.resource_control_context.as_ref())
-                    .map(|control| control.resource_group_name.clone()),
-            );
-        }
-        Box::pin(async move { next().await })
-    }));
+    writer.add_rpc_interceptor(tikv_client::new_rpc_interceptor(
+        "resource-group",
+        move |_, request, next| {
+            if let Some(prewrite) = request.as_any().downcast_ref::<PrewriteRequest>() {
+                observed.lock().unwrap().push(
+                    prewrite
+                        .context
+                        .as_ref()
+                        .and_then(|context| context.resource_control_context.as_ref())
+                        .map(|control| control.resource_group_name.clone()),
+                );
+            }
+            Box::pin(async move { next().await })
+        },
+    ));
     let kv_context = tidb_kv::StatementKvContextCell::default();
     SessionTransactionOptions::from(bootstrap_commit_protocol())
         .with_statement_kv_context(kv_context.clone())
@@ -1259,9 +1466,17 @@ fn store_facade_requests_carry_the_published_resource_group() {
         ..tidb_kv::StatementKvContext::default()
     });
     writer
-        .commit_mutations(vec![BufferMutation::set(b"rg".to_vec(), b"v".to_vec()).unwrap()], &call)
+        .commit_mutations(
+            vec![BufferMutation::set(b"rg".to_vec(), b"v".to_vec()).unwrap()],
+            &call,
+        )
         .unwrap();
     let groups = groups.lock().unwrap().clone();
-    assert!(!groups.is_empty() && groups.iter().all(|group| group.as_deref() == Some("rg_ddl")), "{groups:?}");
+    assert!(
+        !groups.is_empty()
+            && groups
+                .iter()
+                .all(|group| group.as_deref() == Some("rg_ddl")),
+        "{groups:?}"
+    );
 }
-

@@ -17,8 +17,8 @@
 
 use super::*;
 use tidb_planner_core_operator_physicalop::{
-    BasePhysicalPlan, PhysicalHashJoin, PhysicalIndexLookUpReader, PhysicalIndexScan, PhysicalSelection,
-    PhysicalTableReader, PhysicalTableScan,
+    BasePhysicalPlan, PhysicalHashJoin, PhysicalIndexLookUpReader, PhysicalIndexScan,
+    PhysicalSelection, PhysicalTableReader, PhysicalTableScan,
 };
 
 fn node(id: i32, tp: &str, children: Vec<PhysicalPlan>) -> BasePhysicalPlan {
@@ -28,7 +28,10 @@ fn node(id: i32, tp: &str, children: Vec<PhysicalPlan>) -> BasePhysicalPlan {
 }
 
 fn table_scan(id: i32) -> PhysicalPlan {
-    PhysicalPlan::TableScan(PhysicalTableScan { base: node(id, "TableFullScan", Vec::new()), ..Default::default() })
+    PhysicalPlan::TableScan(PhysicalTableScan {
+        base: node(id, "TableFullScan", Vec::new()),
+        ..Default::default()
+    })
 }
 
 fn plan() -> PhysicalPlan {
@@ -90,16 +93,28 @@ fn flatten_physical_plan_keeps_preorder_children_tasks_and_labels() {
     assert_eq!(main[1].children_idx, vec![2]);
     for op in &main[2..4] {
         assert!(!op.is_root);
-        assert_eq!((op.store_type, op.req_type), (StoreType::TiKv, ReadReqType::Cop));
+        assert_eq!(
+            (op.store_type, op.req_type),
+            (StoreType::TiKv, ReadReqType::Cop)
+        );
         assert_eq!(op.label, FlatOperatorLabel::Empty);
     }
     assert_eq!(main[2].children_idx, vec![3]);
     // The index lookup's build and probe requests; the probe is the inner
     // lookup child.
     assert_eq!(main[4].children_idx, vec![5, 6]);
-    assert_eq!((main[5].label, main[5].is_inl_probe_child), (FlatOperatorLabel::BuildSide, false));
-    assert_eq!((main[6].label, main[6].is_inl_probe_child), (FlatOperatorLabel::ProbeSide, true));
-    assert_eq!(main.iter().map(|op| op.depth).collect::<Vec<_>>(), vec![0, 1, 2, 3, 1, 2, 2]);
+    assert_eq!(
+        (main[5].label, main[5].is_inl_probe_child),
+        (FlatOperatorLabel::BuildSide, false)
+    );
+    assert_eq!(
+        (main[6].label, main[6].is_inl_probe_child),
+        (FlatOperatorLabel::ProbeSide, true)
+    );
+    assert_eq!(
+        main.iter().map(|op| op.depth).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 1, 2, 2]
+    );
     assert!(flat.ctes.is_empty() && flat.scalar_sub_queries.is_empty());
 
     // buildSideFirst puts the build side first instead.

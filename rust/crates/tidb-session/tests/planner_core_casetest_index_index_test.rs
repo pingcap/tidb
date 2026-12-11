@@ -69,7 +69,9 @@ fn test_index_prune_with_shared_clustered_prefix() {
     let _prune = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/planner/core/rule/InjectCheckForIndexPrune",
         move |paths| {
-            let paths = paths.downcast_mut::<Vec<tidb_planner_util::path::AccessPath>>().expect("the kept paths");
+            let paths = paths
+                .downcast_mut::<Vec<tidb_planner_util::path::AccessPath>>()
+                .expect("the kept paths");
             let mut names = Vec::new();
             let mut relevant = false;
             for path in paths.iter() {
@@ -97,7 +99,11 @@ fn test_index_prune_with_shared_clustered_prefix() {
     let mut run_query = |sql: &str| -> Vec<String> {
         *kept_indexes.lock().unwrap() = None;
         tk.must_query(sql);
-        kept_indexes.lock().unwrap().take().unwrap_or_else(|| panic!("prune callback did not fire for: {sql}"))
+        kept_indexes
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| panic!("prune callback did not fire for: {sql}"))
     };
 
     // Predicates on obj_type_id/num1/num3 plus ORDER BY label: only indexes
@@ -129,15 +135,28 @@ fn test_index_prune_with_shared_clustered_prefix() {
 
     // Nothing interesting beyond the tenant prefix and no covering index: the
     // clustered table path serves the query alone; all indexes are pruned.
-    assert!(run_query("explain format = 'plan_tree' select payload from tenant_obj where tenant_ws = 'w1'").is_empty());
+    assert!(run_query(
+        "explain format = 'plan_tree' select payload from tenant_obj where tenant_ws = 'w1'"
+    )
+    .is_empty());
 
     // The null-safe equality <=> binds the tenant prefix exactly as = does (the
     // ranger builds the same access range), so the same all-pruned outcome holds.
-    assert!(run_query("explain format = 'plan_tree' select payload from tenant_obj where tenant_ws <=> 'w1'").is_empty());
+    assert!(run_query(
+        "explain format = 'plan_tree' select payload from tenant_obj where tenant_ws <=> 'w1'"
+    )
+    .is_empty());
 
     // Without an equality on tenant_ws there is no discount: indexes covering
     // the predicate column are kept as before.
-    let kept = run_query("explain format = 'plan_tree' select label from tenant_obj where num1 = 1");
-    assert!(kept.iter().any(|name| name == "ix_tenant_num1"), "kept: {kept:?}");
-    assert!(kept.iter().all(|name| !name.starts_with("ix_tenant_txt")), "kept: {kept:?}");
+    let kept =
+        run_query("explain format = 'plan_tree' select label from tenant_obj where num1 = 1");
+    assert!(
+        kept.iter().any(|name| name == "ix_tenant_num1"),
+        "kept: {kept:?}"
+    );
+    assert!(
+        kept.iter().all(|name| !name.starts_with("ix_tenant_txt")),
+        "kept: {kept:?}"
+    );
 }

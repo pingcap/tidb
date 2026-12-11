@@ -133,7 +133,10 @@ fn test_select_for_update_no_wait() {
     assert!(err.is_err());
     tk2.must_exec("select * from tk where c1 = 1 for update nowait");
     tk2.must_exec("commit");
-    tk.check("select * from tk where c1 >= 2 for update", &["2 2", "3 4", "4 4", "5 5"]);
+    tk.check(
+        "select * from tk where c1 >= 2 for update",
+        &["2 2", "3 4", "4 4", "5 5"],
+    );
     tk.must_exec("commit");
     tk.must_exec("begin pessimistic");
     tk.must_exec("update tk set c2 = c2 + 10 where c1 > 3");
@@ -142,7 +145,10 @@ fn test_select_for_update_no_wait() {
     assert!(err.is_err());
     tk3.must_exec("select * from tk where c1 = 1 for update nowait");
     tk.must_exec("commit");
-    tk3.check("select * from tk where c1 > 3 for update nowait", &["4 14", "5 15"]);
+    tk3.check(
+        "select * from tk where c1 > 3 for update nowait",
+        &["4 14", "5 15"],
+    );
     tk3.must_exec("commit");
     tk3.must_exec("begin pessimistic");
     tk3.must_exec("delete from tk where c1 <= 2");
@@ -150,7 +156,10 @@ fn test_select_for_update_no_wait() {
     let err = tk.exec("select * from tk where c1 = 1 for update nowait");
     assert!(err.is_err());
     tk3.must_exec("commit");
-    tk.check("select * from tk where c1 > 1 for update nowait", &["3 4", "4 14", "5 15"]);
+    tk.check(
+        "select * from tk where c1 > 1 for update nowait",
+        &["3 4", "4 14", "5 15"],
+    );
     tk.must_exec("update tk set c2 = c2 + 1 where c1 = 5");
     tk2.must_exec("begin pessimistic");
     let err = tk2.exec("select * from tk where c1 = 5 for update nowait");
@@ -196,7 +205,10 @@ fn test_batch_point_get_write_conflict() {
     tk1.must_exec("begin pessimistic");
     tk1.check("select * from t where i = 1", &["1 1"]);
     tk.must_exec("update t set c = c + 1");
-    tk1.check("select * from t where i in (1, 3) for update", &["1 2", "3 4"]);
+    tk1.check(
+        "select * from t where i in (1, 3) for update",
+        &["1 2", "3 4"],
+    );
     tk1.must_exec("commit");
 }
 
@@ -257,9 +269,15 @@ fn test_non_auto_commit_with_pessimistic_mode() {
     tk.must_exec("commit");
     tk2.must_exec("insert into t1 values(3, 1)");
     tk.must_exec("set tx_isolation = 'read-committed'");
-    tk.check("select * from t1 where c2 = 1 for update", &["1 1", "2 1", "3 1"]);
+    tk.check(
+        "select * from t1 where c2 = 1 for update",
+        &["1 1", "2 1", "3 1"],
+    );
     tk2.must_exec("insert into t1 values(4, 1)");
-    tk.check("select * from t1 where c2 = 1 for update", &["1 1", "2 1", "3 1", "4 1"]);
+    tk.check(
+        "select * from t1 where c2 = 1 for update",
+        &["1 1", "2 1", "3 1", "4 1"],
+    );
     tk.must_exec("commit");
 }
 
@@ -302,7 +320,10 @@ fn test_batch_point_get_already_locked() {
     tk.must_exec("insert t values (1, 1, 1), (2, 2, 2)");
     tk.must_exec("begin pessimistic");
     tk.check("select * from t where c1 > 1 for update", &["2 2 2"]);
-    tk.check("select * from t where (c1, c2) in ((2,2)) for update", &["2 2 2"]);
+    tk.check(
+        "select * from t where (c1, c2) in ((2,2)) for update",
+        &["2 2 2"],
+    );
     tk.must_exec("commit");
 }
 
@@ -315,7 +336,9 @@ fn test_rc_sub_query() {
     tk.must_exec("use test");
     tk2.must_exec("use test");
     tk.must_exec("drop table if exists t, t1");
-    tk.must_exec("create table `t` ( `c1` int(11) not null, `c2` int(11) default null, primary key (`c1`) )");
+    tk.must_exec(
+        "create table `t` ( `c1` int(11) not null, `c2` int(11) default null, primary key (`c1`) )",
+    );
     tk.must_exec("insert into t values(1, 3)");
     tk.must_exec("create table `t1` ( `c1` int(11) not null, `c2` int(11) default null, primary key (`c1`) )");
     tk.must_exec("insert into t1 values(1, 3)");
@@ -323,7 +346,10 @@ fn test_rc_sub_query() {
     tk.must_exec("begin pessimistic");
     tk2.must_exec("update t1 set c2 = c2 + 1");
     tk.check("select * from t1 where c1 = (select 1) and 1=1;", &["1 4"]);
-    tk.check("select * from t1 where c1 = (select c1 from t where c1 = 1) and 1=1;", &["1 4"]);
+    tk.check(
+        "select * from t1 where c1 = (select c1 from t where c1 = 1) and 1=1;",
+        &["1 4"],
+    );
     tk.must_exec("rollback");
 }
 
@@ -360,43 +386,83 @@ fn test_use_lock_cache_in_rc_mode() {
     tk.must_exec("insert into t1 values(2, 2)");
     tk2.must_exec("set @@tx_isolation='READ-COMMITTED'");
     tk2.must_exec("set autocommit = 0");
-    tk2.must_exec("SELECT SEQ_ID FROM SEQUENCE_VALUE_ITEM WHERE SEQ_NAME='OSCurrentStep' FOR UPDATE");
-    tk2.must_exec("UPDATE SEQUENCE_VALUE_ITEM SET SEQ_ID=SEQ_ID+100 WHERE SEQ_NAME='OSCurrentStep'");
+    tk2.must_exec(
+        "SELECT SEQ_ID FROM SEQUENCE_VALUE_ITEM WHERE SEQ_NAME='OSCurrentStep' FOR UPDATE",
+    );
+    tk2.must_exec(
+        "UPDATE SEQUENCE_VALUE_ITEM SET SEQ_ID=SEQ_ID+100 WHERE SEQ_NAME='OSCurrentStep'",
+    );
     tk2.must_exec("rollback");
     tk2.check("select * from t1 where c1 = 1 for update", &["1 1"]);
     tk2.must_exec("update t1 set c2 = c2 + 10 where c1 = 1");
-    tk2.check("select * from t1 where c1 in (1, 2) for update", &["1 11", "2 2"]);
+    tk2.check(
+        "select * from t1 where c1 in (1, 2) for update",
+        &["1 11", "2 2"],
+    );
     tk2.must_exec("update t1 set c2 = c2 + 10 where c1 in (2)");
-    tk2.check("select * from t1 where c1 in (1, 2) for update", &["1 11", "2 12"]);
+    tk2.check(
+        "select * from t1 where c1 in (1, 2) for update",
+        &["1 11", "2 12"],
+    );
     tk2.must_exec("commit");
     tk3.check("select * from SEQUENCE_VALUE_ITEM", &["OSCurrentStep 0"]);
     tk3.must_exec("set @@tx_isolation='READ-COMMITTED'");
     tk3.must_exec("begin");
-    tk3.must_exec("SELECT SEQ_ID FROM SEQUENCE_VALUE_ITEM WHERE SEQ_NAME='OSCurrentStep' FOR UPDATE");
-    tk3.must_exec("UPDATE SEQUENCE_VALUE_ITEM SET SEQ_ID=SEQ_ID+100 WHERE SEQ_NAME='OSCurrentStep'");
+    tk3.must_exec(
+        "SELECT SEQ_ID FROM SEQUENCE_VALUE_ITEM WHERE SEQ_NAME='OSCurrentStep' FOR UPDATE",
+    );
+    tk3.must_exec(
+        "UPDATE SEQUENCE_VALUE_ITEM SET SEQ_ID=SEQ_ID+100 WHERE SEQ_NAME='OSCurrentStep'",
+    );
     tk3.check("select * from t1 where c1 = 1 for update", &["1 11"]);
     tk3.must_exec("update t1 set c2 = c2 + 10 where c1 = 1");
-    tk3.check("select * from t1 where c1 in (1, 2) for update", &["1 21", "2 12"]);
+    tk3.check(
+        "select * from t1 where c1 in (1, 2) for update",
+        &["1 21", "2 12"],
+    );
     tk3.must_exec("update t1 set c2 = c2 + 10 where c1 in (2)");
-    tk3.check("select * from t1 where c1 in (1, 2) for update", &["1 21", "2 22"]);
+    tk3.check(
+        "select * from t1 where c1 in (1, 2) for update",
+        &["1 21", "2 22"],
+    );
     tk3.must_exec("commit");
     tk.check("select * from SEQUENCE_VALUE_ITEM", &["OSCurrentStep 100"]);
-    tk.check("select * from SEQUENCE_VALUE_ITEM where SEQ_ID = 100", &["OSCurrentStep 100"]);
+    tk.check(
+        "select * from SEQUENCE_VALUE_ITEM where SEQ_ID = 100",
+        &["OSCurrentStep 100"],
+    );
     tk.check("select * from t1 where c1 = 2", &["2 22"]);
     tk.check("select * from t1 where c1 in (1, 2, 3)", &["1 21", "2 22"]);
     tk2.must_exec("set autocommit = 1");
     tk2.must_exec("set autocommit = 0");
-    tk2.must_exec("SELECT SEQ_ID FROM SEQUENCE_VALUE_ITEM WHERE SEQ_NAME in ('OSCurrentStep') FOR UPDATE");
-    tk2.must_exec("UPDATE SEQUENCE_VALUE_ITEM SET SEQ_ID=SEQ_ID+100 WHERE SEQ_NAME in ('OSCurrentStep')");
-    tk2.check("select * from t1 where c1 in (1, 2, 3, 4, 5) for update", &["1 21", "2 22"]);
+    tk2.must_exec(
+        "SELECT SEQ_ID FROM SEQUENCE_VALUE_ITEM WHERE SEQ_NAME in ('OSCurrentStep') FOR UPDATE",
+    );
+    tk2.must_exec(
+        "UPDATE SEQUENCE_VALUE_ITEM SET SEQ_ID=SEQ_ID+100 WHERE SEQ_NAME in ('OSCurrentStep')",
+    );
+    tk2.check(
+        "select * from t1 where c1 in (1, 2, 3, 4, 5) for update",
+        &["1 21", "2 22"],
+    );
     tk2.must_exec("update t1 set c2 = c2 + 10 where c1 in (1, 2, 3, 4, 5)");
-    tk2.check("select * from t1 where c1 in (1, 2, 3, 4, 5) for update", &["1 31", "2 32"]);
+    tk2.check(
+        "select * from t1 where c1 in (1, 2, 3, 4, 5) for update",
+        &["1 31", "2 32"],
+    );
     tk2.must_exec("commit");
-    tk2.must_exec("SELECT SEQ_ID FROM SEQUENCE_VALUE_ITEM WHERE SEQ_NAME in ('OSCurrentStep') FOR UPDATE");
-    tk2.must_exec("UPDATE SEQUENCE_VALUE_ITEM SET SEQ_ID=SEQ_ID+100 WHERE SEQ_NAME in ('OSCurrentStep')");
+    tk2.must_exec(
+        "SELECT SEQ_ID FROM SEQUENCE_VALUE_ITEM WHERE SEQ_NAME in ('OSCurrentStep') FOR UPDATE",
+    );
+    tk2.must_exec(
+        "UPDATE SEQUENCE_VALUE_ITEM SET SEQ_ID=SEQ_ID+100 WHERE SEQ_NAME in ('OSCurrentStep')",
+    );
     tk2.must_exec("rollback");
     tk.check("select * from SEQUENCE_VALUE_ITEM", &["OSCurrentStep 200"]);
-    tk.check("select * from SEQUENCE_VALUE_ITEM where SEQ_NAME in ('OSCurrentStep')", &["OSCurrentStep 200"]);
+    tk.check(
+        "select * from SEQUENCE_VALUE_ITEM where SEQ_NAME in ('OSCurrentStep')",
+        &["OSCurrentStep 200"],
+    );
     tk.check("select * from t1 where c1 in (1, 2, 3)", &["1 31", "2 32"]);
     tk.must_exec("rollback");
     tk2.must_exec("rollback");
@@ -417,16 +483,25 @@ fn test_point_get_with_delete_in_mem() {
     tk.must_exec("begin pessimistic");
     tk.must_exec("delete from uk where c1 = 1");
     tk.check("select * from uk where c2 = 77", &[]);
-    tk.check("select * from uk where c2 in(77, 88, 99)", &["2 88", "3 99"]);
+    tk.check(
+        "select * from uk where c2 in(77, 88, 99)",
+        &["2 88", "3 99"],
+    );
     tk.check("select * from uk", &["2 88", "3 99"]);
     tk.check("select * from uk where c2 = 77 for update", &[]);
-    tk.check("select * from uk where c2 in(77, 88, 99) for update", &["2 88", "3 99"]);
+    tk.check(
+        "select * from uk where c2 in(77, 88, 99) for update",
+        &["2 88", "3 99"],
+    );
     tk.must_exec("rollback");
     tk2.check("select * from uk where c1 = 1", &["1 77"]);
     tk.must_exec("begin");
     tk.must_exec("update uk set c1 = 10 where c1 = 1");
     tk.check("select * from uk where c2 = 77", &["10 77"]);
-    tk.check("select * from uk where c2 in(77, 88, 99)", &["10 77", "2 88", "3 99"]);
+    tk.check(
+        "select * from uk where c2 in(77, 88, 99)",
+        &["10 77", "2 88", "3 99"],
+    );
     tk.must_exec("commit");
     tk2.check("select * from uk where c1 = 1", &[]);
     tk2.check("select * from uk where c2 = 77", &["10 77"]);
@@ -450,7 +525,12 @@ fn test_lazy_uniqueness_check_for_simple_inserts() {
     tk2.must_exec("insert into t values (1, 1)");
     tk2.must_exec("commit");
     let err = tk.exec("commit");
-    assert!(err.as_ref().unwrap_err().contains("[kv:9007]Write conflict"), "{err:?}");
+    assert!(
+        err.as_ref()
+            .unwrap_err()
+            .contains("[kv:9007]Write conflict"),
+        "{err:?}"
+    );
     tk.check("select * from t", &["1 1"]);
     tk.must_exec("admin check table t");
     tk.must_exec("create table t2(id int primary key, uk int, unique index(uk))");
@@ -460,7 +540,12 @@ fn test_lazy_uniqueness_check_for_simple_inserts() {
     tk2.must_exec("insert into t2 values (2, 0)");
     tk2.must_exec("commit");
     let err = tk.exec("commit");
-    assert!(err.as_ref().unwrap_err().contains("[kv:9007]Write conflict"), "{err:?}");
+    assert!(
+        err.as_ref()
+            .unwrap_err()
+            .contains("[kv:9007]Write conflict"),
+        "{err:?}"
+    );
     tk.check("select * from t2", &["2 0"]);
     tk.must_exec("admin check table t2");
 }
@@ -519,7 +604,6 @@ fn test_lock_unchanged_row_key() {
     tk.must_exec("commit");
     tk2.must_exec("select * from unchanged where id = 1 for update nowait");
     tk2.must_exec("rollback");
-
 }
 
 /// Go `pessimistictest.TestPessimisticUnionForUpdate` (pessimistic_test.go).
@@ -536,7 +620,6 @@ fn test_pessimistic_union_for_update() {
     tk.must_exec("update t set k = 2 where k = 1");
     tk.must_exec("commit");
     tk.must_exec("admin check table t");
-
 }
 
 /// Go `pessimistictest.TestBatchPointGetLockIndex` (pessimistic_test.go).
@@ -560,7 +643,6 @@ fn test_batch_point_get_lock_index() {
     tk2.must_get_err_code("select * from t1 where c2 = 3 for update nowait", 3572);
     tk.must_exec("rollback");
     tk2.must_exec("rollback");
-
 }
 
 /// Go `pessimistictest.TestRCIndexMerge` (pessimistic_test.go).
@@ -576,14 +658,27 @@ fn test_rc_index_merge() {
     tk.must_exec("insert into t values (1, 10, 1, 1)");
     tk.must_exec("set transaction isolation level read committed");
     tk.must_exec("begin pessimistic");
-    tk.check("select /*+ USE_INDEX_MERGE(t, ia, ib) */ * from t where a > 0 or b > 0", &["1 10 1 1"]);
-    tk.check("select /*+ NO_INDEX_MERGE() */ * from t where a > 0 or b > 0", &["1 10 1 1"]);
+    tk.check(
+        "select /*+ USE_INDEX_MERGE(t, ia, ib) */ * from t where a > 0 or b > 0",
+        &["1 10 1 1"],
+    );
+    tk.check(
+        "select /*+ NO_INDEX_MERGE() */ * from t where a > 0 or b > 0",
+        &["1 10 1 1"],
+    );
     tk2.must_exec("update t set v = 11 where id = 1");
-    let plan = tk.must_query("explain select /*+ USE_INDEX_MERGE(t, ia, ib) */ * from t where a > 0 or b > 0");
-assert!(plan[0][0].contains("IndexMerge_"), "{plan:?}");
-    tk.check("select /*+ USE_INDEX_MERGE(t, ia, ib) */ * from t where a > 0 or b > 0", &["1 11 1 1"]);
-    tk.check("select /*+ NO_INDEX_MERGE() */ * from t where a > 0 or b > 0", &["1 11 1 1"]);
-
+    let plan = tk.must_query(
+        "explain select /*+ USE_INDEX_MERGE(t, ia, ib) */ * from t where a > 0 or b > 0",
+    );
+    assert!(plan[0][0].contains("IndexMerge_"), "{plan:?}");
+    tk.check(
+        "select /*+ USE_INDEX_MERGE(t, ia, ib) */ * from t where a > 0 or b > 0",
+        &["1 11 1 1"],
+    );
+    tk.check(
+        "select /*+ NO_INDEX_MERGE() */ * from t where a > 0 or b > 0",
+        &["1 11 1 1"],
+    );
 }
 
 /// Go `pessimistictest.TestTxnMode`.
@@ -593,14 +688,22 @@ fn test_txn_mode() {
     let mut tk = store.new_tk();
     tk.must_exec("use test");
     for (begin, mode, pessimistic) in [
-        ("pessimistic", "pessimistic", true), ("pessimistic", "optimistic", true),
-        ("pessimistic", "", true), ("optimistic", "pessimistic", false),
-        ("optimistic", "optimistic", false), ("optimistic", "", false),
-        ("", "pessimistic", true), ("", "optimistic", false), ("", "", false),
+        ("pessimistic", "pessimistic", true),
+        ("pessimistic", "optimistic", true),
+        ("pessimistic", "", true),
+        ("optimistic", "pessimistic", false),
+        ("optimistic", "optimistic", false),
+        ("optimistic", "", false),
+        ("", "pessimistic", true),
+        ("", "optimistic", false),
+        ("", "", false),
     ] {
         tk.must_exec(&format!("set @@tidb_txn_mode = '{mode}'"));
         tk.must_exec(&format!("begin {begin}"));
-        assert_eq!(tk.session().txn_mode().unwrap().is_pessimistic(), pessimistic);
+        assert_eq!(
+            tk.session().txn_mode().unwrap().is_pessimistic(),
+            pessimistic
+        );
         tk.must_exec("rollback");
     }
     tk.must_exec("set @@autocommit = 0");
@@ -609,7 +712,10 @@ fn test_txn_mode() {
         tk.must_exec(&format!("set @@tidb_txn_mode = '{mode}'"));
         tk.must_exec("rollback");
         tk.must_exec("insert txn_mode values (1)");
-        assert_eq!(tk.session().txn_mode().unwrap().is_pessimistic(), pessimistic);
+        assert_eq!(
+            tk.session().txn_mode().unwrap().is_pessimistic(),
+            pessimistic
+        );
         tk.must_exec("rollback");
     }
     tk.must_exec("set @@global.tidb_txn_mode = 'pessimistic'");
@@ -653,7 +759,6 @@ fn test1_pc_with_schema_change() {}
 /// Go `pessimistictest.TestTransactionIsolationAndForeignKey` (pessimistic_test.go).
 #[test]
 fn test_transaction_isolation_and_foreign_key() {
-    
     let store = realtikv!();
     let mut tk = store.new_tk();
     let mut tk2 = store.new_tk();
@@ -671,13 +776,13 @@ fn test_transaction_isolation_and_foreign_key() {
     tk.check("select * from t1", &["1", "2"]);
     tk.must_exec("insert into t2 values (2,2)");
     std::thread::scope(|scope| {
-let worker = scope.spawn(|| {
-    tk2.must_exec("delete from t1 where id=2");
+        let worker = scope.spawn(|| {
+            tk2.must_exec("delete from t1 where id=2");
+        });
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        tk.must_exec("commit");
+        worker.join().unwrap();
     });
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    tk.must_exec("commit");
-    worker.join().unwrap();
-});
     tk.check("select * from t1", &["1"]);
     tk.check("select * from t2", &["1 1"]);
     tk2.must_exec("delete from t1 where id=1");
@@ -685,7 +790,6 @@ let worker = scope.spawn(|| {
     tk.check("select * from t2", &[]);
     tk.must_exec("admin check table t1");
     tk.must_exec("admin check table t2");
-
 }
 
 /// Go `pessimistictest.TestIssue28011`.
@@ -696,9 +800,18 @@ fn test_issue28011() {
     tk.must_exec("use test");
     for (query, expected) in [
         ("update t set b = 'x' where a = 'a'", ["a x", "b y", "c z"]),
-        ("update t set b = 'x' where a in ('a', 'b', 'c')", ["a x", "b y", "c x"]),
-        ("select a from t where a = 'a' for update", ["a x", "b y", "c z"]),
-        ("select a from t where a in ('a', 'b', 'c') for update", ["a x", "b y", "c z"]),
+        (
+            "update t set b = 'x' where a in ('a', 'b', 'c')",
+            ["a x", "b y", "c x"],
+        ),
+        (
+            "select a from t where a = 'a' for update",
+            ["a x", "b y", "c z"],
+        ),
+        (
+            "select a from t where a in ('a', 'b', 'c') for update",
+            ["a x", "b y", "c z"],
+        ),
     ] {
         tk.must_exec("drop table if exists t");
         tk.must_exec("create table t (a varchar(10) primary key nonclustered, b varchar(10))");
@@ -730,8 +843,14 @@ fn test_max_execution_time_with_select_for_update() {
     tk2.must_exec("use test");
     tk2.must_exec("set innodb_lock_wait_timeout = 30");
     tk1.must_exec("begin pessimistic");
-    tk1.check("select * from test_lock where id = 1 for update", &["1 100"]);
-    for sql in ["select * from test_lock where id = 1 for update", "(select * from test_lock where id = 1 for update)"] {
+    tk1.check(
+        "select * from test_lock where id = 1 for update",
+        &["1 100"],
+    );
+    for sql in [
+        "select * from test_lock where id = 1 for update",
+        "(select * from test_lock where id = 1 for update)",
+    ] {
         tk2.must_exec("begin pessimistic");
         tk2.must_exec("set max_execution_time = 1000");
         tk2.must_contain_err_msg(sql, "maximum statement execution time exceeded");
@@ -806,7 +925,6 @@ fn test_insert_dup_key_after_lock() {
     tk.check("select * from t1 where c1 = 1 for update", &["1 2 3"]);
     tk.must_exec("insert into t1 values(10, 10, 10)");
     tk.must_get_err_code("commit", 1062);
-
 }
 
 /// Go `pessimistictest.TestInsertDupKeyAfterLockBatchPointGet` (pessimistic_test.go).
@@ -871,7 +989,6 @@ fn test_insert_dup_key_after_lock_batch_point_get() {
     tk.check("select * from t1 where c1 in (1) for update", &["1 2 3"]);
     tk.must_exec("insert into t1 values(10, 10, 10)");
     tk.must_get_err_code("commit", 1062);
-
 }
 
 /// Go `pessimistictest.TestPessimisticLockNonExistsKey` (pessimistic_test.go).
@@ -889,7 +1006,7 @@ fn test_pessimistic_lock_non_exists_key() {
     tk.must_exec("insert t values (8, 8)");
     tk.check("select c + 1 from t where k = 2 and c = 2 for update", &[]);
     let explain = tk.must_query("explain select c + 1 from t where k = 2 and c = 2 for update");
-assert!(!explain[0][0].contains("UnionScan"), "{explain:?}");
+    assert!(!explain[0][0].contains("UnionScan"), "{explain:?}");
     tk.check("select * from t where k in (4, 5, 7) for update", &["5 5"]);
     tk1.must_exec("begin pessimistic");
     tk1.must_get_err_code("select * from t where k = 2 for update nowait", 3572);
@@ -906,7 +1023,6 @@ assert!(!explain[0][0].contains("UnionScan"), "{explain:?}");
     tk1.must_get_err_code("select * from t where k = 6 for update nowait", 3572);
     tk.must_exec("rollback");
     tk1.must_exec("rollback");
-
 }
 
 /// Go `pessimistictest.TestGenerateColPointGet` (pessimistic_test.go).
@@ -915,34 +1031,41 @@ fn test_generate_col_point_get() {
     let store = realtikv!();
     let mut tk = store.new_tk();
     tk.must_exec("use test");
-    
-    for row_format in [1, 2] {
-    tk.must_exec(&format!("set global tidb_row_format_version = {row_format}"));
-    tk.must_exec("drop table if exists tu");
-    tk.must_exec("CREATE TABLE `tu`(`x` int, `y` int, `z` int GENERATED ALWAYS AS (x + y) VIRTUAL, PRIMARY KEY (`x`), UNIQUE KEY `idz` (`z`))");
-    tk.must_exec("insert into tu(x, y) values(1, 2);");
-    tk.must_exec("begin pessimistic");
-    tk.check("select * from tu where z = 3 for update", &["1 2 3"]);
-    let mut tk2 = store.new_tk();
-    tk2.must_exec("use test");
-    tk2.must_exec("begin pessimistic");
-    tk2.must_get_err_code("select * from tu where z = 3 for update nowait", 3572);
-    tk.must_exec("begin pessimistic");
-    tk.must_exec("insert into tu(x, y) values(2, 2);");
-    tk2.must_get_err_code("select * from tu where z = 4 for update nowait", 3572);
-    tk.must_exec("begin pessimistic");
-    tk2.must_exec("begin pessimistic");
-    tk.check("select * from tu where z in (1, 3, 5) for update", &["1 2 3"]);
-    tk2.must_exec("begin pessimistic");
-    tk2.must_get_err_code("select x from tu where z in (3, 7, 9) for update nowait", 3572);
-    tk.must_exec("begin pessimistic");
-    tk.must_exec("insert into tu(x, y) values(5, 6);");
-    tk2.must_get_err_code("select * from tu where z = 11 for update nowait", 3572);
-    tk.must_exec("commit");
-    tk2.must_exec("commit");
-    }
-tk.must_exec("set global tidb_row_format_version = 2");
 
+    for row_format in [1, 2] {
+        tk.must_exec(&format!(
+            "set global tidb_row_format_version = {row_format}"
+        ));
+        tk.must_exec("drop table if exists tu");
+        tk.must_exec("CREATE TABLE `tu`(`x` int, `y` int, `z` int GENERATED ALWAYS AS (x + y) VIRTUAL, PRIMARY KEY (`x`), UNIQUE KEY `idz` (`z`))");
+        tk.must_exec("insert into tu(x, y) values(1, 2);");
+        tk.must_exec("begin pessimistic");
+        tk.check("select * from tu where z = 3 for update", &["1 2 3"]);
+        let mut tk2 = store.new_tk();
+        tk2.must_exec("use test");
+        tk2.must_exec("begin pessimistic");
+        tk2.must_get_err_code("select * from tu where z = 3 for update nowait", 3572);
+        tk.must_exec("begin pessimistic");
+        tk.must_exec("insert into tu(x, y) values(2, 2);");
+        tk2.must_get_err_code("select * from tu where z = 4 for update nowait", 3572);
+        tk.must_exec("begin pessimistic");
+        tk2.must_exec("begin pessimistic");
+        tk.check(
+            "select * from tu where z in (1, 3, 5) for update",
+            &["1 2 3"],
+        );
+        tk2.must_exec("begin pessimistic");
+        tk2.must_get_err_code(
+            "select x from tu where z in (3, 7, 9) for update nowait",
+            3572,
+        );
+        tk.must_exec("begin pessimistic");
+        tk.must_exec("insert into tu(x, y) values(5, 6);");
+        tk2.must_get_err_code("select * from tu where z = 11 for update nowait", 3572);
+        tk.must_exec("commit");
+        tk2.must_exec("commit");
+    }
+    tk.must_exec("set global tidb_row_format_version = 2");
 }
 
 /// Go `pessimistictest.TestLazyUniquenessCheckWithInconsistentReadResult` (pessimistic_test.go).
@@ -954,25 +1077,37 @@ fn test_lazy_uniqueness_check_with_inconsistent_read_result() {
     tk.must_exec("use test");
     tk2.must_exec("use test");
     tk.must_exec("set @@tidb_constraint_check_in_place_pessimistic=0");
-    
+
     tk.must_exec("create table t2 (id int primary key, uk int, unique key i1(uk))");
     tk.must_exec("insert into t2 values (1, 1)");
     tk.must_exec("begin pessimistic");
     tk.must_exec("insert into t2 values (2, 1), (3, 3)");
-    tk.check("select * from t2 use index(primary) for update", &["1 1", "2 1", "3 3"]);
+    tk.check(
+        "select * from t2 use index(primary) for update",
+        &["1 1", "2 1", "3 3"],
+    );
     let err = tk.exec_to_err("commit");
-    assert!(err.contains("Duplicate entry '1' for key 't2.i1'"), "{err:?}");
+    assert!(
+        err.contains("Duplicate entry '1' for key 't2.i1'"),
+        "{err:?}"
+    );
     tk.check("select * from t2 use index(primary)", &["1 1"]);
     tk.must_exec("admin check table t2");
     tk.must_exec("truncate table t2");
     tk.must_exec("begin pessimistic");
     tk.must_exec("insert into t2 values (1, 1)");
     tk2.must_exec("insert into t2 values (2, 1)");
-    tk.check("select * from t2 use index(primary) for update", &["1 1", "2 1"]);
+    tk.check(
+        "select * from t2 use index(primary) for update",
+        &["1 1", "2 1"],
+    );
     let err = tk.exec_to_err("commit");
-    let reason = if tidb_config_kerneltype::is_next_gen() { "reason=NotLockedKeyConflict" } else { "reason=LazyUniquenessCheck" };
-assert!(err.contains(reason), "{err}");
-
+    let reason = if tidb_config_kerneltype::is_next_gen() {
+        "reason=NotLockedKeyConflict"
+    } else {
+        "reason=LazyUniquenessCheck"
+    };
+    assert!(err.contains(reason), "{err}");
 }
 
 /// Go `pessimistictest.TestForShareWithPromotionPlanCache` (pessimistic_test.go).
@@ -1004,7 +1139,6 @@ fn test_for_share_with_promotion_plan_cache() {
     tk.must_exec("execute st using @pk");
     tk.check("select @@last_plan_from_cache", &["0"]);
     tk.must_exec("rollback");
-
 }
 
 /// Go `pessimistictest.TestConcurrentInsert` (pessimistic_test.go).
@@ -1022,12 +1156,24 @@ fn test_concurrent_insert() {
     tk.must_exec("insert tk values (1, 1)");
     tk.must_exec("create table tk1 (c1 int, c2 int)");
     tk1.must_exec("begin pessimistic");
-    let for_update_ts_a = tk1.session().current_for_update_ts().value().max(tk1.session().current_tso().value());
+    let for_update_ts_a = tk1
+        .session()
+        .current_for_update_ts()
+        .value()
+        .max(tk1.session().current_tso().value());
     tk1.must_exec("select * from tk where c1 = 1 for update");
-    let for_update_ts_b = tk1.session().current_for_update_ts().value().max(tk1.session().current_tso().value());
+    let for_update_ts_b = tk1
+        .session()
+        .current_for_update_ts()
+        .value()
+        .max(tk1.session().current_tso().value());
     assert_eq!(for_update_ts_b, for_update_ts_a);
     tk1.must_exec("select * from tk where c1 > 0 for update");
-    let for_update_ts_c = tk1.session().current_for_update_ts().value().max(tk1.session().current_tso().value());
+    let for_update_ts_c = tk1
+        .session()
+        .current_for_update_ts()
+        .value()
+        .max(tk1.session().current_tso().value());
     assert!(for_update_ts_c > for_update_ts_b);
     tk2.must_exec("insert tk values (2, 2)");
     tk1.check("select * from tk for update", &["1 1", "2 2"]);
@@ -1047,7 +1193,6 @@ fn test_concurrent_insert() {
     tk1.must_exec("insert into tk1 select * from tk where c1 = 7");
     assert_eq!(tk1.affected_rows(), 1);
     tk1.must_exec("commit");
-
 }
 
 /// Go `pessimistictest.TestBankTransfer` (pessimistic_test.go).
@@ -1065,14 +1210,14 @@ fn test_bank_transfer() {
     tk.must_exec("begin pessimistic");
     tk.check("select * from accounts where id = 1 for update", &["1 100"]);
     let worker = std::thread::spawn(move || {
-    tk2.must_exec("begin pessimistic");
-    tk2.must_exec("select * from accounts where id = 2 for update");
-    sync_rx.recv().unwrap();
-    tk2.must_exec("select * from accounts where id = 3 for update");
-    tk2.must_exec("update accounts set c = 50 where id = 2");
-    tk2.must_exec("update accounts set c = 150 where id = 3");
-    tk2.must_exec("commit");
-    sync_rx.recv().unwrap();
+        tk2.must_exec("begin pessimistic");
+        tk2.must_exec("select * from accounts where id = 2 for update");
+        sync_rx.recv().unwrap();
+        tk2.must_exec("select * from accounts where id = 3 for update");
+        tk2.must_exec("update accounts set c = 50 where id = 2");
+        tk2.must_exec("update accounts set c = 150 where id = 3");
+        tk2.must_exec("commit");
+        sync_rx.recv().unwrap();
     });
     sync_tx.send(()).unwrap();
     tk.check("select * from accounts where id = 2 for update", &["2 50"]);
@@ -1097,10 +1242,10 @@ fn test_optimistic_conflicts() {
     tk.must_exec("insert conflict values (1, 1)");
     tk.must_exec("begin pessimistic");
     tk.must_exec("select * from conflict where id = 1 for update");
-    
+
     let worker = std::thread::spawn(move || {
-    tk2.must_exec("update conflict set c = 3 where id = 1");
-    tk2
+        tk2.must_exec("update conflict set c = 3 where id = 1");
+        tk2
     });
     std::thread::sleep(std::time::Duration::from_millis(10));
     tk.must_exec("update conflict set c = 2 where id = 1");
@@ -1122,7 +1267,6 @@ fn test_optimistic_conflicts() {
     tk.must_exec("insert into conflict values (1, 999) on duplicate key update c = c + 2");
     tk.must_exec("commit");
     tk.check("select * from conflict", &["1 3"]);
-
 }
 
 /// Go `pessimistictest.TestSelectForUpdateWaitSeconds`.
@@ -1144,23 +1288,34 @@ fn test_select_for_update_wait_seconds() {
     }
     tk2.must_exec("select * from tk where c1 = 5 or c1 = 1 for update");
     let start = std::time::Instant::now();
-    let workers: Vec<_> = others.into_iter().zip([
-        "select * from tk where c1 = 1 for update wait 1",
-        "select * from tk where c1 >= 1 for update wait 1",
-        "select c2 from tk where c1 in (1, 5) for update wait 1",
-    ]).map(|(mut tk, sql)| std::thread::spawn(move || {
-        let err = tk.exec_to_err(sql);
-        (tk, err)
-    })).collect();
+    let workers: Vec<_> = others
+        .into_iter()
+        .zip([
+            "select * from tk where c1 = 1 for update wait 1",
+            "select * from tk where c1 >= 1 for update wait 1",
+            "select c2 from tk where c1 in (1, 5) for update wait 1",
+        ])
+        .map(|(mut tk, sql)| {
+            std::thread::spawn(move || {
+                let err = tk.exec_to_err(sql);
+                (tk, err)
+            })
+        })
+        .collect();
     let mut others = Vec::new();
     for worker in workers {
         let (tk, err) = worker.join().unwrap();
-        assert_eq!(err, "[tikv:1205]Lock wait timeout exceeded; try restarting transaction");
+        assert_eq!(
+            err,
+            "[tikv:1205]Lock wait timeout exceeded; try restarting transaction"
+        );
         others.push(tk);
     }
     assert!(start.elapsed().as_secs_f64() < 45.0);
     tk2.must_exec("commit");
-    for tk in &mut others { tk.must_exec("rollback"); }
+    for tk in &mut others {
+        tk.must_exec("rollback");
+    }
 }
 
 /// Go `pessimistictest.TestForShareWithPromotion`.
@@ -1176,23 +1331,43 @@ fn test_for_share_with_promotion() {
     tk.must_exec("set innodb_lock_wait_timeout = 1");
     for (noop, upgrade) in [(false, false), (false, true), (true, false), (true, true)] {
         tk.must_exec(&format!("set @@tidb_enable_noop_functions = {noop}"));
-        tk.must_exec(&format!("set @@tidb_enable_shared_lock_promotion = {upgrade}"));
+        tk.must_exec(&format!(
+            "set @@tidb_enable_shared_lock_promotion = {upgrade}"
+        ));
         tk1.must_exec("begin");
         tk1.check("select * from t for update", &["1 10"]);
         tk.must_exec("begin");
         if upgrade {
-            for sql in ["select * from t where a = 1 for share nowait", "select * from t for share nowait"] {
+            for sql in [
+                "select * from t where a = 1 for share nowait",
+                "select * from t for share nowait",
+            ] {
                 tk.must_contain_err_msg(sql, "could not be acquired immediately and NOWAIT is set");
             }
-            for sql in ["select * from t where a = 1 for share", "select * from t for share"] {
-                tk.must_contain_err_msg(sql, "Lock wait timeout exceeded; try restarting transaction");
+            for sql in [
+                "select * from t where a = 1 for share",
+                "select * from t for share",
+            ] {
+                tk.must_contain_err_msg(
+                    sql,
+                    "Lock wait timeout exceeded; try restarting transaction",
+                );
             }
         } else if noop {
-            for sql in ["select * from t where a = 1 for share nowait", "select * from t where a = 1 for share", "select * from t for share", "select * from t"] {
+            for sql in [
+                "select * from t where a = 1 for share nowait",
+                "select * from t where a = 1 for share",
+                "select * from t for share",
+                "select * from t",
+            ] {
                 tk.check(sql, &["1 10"]);
             }
         } else {
-            for sql in ["select * from t where a = 1 for share nowait", "select * from t for share", "select * from t for share nowait"] {
+            for sql in [
+                "select * from t where a = 1 for share nowait",
+                "select * from t for share",
+                "select * from t for share nowait",
+            ] {
                 tk.must_contain_err_msg(sql, "use tidb_enable_noop_functions to enable");
             }
         }
@@ -1231,14 +1406,14 @@ fn test_pessimistic_serializable() {
     tk.must_exec("begin;");
     tk1.must_exec("begin;");
     tk.must_exec("update test set value = value + 10;");
-    
+
     std::thread::scope(|scope| {
-let worker = scope.spawn(|| {
-    let _ = tk1.exec("delete from test where value = 20;");
+        let worker = scope.spawn(|| {
+            let _ = tk1.exec("delete from test where value = 20;");
+        });
+        tk.must_exec("commit;");
+        worker.join().unwrap();
     });
-    tk.must_exec("commit;");
-    worker.join().unwrap();
-});
     tk1.must_exec("rollback;");
     tk.must_exec("truncate table test;");
     tk.must_exec("insert into test (id, value) values (1, 10);");
@@ -1249,12 +1424,12 @@ let worker = scope.spawn(|| {
     tk1.check("select * from test where id = 1;", &["1 10"]);
     tk.must_exec("update test set value = 11 where id = 1;");
     std::thread::scope(|scope| {
-let worker = scope.spawn(|| {
-    let _ = tk1.exec("update test set value = 11 where id = 1;");
+        let worker = scope.spawn(|| {
+            let _ = tk1.exec("update test set value = 11 where id = 1;");
+        });
+        tk.must_exec("commit;");
+        worker.join().unwrap();
     });
-    tk.must_exec("commit;");
-    worker.join().unwrap();
-});
     tk1.must_exec("rollback;");
     tk.must_exec("truncate table test;");
     tk.must_exec("insert into test (id, value) values (1, 10);");
@@ -1274,7 +1449,10 @@ let worker = scope.spawn(|| {
     tk.must_exec("insert into test (id, value) values (2, 20);");
     tk.must_exec("begin;");
     tk1.must_exec("begin;");
-    tk.check("select * from test where mod(value, 5) = 0;", &["1 10", "2 20"]);
+    tk.check(
+        "select * from test where mod(value, 5) = 0;",
+        &["1 10", "2 20"],
+    );
     tk1.must_exec("update test set value = 12 where value = 10;");
     tk1.must_exec("commit;");
     tk.check("select * from test where mod(value, 3) = 0;", &[]);
@@ -1309,13 +1487,18 @@ let worker = scope.spawn(|| {
     tk.must_exec("begin;");
     tk1.must_exec("begin;");
     tk.check("select * from test where mod(value, 3) = 0;", &[]);
-    tk1.check("select * from test where mod(value, 5) = 0;", &["1 10", "2 20"]);
+    tk1.check(
+        "select * from test where mod(value, 5) = 0;",
+        &["1 10", "2 20"],
+    );
     tk.must_exec("insert into test (id, value) values(3, 30);");
     tk1.must_exec("insert into test (id, value) values(4, 60);");
     tk.must_exec("commit;");
     tk1.must_exec("commit;");
-    tk.check("select * from test where mod(value, 3) = 0;", &["3 30", "4 60"]);
-
+    tk.check(
+        "select * from test where mod(value, 3) = 0;",
+        &["3 30", "4 60"],
+    );
 }
 
 /// Go `pessimistictest.TestPessimisticReadCommitted` (pessimistic_test.go).
@@ -1337,14 +1520,14 @@ fn test_pessimistic_read_committed() {
     tk.must_exec("begin;");
     tk1.must_exec("begin;");
     tk.must_exec("update t set i = -i;");
-    
+
     std::thread::scope(|scope| {
-let worker = scope.spawn(|| {
-    tk1.must_exec("update t set i = -i;");
+        let worker = scope.spawn(|| {
+            tk1.must_exec("update t set i = -i;");
+        });
+        tk.must_exec("commit;");
+        worker.join().unwrap();
     });
-    tk.must_exec("commit;");
-    worker.join().unwrap();
-});
     tk1.must_exec("commit;");
     tk.must_exec("set tx_isolation = 'READ-COMMITTED'");
     tk1.must_exec("set tx_isolation = 'READ-COMMITTED'");
@@ -1356,12 +1539,12 @@ let worker = scope.spawn(|| {
     tk1.must_exec("begin;");
     tk.must_exec("update t set i = -i;");
     std::thread::scope(|scope| {
-let worker = scope.spawn(|| {
-    tk1.must_exec("update t set i = -i;");
+        let worker = scope.spawn(|| {
+            tk1.must_exec("update t set i = -i;");
+        });
+        tk.must_exec("commit;");
+        worker.join().unwrap();
     });
-    tk.must_exec("commit;");
-    worker.join().unwrap();
-});
     tk1.must_exec("commit;");
     tk.must_exec("drop table if exists t;");
     tk.must_exec("create table t(i int key, j int unique key, k int, l int, m int, key (k));");
@@ -1403,7 +1586,6 @@ let worker = scope.spawn(|| {
     tk.must_exec("begin pessimistic;");
     tk.check("select m from t where j in (1, 2)", &["7", "4"]);
     tk.must_exec("commit;");
-
 }
 
 /// Go `pessimistictest.TestWaitLockKill`.
@@ -1511,7 +1693,7 @@ fn test_lazy_uniqueness_check() {
     tk2.must_exec("use test");
     tk.must_exec("create table t(id int primary key, v int)");
     tk.must_exec("set @@tidb_constraint_check_in_place_pessimistic=0");
-    
+
     tk.must_exec("begin pessimistic");
     tk.must_exec("insert into t values (1, 1)");
     tk.check("select * from t for update", &["1 1"]);
@@ -1529,12 +1711,12 @@ fn test_lazy_uniqueness_check() {
     tk.must_exec("begin pessimistic");
     tk.must_exec("insert into t2 values (1, 1)");
     tk.must_exec("update t2 set uk = uk + 1");
-    
+
     tk2.must_exec("begin pessimistic");
     let worker = std::thread::spawn(move || {
-    tk2.must_exec("update t2 set uk = uk + 10 where id = 1");
-    tk2.must_exec("commit");
-tk2
+        tk2.must_exec("update t2 set uk = uk + 10 where id = 1");
+        tk2.must_exec("commit");
+        tk2
     });
     std::thread::sleep(std::time::Duration::from_millis(500));
     tk.must_exec("commit");
@@ -1578,7 +1760,10 @@ tk2
     tk.must_exec("begin pessimistic");
     tk.must_exec("update t5 set uk = 3 where id = 1");
     let err = tk.exec_to_err("commit");
-    assert!(err.contains("Duplicate entry '3' for key 't5.i1'"), "{err:?}");
+    assert!(
+        err.contains("Duplicate entry '3' for key 't5.i1'"),
+        "{err:?}"
+    );
     tk.must_exec("admin check table t5");
     tk.must_exec("truncate table t5");
     tk.must_exec("insert into t5 values (1, 1)");
@@ -1593,7 +1778,10 @@ tk2
     tk.must_exec("begin pessimistic");
     tk.must_exec("insert into t5 values (3, 1) on duplicate key update uk = 3");
     let err = tk.exec_to_err("commit");
-    assert!(err.contains("Duplicate entry '3' for key 't5.i1'"), "{err:?}");
+    assert!(
+        err.contains("Duplicate entry '3' for key 't5.i1'"),
+        "{err:?}"
+    );
     tk.must_exec("admin check table t5");
     tk.must_exec("truncate table t5");
     tk.must_exec("insert into t5 values (1, 1)");
@@ -1603,7 +1791,6 @@ tk2
     let err = tk.exec_to_err("commit");
     assert!(err.contains("[kv:9007]Write conflict"), "{err:?}");
     tk.must_exec("admin check table t5");
-
 }
 
 /// Go `pessimistictest.TestLazyUniquenessCheckWithStatementRetry` (pessimistic_test.go).
@@ -1616,14 +1803,20 @@ fn test_lazy_uniqueness_check_with_statement_retry() {
     tk2.must_exec("use test");
     tk.must_exec("create table t5(id int primary key, uk int, unique key i1(uk))");
     tk.must_exec("set @@tidb_constraint_check_in_place_pessimistic=0");
-    
+
     tk.must_exec("insert into t5 values (1, 1)");
     tk.must_exec("begin pessimistic");
     tk.must_exec("insert into t5 values (3, 3)");
     tk2.must_exec("insert into t5 values (2, 3)");
     let err = tk.exec_to_err("update t5 set id = 10 where uk = 3");
-    assert!(err.contains("transaction aborted because lazy uniqueness"), "{err:?}");
-    assert!(err.contains("Duplicate entry '3' for key 't5.i1'"), "{err:?}");
+    assert!(
+        err.contains("transaction aborted because lazy uniqueness"),
+        "{err:?}"
+    );
+    assert!(
+        err.contains("Duplicate entry '3' for key 't5.i1'"),
+        "{err:?}"
+    );
     assert!(!tk.session().in_transaction());
     tk.must_exec("admin check table t5");
     tk.must_exec("truncate table t5");
@@ -1632,23 +1825,24 @@ fn test_lazy_uniqueness_check_with_statement_retry() {
     tk.must_exec("insert into t5 values (3, 3)");
     tk2.must_exec("insert into t5 values (2, 3)");
     let err = tk.exec_to_err("update t5 set id = id + 10");
-    assert!(err.contains("Duplicate entry '3' for key 't5.i1'"), "{err:?}");
+    assert!(
+        err.contains("Duplicate entry '3' for key 't5.i1'"),
+        "{err:?}"
+    );
     assert!(!tk.session().in_transaction());
     tk.must_exec("admin check table t5");
-
 }
 
 /// Go `pessimistictest.TestPlanCacheSchemaChange` (pessimistic_test.go).
 #[test]
 fn test_plan_cache_schema_change() {
-    
     let store = realtikv!();
     let mut tmp = store.new_tk();
     tmp.must_exec("set tidb_enable_prepared_plan_cache=ON");
     let mut tk = store.new_tk();
     let mut tk2 = store.new_tk();
     let mut tk3 = store.new_tk();
-    
+
     tk.must_exec("use test");
     tk2.must_exec("use test");
     tk3.must_exec("use test");
@@ -1660,7 +1854,8 @@ fn test_plan_cache_schema_change() {
     tk.must_exec("set @v = 1");
     tk.must_exec("execute update_stmt using @v");
     let stmt = tk2.prepare("update t set vv = vv + 1 where v = ?");
-    tk2.execute_prepared(&stmt, &[tidb_param::PreparedValue::SignedLongLong(1)]).unwrap();
+    tk2.execute_prepared(&stmt, &[tidb_param::PreparedValue::SignedLongLong(1)])
+        .unwrap();
     tk.must_exec("begin pessimistic");
     tk2.must_exec("begin pessimistic");
     tk3.must_exec("alter table t drop index iv");
@@ -1669,25 +1864,26 @@ fn test_plan_cache_schema_change() {
     tk.must_exec("set @v = 2");
     tk.must_exec("execute update_stmt using @v");
     assert_eq!(tk.affected_rows(), 0);
-assert_eq!(tk.session().last_insert_id(), 0);
+    assert_eq!(tk.session().last_insert_id(), 0);
     tk.check("select @@last_plan_from_cache", &["0"]);
     tk.must_exec("set @v = 3");
     tk.must_exec("execute update_stmt using @v");
     assert_eq!(tk.affected_rows(), 1);
-assert_eq!(tk.session().last_insert_id(), 0);
+    assert_eq!(tk.session().last_insert_id(), 0);
     tk.check("select @@last_plan_from_cache", &["1"]);
-    tk2.execute_prepared(&stmt, &[tidb_param::PreparedValue::SignedLongLong(4)]).unwrap();
+    tk2.execute_prepared(&stmt, &[tidb_param::PreparedValue::SignedLongLong(4)])
+        .unwrap();
     assert_eq!(tk2.affected_rows(), 0);
-assert_eq!(tk2.session().last_insert_id(), 0);
+    assert_eq!(tk2.session().last_insert_id(), 0);
     tk2.check("select @@last_plan_from_cache", &["0"]);
-    tk2.execute_prepared(&stmt, &[tidb_param::PreparedValue::SignedLongLong(5)]).unwrap();
+    tk2.execute_prepared(&stmt, &[tidb_param::PreparedValue::SignedLongLong(5)])
+        .unwrap();
     assert_eq!(tk2.affected_rows(), 1);
-assert_eq!(tk2.session().last_insert_id(), 0);
+    assert_eq!(tk2.session().last_insert_id(), 0);
     tk2.check("select @@last_plan_from_cache", &["1"]);
     tk.must_exec("commit");
     tk2.must_exec("commit");
     tk.check("select * from t", &["1 1 3", "2 3 3", "4 5 5"]);
-
 }
 
 /// Go `pessimistictest.TestPessimisticLockOnPartition` (pessimistic_test.go).
@@ -1701,45 +1897,46 @@ fn test_pessimistic_lock_on_partition() {
     let mut tk1 = store.new_tk();
     tk1.must_exec("use test");
     tk.must_exec("begin pessimistic");
-    tk.check("select * from forupdate_on_partition where age=25 for update", &["25 cosven 0    "]);
+    tk.check(
+        "select * from forupdate_on_partition where age=25 for update",
+        &["25 cosven 0    "],
+    );
     tk1.must_exec("begin pessimistic");
     let (tx, rx) = std::sync::mpsc::sync_channel(5);
     let worker_tx = tx.clone();
-let worker = std::thread::spawn(move || {
-    tk1.must_exec("update forupdate_on_partition set first_name='sw' where age=25");
-    worker_tx.send(0).unwrap();
-    tk1.must_exec("commit");
-    worker_tx.send(0).unwrap();
-    tk1
-});
+    let worker = std::thread::spawn(move || {
+        tk1.must_exec("update forupdate_on_partition set first_name='sw' where age=25");
+        worker_tx.send(0).unwrap();
+        tk1.must_exec("commit");
+        worker_tx.send(0).unwrap();
+        tk1
+    });
     std::thread::sleep(std::time::Duration::from_millis(50));
     tx.send(1).unwrap();
     tk.must_exec("commit");
     assert_eq!(rx.recv().unwrap(), 1);
     assert_eq!(rx.recv().unwrap(), 0);
     rx.recv().unwrap();
-let mut tk1 = worker.join().unwrap();
+    let mut tk1 = worker.join().unwrap();
     tk.must_exec("begin pessimistic");
     tk.must_exec("update forupdate_on_partition set first_name='sw' where age=25");
     tk1.must_exec("begin pessimistic");
     let worker_tx = tx.clone();
-let worker = std::thread::spawn(move || {
-    tk1.must_exec("update forupdate_on_partition set first_name = 'xxx' where age=25");
-    worker_tx.send(0).unwrap();
-    tk1.must_exec("commit");
-    worker_tx.send(0).unwrap();
-    tk1
-});
+    let worker = std::thread::spawn(move || {
+        tk1.must_exec("update forupdate_on_partition set first_name = 'xxx' where age=25");
+        worker_tx.send(0).unwrap();
+        tk1.must_exec("commit");
+        worker_tx.send(0).unwrap();
+        tk1
+    });
     std::thread::sleep(std::time::Duration::from_millis(50));
     tx.send(1).unwrap();
     tk.must_exec("commit");
     assert_eq!(rx.recv().unwrap(), 1);
     assert_eq!(rx.recv().unwrap(), 0);
     rx.recv().unwrap();
-let mut tk1 = worker.join().unwrap();
-
+    let mut tk1 = worker.join().unwrap();
 }
-
 
 /// Go `pessimistictest.TestAsyncRollBackNoWait` (pessimistic_test.go).
 #[test]
@@ -1755,54 +1952,85 @@ fn test_innodb_lock_wait_timeout() {
     tk.must_exec("create table tk (c1 int primary key, c2 int)");
     tk.must_exec("insert into tk values(1,1),(2,2),(3,3),(4,4),(5,5)");
     tk.must_exec("set global innodb_lock_wait_timeout = 3");
-    tk.check("show variables like \"innodb_lock_wait_timeout\"", &["innodb_lock_wait_timeout 50"]);
+    tk.check(
+        "show variables like \"innodb_lock_wait_timeout\"",
+        &["innodb_lock_wait_timeout 50"],
+    );
     let mut tk2 = store.new_tk();
     tk2.must_exec("use test");
-    tk2.check("show variables like \"innodb_lock_wait_timeout\"", &["innodb_lock_wait_timeout 3"]);
+    tk2.check(
+        "show variables like \"innodb_lock_wait_timeout\"",
+        &["innodb_lock_wait_timeout 3"],
+    );
     tk2.must_exec("set innodb_lock_wait_timeout = 2");
-    tk2.check("show variables like \"innodb_lock_wait_timeout\"", &["innodb_lock_wait_timeout 2"]);
+    tk2.check(
+        "show variables like \"innodb_lock_wait_timeout\"",
+        &["innodb_lock_wait_timeout 2"],
+    );
     tk2.must_exec("set innodb_lock_wait_timeout = 1073741825");
-    tk2.check("show variables like \"innodb_lock_wait_timeout\"", &["innodb_lock_wait_timeout 1073741824"]);
+    tk2.check(
+        "show variables like \"innodb_lock_wait_timeout\"",
+        &["innodb_lock_wait_timeout 1073741824"],
+    );
     tk2.must_exec("set innodb_lock_wait_timeout = 2");
     let mut tk3 = store.new_tk();
     tk3.must_exec("use test");
-    tk3.check("show variables like \"innodb_lock_wait_timeout\"", &["innodb_lock_wait_timeout 3"]);
+    tk3.check(
+        "show variables like \"innodb_lock_wait_timeout\"",
+        &["innodb_lock_wait_timeout 3"],
+    );
     tk3.must_exec("set innodb_lock_wait_timeout = 1");
-    tk3.check("show variables like \"innodb_lock_wait_timeout\"", &["innodb_lock_wait_timeout 1"]);
+    tk3.check(
+        "show variables like \"innodb_lock_wait_timeout\"",
+        &["innodb_lock_wait_timeout 1"],
+    );
     tk2.must_exec("set @@autocommit = 0");
     tk3.must_exec("set @@autocommit = 0");
     let mut tk4 = store.new_tk();
     tk4.must_exec("use test");
-    tk4.check("show variables like \"innodb_lock_wait_timeout\"", &["innodb_lock_wait_timeout 3"]);
+    tk4.check(
+        "show variables like \"innodb_lock_wait_timeout\"",
+        &["innodb_lock_wait_timeout 3"],
+    );
     tk4.must_exec("set @@autocommit = 0");
     tk2.must_exec("begin pessimistic");
     tk2.must_exec("select * from tk where c1 = 1 for update");
     let mut tk5 = store.new_tk();
-let worker3 = std::thread::spawn(move || {
-
-    tk3.must_exec("begin pessimistic");
- tk3.must_get_err_code("select * from tk where c1 = 1 for update", 1205);
- tk3.must_exec("commit"); tk3
-});
+    let worker3 = std::thread::spawn(move || {
+        tk3.must_exec("begin pessimistic");
+        tk3.must_get_err_code("select * from tk where c1 = 1 for update", 1205);
+        tk3.must_exec("commit");
+        tk3
+    });
     let worker5 = std::thread::spawn(move || {
- tk5.must_exec("use test"); tk5.must_exec("set innodb_lock_wait_timeout = 2");
- tk5.must_exec("begin pessimistic");
- tk5.must_get_err_code("update tk set c2 = c2 - 1 where c1 = 1", 1205);
- tk5.must_exec("rollback");
-});
+        tk5.must_exec("use test");
+        tk5.must_exec("set innodb_lock_wait_timeout = 2");
+        tk5.must_exec("begin pessimistic");
+        tk5.must_get_err_code("update tk set c2 = c2 - 1 where c1 = 1", 1205);
+        tk5.must_exec("rollback");
+    });
     let mut tk3 = worker3.join().unwrap();
-worker5.join().unwrap();
+    worker5.join().unwrap();
     tk4.must_exec("begin pessimistic");
     tk4.must_exec("update tk set c2 = c2 + 1 where c1 = 2");
     tk2.must_exec("set innodb_lock_wait_timeout = 1");
-    tk2.check("show variables like \"innodb_lock_wait_timeout\"", &["innodb_lock_wait_timeout 1"]);
+    tk2.check(
+        "show variables like \"innodb_lock_wait_timeout\"",
+        &["innodb_lock_wait_timeout 1"],
+    );
     let start = std::time::Instant::now();
     let err = tk2.exec("delete from tk where c1 = 2");
     assert!(start.elapsed() >= std::time::Duration::from_secs(1));
     assert!(start.elapsed() < std::time::Duration::from_secs(3));
-    assert_eq!(err.unwrap_err(), "[tikv:1205]Lock wait timeout exceeded; try restarting transaction");
+    assert_eq!(
+        err.unwrap_err(),
+        "[tikv:1205]Lock wait timeout exceeded; try restarting transaction"
+    );
     tk4.must_exec("commit");
-    tk.check("show variables like \"innodb_lock_wait_timeout\"", &["innodb_lock_wait_timeout 50"]);
+    tk.check(
+        "show variables like \"innodb_lock_wait_timeout\"",
+        &["innodb_lock_wait_timeout 50"],
+    );
     tk.check("select * from tk where c1 = 2", &["2 3"]);
     tk2.must_exec("update tk set c2 = c2 + 2 where c1 = 2");
     tk2.check("select * from tk where c1 = 2", &["2 5"]);
@@ -1812,7 +2040,10 @@ worker5.join().unwrap();
     let err = tk2.exec("delete from tk where c1 = 3");
     assert!(start.elapsed() >= std::time::Duration::from_secs(1));
     assert!(start.elapsed() < std::time::Duration::from_secs(3));
-    assert_eq!(err.unwrap_err(), "[tikv:1205]Lock wait timeout exceeded; try restarting transaction");
+    assert_eq!(
+        err.unwrap_err(),
+        "[tikv:1205]Lock wait timeout exceeded; try restarting transaction"
+    );
     tk2.must_exec("commit");
     tk3.must_exec("commit");
     tk.check("select * from tk where c1 = 1", &["1 1"]);
@@ -1822,13 +2053,13 @@ worker5.join().unwrap();
     tk.check("select * from tk where c1 = 5", &["5 5"]);
     tk.must_exec("drop table if exists tk");
     tk4.must_exec("commit");
-    
-
 }
 
-
 /// Go `pessimistictest.mustExecAsync`: execute on the testkit's worker.
-fn must_exec_async(mut tk: super::realtikvtest::Tk, sql: &str) -> std::sync::mpsc::Receiver<super::realtikvtest::Tk> {
+fn must_exec_async(
+    mut tk: super::realtikvtest::Tk,
+    sql: &str,
+) -> std::sync::mpsc::Receiver<super::realtikvtest::Tk> {
     let sql = sql.to_owned();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -1840,12 +2071,19 @@ fn must_exec_async(mut tk: super::realtikvtest::Tk, sql: &str) -> std::sync::mps
 
 /// Go `pessimistictest.mustTimeout`.
 fn must_timeout<T>(rx: &std::sync::mpsc::Receiver<T>, millis: u64) {
-    assert!(matches!(rx.recv_timeout(std::time::Duration::from_millis(millis)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "received signal when not expected");
+    assert!(
+        matches!(
+            rx.recv_timeout(std::time::Duration::from_millis(millis)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ),
+        "received signal when not expected"
+    );
 }
 
 /// Go `pessimistictest.mustRecv`.
 fn must_recv<T>(rx: std::sync::mpsc::Receiver<T>) -> T {
-    rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or_else(|_| panic!("signal not received after waiting for one second"))
+    rx.recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap_or_else(|_| panic!("signal not received after waiting for one second"))
 }
 
 /// Go `pessimistictest.mustLocked`.
@@ -1859,7 +2097,6 @@ fn must_locked(store: &super::realtikvtest::RealTiKV, sql: &str) {
 /// Go `pessimistictest.TestFairLockingBasic` (pessimistic_test.go).
 #[test]
 fn test_fair_locking_basic() {
-    
     let store = realtikv!();
     let mut tk = store.new_tk();
     tk.must_exec("use test");
@@ -1930,15 +2167,16 @@ fn test_fair_locking_basic() {
     tk3.must_exec("insert into t values (6, 6, 6)");
     tk2.must_exec("commit");
     let mut tk = must_recv(res);
-    tk.check("select * from t", &["1 2 8", "3 3 7", "4 4 5", "5 5 7", "6 6 7"]);
+    tk.check(
+        "select * from t",
+        &["1 2 8", "3 3 7", "4 4 5", "5 5 7", "6 6 7"],
+    );
     tk.must_exec("commit");
-
 }
 
 /// Go `pessimistictest.TestFairLockingInsert` (pessimistic_test.go).
 #[test]
 fn test_fair_locking_insert() {
-    
     let store = realtikv!();
     let mut tk = store.new_tk();
     tk.must_exec("use test");
@@ -1950,10 +2188,10 @@ fn test_fair_locking_insert() {
     tk2.must_exec("begin pessimistic");
     tk2.must_exec("insert into t values (1, 20)");
     let (tx, ch) = std::sync::mpsc::channel();
-std::thread::spawn(move || {
- tk.must_get_err_code("insert into t values (1, 10)", 1062);
- let _ = tx.send(tk);
-});
+    std::thread::spawn(move || {
+        tk.must_get_err_code("insert into t values (1, 10)", 1062);
+        let _ = tx.send(tk);
+    });
     must_timeout(&ch, 100);
     tk2.must_exec("commit");
     let mut tk = must_recv(ch);
@@ -1968,13 +2206,11 @@ std::thread::spawn(move || {
     let mut tk = must_recv(res);
     tk.must_exec("commit");
     tk.check("select * from t", &["1 10"]);
-
 }
 
 /// Go `pessimistictest.TestFairLockingLockWithConflictIdempotency` (pessimistic_test.go).
 #[test]
 fn test_fair_locking_lock_with_conflict_idempotency() {
-    
     let store = realtikv!();
     let mut tk = store.new_tk();
     tk.must_exec("use test");
@@ -1995,19 +2231,17 @@ fn test_fair_locking_lock_with_conflict_idempotency() {
     drop(rpc_fail_on_recv);
     tk.must_exec("commit");
     tk.check("select * from t", &["1 12"]);
-
 }
 
 /// Go `pessimistictest.TestFairLockingRetry` (pessimistic_test.go).
 #[test]
 fn test_fair_locking_retry() {
-    
     let store = realtikv!();
     let mut tk = store.new_tk();
     tk.must_exec("use test");
     let mut tk2 = store.new_tk();
     tk2.must_exec("use test");
-    
+
     tk.must_exec("set @@tidb_pessimistic_txn_fair_locking = 1");
     tk.must_exec("create table t1 (id int primary key, v int)");
     tk.must_exec("create table t2 (id int primary key, v int)");
@@ -2020,8 +2254,14 @@ fn test_fair_locking_retry() {
     tk2.must_exec("update t3 set v2 = v2 + 1 where id = 100");
     let res = must_exec_async(tk, "\n\t\twith\n\t\t\tc1 as (select /*+ MERGE() */ * from t1 where id = 1),\n\t\t\tc2 as (select /*+ MERGE() */ t2.* from  c1 join t2 on c1.v = t2.id for update)\n\t\tupdate c2 join t3 on c2.v = t3.id set t3.v = t3.v + 1\n\t");
     must_timeout(&res, 50);
-    let pessimistic_select_for_update_retry = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/pessimisticSelectForUpdateRetry", "pause");
-    let pessimistic_dml_retry = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/pessimisticDMLRetry", "pause");
+    let pessimistic_select_for_update_retry = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/pessimisticSelectForUpdateRetry",
+        "pause",
+    );
+    let pessimistic_dml_retry = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/pessimisticDMLRetry",
+        "pause",
+    );
     tk2.must_exec("commit");
     must_timeout(&res, 50);
     must_locked(&store, "select * from t2 where id = 10 for update nowait");
@@ -2037,8 +2277,14 @@ fn test_fair_locking_retry() {
     let res = must_exec_async(tk, "\n\t\twith\n\t\t\tc1 as (select /*+ MERGE() */ * from t1 where id = 1),\n\t\t\tc2 as (select /*+ MERGE() */ t2.* from  c1 join t2 on c1.v = t2.id for update)\n\t\tupdate c2 join t3 on c2.v = t3.id set t3.v = t3.v + 1\n\t");
     must_timeout(&res, 50);
     tk2.must_exec("update t1 set v = 11 where id = 1");
-    let pessimistic_select_for_update_retry = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/pessimisticSelectForUpdateRetry", "pause");
-    let pessimistic_dml_retry = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/pessimisticDMLRetry", "pause");
+    let pessimistic_select_for_update_retry = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/pessimisticSelectForUpdateRetry",
+        "pause",
+    );
+    let pessimistic_dml_retry = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/pessimisticDMLRetry",
+        "pause",
+    );
     tk2.must_exec("commit");
     must_timeout(&res, 50);
     must_locked(&store, "select * from t2 where id = 10 for update nowait");
@@ -2051,15 +2297,16 @@ fn test_fair_locking_retry() {
     must_locked(&store, "select * from t2 where id = 11 for update nowait");
     tk.must_exec("commit");
     tk.check("select * from t3", &["100 101 102", "101 201 200"]);
-
 }
-
 
 /// Go `config.RestoreFunc` around the async-commit client configuration.
 pub(super) struct AsyncCommitConfig(std::sync::Arc<tikv_client::Config>);
 impl AsyncCommitConfig {
     /// Go `config.UpdateGlobal`'s `TiKVClient.AsyncCommit` fields.
-    pub(super) fn set(safe_window: std::time::Duration, allowed_clock_drift: std::time::Duration) -> Self {
+    pub(super) fn set(
+        safe_window: std::time::Duration,
+        allowed_clock_drift: std::time::Duration,
+    ) -> Self {
         let previous = tikv_client::config::get_global_config();
         let mut next = (*previous).clone();
         next.tikv_client.async_commit.safe_window = safe_window;
@@ -2070,7 +2317,9 @@ impl AsyncCommitConfig {
 }
 impl Drop for AsyncCommitConfig {
     /// Go `config.RestoreFunc`.
-    fn drop(&mut self) { tikv_client::config::store_global_config(self.0.clone()); }
+    fn drop(&mut self) {
+        tikv_client::config::store_global_config(self.0.clone());
+    }
 }
 
 /// Go `pessimistictest.createAsyncCommitTestKit`.
@@ -2083,7 +2332,10 @@ fn create_async_commit_test_kit(store: &super::realtikvtest::RealTiKV) -> super:
 /// Go `pessimistictest.TestAsyncCommitCalTSFail` (pessimistic_test.go).
 #[test]
 fn test_async_commit_cal_ts_fail() {
-    let _config = AsyncCommitConfig::set(std::time::Duration::from_millis(1000), std::time::Duration::ZERO);
+    let _config = AsyncCommitConfig::set(
+        std::time::Duration::from_millis(1000),
+        std::time::Duration::ZERO,
+    );
     let store = realtikv!();
     let mut tk = create_async_commit_test_kit(&store);
     let mut tk2 = create_async_commit_test_kit(&store);
@@ -2100,13 +2352,15 @@ fn test_async_commit_cal_ts_fail() {
     tk2.must_exec("begin pessimistic");
     tk2.must_exec("update tk set c2 = c2 + 1");
     tk2.must_exec("commit");
-
 }
 
 /// Go `pessimistictest.TestAsyncCommitAndForeignKey` (pessimistic_test.go).
 #[test]
 fn test_async_commit_and_foreign_key() {
-    let _config = AsyncCommitConfig::set(std::time::Duration::from_millis(1000), std::time::Duration::ZERO);
+    let _config = AsyncCommitConfig::set(
+        std::time::Duration::from_millis(1000),
+        std::time::Duration::ZERO,
+    );
     let store = realtikv!();
     let mut tk = create_async_commit_test_kit(&store);
     tk.must_exec("drop table if exists t_parent, t_child");
@@ -2121,13 +2375,15 @@ fn test_async_commit_and_foreign_key() {
     tk.must_exec("commit");
     tk.check("select * from t_parent order by id", &["3", "22"]);
     tk.check("select * from t_child order by id", &["2 22", "3 3"]);
-
 }
 
 /// Go `pessimistictest.TestSelectForUpdateConflictRetry` (pessimistic_test.go).
 #[test]
 fn test_select_for_update_conflict_retry() {
-    let _config = AsyncCommitConfig::set(std::time::Duration::from_millis(500), std::time::Duration::ZERO);
+    let _config = AsyncCommitConfig::set(
+        std::time::Duration::from_millis(500),
+        std::time::Duration::ZERO,
+    );
     let store = realtikv!();
     let mut tk = create_async_commit_test_kit(&store);
     tk.must_exec("drop table if exists tk");
@@ -2140,23 +2396,25 @@ fn test_select_for_update_conflict_retry() {
     tk2.must_exec("update tk set c2 = c2 + 1 where c1 = 1");
     tk3.must_exec("update tk set c2 = c2 + 1 where c2 = 2");
     let tikv = store.tikv_store().clone();
-let (tx, rx) = std::sync::mpsc::channel();
-let worker = std::thread::spawn(move || {
- tk3.must_exec("update tk set c2 = c2 + 1 where c1 = 1");
- let last_ts = tikv.get_low_resolution_timestamp_async().wait().unwrap();
- tx.send(last_ts).unwrap();
- tk3.must_exec("commit");
- tx.send(last_ts).unwrap();
-});
-    let tk2_last_ts = store.tikv_store().get_low_resolution_timestamp_async().wait().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        tk3.must_exec("update tk set c2 = c2 + 1 where c1 = 1");
+        let last_ts = tikv.get_low_resolution_timestamp_async().wait().unwrap();
+        tx.send(last_ts).unwrap();
+        tk3.must_exec("commit");
+        tx.send(last_ts).unwrap();
+    });
+    let tk2_last_ts = store
+        .tikv_store()
+        .get_low_resolution_timestamp_async()
+        .wait()
+        .unwrap();
     tk2.must_exec("commit");
     let tk3_last_ts = rx.recv().unwrap();
     assert!(tk3_last_ts > tk2_last_ts);
     rx.recv().unwrap();
-worker.join().unwrap();
-
+    worker.join().unwrap();
 }
-
 
 /// Go `pessimistictest.TestIssue66571`.
 #[test]
@@ -2208,7 +2466,12 @@ fn test_end_txn_on_lock_expire() {
     config.max_txn_ttl = 500;
     tikv_client::config::store_global_config(config);
     let _config = AsyncCommitConfig(previous);
-    for end in ["commit", "execute ps_commit", "rollback", "execute ps_rollback"] {
+    for end in [
+        "commit",
+        "execute ps_commit",
+        "rollback",
+        "execute ps_rollback",
+    ] {
         let _ = tk.exec("delete from t");
         let _ = tk.exec("insert into t values (1, 1)");
         let _ = tk.exec("begin pessimistic");
@@ -2228,9 +2491,13 @@ fn test_issue40114() {
     tk2.must_exec("use test");
     tk.must_exec("create table t (id int primary key, v int)");
     tk.must_exec("insert into t values (1, 1), (2, 2)");
-    let two_pc_request_batch_size_limit = tidb_failpoint::enable_for_test("tikvclient/twoPCRequestBatchSizeLimit", "return");
-    let before_async_pessimistic_rollback = tidb_failpoint::enable_for_test("tikvclient/beforeAsyncPessimisticRollback", "return(\"skip\")");
-    
+    let two_pc_request_batch_size_limit =
+        tidb_failpoint::enable_for_test("tikvclient/twoPCRequestBatchSizeLimit", "return");
+    let before_async_pessimistic_rollback = tidb_failpoint::enable_for_test(
+        "tikvclient/beforeAsyncPessimisticRollback",
+        "return(\"skip\")",
+    );
+
     tk.must_exec("set @@innodb_lock_wait_timeout = 1");
     tk.must_exec("begin pessimistic");
     tk2.must_exec("begin pessimistic");
@@ -2246,7 +2513,6 @@ fn test_issue40114() {
     tk.must_exec("commit");
     tk.must_exec("admin check table t");
     tk.check("select * from t", &["1 1", "2 3"]);
-
 }
 
 /// Go `pessimistictest.TestIssue42937` (pessimistic_test.go).
@@ -2267,23 +2533,33 @@ fn test_issue42937() {
     tk.must_exec("insert into t values (1, 10), (2, 20), (3, 30), (4, 40)");
     tk.must_exec("create table t2 (id int primary key, v int)");
     tk.must_exec("insert into t2 values (1, 1), (2, 2)");
-    let before_async_pessimistic_rollback = tidb_failpoint::enable_for_test("tikvclient/beforeAsyncPessimisticRollback", "return(\"skip\")");
-    let two_pc_request_batch_size_limit = tidb_failpoint::enable_for_test("tikvclient/twoPCRequestBatchSizeLimit", "return");
-    
+    let before_async_pessimistic_rollback = tidb_failpoint::enable_for_test(
+        "tikvclient/beforeAsyncPessimisticRollback",
+        "return(\"skip\")",
+    );
+    let two_pc_request_batch_size_limit =
+        tidb_failpoint::enable_for_test("tikvclient/twoPCRequestBatchSizeLimit", "return");
+
     tk.must_exec("begin pessimistic");
     tk2.must_exec("begin pessimistic");
     tk2.must_exec("update t set v = v + 1 where id = 2");
-    let two_pc_short_lock_ttl = tidb_failpoint::enable_for_test("tikvclient/twoPCShortLockTTL", "return");
-    let short_pessimistic_lock_ttl = tidb_failpoint::enable_for_test("tikvclient/shortPessimisticLockTTL", "return");
+    let two_pc_short_lock_ttl =
+        tidb_failpoint::enable_for_test("tikvclient/twoPCShortLockTTL", "return");
+    let short_pessimistic_lock_ttl =
+        tidb_failpoint::enable_for_test("tikvclient/shortPessimisticLockTTL", "return");
     let ch = must_exec_async(tk, "\n\t\twith\n\t\t\tc as (select /*+ MERGE() */ v from t2 where id = 1 or id = 2)\n\t\tupdate c join t on c.v = t.id set t.v = t.v + 1");
     must_timeout(&ch, 100);
     tk3.must_exec("update t2 set v = v + 2");
     tk2.must_exec("commit");
     let mut tk = ch.recv().unwrap();
-    tk.check("select id, v from t order by id", &["1 10", "2 20", "3 31", "4 41"]);
+    tk.check(
+        "select id, v from t order by id",
+        &["1 10", "2 20", "3 31", "4 41"],
+    );
     tk.must_exec("update t set v = 0 where id = 1");
-    let before_commit = tidb_failpoint::enable_for_test("tikvclient/beforeCommit", "1*return(\"delay(500)\")");
-    
+    let before_commit =
+        tidb_failpoint::enable_for_test("tikvclient/beforeCommit", "1*return(\"delay(500)\")");
+
     let ch = must_exec_async(tk, "commit");
     must_timeout(&ch, 100);
     drop(two_pc_short_lock_ttl);
@@ -2291,26 +2567,32 @@ fn test_issue42937() {
     tk2.must_exec("insert into t values (5, 11)");
     let mut tk = must_recv(ch);
     tk.must_exec("admin check table t");
-    tk.check("select * from t order by id", &["1 0", "2 21", "3 31", "4 41", "5 11"]);
-
+    tk.check(
+        "select * from t order by id",
+        &["1 0", "2 21", "3 31", "4 41", "5 11"],
+    );
 }
-
 
 /// Go `config.RestoreFunc` around TiDB's server configuration.
 pub(super) struct ConfigRestore(std::sync::Arc<tidb_config::config_tree::config::Config>);
 impl ConfigRestore {
     /// Go `config.RestoreFunc`.
-    pub(super) fn new() -> Self { Self(tidb_config::config_tree::config::get_global_config()) }
+    pub(super) fn new() -> Self {
+        Self(tidb_config::config_tree::config::get_global_config())
+    }
 }
 impl Drop for ConfigRestore {
     /// Go `config.StoreGlobalConfig`.
-    fn drop(&mut self) { tidb_config::config_tree::config::store_global_config(self.0.clone()); }
+    fn drop(&mut self) {
+        tidb_config::config_tree::config::store_global_config(self.0.clone());
+    }
 }
 
 /// Go `config.UpdateGlobal`'s PessimisticAutoCommit switch.
 fn set_pessimistic_auto_commit(enabled: bool) {
     tidb_config::config_tree::config::update_global(|config| {
-        config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(enabled);
+        config.pessimistic_txn.pessimistic_auto_commit =
+            tidb_config::config_tree::AtomicBool::new(enabled);
     });
 }
 
@@ -2330,7 +2612,11 @@ fn test_pessimistic_auto_commit_txn() {
     for enabled in [false, true] {
         set_pessimistic_auto_commit(enabled);
         let rows = tk.must_query("explain update t set i = -i");
-        assert_eq!(rows[1].join(" ").contains("SelectLock"), enabled, "{rows:?}");
+        assert_eq!(
+            rows[1].join(" ").contains("SelectLock"),
+            enabled,
+            "{rows:?}"
+        );
         let rows = tk.must_query("explain update t set i = -i where i = -1");
         let explain = rows[1].join(" ");
         assert!(explain.contains("handle:-1"), "{explain}");
@@ -2360,7 +2646,7 @@ fn test_pessimistic_auto_commit_statement_types() {
     tk.must_exec("drop table if exists t");
     tk.must_exec("create table t (id int primary key, val int)");
     let _config = ConfigRestore::new();
-set_pessimistic_auto_commit(false);
+    set_pessimistic_auto_commit(false);
     check_txn_mode(&mut tk, "INSERT INTO t VALUES (1, 10)", false);
     check_txn_mode(&mut tk, "UPDATE t SET val = 20 WHERE id = 1", false);
     check_txn_mode(&mut tk, "DELETE FROM t WHERE id = 1", false);
@@ -2385,7 +2671,6 @@ set_pessimistic_auto_commit(false);
     check_txn_mode(&mut tk, "EXECUTE delete_stmt USING @id3", true);
     tk.must_exec("SET @id4 = 1");
     check_txn_mode(&mut tk, "EXECUTE select_stmt USING @id4", false);
-
 }
 
 /// Go `pessimistictest.TestInnodbLockWaitTimeoutWaitStart` (pessimistic_test.go).
@@ -2402,26 +2687,32 @@ fn test_innodb_lock_wait_timeout_wait_start() {
     tk2.must_exec("use test");
     let mut tk3 = store.new_tk();
     tk3.must_exec("use test");
-    tk2.check("show variables like \"innodb_lock_wait_timeout\"", &["innodb_lock_wait_timeout 1"]);
+    tk2.check(
+        "show variables like \"innodb_lock_wait_timeout\"",
+        &["innodb_lock_wait_timeout 1"],
+    );
     tk3.must_exec("begin pessimistic");
     tk3.must_exec("select * from tk where c1 = 1 for update");
     tk2.must_exec("begin pessimistic");
-    let conflict = tidb_failpoint::enable_for_test("tikvclient/PessimisticLockErrWriteConflict", "return");
-let worker = std::thread::spawn(move || {
- let start = std::time::Instant::now();
- let error = tk2.exec_to_err("select * from tk where c1 = 1 for update");
- (tk2, error, start.elapsed())
-});
+    let conflict =
+        tidb_failpoint::enable_for_test("tikvclient/PessimisticLockErrWriteConflict", "return");
+    let worker = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        let error = tk2.exec_to_err("select * from tk where c1 = 1 for update");
+        (tk2, error, start.elapsed())
+    });
     std::thread::sleep(std::time::Duration::from_millis(100));
     drop(conflict);
     let (mut tk2, error, duration) = worker.join().unwrap();
-assert_eq!(error, "[tikv:1205]Lock wait timeout exceeded; try restarting transaction");
-assert!(duration >= std::time::Duration::from_secs(1));
-assert!(duration <= std::time::Duration::from_secs(3));
+    assert_eq!(
+        error,
+        "[tikv:1205]Lock wait timeout exceeded; try restarting transaction"
+    );
+    assert!(duration >= std::time::Duration::from_secs(1));
+    assert!(duration <= std::time::Duration::from_secs(3));
     tk2.must_exec("rollback");
     tk3.must_exec("commit");
     tk.must_exec("drop table if exists tk");
-
 }
 
 /// Go `pessimistictest.TestPessimisticCommitReadLock` (pessimistic_test.go).
@@ -2443,15 +2734,14 @@ fn test_pessimistic_commit_read_lock() {
     tk.check("select * from t for update", &["1 2"]);
     tk1.must_exec("begin;");
     let worker = std::thread::spawn(move || {
- let ttl = tidb_failpoint::enable_for_test("tikvclient/txnNotFoundRetTTL", "return");
- tk1.must_exec("update t set j = j + 1 where i = 1");
- drop(ttl);
- tk1.must_exec("commit");
-});
+        let ttl = tidb_failpoint::enable_for_test("tikvclient/txnNotFoundRetTTL", "return");
+        tk1.must_exec("update t set j = j + 1 where i = 1");
+        drop(ttl);
+        tk1.must_exec("commit");
+    });
     std::thread::sleep(std::time::Duration::from_millis(50));
     tk.must_exec("commit");
     worker.join().unwrap();
-
 }
 
 /// Go `pessimistictest.TestRollbackWakeupBlockedTxn` (pessimistic_test.go).
@@ -2467,24 +2757,25 @@ fn test_rollback_wakeup_blocked_txn() {
     tk.must_exec("insert into t1 values (1, 1, 1)");
     tk.must_exec("insert into t1 values (5, 5, 5)");
     tk.must_exec("insert into t1 values (10, 10, 10)");
-    let txn_expire_ret_ttl = tidb_failpoint::enable_for_test("tikvclient/txnExpireRetTTL", "return");
-    let get_txn_status_delay = tidb_failpoint::enable_for_test("tikvclient/getTxnStatusDelay", "return");
+    let txn_expire_ret_ttl =
+        tidb_failpoint::enable_for_test("tikvclient/txnExpireRetTTL", "return");
+    let get_txn_status_delay =
+        tidb_failpoint::enable_for_test("tikvclient/getTxnStatusDelay", "return");
     tk.must_exec("begin pessimistic");
     tk2.must_exec("set innodb_lock_wait_timeout = 1");
     tk2.must_exec("begin pessimistic");
     tk.must_exec("update t1 set c3 = c3 + 1");
     let worker = std::thread::spawn(move || {
- let result = tk2.exec("update t1 set c3 = 100 where c1 = 1");
- (tk2, result)
-});
+        let result = tk2.exec("update t1 set c3 = 100 where c1 = 1");
+        (tk2, result)
+    });
     std::thread::sleep(std::time::Duration::from_millis(30));
     tk.must_exec("rollback");
     let (mut tk2, result) = worker.join().unwrap();
-result.unwrap();
+    result.unwrap();
     tk2.must_exec("rollback");
     drop(txn_expire_ret_ttl);
     drop(get_txn_status_delay);
-
 }
 
 /// Go `pessimistictest.TestTxnWithExpiredPessimisticLocks` (pessimistic_test.go).
@@ -2495,19 +2786,34 @@ fn test_txn_with_expired_pessimistic_locks() {
     tk.must_exec("use test");
     tk.must_exec("drop table if exists t1");
     tk.must_exec("create table t1 (c1 int primary key, c2 int, c3 int, unique key uk(c2))");
-    
+
     tk.must_exec("insert into t1 values (1, 1, 1)");
     tk.must_exec("insert into t1 values (5, 5, 5)");
     tk.must_exec("begin pessimistic");
-    tk.check("select * from t1 where c1 in(1, 5) for update", &["1 1 1", "5 5 5"]);
-    tk.session().txn_lock_expire().unwrap().store(1, std::sync::atomic::Ordering::SeqCst);
+    tk.check(
+        "select * from t1 where c1 in(1, 5) for update",
+        &["1 1 1", "5 5 5"],
+    );
+    tk.session()
+        .txn_lock_expire()
+        .unwrap()
+        .store(1, std::sync::atomic::Ordering::SeqCst);
     tk.must_get_err_code("select * from t1 where c1 in(1, 5)", 8229);
     tk.must_exec("commit");
     tk.must_exec("begin pessimistic");
-    tk.check("select * from t1 where c1 in(1, 5) for update", &["1 1 1", "5 5 5"]);
-    tk.session().txn_lock_expire().unwrap().store(1, std::sync::atomic::Ordering::SeqCst);
+    tk.check(
+        "select * from t1 where c1 in(1, 5) for update",
+        &["1 1 1", "5 5 5"],
+    );
+    tk.session()
+        .txn_lock_expire()
+        .unwrap()
+        .store(1, std::sync::atomic::Ordering::SeqCst);
     tk.must_get_err_code("update t1 set c2 = c2 + 1", 8229);
-    tk.session().txn_lock_expire().unwrap().store(0, std::sync::atomic::Ordering::SeqCst);
+    tk.session()
+        .txn_lock_expire()
+        .unwrap()
+        .store(0, std::sync::atomic::Ordering::SeqCst);
     tk.must_exec("update t1 set c2 = c2 + 1");
     tk.must_exec("rollback");
     tk.must_exec("drop table if exists t1");
@@ -2531,7 +2837,10 @@ fn test_point_lock_non_existent_key_with_fair_locking_under_rc() {
     tk.must_exec("begin pessimistic");
     tk2.must_exec("begin pessimistic");
     tk2.must_exec("insert into t values (1, 2)");
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/driver/txn/lockedWithConflictOccurs", "return");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/driver/txn/lockedWithConflictOccurs",
+        "return",
+    );
     // Go failpoint.EnableWith invokes its action once while enabling, not at Inject.
     locked_with_conflict_counter += 1;
     let (send, recv) = std::sync::mpsc::channel();
@@ -2540,9 +2849,16 @@ fn test_point_lock_non_existent_key_with_fair_locking_under_rc() {
         send.send(rows).unwrap();
         tk
     });
-    assert!(matches!(recv.recv_timeout(std::time::Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+    assert!(matches!(
+        recv.recv_timeout(std::time::Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
     tk2.must_exec("commit");
-    assert_eq!(recv.recv_timeout(std::time::Duration::from_secs(1)).unwrap(), vec![vec!["1", "2"]]);
+    assert_eq!(
+        recv.recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap(),
+        vec![vec!["1", "2"]]
+    );
     let mut tk = worker.join().unwrap();
     assert_eq!(locked_with_conflict_counter, 1);
     tk.must_exec("commit");
@@ -2556,9 +2872,15 @@ fn test_point_lock_non_existent_key_with_fair_locking_under_rc() {
         send.send(rows).unwrap();
         tk
     });
-    assert!(matches!(recv.recv_timeout(std::time::Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+    assert!(matches!(
+        recv.recv_timeout(std::time::Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
     tk2.must_exec("commit");
-    assert!(recv.recv_timeout(std::time::Duration::from_secs(1)).unwrap().is_empty());
+    assert!(recv
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap()
+        .is_empty());
     let mut tk = worker.join().unwrap();
     assert_eq!(locked_with_conflict_counter, 0);
     tk.must_exec("commit");
@@ -2566,11 +2888,14 @@ fn test_point_lock_non_existent_key_with_fair_locking_under_rc() {
 /// Go `pessimistictest.TestRCPointWriteLockIfExists` (pessimistic_test.go).
 #[test]
 fn test_rc_point_write_lock_if_exists() {
-    let _assert_lock_error = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/assertPessimisticLockErr", "return");
+    let _assert_lock_error = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/assertPessimisticLockErr",
+        "return",
+    );
     let store = realtikv!();
     let mut tk = store.new_tk();
     let mut tk2 = store.new_tk();
-    
+
     tk.must_exec("use test");
     tk2.must_exec("use test");
     tk.must_exec("set transaction_isolation = 'READ-COMMITTED'");
@@ -2578,18 +2903,30 @@ fn test_rc_point_write_lock_if_exists() {
     tk2.must_exec("set transaction_isolation = 'READ-COMMITTED'");
     tk2.must_exec("set innodb_lock_wait_timeout = 1");
     tk.must_exec("drop table if exists t1");
-    tk.must_exec("create table t1(id1 int, id2 int, id3 int, PRIMARY KEY(id1), UNIQUE KEY udx_id2 (id2))");
+    tk.must_exec(
+        "create table t1(id1 int, id2 int, id3 int, PRIMARY KEY(id1), UNIQUE KEY udx_id2 (id2))",
+    );
     tk.must_exec("insert into t1 values (1, 1, 1)");
     tk.must_exec("insert into t1 values (10, 10, 10)");
-    tk.check("show variables like 'transaction_isolation'", &["transaction_isolation READ-COMMITTED"]);
+    tk.check(
+        "show variables like 'transaction_isolation'",
+        &["transaction_isolation READ-COMMITTED"],
+    );
     let table_id: i64 = tk.must_query("select tidb_table_id from information_schema.tables where table_schema='test' and table_name='t1'")[0][0].parse().unwrap();
-let idx_value = tidb_codec::encode_key(&[tidb_datatype::Datum::Int(1)]).unwrap();
-let sec_idx_key1 = tidb_tablecodec::table_key::encode_index_seek_key(table_id, 1, &idx_value);
-let key1 = tidb_tablecodec::table_key::encode_row_key_with_handle(table_id, &tidb_tablecodec::table_key::RecordHandle::Int(1));
+    let idx_value = tidb_codec::encode_key(&[tidb_datatype::Datum::Int(1)]).unwrap();
+    let sec_idx_key1 = tidb_tablecodec::table_key::encode_index_seek_key(table_id, 1, &idx_value);
+    let key1 = tidb_tablecodec::table_key::encode_row_key_with_handle(
+        table_id,
+        &tidb_tablecodec::table_key::RecordHandle::Int(1),
+    );
     tk.must_exec("begin pessimistic");
     tk2.must_exec("begin pessimistic");
     tk.check("select * from t1 where id1 = 1 for update", &["1 1 1"]);
-    assert!(tk.session().node_conn().get_key_in_pessimistic_lock_cache(&key1).is_some());
+    assert!(tk
+        .session()
+        .node_conn()
+        .get_key_in_pessimistic_lock_cache(&key1)
+        .is_some());
     tk2.must_get_err_code("update t1 set id3 = 100 where id1 = 1", 1205);
     tk.must_exec("rollback");
     tk2.must_exec("rollback");
@@ -2601,7 +2938,11 @@ let key1 = tidb_tablecodec::table_key::encode_row_key_with_handle(table_id, &tid
     tk.must_exec("begin pessimistic");
     tk2.must_exec("begin pessimistic");
     tk.must_exec("select id1+id2, id3*id3 from t1 where id1 = 1 for update");
-    assert!(tk.session().node_conn().get_key_in_pessimistic_lock_cache(&key1).is_some());
+    assert!(tk
+        .session()
+        .node_conn()
+        .get_key_in_pessimistic_lock_cache(&key1)
+        .is_some());
     tk2.must_get_err_code("update t1 set id3 = 1000 where id1 = 1", 1205);
     tk.must_exec("rollback");
     tk2.must_exec("rollback");
@@ -2637,10 +2978,20 @@ let key1 = tidb_tablecodec::table_key::encode_row_key_with_handle(table_id, &tid
     tk.must_exec("begin pessimistic");
     tk2.must_exec("begin pessimistic");
     tk.check("select * from t1 where id2 = 1 for update", &["1 1 1"]);
-    let value = tk.session().node_conn().get_key_in_pessimistic_lock_cache(&sec_idx_key1).unwrap();
-let handle = tidb_tablecodec::decode_handle_in_index_value(&value).unwrap().unwrap();
-assert_eq!(handle.int_value(), Some(1));
-assert!(tk.session().node_conn().get_key_in_pessimistic_lock_cache(&key1).is_some());
+    let value = tk
+        .session()
+        .node_conn()
+        .get_key_in_pessimistic_lock_cache(&sec_idx_key1)
+        .unwrap();
+    let handle = tidb_tablecodec::decode_handle_in_index_value(&value)
+        .unwrap()
+        .unwrap();
+    assert_eq!(handle.int_value(), Some(1));
+    assert!(tk
+        .session()
+        .node_conn()
+        .get_key_in_pessimistic_lock_cache(&key1)
+        .is_some());
     tk2.must_get_err_code("update t1 set id3 = 100 where id2 = 1", 1205);
     tk.must_exec("rollback");
     tk2.must_exec("rollback");
@@ -2674,9 +3025,7 @@ assert!(tk.session().node_conn().get_key_in_pessimistic_lock_cache(&key1).is_som
     tk.must_exec("rollback");
     tk2.must_exec("rollback");
     drop(_assert_lock_error);
-
 }
-
 
 /// Go `pessimistictest.TestStatementsInterruptedOnDisconnect` (server_test.go).
 #[test]
@@ -2687,12 +3036,48 @@ fn test_statements_interrupted_on_disconnect() {
     for (name, setup, prepared, select, multi) in [
         ("autocommit_update_query", "", false, false, false),
         ("autocommit_update_prepared", "", true, false, false),
-        ("explicit_txn_update_query", "begin pessimistic", false, false, false),
-        ("explicit_txn_update_prepared", "begin pessimistic", true, false, false),
-        ("explicit_txn_select_for_update_query", "begin pessimistic", false, true, false),
-        ("explicit_txn_select_for_update_prepared", "begin pessimistic", true, true, false),
-        ("autocommit_off_update_query", "set autocommit = 0", false, false, false),
-        ("multi_statement_prefetch", "begin pessimistic", false, false, true),
+        (
+            "explicit_txn_update_query",
+            "begin pessimistic",
+            false,
+            false,
+            false,
+        ),
+        (
+            "explicit_txn_update_prepared",
+            "begin pessimistic",
+            true,
+            false,
+            false,
+        ),
+        (
+            "explicit_txn_select_for_update_query",
+            "begin pessimistic",
+            false,
+            true,
+            false,
+        ),
+        (
+            "explicit_txn_select_for_update_prepared",
+            "begin pessimistic",
+            true,
+            true,
+            false,
+        ),
+        (
+            "autocommit_off_update_query",
+            "set autocommit = 0",
+            false,
+            false,
+            false,
+        ),
+        (
+            "multi_statement_prefetch",
+            "begin pessimistic",
+            false,
+            false,
+            true,
+        ),
     ] {
         let table = format!("issue68682_{name}");
         admin.must_exec(&format!("drop table if exists {table}"));
@@ -2709,14 +3094,22 @@ fn test_statements_interrupted_on_disconnect() {
         blocker.must_exec("use test");
         blocker.must_exec("begin pessimistic");
         blocker.must_exec(&format!("update {table} set v = 2 where id = 2"));
-        let sql = if select { format!("select * from {table} where id = 2 for update") }
-            else if multi { format!("update {table} set v = 2 where id = 2; update {table} set v = 3 where id = 3") }
-            else { format!("update {table} set v = 2 where id = 2") };
+        let sql = if select {
+            format!("select * from {table} where id = 2 for update")
+        } else if multi {
+            format!("update {table} set v = 2 where id = 2; update {table} set v = 3 where id = 3")
+        } else {
+            format!("update {table} set v = 2 where id = 2")
+        };
         let prepared_id = prepared.then(|| victim.prepare(&sql));
         let raw = victim.stream.try_clone().unwrap();
         let (send, recv) = std::sync::mpsc::channel();
         let client = std::thread::spawn(move || {
-            if let Some(id) = prepared_id { victim.send_prepared(id); } else { victim.send_query(&sql); }
+            if let Some(id) = prepared_id {
+                victim.send_prepared(id);
+            } else {
+                victim.send_query(&sql);
+            }
             victim.await_disconnect_error();
             send.send(()).unwrap();
         });
@@ -2724,26 +3117,46 @@ fn test_statements_interrupted_on_disconnect() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 let rows = admin.must_query(&format!("select count(*) from information_schema.data_lock_waits l join information_schema.tidb_trx trx on l.trx_id = trx.id where trx.session_id = {id}"));
-                if rows[0][0] != "0" { break; }
-                assert!(std::time::Instant::now() < deadline, "{name}: did not enter a TiKV lock wait");
+                if rows[0][0] != "0" {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{name}: did not enter a TiKV lock wait"
+                );
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             raw.shutdown(std::net::Shutdown::Both).unwrap();
-            recv.recv_timeout(std::time::Duration::from_secs(5)).expect("client did not fail after disconnect");
+            recv.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("client did not fail after disconnect");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while admin.must_query(&format!("select count(*) from information_schema.processlist where id = {id}"))[0][0] != "0" {
-                assert!(std::time::Instant::now() < deadline, "{name}: disconnected session retained");
+            while admin.must_query(&format!(
+                "select count(*) from information_schema.processlist where id = {id}"
+            ))[0][0]
+                != "0"
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{name}: disconnected session retained"
+                );
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             admin.must_exec("set innodb_lock_wait_timeout = 5");
             admin.must_exec(&format!("update {table} set v = v + 1 where id = 1"));
-            admin.check(&format!("select sum(if(id=1,v,0)), sum(if(id=2,v,0)), sum(if(id=3,v,0)) from {table}"), &["1 0 0"]);
+            admin.check(
+                &format!(
+                    "select sum(if(id=1,v,0)), sum(if(id=2,v,0)), sum(if(id=3,v,0)) from {table}"
+                ),
+                &["1 0 0"],
+            );
         }));
         let _ = raw.shutdown(std::net::Shutdown::Both);
         blocker.must_exec("rollback");
         client.join().unwrap();
         server.join().unwrap();
-        if let Err(panic) = result { std::panic::resume_unwind(panic); }
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
 }
 /// Go `pessimistictest.TestIssueBatchResolveLocks` (pessimistic_test.go).
@@ -2761,30 +3174,53 @@ fn test_issue_batch_resolve_locks() {
     tk.must_exec("set @@tidb_enable_async_commit=0");
     tk.must_exec("set @@tidb_enable_1pc=0");
     let table_id: i64 = tk.must_query("select tidb_table_id from information_schema.tables where table_schema='test' and table_name='t2'")[0][0].parse().unwrap();
-let key = tidb_tablecodec::table_key::encode_table_prefix(table_id);
-{ use tikv_client::PdClient as _; store.tikv_store().block_on(store.tikv_store().store().pd_client().split_regions(vec![key], 0)).unwrap(); }
+    let key = tidb_tablecodec::table_key::encode_table_prefix(table_id);
+    {
+        use tikv_client::PdClient as _;
+        store
+            .tikv_store()
+            .block_on(
+                store
+                    .tikv_store()
+                    .store()
+                    .pd_client()
+                    .split_regions(vec![key], 0),
+            )
+            .unwrap();
+    }
     let mut tk2 = store.new_tk();
     tk2.must_exec("use test");
     let mut tk3 = store.new_tk();
     tk3.must_exec("use test");
-    let _async_rollback = tidb_failpoint::enable_for_test("tikvclient/beforeAsyncPessimisticRollback", r#"return("skip")"#);
-let _secondary = tidb_failpoint::enable_for_test("tikvclient/beforeCommitSecondaries", r#"return("skip")"#);
-let _batch = tidb_failpoint::enable_for_test("tikvclient/twoPCRequestBatchSizeLimit", "return");
-let _rollback = tidb_failpoint::enable_for_test("tikvclient/onRollback", r#"return("skipRollbackPessimisticLock")"#);
+    let _async_rollback = tidb_failpoint::enable_for_test(
+        "tikvclient/beforeAsyncPessimisticRollback",
+        r#"return("skip")"#,
+    );
+    let _secondary =
+        tidb_failpoint::enable_for_test("tikvclient/beforeCommitSecondaries", r#"return("skip")"#);
+    let _batch = tidb_failpoint::enable_for_test("tikvclient/twoPCRequestBatchSizeLimit", "return");
+    let _rollback = tidb_failpoint::enable_for_test(
+        "tikvclient/onRollback",
+        r#"return("skipRollbackPessimisticLock")"#,
+    );
     tk.must_exec("begin pessimistic");
     tk2.must_exec("begin pessimistic");
     tk2.must_exec("update t2 set v = v + 1 where id = 2");
     let (send, recv) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
-    tk.must_exec("\n\t\twith\n\t\t\tc as (select /*+ MERGE() */ v from t1 where id in (1, 2))\n\t\tupdate c join t2 on c.v = t2.id set t2.v = t2.v + 10");
-    send.send(()).unwrap();
-tk
-});
-    assert!(matches!(recv.recv_timeout(std::time::Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+        tk.must_exec("\n\t\twith\n\t\t\tc as (select /*+ MERGE() */ v from t1 where id in (1, 2))\n\t\tupdate c join t2 on c.v = t2.id set t2.v = t2.v + 10");
+        send.send(()).unwrap();
+        tk
+    });
+    assert!(matches!(
+        recv.recv_timeout(std::time::Duration::from_millis(100)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
     tk3.must_exec("update t1 set v = v + 3");
     tk2.must_exec("commit");
-    recv.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-let mut tk = worker.join().unwrap();
+    recv.recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let mut tk = worker.join().unwrap();
     tk.must_exec("update t2 set v = v + 10 where id = 3");
     tk.must_exec("commit");
     tk.must_exec("begin pessimistic");
@@ -2792,12 +3228,14 @@ let mut tk = worker.join().unwrap();
     tk.must_exec("rollback");
     must_locked(&store, "select * from t3 where id = 1 for update nowait");
     let current_ts = store.tikv_store().get_timestamp_async().wait().unwrap();
-store.run_resolve_locks(current_ts);
+    store.run_resolve_locks(current_ts);
     tk3.must_exec("begin pessimistic");
     tk3.check("select * from t3 where id = 1 for update nowait", &["1 1"]);
     tk3.must_exec("rollback");
-    tk.check("select * from t2 order by id", &["1 1", "2 3", "3 13", "4 14", "5 15"]);
-
+    tk.check(
+        "select * from t2 order by id",
+        &["1 1", "2 3", "3 13", "4 14", "5 15"],
+    );
 }
 
 /// Go `pessimistictest.TestPessimisticTxn` (pessimistic_test.go).
@@ -2832,16 +3270,15 @@ fn test_pessimistic_txn() {
     tk1.must_exec("select * from pessimistic where k = 1 for update");
     let (send, recv) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
-    tk.must_exec("update pessimistic set v = 5 where k = 1");
-    send.send(()).unwrap();
-tk
-});
+        tk.must_exec("update pessimistic set v = 5 where k = 1");
+        send.send(()).unwrap();
+        tk
+    });
     std::thread::sleep(std::time::Duration::from_millis(10));
     tk1.must_exec("update pessimistic set v = 3 where k = 1");
     tk1.must_exec("commit");
-    recv.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
-let mut tk = worker.join().unwrap();
+    recv.recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    let mut tk = worker.join().unwrap();
     tk.check("select * from pessimistic", &["1 5"]);
-
 }
-

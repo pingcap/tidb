@@ -28,7 +28,9 @@ use std::sync::{Arc, LazyLock, RwLock};
 use tidb_cpuprofile::labels::{set_goroutine_labels, LabelSet};
 use tidb_parser::Digest;
 use tidb_proto::tipb::top_sql_pub_sub_server::TopSqlPubSubServer;
-use tidb_topsql_collector::{ctx_with_process_info, ctx_with_sql_and_plan_digest, ctx_with_sql_digest, ProcessCpuTimeUpdater};
+use tidb_topsql_collector::{
+    ctx_with_process_info, ctx_with_sql_and_plan_digest, ctx_with_sql_digest, ProcessCpuTimeUpdater,
+};
 use tidb_topsql_reporter::pubsub::TopSqlPubSubService;
 use tidb_topsql_reporter::reporter::{RemoteTopSqlReporter, TopSqlReporter};
 use tidb_topsql_reporter::single_target::SingleTargetDataSink;
@@ -55,14 +57,25 @@ static GLOBALS: LazyLock<Globals> = LazyLock::new(|| {
         }),
         Box::new(tidb_plancodec::compress),
     );
-    let single_target_data_sink =
-        SingleTargetDataSink::new(Arc::clone(&remote_reporter).data_sink_registerer().expect("remote reporter"));
-    Globals { reporter: RwLock::new(remote_reporter), single_target_data_sink }
+    let single_target_data_sink = SingleTargetDataSink::new(
+        Arc::clone(&remote_reporter)
+            .data_sink_registerer()
+            .expect("remote reporter"),
+    );
+    Globals {
+        reporter: RwLock::new(remote_reporter),
+        single_target_data_sink,
+    }
 });
 
 /// Go `globalTopProfilingReport`.
 fn global_top_profiling_report() -> Arc<dyn TopSqlReporter> {
-    Arc::clone(&GLOBALS.reporter.read().unwrap_or_else(std::sync::PoisonError::into_inner))
+    Arc::clone(
+        &GLOBALS
+            .reporter
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
 }
 
 /// Go `SetupTopProfiling` sets up the Top Profiling pipeline.
@@ -90,7 +103,10 @@ pub fn setup_top_profiling(
 
 /// Go `SetupTopProfilingForTest` sets up the global reporter for tests.
 pub fn setup_top_profiling_for_test(r: Arc<dyn TopSqlReporter>) {
-    *GLOBALS.reporter.write().unwrap_or_else(std::sync::PoisonError::into_inner) = r;
+    *GLOBALS
+        .reporter
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = r;
 }
 
 /// Go `RegisterPubSubServer`: the TopSQLPubSubService the gRPC server
@@ -122,7 +138,10 @@ pub fn mock_high_cpu_load(sql: &str, sql_prefixs: &[&str], load: u32) -> bool {
     if lower_sql.contains("mysql") && !lower_sql.contains("global_variables") {
         return false;
     }
-    if !sql_prefixs.iter().any(|prefix| lower_sql.starts_with(prefix)) {
+    if !sql_prefixs
+        .iter()
+        .any(|prefix| lower_sql.starts_with(prefix))
+    {
         return false;
     }
     let start = std::time::Instant::now();
@@ -164,24 +183,41 @@ pub fn attach_and_register_sql_info(
         set_goroutine_labels(Some(Arc::clone(&ctx)));
     }
     link_sql_text_with_digest(sql_digest.as_bytes(), normalized_sql, is_internal);
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/util/topsql/mockHighLoadForEachSQL", |val| {
-        // In integration test, some SQL run very fast that Top SQL pprof profile unable to sample data of those SQL,
-        // So need mock some high cpu load to make sure pprof profile successfully samples the data of those SQL.
-        // Attention: Top SQL pprof profile unable to sample data of those SQL which run very fast, this behavior is expected.
-        // The integration test was just want to make sure each type of SQL will be set goroutine labels and and can be collected.
-        if val.bool() {
-            let sql_prefixes = [
-                "insert", "update", "delete", "load", "replace", "select", "begin", "commit", "analyze", "explain",
-                "trace", "create", "set global",
-            ];
-            if mock_high_cpu_load(normalized_sql, &sql_prefixes, 1) {
-                tidb_logutil::bg_logger().info(
-                    "attach SQL info",
-                    &[tidb_log::Field::new("sql", tidb_log::Value::Str(normalized_sql.to_owned()))],
-                );
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/util/topsql/mockHighLoadForEachSQL",
+        |val| {
+            // In integration test, some SQL run very fast that Top SQL pprof profile unable to sample data of those SQL,
+            // So need mock some high cpu load to make sure pprof profile successfully samples the data of those SQL.
+            // Attention: Top SQL pprof profile unable to sample data of those SQL which run very fast, this behavior is expected.
+            // The integration test was just want to make sure each type of SQL will be set goroutine labels and and can be collected.
+            if val.bool() {
+                let sql_prefixes = [
+                    "insert",
+                    "update",
+                    "delete",
+                    "load",
+                    "replace",
+                    "select",
+                    "begin",
+                    "commit",
+                    "analyze",
+                    "explain",
+                    "trace",
+                    "create",
+                    "set global",
+                ];
+                if mock_high_cpu_load(normalized_sql, &sql_prefixes, 1) {
+                    tidb_logutil::bg_logger().info(
+                        "attach SQL info",
+                        &[tidb_log::Field::new(
+                            "sql",
+                            tidb_log::Value::Str(normalized_sql.to_owned()),
+                        )],
+                    );
+                }
             }
-        }
-    });
+        },
+    );
     Some(ctx)
 }
 
@@ -200,18 +236,25 @@ pub fn attach_sql_and_plan_info(
     if top_sql_enabled() {
         set_goroutine_labels(Some(Arc::clone(&ctx)));
     }
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/util/topsql/mockHighLoadForEachPlan", |val| {
-        // Work like mockHighLoadForEachSQL failpoint.
-        if val.bool() && mock_high_cpu_load("", &[""], 1) {
-            tidb_logutil::bg_logger().info("attach SQL info", &[]);
-        }
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/util/topsql/mockHighLoadForEachPlan",
+        |val| {
+            // Work like mockHighLoadForEachSQL failpoint.
+            if val.bool() && mock_high_cpu_load("", &[""], 1) {
+                tidb_logutil::bg_logger().info("attach SQL info", &[]);
+            }
+        },
+    );
     Some(ctx)
 }
 
 /// Go `AttachAndRegisterProcessInfo` attach the ProcessInfo into Goroutine
 /// labels.
-pub fn attach_and_register_process_info(ctx: Option<LabelSet>, conn_id: u64, sql_id: u64) -> LabelSet {
+pub fn attach_and_register_process_info(
+    ctx: Option<LabelSet>,
+    conn_id: u64,
+    sql_id: u64,
+) -> LabelSet {
     let ctx = ctx_with_process_info(ctx.as_ref(), conn_id, sql_id);
     if top_sql_enabled() {
         set_goroutine_labels(Some(Arc::clone(&ctx)));
@@ -263,10 +306,18 @@ mod tests {
     impl TopSqlReporter for MockReporter {
         fn start(self: Arc<Self>) {}
         fn register_sql(&self, sql_digest: &[u8], normalized_sql: &str, is_internal: bool) {
-            self.sqls.lock().unwrap().push((sql_digest.to_vec(), normalized_sql.to_owned(), is_internal));
+            self.sqls.lock().unwrap().push((
+                sql_digest.to_vec(),
+                normalized_sql.to_owned(),
+                is_internal,
+            ));
         }
         fn register_plan(&self, plan_digest: &[u8], normalized_plan: &str, is_large: bool) {
-            self.plans.lock().unwrap().push((plan_digest.to_vec(), normalized_plan.len(), is_large));
+            self.plans.lock().unwrap().push((
+                plan_digest.to_vec(),
+                normalized_plan.len(),
+                is_large,
+            ));
         }
         fn bind_process_cpu_time_updater(&self, _updater: Arc<dyn ProcessCpuTimeUpdater>) {}
         fn bind_keyspace_name(&self, _keyspace_name: Vec<u8>) {}
@@ -302,18 +353,32 @@ mod tests {
         register_sql("select 1", None, false);
 
         let sqls = reporter.sqls.lock().unwrap().clone();
-        assert_eq!(sqls, [(sql_digest.as_bytes().to_vec(), "x".repeat(MAX_SQL_TEXT_SIZE), true)]);
+        assert_eq!(
+            sqls,
+            [(
+                sql_digest.as_bytes().to_vec(),
+                "x".repeat(MAX_SQL_TEXT_SIZE),
+                true
+            )]
+        );
         let plans = reporter.plans.lock().unwrap().clone();
         assert_eq!(
             plans,
             [
-                (plan_digest.as_bytes().to_vec(), MAX_BINARY_PLAN_SIZE + 1, true),
+                (
+                    plan_digest.as_bytes().to_vec(),
+                    MAX_BINARY_PLAN_SIZE + 1,
+                    true
+                ),
                 (plan_digest.as_bytes().to_vec(), 5, false)
             ]
         );
 
         // An empty digest attaches nothing.
-        assert_eq!(attach_and_register_sql_info(None, "q", Some(&Digest::new(Vec::new())), false), None);
+        assert_eq!(
+            attach_and_register_sql_info(None, "q", Some(&Digest::new(Vec::new())), false),
+            None
+        );
         // With Top SQL off the labels are built but the thread keeps its own.
         tidb_topsql_state::disable_top_sql();
         tidb_cpuprofile::labels::set_goroutine_labels(None);

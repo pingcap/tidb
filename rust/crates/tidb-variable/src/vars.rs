@@ -283,7 +283,11 @@ impl LastTxnInfo {
     /// The current value.
     #[must_use]
     pub fn get(&self) -> String {
-        match &*self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        match &*self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
             LastTxnInfoValue::Ready(s) => s.clone(),
             LastTxnInfoValue::Started(start_ts) => format!(
                 r#"{{"txn_scope":"global","start_ts":{start_ts},"commit_ts":0,"txn_commit_mode":"","async_commit_fallback":false,"one_pc_fallback":false,"pipelined":false,"flush_wait_ms":0}}"#
@@ -300,8 +304,12 @@ impl LastTxnInfo {
                 flush_wait_ms,
             } => {
                 if err_msg.as_deref().is_none_or(str::is_empty)
-                    && !txn_scope.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\')
-                    && !txn_commit_mode.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\')
+                    && !txn_scope
+                        .bytes()
+                        .any(|b| b < 0x20 || b == b'"' || b == b'\\')
+                    && !txn_commit_mode
+                        .bytes()
+                        .any(|b| b < 0x20 || b == b'"' || b == b'\\')
                 {
                     use std::fmt::Write as _;
                     let mut out = String::with_capacity(192);
@@ -353,13 +361,18 @@ impl LastTxnInfo {
 
     /// `sessVars.LastTxnInfo = info`.
     pub fn set(&self, info: String) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            LastTxnInfoValue::Ready(info);
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = LastTxnInfoValue::Ready(info);
     }
 
     /// Lazily records `setLastTxnInfoBeforeTxnEnd` without eager JSON allocation.
     pub fn set_started(&self, start_ts: u64) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
             LastTxnInfoValue::Started(start_ts);
     }
 
@@ -377,18 +390,20 @@ impl LastTxnInfo {
         pipelined: bool,
         flush_wait_ms: i64,
     ) {
-        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            LastTxnInfoValue::Committed {
-                txn_scope,
-                start_ts,
-                commit_ts,
-                txn_commit_mode,
-                async_commit_fallback,
-                one_pc_fallback,
-                err_msg,
-                pipelined,
-                flush_wait_ms,
-            };
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = LastTxnInfoValue::Committed {
+            txn_scope,
+            start_ts,
+            commit_ts,
+            txn_commit_mode,
+            async_commit_fallback,
+            one_pc_fallback,
+            err_msg,
+            pipelined,
+            flush_wait_ms,
+        };
     }
 }
 
@@ -829,7 +844,8 @@ pub struct SessionVars {
     pub in_plan_replayer: bool,
     /// Go `SessionVars.PlanReplayerFinishedTaskKey`: the keys this
     /// session's continuous capture already sent.
-    pub plan_replayer_finished_task_key: std::collections::HashSet<tidb_replayer::PlanReplayerTaskKey>,
+    pub plan_replayer_finished_task_key:
+        std::collections::HashSet<tidb_replayer::PlanReplayerTaskKey>,
     /// Go `SessionVars.DefaultCollationForUTF8MB4`, maintained by `default_collation_for_utf8mb4`'s `SetSession`.
     pub(crate) default_collation_for_utf8mb4: String,
     /// Go `SessionVars.AllowWriteRowID`, maintained by `tidb_opt_write_row_id`'s `SetSession`.
@@ -1155,94 +1171,127 @@ impl Default for SessionVars {
             explicit_request_source_type: String::new(),
             scatter_region: tidb_vardef::defaults::DEF_TIDB_SCATTER_REGION.to_owned(),
             enable_plan_replayed_continues_capture: false,
-            enable_plan_replayer_capture: tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_REPLAYER_CAPTURE,
+            enable_plan_replayer_capture:
+                tidb_vardef::defaults::DEF_TIDB_ENABLE_PLAN_REPLAYER_CAPTURE,
             group_concat_max_len: tidb_vardef::defaults::DEF_GROUP_CONCAT_MAX_LEN,
-            default_collation_for_utf8mb4: crate::vars_typed::registry_default_collation_for_utf8mb4(),
+            default_collation_for_utf8mb4:
+                crate::vars_typed::registry_default_collation_for_utf8mb4(),
             allow_write_row_id: crate::vars_typed::registry_allow_write_row_id(),
             enable_stable_result_mode: crate::vars_typed::registry_enable_stable_result_mode(),
             sysdate_is_now: crate::vars_typed::registry_sysdate_is_now(),
             skip_ascii_check: crate::vars_typed::registry_skip_ascii_check(),
             skip_utf8_check: crate::vars_typed::registry_skip_utf8_check(),
-            allow_auto_rand_explicit_insert: crate::vars_typed::registry_allow_auto_rand_explicit_insert(),
+            allow_auto_rand_explicit_insert:
+                crate::vars_typed::registry_allow_auto_rand_explicit_insert(),
             shard_allocate_step: crate::vars_typed::registry_shard_allocate_step(),
-            enable_no_backslash_escapes_in_like: crate::vars_typed::registry_enable_no_backslash_escapes_in_like(),
+            enable_no_backslash_escapes_in_like:
+                crate::vars_typed::registry_enable_no_backslash_escapes_in_like(),
             div_precision_increment: crate::vars_typed::registry_div_precision_increment(),
-            windowing_use_high_precision: crate::vars_typed::registry_windowing_use_high_precision(),
-            enable_pipelined_window_exec: crate::vars_typed::registry_enable_pipelined_window_exec(),
+            windowing_use_high_precision: crate::vars_typed::registry_windowing_use_high_precision(
+            ),
+            enable_pipelined_window_exec: crate::vars_typed::registry_enable_pipelined_window_exec(
+            ),
             cte_max_recursion_depth: crate::vars_typed::registry_cte_max_recursion_depth(),
-            tidb_opt_join_reorder_threshold: crate::vars_typed::registry_tidb_opt_join_reorder_threshold(),
-            default_str_match_selectivity: crate::vars_typed::registry_default_str_match_selectivity(),
-            enable_pseudo_for_outdated_stats: crate::vars_typed::registry_enable_pseudo_for_outdated_stats(),
+            tidb_opt_join_reorder_threshold:
+                crate::vars_typed::registry_tidb_opt_join_reorder_threshold(),
+            default_str_match_selectivity:
+                crate::vars_typed::registry_default_str_match_selectivity(),
+            enable_pseudo_for_outdated_stats:
+                crate::vars_typed::registry_enable_pseudo_for_outdated_stats(),
             stats_load_sync_wait: crate::vars_typed::registry_stats_load_sync_wait(),
             opt_index_prune_threshold: crate::vars_typed::registry_opt_index_prune_threshold(),
             range_max_size: crate::vars_typed::registry_range_max_size(),
             range_max_count: tidb_vardef::defaults::DEF_TIDB_OPT_RANGE_MAX_COUNT,
-            opt_prefix_index_single_scan: crate::vars_typed::registry_opt_prefix_index_single_scan(),
+            opt_prefix_index_single_scan: crate::vars_typed::registry_opt_prefix_index_single_scan(
+            ),
             allow_prefer_range_scan: crate::vars_typed::registry_allow_prefer_range_scan(),
-            optimizer_use_invisible_indexes: crate::vars_typed::registry_optimizer_use_invisible_indexes(),
+            optimizer_use_invisible_indexes:
+                crate::vars_typed::registry_optimizer_use_invisible_indexes(),
             always_keep_join_key: crate::vars_typed::registry_always_keep_join_key(),
             allow_agg_push_down: crate::vars_typed::registry_allow_agg_push_down(),
             enable_3_stage_distinct_agg: crate::vars_typed::registry_enable_3_stage_distinct_agg(),
-            enable_3_stage_multi_distinct_agg: crate::vars_typed::registry_enable_3_stage_multi_distinct_agg(),
+            enable_3_stage_multi_distinct_agg:
+                crate::vars_typed::registry_enable_3_stage_multi_distinct_agg(),
             tiflash_pre_agg_mode: crate::vars_typed::registry_tiflash_pre_agg_mode(),
-            opt_partial_ordered_index_for_topn: crate::vars_typed::registry_opt_partial_ordered_index_for_topn(),
+            opt_partial_ordered_index_for_topn:
+                crate::vars_typed::registry_opt_partial_ordered_index_for_topn(),
             enable_unsafe_substitute: crate::vars_typed::registry_enable_unsafe_substitute(),
             enable_force_inline_cte: crate::vars_typed::registry_enable_force_inline_cte(),
-            enable_mpp_shared_cte_execution: crate::vars_typed::registry_enable_mpp_shared_cte_execution(),
+            enable_mpp_shared_cte_execution:
+                crate::vars_typed::registry_enable_mpp_shared_cte_execution(),
             enable_advanced_join_hint: crate::vars_typed::registry_enable_advanced_join_hint(),
             enable_semi_join_rewrite: crate::vars_typed::registry_enable_semi_join_rewrite(),
-            enable_alternative_logical_plans: crate::vars_typed::registry_enable_alternative_logical_plans(),
-            explain_non_evaled_sub_query: crate::vars_typed::registry_explain_non_evaled_sub_query(),
-            set_allow_in_subq_to_join_and_agg: crate::vars_typed::registry_set_allow_in_subq_to_join_and_agg(),
-            enable_no_decorrelate_in_select: crate::vars_typed::registry_enable_no_decorrelate_in_select(),
+            enable_alternative_logical_plans:
+                crate::vars_typed::registry_enable_alternative_logical_plans(),
+            explain_non_evaled_sub_query: crate::vars_typed::registry_explain_non_evaled_sub_query(
+            ),
+            set_allow_in_subq_to_join_and_agg:
+                crate::vars_typed::registry_set_allow_in_subq_to_join_and_agg(),
+            enable_no_decorrelate_in_select:
+                crate::vars_typed::registry_enable_no_decorrelate_in_select(),
             enable_skip_scan: tidb_vardef::defaults::DEF_OPT_ENABLE_SKIP_SCAN,
             enable_skew_distinct_agg: crate::vars_typed::registry_enable_skew_distinct_agg(),
-            enable_advanced_join_reorder: crate::vars_typed::registry_enable_advanced_join_reorder(),
+            enable_advanced_join_reorder: crate::vars_typed::registry_enable_advanced_join_reorder(
+            ),
             constraint_check_in_place: crate::vars_typed::registry_constraint_check_in_place(),
             opt_ordering_idx_sel_ratio: crate::vars_typed::registry_opt_ordering_idx_sel_ratio(),
-            index_join_max_scan_rows_ratio: crate::vars_typed::registry_index_join_max_scan_rows_ratio(),
+            index_join_max_scan_rows_ratio:
+                crate::vars_typed::registry_index_join_max_scan_rows_ratio(),
             opt_ordering_idx_sel_thresh: crate::vars_typed::registry_opt_ordering_idx_sel_thresh(),
             allow_projection_push_down: crate::vars_typed::registry_allow_projection_push_down(),
-            allow_distinct_agg_push_down: crate::vars_typed::registry_allow_distinct_agg_push_down(),
+            allow_distinct_agg_push_down: crate::vars_typed::registry_allow_distinct_agg_push_down(
+            ),
             enable_cascades_planner: crate::vars_typed::registry_enable_cascades_planner(),
             enable_hash_join: crate::vars_typed::registry_enable_hash_join(),
             optimizer_enable_naaj: crate::vars_typed::registry_optimizer_enable_naaj(),
             limit_push_down_threshold: crate::vars_typed::registry_limit_push_down_threshold(),
             read_staleness: crate::vars_typed::registry_read_staleness(),
-            index_lookup_push_down_policy: crate::vars_typed::registry_index_lookup_push_down_policy(),
-            tidb_opt_join_reorder_through_proj: crate::vars_typed::registry_tidb_opt_join_reorder_through_proj(),
-            tidb_opt_join_reorder_through_sel: crate::vars_typed::registry_tidb_opt_join_reorder_through_sel(),
+            index_lookup_push_down_policy:
+                crate::vars_typed::registry_index_lookup_push_down_policy(),
+            tidb_opt_join_reorder_through_proj:
+                crate::vars_typed::registry_tidb_opt_join_reorder_through_proj(),
+            tidb_opt_join_reorder_through_sel:
+                crate::vars_typed::registry_tidb_opt_join_reorder_through_sel(),
             enable_outer_join_reorder: crate::vars_typed::registry_enable_outer_join_reorder(),
             enable_index_merge: crate::vars_typed::registry_enable_index_merge(),
-            skip_missing_partition_stats: crate::vars_typed::registry_skip_missing_partition_stats(),
-            optimizer_enable_new_only_full_group_by_check: crate::vars_typed::registry_optimizer_enable_new_only_full_group_by_check(),
-            enable_auto_increment_in_generated: crate::vars_typed::registry_enable_auto_increment_in_generated(),
+            skip_missing_partition_stats: crate::vars_typed::registry_skip_missing_partition_stats(
+            ),
+            optimizer_enable_new_only_full_group_by_check:
+                crate::vars_typed::registry_optimizer_enable_new_only_full_group_by_check(),
+            enable_auto_increment_in_generated:
+                crate::vars_typed::registry_enable_auto_increment_in_generated(),
             primary_key_required: crate::vars_typed::registry_primary_key_required(),
             tmp_table_size: crate::vars_typed::registry_tmp_table_size(),
             remove_orderby_in_subquery: crate::vars_typed::registry_remove_orderby_in_subquery(),
             analyze_version: crate::vars_typed::registry_analyze_version(),
             enabled_rate_limit_action: crate::vars_typed::registry_enabled_rate_limit_action(),
             lock_wait_timeout: crate::vars_typed::registry_lock_wait_timeout(),
-            replica_closest_read_threshold: crate::vars_typed::registry_replica_closest_read_threshold(),
-            load_based_replica_read_threshold: crate::vars_typed::registry_load_based_replica_read_threshold(),
+            replica_closest_read_threshold:
+                crate::vars_typed::registry_replica_closest_read_threshold(),
+            load_based_replica_read_threshold:
+                crate::vars_typed::registry_load_based_replica_read_threshold(),
             tikv_client_read_timeout: crate::vars_typed::registry_tikv_client_read_timeout(),
             isolation_read_engines: crate::vars_typed::registry_isolation_read_engines(),
             init_chunk_size: crate::vars_typed::registry_init_chunk_size(),
             max_chunk_size: crate::vars_typed::registry_max_chunk_size(),
             metric_schema_step: crate::vars_typed::registry_metric_schema_step(),
-            metric_schema_range_duration: crate::vars_typed::registry_metric_schema_range_duration(),
+            metric_schema_range_duration: crate::vars_typed::registry_metric_schema_range_duration(
+            ),
             enable_parallel_apply: crate::vars_typed::registry_enable_parallel_apply(),
             allow_derive_topn: crate::vars_typed::registry_allow_derive_topn(),
             mem_quota_apply_cache: crate::vars_typed::registry_mem_quota_apply_cache(),
             executor_concurrency: crate::vars_typed::registry_executor_concurrency(),
             pipelined_dml_config: crate::vars_typed::registry_pipelined_dml_config(),
-            hash_agg_partial_concurrency: crate::vars_typed::registry_hash_agg_partial_concurrency(),
+            hash_agg_partial_concurrency: crate::vars_typed::registry_hash_agg_partial_concurrency(
+            ),
             hash_agg_final_concurrency: crate::vars_typed::registry_hash_agg_final_concurrency(),
             ddl_reorg_priority: crate::vars_typed::registry_ddl_reorg_priority(),
             mem_arbitrator_wait_averse: crate::vars_typed::registry_mem_arbitrator_wait_averse(),
-            mem_arbitrator_query_reserved: crate::vars_typed::registry_mem_arbitrator_query_reserved(),
+            mem_arbitrator_query_reserved:
+                crate::vars_typed::registry_mem_arbitrator_query_reserved(),
             partition_prune_mode: tidb_vardef::defaults::DEF_TIDB_PARTITION_PRUNE_MODE.to_owned(),
-            enable_inl_join_inner_multi_pattern: tidb_vardef::defaults::DEF_TIDB_ENABLE_INL_JOIN_MULTI_PATTERN,
+            enable_inl_join_inner_multi_pattern:
+                tidb_vardef::defaults::DEF_TIDB_ENABLE_INL_JOIN_MULTI_PATTERN,
             tiflash_replica_read: tidb_tiflash::get_tiflash_replica_read_by_str(
                 tidb_vardef::defaults::DEF_TIFLASH_REPLICA_READ,
             ),
@@ -1276,7 +1325,8 @@ impl Default for SessionVars {
             ti_flash_mem_quota_query_per_node:
                 tidb_vardef::defaults::DEF_TIFLASH_MEM_QUOTA_QUERY_PER_NODE,
             mem_quota_query: tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_QUERY,
-            cop_tiflash_concurrency_factor: tidb_vardef::defaults::DEF_OPT_TIFLASH_CONCURRENCY_FACTOR,
+            cop_tiflash_concurrency_factor:
+                tidb_vardef::defaults::DEF_OPT_TIFLASH_CONCURRENCY_FACTOR,
             ti_flash_query_spill_ratio: tidb_vardef::defaults::DEF_TIFLASH_QUERY_SPILL_RATIO,
             pessimistic_transaction_fair_locking: false,
             bulk_dml_enabled: false,
@@ -1412,7 +1462,9 @@ impl SessionVars {
         }
         static IDX: crate::sysvar::StaticSysVarIndex =
             crate::sysvar::StaticSysVarIndex::new("transaction_isolation");
-        self.system_value_at(IDX.get()).map(Cow::into_owned).unwrap_or_default()
+        self.system_value_at(IDX.get())
+            .map(Cow::into_owned)
+            .unwrap_or_default()
     }
 
     /// The `SET TRANSACTION ISOLATION LEVEL` level Go `IsIsolation` adopts
@@ -1522,7 +1574,11 @@ impl SessionVars {
     /// # Errors
     ///
     /// An unknown variable, or the variable's `SetSession` refusal.
-    pub fn set_system_var_with_relaxed_validation(&mut self, name: &str, value: String) -> Result<(), VarError> {
+    pub fn set_system_var_with_relaxed_validation(
+        &mut self,
+        name: &str,
+        value: String,
+    ) -> Result<(), VarError> {
         let Some(def) = get_sys_var(name) else {
             return Err(tidb_terror::MysqlError::from_terror(
                 &crate::variable_errors::ERR_UNKNOWN_SYSTEM_VAR
@@ -1533,33 +1589,8 @@ impl SessionVars {
         self.set_session_from_hook(def.name.to_owned(), value)
     }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     fn replica_read_from_value(value: Option<&str>) -> tidb_kv::ReplicaReadType {
-        match value
-        {
+        match value {
             Some(value) if value.eq_ignore_ascii_case("follower") => {
                 tidb_kv::ReplicaReadType::Follower
             }
@@ -1581,8 +1612,6 @@ impl SessionVars {
             _ => tidb_kv::ReplicaReadType::Leader,
         }
     }
-
-
 
     /// Go `SessionVars.InTxn`: the `ServerStatusInTrans` bit, which the
     /// session sets as it enters a transaction and clears as it ends one,
@@ -1795,7 +1824,10 @@ impl SessionVars {
 
     /// Go `TiDBSlowTxnLogThreshold`'s `SetSession`:
     /// `s.SlowTxnThreshold = TidbOptUint64(val, logutil.DefaultSlowTxnThreshold)`.
-    pub(crate) fn set_session_tidb_slow_txn_log_threshold(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tidb_slow_txn_log_threshold(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.slow_txn_threshold =
             crate::varsutil::tidb_opt_uint64(value, tidb_logutil::DEFAULT_SLOW_TXN_THRESHOLD);
         Ok(())
@@ -1825,13 +1857,15 @@ impl SessionVars {
             enable_window_function: self.enable_window_function,
             enable_strict_double_type_check: {
                 static IDX: crate::sysvar::StaticSysVarIndex =
-                    crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ENABLE_STRICT_DOUBLE_TYPE_CHECK);
+                    crate::sysvar::StaticSysVarIndex::new(
+                        tidb_vardef::tidb_vars::TIDB_ENABLE_STRICT_DOUBLE_TYPE_CHECK,
+                    );
                 self.system_value_at(IDX.get())
             }
-                .map_or(
-                    tidb_vardef::defaults::DEF_ENABLE_STRICT_DOUBLE_TYPE_CHECK,
-                    |value| value.eq_ignore_ascii_case("ON") || value == "1",
-                ),
+            .map_or(
+                tidb_vardef::defaults::DEF_ENABLE_STRICT_DOUBLE_TYPE_CHECK,
+                |value| value.eq_ignore_ascii_case("ON") || value == "1",
+            ),
             charset_client: tidb_charset::find_encoding(&charset_client),
             charset_connection: tidb_charset::find_encoding(&charset_connection),
         }
@@ -1846,12 +1880,10 @@ impl SessionVars {
             crate::sysvar::StaticSysVarIndex::new(
                 tidb_vardef::tidb_vars::TIDB_ENABLE_STRICT_DOUBLE_TYPE_CHECK,
             );
-        let enable_strict_double_type_check = self
-            .system_value_at(STRICT_DOUBLE.get())
-            .map_or(
-                tidb_vardef::defaults::DEF_ENABLE_STRICT_DOUBLE_TYPE_CHECK,
-                |value| value.eq_ignore_ascii_case("ON") || value == "1",
-            );
+        let enable_strict_double_type_check = self.system_value_at(STRICT_DOUBLE.get()).map_or(
+            tidb_vardef::defaults::DEF_ENABLE_STRICT_DOUBLE_TYPE_CHECK,
+            |value| value.eq_ignore_ascii_case("ON") || value == "1",
+        );
         tidb_parser::ParserConfig {
             enable_window_function: self.enable_window_function,
             enable_strict_double_type_check,
@@ -1894,14 +1926,13 @@ impl SessionVars {
     /// `tidb_low_resolution_tso`.
     #[must_use]
     pub fn use_low_resolution_tso(&self) -> bool {
-        !self.restricted_sql
-            && self.connection_id.is_some_and(|id| id > 0)
-            && {
-                static IDX: crate::sysvar::StaticSysVarIndex =
-                    crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_LOW_RESOLUTION_TSO);
-                self.system_value_at(IDX.get())
-                    .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
-            }
+        !self.restricted_sql && self.connection_id.is_some_and(|id| id > 0) && {
+            static IDX: crate::sysvar::StaticSysVarIndex = crate::sysvar::StaticSysVarIndex::new(
+                tidb_vardef::tidb_vars::TIDB_LOW_RESOLUTION_TSO,
+            );
+            self.system_value_at(IDX.get())
+                .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
+        }
     }
 
     #[must_use]
@@ -1925,8 +1956,9 @@ impl SessionVars {
     /// rather than cached: only a cursor-mode `COM_STMT_EXECUTE` asks.
     #[must_use]
     pub fn enable_lazy_cursor_fetch(&self) -> bool {
-        static IDX: crate::sysvar::StaticSysVarIndex =
-            crate::sysvar::StaticSysVarIndex::new(tidb_vardef::tidb_vars::TIDB_ENABLE_LAZY_CURSOR_FETCH);
+        static IDX: crate::sysvar::StaticSysVarIndex = crate::sysvar::StaticSysVarIndex::new(
+            tidb_vardef::tidb_vars::TIDB_ENABLE_LAZY_CURSOR_FETCH,
+        );
         self.system_value_at(IDX.get())
             .map(|value| value.eq_ignore_ascii_case("ON") || value == "1")
             .unwrap_or(tidb_vardef::defaults::DEF_TIDB_ENABLE_LAZY_CURSOR_FETCH)
@@ -2113,11 +2145,15 @@ impl SessionVars {
         if let Some(value) = first_reads.get(&index) {
             return Some(Ok(Cow::Owned(value.clone())));
         }
-        Some(self.globals().get_by_registry_index(index).and_then(|value| {
-            let value = global_get_hook(def, value)?;
-            first_reads.insert(index, value.clone());
-            Ok(Cow::Owned(value))
-        }))
+        Some(
+            self.globals()
+                .get_by_registry_index(index)
+                .and_then(|value| {
+                    let value = global_get_hook(def, value)?;
+                    first_reads.insert(index, value.clone());
+                    Ok(Cow::Owned(value))
+                }),
+        )
     }
 
     /// Go `vardef.EnableNoopVariables`: the GLOBAL
@@ -2195,17 +2231,22 @@ impl SessionVars {
             .expect("first-read globals lock poisoned")
             .get(&index)
             .cloned();
-        Ok(match self.systems.get(key.as_ref()).or(first_read.as_ref()) {
-            Some(value) => (value.clone(), true),
-            None => (String::new(), false),
-        })
+        Ok(
+            match self.systems.get(key.as_ref()).or(first_read.as_ref()) {
+                Some(value) => (value.clone(), true),
+                None => (String::new(), false),
+            },
+        )
     }
 
     /// Go `timestamp`'s `GetStateValue`: an explicit override that is not
     /// the default.
     pub(crate) fn get_state_timestamp(&self) -> Result<(String, bool), VarError> {
         Ok(match self.systems.get("timestamp") {
-            Some(timestamp) => (timestamp.clone(), timestamp != tidb_vardef::defaults::DEF_TIMESTAMP),
+            Some(timestamp) => (
+                timestamp.clone(),
+                timestamp != tidb_vardef::defaults::DEF_TIMESTAMP,
+            ),
             None => (String::new(), false),
         })
     }
@@ -2218,7 +2259,9 @@ impl SessionVars {
             return Ok((String::new(), false));
         }
         if let Some(value) = self.systems.get("tidb_snapshot") {
-            if parse_read_timestamp(value, &self.time_zone, true).is_ok_and(|ts| ts == self.snapshot_ts) {
+            if parse_read_timestamp(value, &self.time_zone, true)
+                .is_ok_and(|ts| ts == self.snapshot_ts)
+            {
                 return Ok((value.clone(), true));
             }
         }
@@ -2234,9 +2277,12 @@ impl SessionVars {
             return Ok((String::new(), false));
         }
         let physical_ms = tikv_client::oracle::extract_physical(ts);
-        let utc = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(physical_ms).unwrap_or_default();
+        let utc =
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis(physical_ms).unwrap_or_default();
         let local = match &self.time_zone {
-            tidb_datatype::SessionTimeZone::Local => utc.with_timezone(&chrono::Local).naive_local(),
+            tidb_datatype::SessionTimeZone::Local => {
+                utc.with_timezone(&chrono::Local).naive_local()
+            }
             tidb_datatype::SessionTimeZone::Fixed { offset_secs, .. } => {
                 (utc + chrono::Duration::seconds(i64::from(*offset_secs))).naive_utc()
             }
@@ -2247,7 +2293,9 @@ impl SessionVars {
         if restored != ts {
             return Err(tidb_terror::MysqlError::from_terror(
                 &tidb_sessionstates::sessionstates_errors::ERR_CANNOT_MIGRATE_SESSION
-                    .gen_with_stack_by_args(&["tx_read_ts cannot be represented in the session time zone".into()]),
+                    .gen_with_stack_by_args(&[
+                        "tx_read_ts cannot be represented in the session time zone".into(),
+                    ]),
             ));
         }
         Ok((value, true))
@@ -2311,7 +2359,8 @@ impl SessionVars {
         for (key, previous) in snapshot {
             match previous {
                 Some(value) => {
-                    self.session_resolved.note(key.as_str(), Some(value.as_str()));
+                    self.session_resolved
+                        .note(key.as_str(), Some(value.as_str()));
                     self.systems.insert(key.clone(), value);
                 }
                 None => {
@@ -2682,7 +2731,6 @@ fn format_double(value: f64) -> String {
     tidb_goruntime::go_strconv::format_float(value, b'f', -1, 64)
 }
 
-
 /// Go parseTSFromNumberOrTime; tx_read_ts deliberately permits datetime syntax only.
 pub fn parse_read_timestamp(
     value: &str,
@@ -2720,9 +2768,11 @@ pub fn parse_read_timestamp(
         .core_time()
         .to_datetime(zone)
         .map_err(|_| invalid())?;
-    Ok(tikv_client::oracle::compose_ts(instant.timestamp_millis(), 0))
+    Ok(tikv_client::oracle::compose_ts(
+        instant.timestamp_millis(),
+        0,
+    ))
 }
-
 
 /// Go `variable.GlobalSystemVariableInitialValue(sv.Name, sv.Value)`: the
 /// value bootstrap seeds into `mysql.global_variables` and `SET x = DEFAULT`
@@ -2737,7 +2787,9 @@ pub fn global_system_variable_initial_value(def: &SysVarDef) -> String {
         def.name,
         &crate::sysvar::effective_default(def),
         tidb_vardef::global_sysvar_initial::GlobalSysvarEnvironment {
-            store_is_tikv: tidb_config::config_tree::config::get_global_config().store.0
+            store_is_tikv: tidb_config::config_tree::config::get_global_config()
+                .store
+                .0
                 == tidb_config::store::STORE_TYPE_TIKV,
             in_test: tidb_intest::in_test(),
             next_gen: tidb_config_kerneltype::is_next_gen(),
@@ -2761,7 +2813,9 @@ impl SessionVars {
     /// Go `timestamp`'s `GetSession`: an explicit non-default value reads
     /// back verbatim, else the statement's time.
     pub(crate) fn get_session_timestamp(&self) -> Result<String, VarError> {
-        Ok(timestamp_hook_value(self.systems.get("timestamp").map(String::as_str)))
+        Ok(timestamp_hook_value(
+            self.systems.get("timestamp").map(String::as_str),
+        ))
     }
 
     /// Go `warning_count`'s `GetSession`: `s.SysWarningCount`.
@@ -2865,7 +2919,10 @@ impl SessionVars {
     /// the paired collation variable's value.
     fn pair_default_collation(&mut self, collation_var: &'static str, value: &str) {
         if let Ok(charset) = tidb_charset::get_charset_info(value) {
-            self.systems.insert(collation_var.to_owned(), charset.default_collation.to_owned());
+            self.systems.insert(
+                collation_var.to_owned(),
+                charset.default_collation.to_owned(),
+            );
             self.note_system_change(collation_var);
         }
     }
@@ -2874,19 +2931,26 @@ impl SessionVars {
     /// paired charset variable's value.
     fn pair_owning_charset(&mut self, charset_var: &'static str, value: &str) {
         if let Ok(collation) = tidb_charset::get_collation_by_name(value) {
-            self.systems.insert(charset_var.to_owned(), collation.charset_name.to_owned());
+            self.systems
+                .insert(charset_var.to_owned(), collation.charset_name.to_owned());
             self.note_system_change(charset_var);
         }
     }
 
     /// Go `character_set_connection`'s `SetSession`.
-    pub(crate) fn set_session_character_set_connection(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_character_set_connection(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.pair_default_collation("collation_connection", value);
         Ok(())
     }
 
     /// Go `character_set_database`'s `SetSession`.
-    pub(crate) fn set_session_character_set_database(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_character_set_database(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.pair_default_collation("collation_database", value);
         Ok(())
     }
@@ -2916,7 +2980,10 @@ impl SessionVars {
     }
 
     /// Go `tx_isolation_one_shot`'s `SetSession`.
-    pub(crate) fn set_session_tx_isolation_one_shot(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tx_isolation_one_shot(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.txn_isolation_level_one_shot = (TxnIsolationLevelOneShotState::Set, value.to_owned());
         Ok(())
     }
@@ -2959,7 +3026,9 @@ impl SessionVars {
     /// Go `tidb_dml_type`'s `SetSession`.
     pub(crate) fn set_session_tidb_dml_type(&mut self, value: &str) -> Result<(), VarError> {
         if !value.eq_ignore_ascii_case("standard") && !value.eq_ignore_ascii_case("bulk") {
-            return Err(tidb_terror::MysqlError::unknown(format!("unsupport DML type: {value}")));
+            return Err(tidb_terror::MysqlError::unknown(format!(
+                "unsupport DML type: {value}"
+            )));
         }
         self.bulk_dml_enabled = value.eq_ignore_ascii_case("bulk");
         Ok(())
@@ -2979,7 +3048,9 @@ impl SessionVars {
 
     /// Go `max_allowed_packet`'s `SetSession`.
     pub(crate) fn set_session_max_allowed_packet(&mut self, value: &str) -> Result<(), VarError> {
-        self.max_allowed_packet = value.parse::<u64>().expect("max_allowed_packet validation stores unsigned decimal bytes");
+        self.max_allowed_packet = value
+            .parse::<u64>()
+            .expect("max_allowed_packet validation stores unsigned decimal bytes");
         Ok(())
     }
 
@@ -2989,7 +3060,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_request_source_type`'s `SetSession`.
-    pub(crate) fn set_session_tidb_request_source_type(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tidb_request_source_type(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         value.clone_into(&mut self.explicit_request_source_type);
         Ok(())
     }
@@ -3011,18 +3085,27 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_plan_replayer_continuous_capture`'s `SetSession`.
-    pub(crate) fn set_session_tidb_enable_plan_replayer_continuous_capture(&mut self, value: &str) -> Result<(), VarError> {
-        self.enable_plan_replayed_continues_capture = tidb_vardef::option_values::tidb_opt_on(value);
+    pub(crate) fn set_session_tidb_enable_plan_replayer_continuous_capture(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
+        self.enable_plan_replayed_continues_capture =
+            tidb_vardef::option_values::tidb_opt_on(value);
         Ok(())
     }
 
     /// Go `tidb_enable_plan_replayer_continuous_capture`'s `GetSession`.
-    pub(crate) fn get_session_tidb_enable_plan_replayer_continuous_capture(&self) -> Result<String, VarError> {
+    pub(crate) fn get_session_tidb_enable_plan_replayer_continuous_capture(
+        &self,
+    ) -> Result<String, VarError> {
         Ok(bool_to_on_off(self.enable_plan_replayed_continues_capture).to_owned())
     }
 
     /// Go `tidb_enable_plan_replayer_capture`'s `SetSession`.
-    pub(crate) fn set_session_tidb_enable_plan_replayer_capture(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tidb_enable_plan_replayer_capture(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_plan_replayer_capture = tidb_vardef::option_values::tidb_opt_on(value);
         Ok(())
     }
@@ -3056,13 +3139,18 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_inl_join_inner_multi_pattern`'s `SetSession`.
-    pub(crate) fn set_session_tidb_enable_inl_join_inner_multi_pattern(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tidb_enable_inl_join_inner_multi_pattern(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_inl_join_inner_multi_pattern = tidb_vardef::option_values::tidb_opt_on(value);
         Ok(())
     }
 
     /// Go `tidb_enable_inl_join_inner_multi_pattern`'s `GetSession`.
-    pub(crate) fn get_session_tidb_enable_inl_join_inner_multi_pattern(&self) -> Result<String, VarError> {
+    pub(crate) fn get_session_tidb_enable_inl_join_inner_multi_pattern(
+        &self,
+    ) -> Result<String, VarError> {
         Ok(bool_to_on_off(self.enable_inl_join_inner_multi_pattern).to_owned())
     }
 
@@ -3090,7 +3178,8 @@ impl SessionVars {
 
     /// Go `tidb_slow_log_rules`'s `SetSession`: `ParseSessionSlowLogRules`.
     pub(crate) fn set_session_tidb_slow_log_rules(&mut self, value: &str) -> Result<(), VarError> {
-        self.slow_log_rules = crate::slow_log_rules::session_rules(value).map_err(VarError::unknown)?;
+        self.slow_log_rules =
+            crate::slow_log_rules::session_rules(value).map_err(VarError::unknown)?;
         Ok(())
     }
 
@@ -3101,20 +3190,30 @@ impl SessionVars {
 
     /// Go `tidb_max_keys_read`'s `SetSession`.
     pub(crate) fn set_session_tidb_max_keys_read(&mut self, value: &str) -> Result<(), VarError> {
-        self.max_keys_read = value.parse::<u64>().expect("tidb_max_keys_read validation stores unsigned decimal keys");
+        self.max_keys_read = value
+            .parse::<u64>()
+            .expect("tidb_max_keys_read validation stores unsigned decimal keys");
         Ok(())
     }
 
     /// Go `tidb_dml_max_execution_time`'s `SetSession`.
-    pub(crate) fn set_session_tidb_dml_max_execution_time(&mut self, value: &str) -> Result<(), VarError> {
-        let timeout_ms = crate::varsutil::tidb_opt_positive_int32(value, tidb_vardef::defaults::DEF_TIDB_DML_MAX_EXECUTION_TIME);
+    pub(crate) fn set_session_tidb_dml_max_execution_time(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
+        let timeout_ms = crate::varsutil::tidb_opt_positive_int32(
+            value,
+            tidb_vardef::defaults::DEF_TIDB_DML_MAX_EXECUTION_TIME,
+        );
         self.dml_max_execution_time = u64::try_from(timeout_ms).unwrap_or(0);
         Ok(())
     }
 
     /// Go `max_execution_time`'s `SetSession`.
     pub(crate) fn set_session_max_execution_time(&mut self, value: &str) -> Result<(), VarError> {
-        self.max_execution_time = value.parse::<u64>().expect("max_execution_time validation stores unsigned decimal milliseconds");
+        self.max_execution_time = value
+            .parse::<u64>()
+            .expect("max_execution_time validation stores unsigned decimal milliseconds");
         Ok(())
     }
 
@@ -3126,18 +3225,28 @@ impl SessionVars {
 
     /// Go `sql_select_limit`'s `SetSession`.
     pub(crate) fn set_session_sql_select_limit(&mut self, value: &str) -> Result<(), VarError> {
-        self.select_limit = value.parse::<u64>().expect("sql_select_limit validation stores unsigned decimal rows");
+        self.select_limit = value
+            .parse::<u64>()
+            .expect("sql_select_limit validation stores unsigned decimal rows");
         Ok(())
     }
 
     /// Go `tidb_opt_selectivity_factor`'s `SetSession`.
-    pub(crate) fn set_session_tidb_opt_selectivity_factor(&mut self, value: &str) -> Result<(), VarError> {
-        self.selectivity_factor = value.parse::<f64>().expect("selectivity factor validation stores a decimal fraction");
+    pub(crate) fn set_session_tidb_opt_selectivity_factor(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
+        self.selectivity_factor = value
+            .parse::<f64>()
+            .expect("selectivity factor validation stores a decimal fraction");
         Ok(())
     }
 
     /// Go `tidb_multi_statement_mode`'s `SetSession`.
-    pub(crate) fn set_session_tidb_multi_statement_mode(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tidb_multi_statement_mode(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.multi_statement_mode = match value {
             "ON" => 1,
             "WARN" => 2,
@@ -3147,19 +3256,28 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_prepared_plan_cache`'s `SetSession`.
-    pub(crate) fn set_session_tidb_enable_prepared_plan_cache(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tidb_enable_prepared_plan_cache(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_prepared_plan_cache = value == "ON";
         Ok(())
     }
 
     /// Go `tidb_enable_shared_lock_promotion`'s `SetSession`.
-    pub(crate) fn set_session_tidb_enable_shared_lock_promotion(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tidb_enable_shared_lock_promotion(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.shared_lock_promotion = value == "ON";
         Ok(())
     }
 
     /// Go `tidb_enable_window_function`'s `SetSession`.
-    pub(crate) fn set_session_tidb_enable_window_function(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tidb_enable_window_function(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_window_function = value == "ON";
         Ok(())
     }
@@ -3171,7 +3289,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_enable_full_outer_join`'s `SetSession`.
-    pub(crate) fn set_session_tidb_enable_full_outer_join(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tidb_enable_full_outer_join(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.enable_full_outer_join = value == "ON";
         Ok(())
     }
@@ -3183,7 +3304,10 @@ impl SessionVars {
     }
 
     /// Go `tidb_constraint_check_in_place_pessimistic`'s `SetSession`.
-    pub(crate) fn set_session_tidb_constraint_check_in_place_pessimistic(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tidb_constraint_check_in_place_pessimistic(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         // Go counts every lazy setting.
         if !tidb_vardef::option_values::tidb_opt_on(value) {
             tidb_metrics::session::LAZY_PESSIMISTIC_UNIQUE_CHECK_SET_COUNT.inc();
@@ -3192,26 +3316,46 @@ impl SessionVars {
     }
 
     /// Go `tidb_query_cop_store_limit`'s `SetSession`.
-    pub(crate) fn set_session_tidb_query_cop_store_limit(&mut self, value: &str) -> Result<(), VarError> {
-        self.query_cop_store_limit = value.parse::<i64>().expect("query cop store limit validation stores an integer");
+    pub(crate) fn set_session_tidb_query_cop_store_limit(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
+        self.query_cop_store_limit = value
+            .parse::<i64>()
+            .expect("query cop store limit validation stores an integer");
         Ok(())
     }
 
     /// Go `tidb_max_bytes_before_tiflash_external_join`'s `SetSession`.
-    pub(crate) fn set_session_tidb_max_bytes_before_tiflash_external_join(&mut self, value: &str) -> Result<(), VarError> {
-        self.ti_flash_max_bytes_before_ext_join = value.parse::<i64>().expect("TiFlash external join threshold validation stores signed bytes");
+    pub(crate) fn set_session_tidb_max_bytes_before_tiflash_external_join(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
+        self.ti_flash_max_bytes_before_ext_join = value
+            .parse::<i64>()
+            .expect("TiFlash external join threshold validation stores signed bytes");
         Ok(())
     }
 
     /// Go `tidb_max_bytes_before_tiflash_external_group_by`'s `SetSession`.
-    pub(crate) fn set_session_tidb_max_bytes_before_tiflash_external_group_by(&mut self, value: &str) -> Result<(), VarError> {
-        self.ti_flash_max_bytes_before_ext_agg = value.parse::<i64>().expect("TiFlash external group-by threshold validation stores signed bytes");
+    pub(crate) fn set_session_tidb_max_bytes_before_tiflash_external_group_by(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
+        self.ti_flash_max_bytes_before_ext_agg = value
+            .parse::<i64>()
+            .expect("TiFlash external group-by threshold validation stores signed bytes");
         Ok(())
     }
 
     /// Go `tidb_max_bytes_before_tiflash_external_sort`'s `SetSession`.
-    pub(crate) fn set_session_tidb_max_bytes_before_tiflash_external_sort(&mut self, value: &str) -> Result<(), VarError> {
-        self.ti_flash_max_bytes_before_ext_sort = value.parse::<i64>().expect("TiFlash external sort threshold validation stores signed bytes");
+    pub(crate) fn set_session_tidb_max_bytes_before_tiflash_external_sort(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
+        self.ti_flash_max_bytes_before_ext_sort = value
+            .parse::<i64>()
+            .expect("TiFlash external sort threshold validation stores signed bytes");
         Ok(())
     }
 
@@ -3234,13 +3378,18 @@ impl SessionVars {
     /// Go `TiDBSchemaCacheSize`'s `SetGlobal`: a size that differs from the
     /// live one goes through `ChangeSchemaCacheSize` (the domain's, here the
     /// node-registered function) before it is published.
-    pub(crate) fn set_global_tidb_schema_cache_size(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_global_tidb_schema_cache_size(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         let bytes = crate::varsutil::parse_byte_size(value)
             .map(|(bytes, _)| bytes)
             .or_else(|| value.parse::<u64>().ok());
-        if bytes != Some(tidb_vardef::SCHEMA_CACHE_SIZE.load(std::sync::atomic::Ordering::Acquire)) {
+        if bytes != Some(tidb_vardef::SCHEMA_CACHE_SIZE.load(std::sync::atomic::Ordering::Acquire))
+        {
             if let Some(globals) = self.globals.clone() {
-                globals.run_set_global_hook(tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE, value)?;
+                globals
+                    .run_set_global_hook(tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE, value)?;
             }
         }
         // Go: `vardef.SchemaCacheSize.Store(bt)`,
@@ -3259,7 +3408,10 @@ impl SessionVars {
     /// `vardef.GCMaxWaitTime.Store(TidbOptInt64(val, DefTiDBGCMaxWaitTime))`.
     pub(crate) fn set_global_tidb_gc_max_wait_time(&mut self, value: &str) -> Result<(), VarError> {
         tidb_vardef::GC_MAX_WAIT_TIME.store(
-            crate::varsutil::tidb_opt_int64(value, tidb_vardef::defaults::DEF_TIDB_GC_MAX_WAIT_TIME),
+            crate::varsutil::tidb_opt_int64(
+                value,
+                tidb_vardef::defaults::DEF_TIDB_GC_MAX_WAIT_TIME,
+            ),
             std::sync::atomic::Ordering::SeqCst,
         );
         Ok(())
@@ -3284,19 +3436,32 @@ impl SessionVars {
         Ok(())
     }
 
-    pub(crate) fn set_session_tiflash_mem_quota_query_per_node(&mut self, value: &str) -> Result<(), VarError> {
-        self.ti_flash_mem_quota_query_per_node = value.parse::<i64>().expect("TiFlash per-node quota validation stores signed bytes");
+    pub(crate) fn set_session_tiflash_mem_quota_query_per_node(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
+        self.ti_flash_mem_quota_query_per_node = value
+            .parse::<i64>()
+            .expect("TiFlash per-node quota validation stores signed bytes");
         Ok(())
     }
 
     /// Go `tiflash_query_spill_ratio`'s `SetSession`.
-    pub(crate) fn set_session_tiflash_query_spill_ratio(&mut self, value: &str) -> Result<(), VarError> {
-        self.ti_flash_query_spill_ratio = value.parse::<f64>().expect("TiFlash spill ratio validation stores a decimal fraction");
+    pub(crate) fn set_session_tiflash_query_spill_ratio(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
+        self.ti_flash_query_spill_ratio = value
+            .parse::<f64>()
+            .expect("TiFlash spill ratio validation stores a decimal fraction");
         Ok(())
     }
 
     /// Go `tidb_pessimistic_txn_fair_locking`'s `SetSession`.
-    pub(crate) fn set_session_tidb_pessimistic_txn_fair_locking(&mut self, value: &str) -> Result<(), VarError> {
+    pub(crate) fn set_session_tidb_pessimistic_txn_fair_locking(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
         self.pessimistic_transaction_fair_locking = value == "ON";
         Ok(())
     }
@@ -3308,12 +3473,16 @@ impl SessionVars {
     }
 
     /// Go `tidb_analyze_store_batch_size`'s `SetSession`.
-    pub(crate) fn set_session_tidb_analyze_store_batch_size(&mut self, value: &str) -> Result<(), VarError> {
-        self.analyze_store_batch_size = value.parse::<i64>().expect("analyze store batch size validation stores an integer");
+    pub(crate) fn set_session_tidb_analyze_store_batch_size(
+        &mut self,
+        value: &str,
+    ) -> Result<(), VarError> {
+        self.analyze_store_batch_size = value
+            .parse::<i64>()
+            .expect("analyze store batch size validation stores an integer");
         Ok(())
     }
 }
-
 
 #[cfg(test)]
 mod global_initial_value_tests {
@@ -3327,7 +3496,9 @@ mod global_initial_value_tests {
         use tidb_config::store::{StoreType, STORE_TYPE_TIKV, STORE_TYPE_UNISTORE};
         let restore = restore_func();
         let initial = |name| {
-            global_system_variable_initial_value(crate::sysvar::get_sys_var(name).expect("registered"))
+            global_system_variable_initial_value(
+                crate::sysvar::get_sys_var(name).expect("registered"),
+            )
         };
         for (store, expected) in [(STORE_TYPE_TIKV, "ON"), (STORE_TYPE_UNISTORE, "OFF")] {
             update_global(|config| config.store = StoreType(store.to_owned()));

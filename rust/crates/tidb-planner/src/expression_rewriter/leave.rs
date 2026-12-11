@@ -17,23 +17,21 @@
 //! `expression.Expression`. [`build_simple_expr`] is Go's `buildSimpleExpr`,
 //! which [`crate::init`] installs as `expression.BuildSimpleExpr`.
 
-
-use tidb_expr::wrap_cast::{
-    wrap_with_cast_as_decimal, wrap_with_cast_as_duration, wrap_with_cast_as_int,
-    wrap_with_cast_as_real, wrap_with_cast_as_string,
-    wrap_with_cast_as_time,
+use tidb_ast::{BinaryOp, Expr, GetFormatSelector, IsTarget, UnaryOp};
+use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
+use tidb_expr::column_resolver::{
+    ColumnResolver, MatchAgainstPlanCtx, NoResolver, RollExpandGrouping,
 };
 use tidb_expr::constant::Constant;
 use tidb_expr::constant_fold::ConstantFoldMode;
-use tidb_exprctx::context::JsonError;
 use tidb_expr::expression::{Expression, ScalarFunction};
 use tidb_expr::scalar_function::{binary_op_name, unary_op_name};
-use tidb_exprctx::EvalError;
-use tidb_ast::{BinaryOp, Expr, GetFormatSelector, IsTarget, UnaryOp};
-use tidb_datatype::{
-    Datum, EvalType, FieldType, FieldTypeCode,
+use tidb_expr::wrap_cast::{
+    wrap_with_cast_as_decimal, wrap_with_cast_as_duration, wrap_with_cast_as_int,
+    wrap_with_cast_as_real, wrap_with_cast_as_string, wrap_with_cast_as_time,
 };
-use tidb_expr::column_resolver::{ColumnResolver, MatchAgainstPlanCtx, NoResolver, RollExpandGrouping};
+use tidb_exprctx::context::JsonError;
+use tidb_exprctx::EvalError;
 
 /// Go `mysql.DefaultDecimal` (`parser/mysql/const.go`): the value a decimal
 /// literal too large for a `MyDecimal` saturates to.
@@ -45,12 +43,14 @@ mod fold_mode;
 
 use fold_mode::FoldModeResolver;
 use tidb_expr::result_type::{
-    binary_literal_type, cast_target, decimal_literal_type, int_literal_type,
-    set_binary_charset,
+    binary_literal_type, cast_target, decimal_literal_type, int_literal_type, set_binary_charset,
 };
 
 /// Go `buildSimpleExpr`, the function `expression.BuildSimpleExpr` calls.
-pub fn build_simple_expr(expr: &Expr, resolver: &dyn ColumnResolver) -> Result<Expression, EvalError> {
+pub fn build_simple_expr(
+    expr: &Expr,
+    resolver: &dyn ColumnResolver,
+) -> Result<Expression, EvalError> {
     rewrite_expr_resolved(expr, &resolver)
 }
 
@@ -110,7 +110,10 @@ fn constant(datum: Datum, code: FieldTypeCode) -> Expression {
 /// *ast.GetFormatSelectorExpr`: the keyword as a string constant of
 /// `types.NewFieldType(mysql.TypeVarchar)`.
 fn keyword_constant(keyword: &str) -> Expression {
-    constant(Datum::new_string_datum(keyword.to_owned()), FieldTypeCode::Varchar)
+    constant(
+        Datum::new_string_datum(keyword.to_owned()),
+        FieldTypeCode::Varchar,
+    )
 }
 
 /// Go `expressionRewriter.newFunction`: `name`'s function class over `args`.
@@ -238,7 +241,9 @@ fn fts_native_viable(
 ) -> bool {
     !paths.is_empty()
         && fts_modifier_allows_native_pushdown(modifier)
-        && paths.iter().all(|path| plan_ctx.fts_native_viable_column(path))
+        && paths
+            .iter()
+            .all(|path| plan_ctx.fts_native_viable_column(path))
 }
 
 /// Go `ftsModifierAllowsNativePushdown`: the pushdown protocol does not carry
@@ -262,7 +267,9 @@ fn match_against_to_like(
             "MATCH...AGAINST with non-constant search string".into(),
         ));
     }
-    let ctx = resolver.comparison_context().unwrap_or(&tidb_exprctx::context::NoColumns);
+    let ctx = resolver
+        .comparison_context()
+        .unwrap_or(&tidb_exprctx::context::NoColumns);
     // The fallback bakes the search value into the plan, so a plan built
     // from a mutable one is not for another execution.
     if tidb_expr::expr_util::predicates::maybe_over_optimized_4_plan_cache(
@@ -473,18 +480,25 @@ fn construct_binary_op_function(
     op: BinaryOp,
     resolver: &impl ColumnResolver,
 ) -> Result<Expression, EvalError> {
-    let (l_len, r_len) = (tidb_expr::expr_util::get_row_len(l), tidb_expr::expr_util::get_row_len(r));
+    let (l_len, r_len) = (
+        tidb_expr::expr_util::get_row_len(l),
+        tidb_expr::expr_util::get_row_len(r),
+    );
     if l_len == 1 && r_len == 1 {
         return binary_expression(op, l.clone(), r.clone(), resolver);
     } else if r_len != l_len {
         return Err(EvalError::OperandColumns(l_len));
     }
     let pair = |op: BinaryOp, i: usize| -> Result<Expression, EvalError> {
-        let arg = |row| tidb_expr::expr_util::get_func_arg(row, i).expect("a row has its length's arguments");
+        let arg = |row| {
+            tidb_expr::expr_util::get_func_arg(row, i).expect("a row has its length's arguments")
+        };
         construct_binary_op_function(arg(l), arg(r), op, resolver)
     };
     if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::NullEq) {
-        let funcs = (0..l_len).map(|i| pair(op, i)).collect::<Result<Vec<_>, _>>()?;
+        let funcs = (0..l_len)
+            .map(|i| pair(op, i))
+            .collect::<Result<Vec<_>, _>>()?;
         let join = if op == BinaryOp::Ne { "or" } else { "and" };
         return Ok(compose_condition_with_binary_op(funcs, join, resolver));
     }
@@ -506,7 +520,11 @@ fn construct_binary_op_function(
         expr_list.push(pair(degenerated_op, i)?);
         result_dnf_list.push(compose_condition_with_binary_op(expr_list, "and", resolver));
     }
-    Ok(compose_condition_with_binary_op(result_dnf_list, "or", resolver))
+    Ok(compose_condition_with_binary_op(
+        result_dnf_list,
+        "or",
+        resolver,
+    ))
 }
 
 /// Go `ComposeCNFCondition` / `ComposeDNFCondition` over the rewriter's
@@ -644,10 +662,12 @@ fn resolved_cast_target(
 /// `checkFuncCastExpr`.)
 fn check_time_precision(cast: &tidb_ast::CastExpr) -> Result<(), EvalError> {
     match cast.cast_type {
-        tidb_ast::CastType::Time { fsp: Some(fsp) } if fsp > 6 => Err(EvalError::InvalidTypeDeclaration {
-            code: 1426,
-            message: format!("Too-big precision {fsp} specified for 'CAST'. Maximum is 6."),
-        }),
+        tidb_ast::CastType::Time { fsp: Some(fsp) } if fsp > 6 => {
+            Err(EvalError::InvalidTypeDeclaration {
+                code: 1426,
+                message: format!("Too-big precision {fsp} specified for 'CAST'. Maximum is 6."),
+            })
+        }
         _ => Ok(()),
     }
 }
@@ -713,9 +733,8 @@ fn rewrite_json_sum_crc32(
         vec![arg],
         array_type.clone(),
     )?;
-    let mut node = Expression::ScalarFunction(ScalarFunction::new_json_sum_crc32(
-        f, ret_type, array_type,
-    ));
+    let mut node =
+        Expression::ScalarFunction(ScalarFunction::new_json_sum_crc32(f, ret_type, array_type));
     // `jsonSumFunction.SetCoercibility(CoercibilityNumeric)` and
     // `SetRepertoire(ASCII)`.
     tidb_expr::collation_derive::apply_derived_collation(
@@ -854,7 +873,12 @@ fn rewrite_leaf_literal(
             // construction; runtime Constant evaluation reads this execution's
             // parameter context. Standalone resolvers can supply an uninstalled
             // marker directly without changing its absolute order.
-            let datum = match (in_execute, value.as_ref().and_then(|value| value.downcast_ref::<Datum>())) {
+            let datum = match (
+                in_execute,
+                value
+                    .as_ref()
+                    .and_then(|value| value.downcast_ref::<Datum>()),
+            ) {
                 (true, Some(value)) => value.clone(),
                 _ => resolver.param_value(*order)?,
             };
@@ -1052,8 +1076,12 @@ fn rewrite_leaf_literal(
                 .cloned()
                 .ok_or(EvalError::Unsupported("user variable RHS has no type"))?;
             let args = vec![constant_string(&name), value];
-            let function =
-                class_function(tidb_expr::builtin::funcs("setvar").expect("setvar"), "setvar", args, resolver)?;
+            let function = class_function(
+                tidb_expr::builtin::funcs("setvar").expect("setvar"),
+                "setvar",
+                args,
+                resolver,
+            )?;
             if let Some(vars) = resolver.user_vars() {
                 vars.set_user_var_type(&name, declared);
             }
@@ -1085,7 +1113,10 @@ fn rewrite_leaf_literal(
                     if is_json {
                         "utf8mb4".to_owned()
                     } else if ft.is_string()
-                        || matches!(ft.code(), FieldTypeCode::Enum | FieldTypeCode::Set | FieldTypeCode::Null)
+                        || matches!(
+                            ft.code(),
+                            FieldTypeCode::Enum | FieldTypeCode::Set | FieldTypeCode::Null
+                        )
                     {
                         // An ENUM/SET column keeps its declared charset too,
                         // and a NULL its own: a literal's is 'binary', a
@@ -1199,10 +1230,15 @@ fn rewrite_leaf_compound(
             }
             // Go `inToExpression`: every candidate has the tested value's width.
             let l = tidb_expr::expr_util::get_row_len(&args[0]);
-            if args[1..].iter().any(|candidate| tidb_expr::expr_util::get_row_len(candidate) != l) {
+            if args[1..]
+                .iter()
+                .any(|candidate| tidb_expr::expr_util::get_row_len(candidate) != l)
+            {
                 return Err(EvalError::OperandColumns(l));
             }
-            let ctx = resolver.comparison_context().unwrap_or(&tidb_exprctx::NoColumns);
+            let ctx = resolver
+                .comparison_context()
+                .unwrap_or(&tidb_exprctx::NoColumns);
             tidb_expr::builtin_compare::refine_integer_in_arguments(&mut args, ctx)?;
             let left = &args[0];
             let left_type = left.static_type();
@@ -1236,22 +1272,25 @@ fn rewrite_leaf_compound(
                 // Neither handles a tuple: `(a, b) IN ((x, y), ...)` compares
                 // each element under its own pair's collation.
                 if l == 1 && tidb_datatype::new_collation_enabled() {
-                    let derived = tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
-                        "IN",
-                        EvalType::Int,
-                        &args,
-                    )?;
+                    let derived =
+                        tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
+                            "IN",
+                            EvalType::Int,
+                            &args,
+                        )?;
                     for index in 1..args.len() {
                         let compares_as_string = tidb_expr::builtin_compare::get_accurate_cmp_type(
                             operand(&args[0]),
                             operand(&args[index]),
                         ) == EvalType::String;
-                        if let Some(mut cast) = tidb_expr::simple_expr::build_cast_collation_function(
-                            &tidb_expr::builtin::ResolverBuildContext(resolver),
-                            &args[index],
-                            &derived,
-                            compares_as_string,
-                        )? {
+                        if let Some(mut cast) =
+                            tidb_expr::simple_expr::build_cast_collation_function(
+                                &tidb_expr::builtin::ResolverBuildContext(resolver),
+                                &args[index],
+                                &derived,
+                                compares_as_string,
+                            )?
+                        {
                             tidb_expr::collation_derive::set_coercibility(
                                 &mut cast,
                                 tidb_expr::expr_collation::Coercibility::EXPLICIT,
@@ -1263,7 +1302,12 @@ fn rewrite_leaf_compound(
                 let left = &args[0];
                 let mut equalities = Vec::with_capacity(list.len());
                 for right in &args[1..] {
-                    equalities.push(construct_binary_op_function(left, right, BinaryOp::Eq, resolver)?);
+                    equalities.push(construct_binary_op_function(
+                        left,
+                        right,
+                        BinaryOp::Eq,
+                        resolver,
+                    )?);
                 }
                 let call = compose_condition_with_binary_op(equalities, "or", resolver);
                 return if *not {
@@ -1340,7 +1384,8 @@ fn rewrite_leaf_compound(
             // joining function is the rewriter's own `newFunction`.
             let compare = |op: BinaryOp, left: Expression, right: Expression| {
                 let name = binary_op_name(op);
-                let class = tidb_expr::builtin::funcs(name).expect("builtin.go registers the operator");
+                let class =
+                    tidb_expr::builtin::funcs(name).expect("builtin.go registers the operator");
                 expression_new_function(class, name, vec![left, right], resolver)
             };
             let lower = compare(BinaryOp::Ge, value.clone(), low)?;
@@ -1428,7 +1473,12 @@ fn rewrite_leaf_compound(
             }
             args.extend(raw);
             // Go `caseToExpression`: `er.newFunction(ast.Case, &v.Type, args...)`.
-            class_function(&tidb_expr::builtin_control::CaseWhenFunctionClass, "case", args, resolver)
+            class_function(
+                &tidb_expr::builtin_control::CaseWhenFunctionClass,
+                "case",
+                args,
+                resolver,
+            )
         }
         // Go's parser represents `candidate MEMBER OF (document)` as a
         // two-argument JSON_MEMBER_OF call; only the restore syntax is infix.
@@ -1473,7 +1523,8 @@ fn rewrite_leaf_compound(
             // Go `unaryOpToExpression`.
             ensure_single_column(&[&arg])?;
             let name = unary_op_name(*op);
-            let class = tidb_expr::builtin::funcs(name).expect("builtin_op.go registers the unary operators");
+            let class = tidb_expr::builtin::funcs(name)
+                .expect("builtin_op.go registers the unary operators");
             class_function(class, name, vec![arg], resolver)
         }
         _ => unreachable!("dispatched by rewrite_leaf"),
@@ -1530,7 +1581,9 @@ fn finish_function_call(
     // Go `newFunctionImpl`: `case ast.Sysdate: if ctx.GetSysdateIsNow() {
     // funcName = ast.Now }`, before the class is looked up.
     let lowered = if lowered == "sysdate"
-        && resolver.comparison_context().is_some_and(|ctx| ctx.sysdate_is_now())
+        && resolver
+            .comparison_context()
+            .is_some_and(|ctx| ctx.sysdate_is_now())
     {
         "now".to_owned()
     } else {
@@ -1565,7 +1618,8 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
         Expr::Extract { unit, value } => {
             let unit = keyword_constant(unit);
             let value = rewrite_expr_resolved(value, resolver)?;
-            let class = tidb_expr::builtin::funcs("extract").expect("builtin_time.go registers EXTRACT");
+            let class =
+                tidb_expr::builtin::funcs("extract").expect("builtin_time.go registers EXTRACT");
             // Go `funcCallToExpression`: every argument is one column.
             ensure_single_column(&[&value])?;
             class_function(class, "extract", vec![unit, value], resolver)
@@ -1583,8 +1637,8 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
                 keyword_constant(selector),
                 rewrite_expr_resolved(expr, resolver)?,
             ];
-            let class =
-                tidb_expr::builtin::funcs("get_format").expect("builtin_time.go registers GET_FORMAT");
+            let class = tidb_expr::builtin::funcs("get_format")
+                .expect("builtin_time.go registers GET_FORMAT");
             // Go `funcCallToExpression`: every argument is one column.
             ensure_single_column(&args.iter().collect::<Vec<_>>())?;
             class_function(class, "get_format", args, resolver)
@@ -1716,17 +1770,19 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             // node needs no resolver of its own.
             if matches!(lowered.as_str(), "nextval" | "lastval" | "setval") {
                 if let Some(Expr::Column(path)) = args.first() {
-                    let mut rewritten = vec![Expression::Constant(tidb_expr::constant::Constant::new(
-                        Datum::Bytes(
-                            path.join(&tidb_expr::func::SEQUENCE_PATH_SEPARATOR.to_string())
-                                .into_bytes(),
-                        ),
-                        tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString),
-                    ))];
+                    let mut rewritten =
+                        vec![Expression::Constant(tidb_expr::constant::Constant::new(
+                            Datum::Bytes(
+                                path.join(&tidb_expr::func::SEQUENCE_PATH_SEPARATOR.to_string())
+                                    .into_bytes(),
+                            ),
+                            tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString),
+                        ))];
                     for arg in &args[1..] {
                         rewritten.push(rewrite_expr_resolved(arg, &child_resolver)?);
                     }
-                    let class = tidb_expr::builtin::funcs(&lowered).expect("sequence function class");
+                    let class =
+                        tidb_expr::builtin::funcs(&lowered).expect("sequence function class");
                     ensure_single_column(&rewritten.iter().collect::<Vec<_>>())?;
                     return class_function(class, &lowered, rewritten, resolver);
                 }
@@ -2085,9 +2141,9 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_exprctx::context::NoColumns;
     use tidb_ast::{BinaryOp, UnaryOp};
     use tidb_chunk::chunk::Chunk;
+    use tidb_exprctx::context::NoColumns;
 
     struct PreparedValues(Vec<Datum>);
 
@@ -2998,8 +3054,8 @@ mod literal_tests {
 /// not a passing port.
 #[cfg(test)]
 mod builtin_type_tests {
-    use tidb_expr::builtin_string::base64_needed_encoded_length;
     use super::*;
+    use tidb_expr::builtin_string::base64_needed_encoded_length;
 
     fn rewrite(sql_expr: &str) -> Expression {
         rewrite_with(sql_expr, &NoResolver)
@@ -3067,15 +3123,24 @@ mod builtin_type_tests {
             ("s in ('x')", 524_416, 1),
             ("a in (1.5, 2)", 524_416, 1),
         ] {
-            let Expression::ScalarFunction(function) = rewrite_with(sql_expr, &TableResolver) else {
+            let Expression::ScalarFunction(function) = rewrite_with(sql_expr, &TableResolver)
+            else {
                 panic!("expected a scalar function for {sql_expr}")
             };
             let ret_type = function.ret_type.expect("a builtin call has a result type");
             assert_eq!(ret_type.code(), FieldTypeCode::LongLong, "{sql_expr}");
             assert_eq!(ret_type.flags(), flag, "{sql_expr} flag");
             assert_eq!(ret_type.flen(), flen, "{sql_expr} flen");
-            assert_eq!(ret_type.charset(), tidb_charset::Charset::Binary, "{sql_expr} charset");
-            assert_eq!(ret_type.collation(), tidb_charset::Collation::Binary, "{sql_expr} collation");
+            assert_eq!(
+                ret_type.charset(),
+                tidb_charset::Charset::Binary,
+                "{sql_expr} charset"
+            );
+            assert_eq!(
+                ret_type.collation(),
+                tidb_charset::Collation::Binary,
+                "{sql_expr} collation"
+            );
         }
     }
 
@@ -3096,7 +3161,12 @@ mod builtin_type_tests {
             let built = rewrite(sql_expr);
             let ret_type = built.static_type().expect("typed");
             assert_eq!(
-                (ret_type.code(), ret_type.flen(), ret_type.decimal(), ret_type.flags()),
+                (
+                    ret_type.code(),
+                    ret_type.flen(),
+                    ret_type.decimal(),
+                    ret_type.flags()
+                ),
                 (code, flen, decimal, 128),
                 "{sql_expr}"
             );
@@ -3118,12 +3188,30 @@ mod builtin_type_tests {
             let Expression::ScalarFunction(function) = rewrite(sql_expr) else {
                 panic!("expected a scalar function for {sql_expr}")
             };
-            let keyword = function.args[keyword_at].static_type().expect("a constant is typed");
+            let keyword = function.args[keyword_at]
+                .static_type()
+                .expect("a constant is typed");
             assert_eq!(keyword.code(), FieldTypeCode::Varchar, "{sql_expr}");
-            assert_eq!(keyword.flen(), tidb_datatype::UNSPECIFIED_LENGTH, "{sql_expr} flen");
-            assert_eq!(keyword.decimal(), tidb_datatype::UNSPECIFIED_LENGTH, "{sql_expr} decimal");
-            assert_eq!(keyword.charset(), tidb_charset::Charset::Utf8Mb4, "{sql_expr} charset");
-            assert_eq!(keyword.collation(), tidb_charset::Collation::Utf8Mb4Bin, "{sql_expr} collation");
+            assert_eq!(
+                keyword.flen(),
+                tidb_datatype::UNSPECIFIED_LENGTH,
+                "{sql_expr} flen"
+            );
+            assert_eq!(
+                keyword.decimal(),
+                tidb_datatype::UNSPECIFIED_LENGTH,
+                "{sql_expr} decimal"
+            );
+            assert_eq!(
+                keyword.charset(),
+                tidb_charset::Charset::Utf8Mb4,
+                "{sql_expr} charset"
+            );
+            assert_eq!(
+                keyword.collation(),
+                tidb_charset::Collation::Utf8Mb4Bin,
+                "{sql_expr} collation"
+            );
         }
     }
 

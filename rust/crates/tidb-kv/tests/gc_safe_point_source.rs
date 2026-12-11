@@ -22,10 +22,10 @@
 
 use std::time::{Duration, Instant};
 
-use tidb_terror::TerrorClass;
 use tidb_errno as tidb;
 use tidb_store_driver_error::driver_error::to_tidb_err;
 use tidb_store_driver_error::driver_error::ConvertedDriverError;
+use tidb_terror::TerrorClass;
 use tikv_client::tikv::{TxnSafePointCache, GC_CPU_TIME_INACCURACY_BOUND, GC_STATE_CACHE_INTERVAL};
 
 #[test]
@@ -40,7 +40,10 @@ fn a_read_below_the_safe_point_reaches_sql_as_its_own_error_code() {
         panic!("client-go's ErrTxnAbortedByGC: {driver:?}");
     };
     assert_eq!(
-        (aborted.transaction_start_timestamp, aborted.transaction_safe_point),
+        (
+            aborted.transaction_start_timestamp,
+            aborted.transaction_safe_point
+        ),
         (440_000_000_000, 450_000_000_000)
     );
     let ConvertedDriverError::Terror(terror) = to_tidb_err(&driver) else {
@@ -51,7 +54,9 @@ fn a_read_below_the_safe_point_reaches_sql_as_its_own_error_code() {
         terror.code().value(),
         isize::try_from(tidb::errcode::ErrTxnAbortedByGC).unwrap()
     );
-    assert!(driver.to_string().starts_with("GC life time is shorter than transaction duration,"));
+    assert!(driver
+        .to_string()
+        .starts_with("GC life time is shorter than transaction duration,"));
 }
 
 #[test]
@@ -63,7 +68,8 @@ fn a_stale_cache_is_a_pd_timeout_not_a_gc_abort() {
     let violation = cache
         .check_visibility_at(
             u64::MAX,
-            seeded_at + GC_STATE_CACHE_INTERVAL - GC_CPU_TIME_INACCURACY_BOUND + Duration::from_secs(1),
+            seeded_at + GC_STATE_CACHE_INTERVAL - GC_CPU_TIME_INACCURACY_BOUND
+                + Duration::from_secs(1),
         )
         .expect_err("a cache older than the usable window proves nothing");
     assert!(matches!(

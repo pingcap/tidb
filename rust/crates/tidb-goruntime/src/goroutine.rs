@@ -54,9 +54,9 @@ impl<T> GoHandle<T> {
     ///
     /// The goroutine panicked.
     pub fn join(self) -> std::thread::Result<T> {
-        self.result
-            .recv()
-            .unwrap_or_else(|_| Err(Box::new("goroutine ended without a result") as Box<dyn Any + Send>))
+        self.result.recv().unwrap_or_else(|_| {
+            Err(Box::new("goroutine ended without a result") as Box<dyn Any + Send>)
+        })
     }
 }
 

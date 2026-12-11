@@ -11,8 +11,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
-
 //! Go `bytes.Equal` and `bytes.Buffer`'s writes and growth.
 //!
 //! The executor charges a buffer by its capacity (`GROUP_CONCAT`'s
@@ -95,7 +93,11 @@ impl Buffer {
     #[must_use]
     pub fn new_buffer(buf: Vec<u8>) -> Self {
         let cap = buf.len();
-        Self { buf, cap, allocated: true }
+        Self {
+            buf,
+            cap,
+            allocated: true,
+        }
     }
 
     /// Go `Bytes`: the unread portion.
@@ -157,7 +159,10 @@ impl Buffer {
             .expect("bytes.Buffer: too large")
             .max(2 * self.cap);
         self.set_cap(go_64_next_slice_capacity_for_element(
-            wanted, 0, 1, GoSliceElementLayout::NoPointers,
+            wanted,
+            0,
+            1,
+            GoSliceElementLayout::NoPointers,
         ));
     }
 

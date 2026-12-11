@@ -14,7 +14,10 @@ fn quoting_and_character_codes() {
     // QUOTE doubles the quote so the output re-parses to the input.
     assert_eq!(try_sql(&mut session, "select quote('a''b')"), "s:'a\\'b'");
 
-    assert_eq!(try_sql(&mut session, "select ord('A'), ascii('A'), ascii('')"), "i:65|i:65|i:0");
+    assert_eq!(
+        try_sql(&mut session, "select ord('A'), ascii('A'), ascii('')"),
+        "i:65|i:65|i:0"
+    );
 
     // ORD on a multibyte character composes its leading bytes.
     assert_eq!(try_sql(&mut session, "select ord('中')"), "i:14989485");

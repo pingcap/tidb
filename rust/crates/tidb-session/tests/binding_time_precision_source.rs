@@ -25,14 +25,22 @@ fn a_session_bindings_times_have_millisecond_precision() {
     tk.must_exec("create table t (a int, key ia (a))");
     tk.must_exec("create session binding for select * from t where a = 1 using select /*+ use_index(t, ia) */ * from t where a = 1");
     tk.must_exec("create global binding for select * from t where a > 1 using select /*+ use_index(t, ia) */ * from t where a > 1");
-    let fraction_digits = |text: &str| text.rsplit_once('.').map_or(0, |(_, fraction)| fraction.len());
+    let fraction_digits = |text: &str| {
+        text.rsplit_once('.')
+            .map_or(0, |(_, fraction)| fraction.len())
+    };
     for (sql, digits) in [("show session bindings", 3), ("show global bindings", 6)] {
         let result = tk.must_query(sql);
         let rows = result.rows();
         assert_eq!(rows.len(), 1, "{sql}: {rows:?}");
         // create_time and update_time.
         for column in [4, 5] {
-            assert_eq!(fraction_digits(&rows[0][column]), digits, "{sql}: {}", rows[0][column]);
+            assert_eq!(
+                fraction_digits(&rows[0][column]),
+                digits,
+                "{sql}: {}",
+                rows[0][column]
+            );
         }
     }
 }

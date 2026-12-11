@@ -399,11 +399,9 @@ mod tests {
                     payload_len: self.payload_len,
                 };
                 return Box::pin(async move {
-                    Ok(
-                        tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
-                            .unary(service, request)
-                            .await,
-                    )
+                    Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                        .unary(service, request)
+                        .await)
                 });
             }
             Box::pin(async move {

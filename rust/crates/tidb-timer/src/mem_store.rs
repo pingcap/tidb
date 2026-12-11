@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 
-use crossbeam_channel::{Sender, TrySendError, bounded, select_biased};
+use crossbeam_channel::{bounded, select_biased, Sender, TrySendError};
 use tidb_timeutil::{parse_time_zone, system_location, TimeZone};
 
 use crate::error::{Result, TimerError};

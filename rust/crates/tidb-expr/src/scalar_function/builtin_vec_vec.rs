@@ -2,10 +2,10 @@
 
 //! Go `builtin_vec_vec.go`: vector columns and vector datatype operations.
 
-use super::{ScalarFunction, vec_eval};
+use super::{vec_eval, ScalarFunction};
 use crate::{Columns, EvalError};
 use tidb_chunk::{chunk::Chunk, column::Column};
-use tidb_datatype::{EvalType, VectorFloat32, VectorFloat32Ref, peek_vector_float32};
+use tidb_datatype::{peek_vector_float32, EvalType, VectorFloat32, VectorFloat32Ref};
 use tidb_proto::tipb::ScalarFuncSig;
 
 /// Go vector builtin `vectorized` methods.
@@ -197,7 +197,8 @@ fn from_text(
                     .map_err(|error| EvalError::Vector(error.to_string()))?;
                 let vector = VectorFloat32::parse(text)
                     .map_err(|error| EvalError::Vector(error.to_string()))?;
-                vector.check_dims_fit_column(dimensions)
+                vector
+                    .check_dims_fit_column(dimensions)
                     .map_err(|error| EvalError::Vector(error.to_string()))?;
                 result.append_vector_float32(&vector);
             }

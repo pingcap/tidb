@@ -20,9 +20,9 @@ use tidb_ast::{Assignment, JoinNode, TableRef, UpdateKind, UpdateStmt};
 use tidb_datatype::{FieldNameMetadata, QualifiedColumnName};
 use tidb_hack::go_to_lower;
 
+use super::dml_source::{dml_source_select, single_table_join};
 use super::PlanBuilder;
 use tidb_infoschema::table_source::TableSource;
-use super::dml_source::{dml_source_select, single_table_join};
 use tidb_planner_core_base::PlanError;
 
 /// A table column an UPDATE writes, identified by the base table (as the
@@ -84,7 +84,10 @@ pub(super) fn assignment_column(assignment: &Assignment) -> Result<QualifiedColu
 impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
     /// A table reference's schema and name, the current database filling a
     /// missing schema.
-    pub(super) fn update_table_path(&self, table: &TableRef) -> Result<(String, String), PlanError> {
+    pub(super) fn update_table_path(
+        &self,
+        table: &TableRef,
+    ) -> Result<(String, String), PlanError> {
         match table.name.as_slice() {
             [_] if self.source.current_database().is_empty() => Err(PlanError::from(
                 tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
@@ -132,7 +135,12 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
             }
             if let Some(found) = self.source.find_table(&database, &original) {
                 if let Some(info) = &found.table_info {
-                    crate::util::check_mview_updatable(&crate::util::MViewSessionVars::of(self.ctx), &info.read(), &name.table.original, "UPDATE")?;
+                    crate::util::check_mview_updatable(
+                        &crate::util::MViewSessionVars::of(self.ctx),
+                        &info.read(),
+                        &name.table.original,
+                        "UPDATE",
+                    )?;
                 }
                 target = Some(UpdateTarget {
                     database,
@@ -196,24 +204,21 @@ impl<S: TableSource, C: tidb_exprctx::Columns> PlanBuilder<'_, S, C> {
         let mut targets: Vec<UpdateTarget> = Vec::new();
         for assignment in &update.assignments {
             let column = assignment_column(assignment)?;
-            let index =
-                tidb_expr::find_field_name(plan.output_names(), &column)
-                    .map_err(|_| {
-                        PlanError::from(
-                            tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(
-                                &[(column.display_name()).into(), "field list".into()],
-                            ),
-                        )
-                    })?
-                    .ok_or_else(|| {
-                        PlanError::from(
-                            tidb_plannererrors::ERR_UNKNOWN_COLUMN
-                                .gen_with_stack_by_args(&[
-                                    tidb_hack::go_to_lower(column.column.original.clone()).into(),
-                                    "field list".into(),
-                                ]),
-                        )
-                    })?;
+            let index = tidb_expr::find_field_name(plan.output_names(), &column)
+                .map_err(|_| {
+                    PlanError::from(tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(&[
+                        (column.display_name()).into(),
+                        "field list".into(),
+                    ]))
+                })?
+                .ok_or_else(|| {
+                    PlanError::from(
+                        tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                            tidb_hack::go_to_lower(column.column.original.clone()).into(),
+                            "field list".into(),
+                        ]),
+                    )
+                })?;
             let target =
                 self.updatable_table_of(update, &tables, &plan.output_names()[index].names)?;
             // One write target per table column, compared as Go's `.L` names.

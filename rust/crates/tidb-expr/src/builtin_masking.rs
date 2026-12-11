@@ -17,24 +17,33 @@
 //! policies are written with. None of them has a `pbCode`: they evaluate in
 //! TiDB only.
 
-use crate::builtin::{new_base_builtin_func_with_field_types, new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass};
+use crate::builtin::{
+    new_base_builtin_func_with_field_types, new_base_builtin_func_with_tp, BaseBuiltinFunc,
+    BuildContext, FunctionClass,
+};
 use crate::builtin_control::is_binary_str;
 use crate::expression::Expression;
 use crate::scalar_function::{Kernel, ScalarFunction};
 use crate::wrap_cast::type_of;
 use crate::{Columns, EvalError};
 use tidb_datatype::{
-    CoreTime, Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags, MySqlDuration, Time, TimeType,
+    CoreTime, Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags, MySqlDuration, Time,
+    TimeType,
 };
 
 /// Go `errIncorrectArgs.GenWithStackByArgs(name)`.
 fn incorrect_args(name: &str) -> EvalError {
-    EvalError::Conversion(crate::expression_errors::ERR_INCORRECT_ARGS.gen_with_stack_by_args(&[name.into()]))
+    EvalError::Conversion(
+        crate::expression_errors::ERR_INCORRECT_ARGS.gen_with_stack_by_args(&[name.into()]),
+    )
 }
 
 /// Go `types.IsTypeTime`.
 fn is_type_time(code: FieldTypeCode) -> bool {
-    matches!(code, FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp)
+    matches!(
+        code,
+        FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp
+    )
 }
 
 fn time_type(code: FieldTypeCode) -> TimeType {
@@ -46,7 +55,10 @@ fn time_type(code: FieldTypeCode) -> TimeType {
 }
 
 fn ret_type(function: &ScalarFunction) -> FieldType {
-    function.get_static_type().cloned().unwrap_or_else(|| FieldType::new(FieldTypeCode::VarString))
+    function
+        .get_static_type()
+        .cloned()
+        .unwrap_or_else(|| FieldType::new(FieldTypeCode::VarString))
 }
 
 /// The input as Go `EvalString` reads it.
@@ -58,7 +70,10 @@ fn string_datum(function: &ScalarFunction, bytes: Vec<u8>) -> Datum {
     if is_binary_str(&ret_type(function)) {
         Datum::new_bytes_datum(bytes)
     } else {
-        Datum::new_string_datum(String::from_utf8(bytes).unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
+        Datum::new_string_datum(
+            String::from_utf8(bytes)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+        )
     }
 }
 
@@ -76,7 +91,11 @@ pub(crate) struct MaskFullFunctionClass {
 }
 
 impl FunctionClass for MaskFullFunctionClass {
-    fn get_function(&self, ctx: &dyn BuildContext, args: Vec<Expression>) -> Result<BaseBuiltinFunc, EvalError> {
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<Expression>,
+    ) -> Result<BaseBuiltinFunc, EvalError> {
         let arg_type = type_of(&args[0]);
         let eval_tp = arg_type.eval_type();
         let mut bf = new_base_builtin_func_with_tp(ctx, self.func_name, args, eval_tp, &[eval_tp])?;
@@ -94,26 +113,50 @@ impl FunctionClass for MaskFullFunctionClass {
 }
 
 /// Go `builtinMaskFull*Sig`: the type's fixed redaction of a non-NULL value.
-fn mask_full(function: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
+fn mask_full(
+    function: &ScalarFunction,
+    values: &[Datum],
+    _: &dyn Columns,
+) -> Result<Datum, EvalError> {
     if values[0].is_null() {
         return Ok(Datum::Null);
     }
     let tp = ret_type(function);
     Ok(match tp.eval_type() {
         EvalType::String => {
-            let Some(bytes) = string_arg(&values[0])? else { return Ok(Datum::Null) };
+            let Some(bytes) = string_arg(&values[0])? else {
+                return Ok(Datum::Null);
+            };
             // Go: one X per byte of a binary string, per rune of a text one.
-            let count = if is_binary_str(&tp) { bytes.len() } else { String::from_utf8_lossy(&bytes).chars().count() };
+            let count = if is_binary_str(&tp) {
+                bytes.len()
+            } else {
+                String::from_utf8_lossy(&bytes).chars().count()
+            };
             string_datum(function, vec![b'X'; count])
         }
         EvalType::Datetime | EvalType::Timestamp => {
             let kind = time_type(tp.code());
-            let fsp = if kind == TimeType::Date { 0 } else { tp.decimal() };
-            Datum::Time(Time::new(CoreTime::from_date(1970, 1, 1, 0, 0, 0, 0), kind, fsp).map_err(|error| EvalError::Raw(error.to_string()))?)
+            let fsp = if kind == TimeType::Date {
+                0
+            } else {
+                tp.decimal()
+            };
+            Datum::Time(
+                Time::new(CoreTime::from_date(1970, 1, 1, 0, 0, 0, 0), kind, fsp)
+                    .map_err(|error| EvalError::Raw(error.to_string()))?,
+            )
         }
         EvalType::Duration => {
-            let fsp = if tp.decimal() == tidb_datatype::UNSPECIFIED_FSP { tidb_datatype::DEFAULT_FSP } else { tp.decimal() };
-            Datum::Duration(MySqlDuration::new(0, 0, 0, 0, fsp).map_err(|error| EvalError::Raw(error.to_string()))?)
+            let fsp = if tp.decimal() == tidb_datatype::UNSPECIFIED_FSP {
+                tidb_datatype::DEFAULT_FSP
+            } else {
+                tp.decimal()
+            };
+            Datum::Duration(
+                MySqlDuration::new(0, 0, 0, 0, fsp)
+                    .map_err(|error| EvalError::Raw(error.to_string()))?,
+            )
         }
         EvalType::Int => Datum::Int(0),
         EvalType::Real => Datum::Real(0.0),
@@ -128,10 +171,20 @@ pub(crate) struct MaskNullFunctionClass {
 }
 
 impl FunctionClass for MaskNullFunctionClass {
-    fn get_function(&self, ctx: &dyn BuildContext, args: Vec<Expression>) -> Result<BaseBuiltinFunc, EvalError> {
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<Expression>,
+    ) -> Result<BaseBuiltinFunc, EvalError> {
         let arg_type = type_of(&args[0]);
         let eval_tp = arg_type.eval_type();
-        let mut bf = new_base_builtin_func_with_field_types(ctx, self.func_name, args, eval_tp, &[arg_type.clone()])?;
+        let mut bf = new_base_builtin_func_with_field_types(
+            ctx,
+            self.func_name,
+            args,
+            eval_tp,
+            &[arg_type.clone()],
+        )?;
         bf.tp = arg_type.clone();
         bf.tp.del_flag(FieldTypeFlags::NOT_NULL);
         match eval_tp {
@@ -155,7 +208,11 @@ pub(crate) struct MaskPartialFunctionClass {
 }
 
 impl FunctionClass for MaskPartialFunctionClass {
-    fn get_function(&self, ctx: &dyn BuildContext, args: Vec<Expression>) -> Result<BaseBuiltinFunc, EvalError> {
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<Expression>,
+    ) -> Result<BaseBuiltinFunc, EvalError> {
         // mask_partial is a string operation: partial redaction (preserve
         // left/right characters) has no well-defined meaning for non-string
         // types.
@@ -168,7 +225,12 @@ impl FunctionClass for MaskPartialFunctionClass {
             self.func_name,
             args,
             EvalType::String,
-            &[EvalType::String, EvalType::Int, EvalType::Int, EvalType::String],
+            &[
+                EvalType::String,
+                EvalType::Int,
+                EvalType::Int,
+                EvalType::String,
+            ],
         )?;
         bf.tp = arg_type.clone();
         bf.tp.del_flag(FieldTypeFlags::NOT_NULL);
@@ -181,21 +243,39 @@ impl FunctionClass for MaskPartialFunctionClass {
 
 /// Go `builtinMaskPartialSig` (binary input, by bytes) and
 /// `builtinMaskPartialUTF8Sig` (by runes).
-fn mask_partial(function: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
-    let Some(input) = string_arg(&values[0])? else { return Ok(Datum::Null) };
-    let Some(preserve_left) = int_arg(&values[1]) else { return Ok(Datum::Null) };
-    let Some(preserve_right) = int_arg(&values[2]) else { return Ok(Datum::Null) };
-    let Some(pad) = string_arg(&values[3])? else { return Ok(Datum::Null) };
+fn mask_partial(
+    function: &ScalarFunction,
+    values: &[Datum],
+    _: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    let Some(input) = string_arg(&values[0])? else {
+        return Ok(Datum::Null);
+    };
+    let Some(preserve_left) = int_arg(&values[1]) else {
+        return Ok(Datum::Null);
+    };
+    let Some(preserve_right) = int_arg(&values[2]) else {
+        return Ok(Datum::Null);
+    };
+    let Some(pad) = string_arg(&values[3])? else {
+        return Ok(Datum::Null);
+    };
     if preserve_left < 0 || preserve_right < 0 {
         return Err(incorrect_args("mask_partial"));
     }
-    let binary = function.args.first().is_some_and(|arg| is_binary_str(&type_of(arg)));
+    let binary = function
+        .args
+        .first()
+        .is_some_and(|arg| is_binary_str(&type_of(arg)));
     if binary {
         if pad.len() != 1 {
             return Err(incorrect_args("mask_partial"));
         }
         let total = input.len() as i64;
-        if preserve_left >= total || preserve_right >= total || preserve_left > total - preserve_right {
+        if preserve_left >= total
+            || preserve_right >= total
+            || preserve_left > total - preserve_right
+        {
             return Ok(string_datum(function, input));
         }
         let (left_end, right_start) = (preserve_left as usize, (total - preserve_right) as usize);
@@ -228,13 +308,23 @@ pub(crate) struct MaskDateFunctionClass {
 }
 
 impl FunctionClass for MaskDateFunctionClass {
-    fn get_function(&self, ctx: &dyn BuildContext, args: Vec<Expression>) -> Result<BaseBuiltinFunc, EvalError> {
+    fn get_function(
+        &self,
+        ctx: &dyn BuildContext,
+        args: Vec<Expression>,
+    ) -> Result<BaseBuiltinFunc, EvalError> {
         let arg_type = type_of(&args[0]);
         if !is_type_time(arg_type.code()) {
             return Err(incorrect_args("mask_date"));
         }
         let eval_tp = arg_type.eval_type();
-        let mut bf = new_base_builtin_func_with_tp(ctx, self.func_name, args, eval_tp, &[eval_tp, EvalType::String])?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            self.func_name,
+            args,
+            eval_tp,
+            &[eval_tp, EvalType::String],
+        )?;
         bf.tp = arg_type.clone();
         bf.tp.del_flag(FieldTypeFlags::NOT_NULL);
         Ok(bf.evaluated_by(Kernel::Method(mask_date)))
@@ -242,9 +332,17 @@ impl FunctionClass for MaskDateFunctionClass {
 }
 
 /// Go `builtinMaskDateSig.evalTime`.
-fn mask_date(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    let Datum::Time(input) = &values[0] else { return Ok(Datum::Null) };
-    let Some(template) = string_arg(&values[1])? else { return Ok(Datum::Null) };
+fn mask_date(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    let Datum::Time(input) = &values[0] else {
+        return Ok(Datum::Null);
+    };
+    let Some(template) = string_arg(&values[1])? else {
+        return Ok(Datum::Null);
+    };
     let date = apply_mask_date_template(ctx, *input, &String::from_utf8_lossy(&template))?;
     let tp = ret_type(function);
     if tp.code() == FieldTypeCode::Date {
@@ -253,15 +351,23 @@ fn mask_date(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> 
     let core = date.core_time();
     let kind = time_type(tp.code());
     Ok(Datum::Time(
-        Time::new(CoreTime::from_date(core.year() as u16, core.month(), core.day(), 0, 0, 0, 0), kind, tp.decimal())
-            .map_err(|error| EvalError::Raw(error.to_string()))?,
+        Time::new(
+            CoreTime::from_date(core.year() as u16, core.month(), core.day(), 0, 0, 0, 0),
+            kind,
+            tp.decimal(),
+        )
+        .map_err(|error| EvalError::Raw(error.to_string()))?,
     ))
 }
 
 /// Go `applyMaskDateTemplate`: `Y` / `M` / `D` keep the input's component,
 /// digits redact it; a reassembled date that is out of range or not on the
 /// calendar is an argument error, which sql_mode never softens.
-pub(crate) fn apply_mask_date_template(ctx: &dyn Columns, input: Time, template: &str) -> Result<Time, EvalError> {
+pub(crate) fn apply_mask_date_template(
+    ctx: &dyn Columns,
+    input: Time,
+    template: &str,
+) -> Result<Time, EvalError> {
     let parts: Vec<&str> = template.split('-').collect();
     if parts.len() != 3 || parts.iter().any(|part| part.is_empty()) {
         return Err(incorrect_args("mask_date"));

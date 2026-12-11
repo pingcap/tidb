@@ -19,9 +19,9 @@ use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use serde::Deserialize;
 use tidb_domain_serverinfo::serverinfo_syncer::Syncer;
 use tidb_go_net::join_host_port_number;
-use serde::Deserialize;
 
 /// Go infoschema.ServerInfo, before SQL datum conversion.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -162,15 +162,17 @@ impl ClusterTopology {
     /// Go `infoschema.GetStoreServerInfo`: the TiKV and TiFlash stores PD
     /// lists. A node without PD discovery has no store to ask.
     pub fn get_store_server_info(&self) -> Result<Vec<ClusterServer>, String> {
-        self.store_server_info().unwrap_or_else(|| Err("pd unavailable".to_owned()))
+        self.store_server_info()
+            .unwrap_or_else(|| Err("pd unavailable".to_owned()))
     }
 
     /// Go `GetStoreServerInfo`, or None when there is no PD to ask (an
     /// embedded node, whose cluster tables list no store).
     fn store_server_info(&self) -> Option<Result<Vec<ClusterServer>, String>> {
-        if let Some(mocked) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/mockStoreServerInfo")
-            .map(|value| value.string())
-            .filter(|mocked| !mocked.is_empty())
+        if let Some(mocked) =
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/mockStoreServerInfo")
+                .map(|value| value.string())
+                .filter(|mocked| !mocked.is_empty())
         {
             return Some(Ok(mocked
                 .split(';')

@@ -98,7 +98,10 @@ pub fn bind_resource_group_runtime_state(state: Option<ResourceGroupRuntimeState
 /// Go `resourceGroupAllowsPagingSizeBytes(dom, resourceGroupName)`: the
 /// domain controller's runtime state when it has the group, otherwise the
 /// latest infoschema group's `GetBurstLimitAdjusted() >= 0`.
-fn resource_group_allows_paging_size_bytes(ctx: &crate::StmtContext, resource_group_name: &str) -> bool {
+fn resource_group_allows_paging_size_bytes(
+    ctx: &crate::StmtContext,
+    resource_group_name: &str,
+) -> bool {
     if resource_group_name.is_empty() {
         return false;
     }
@@ -122,8 +125,8 @@ fn resource_group_allows_paging_size_bytes(ctx: &crate::StmtContext, resource_gr
 
 #[cfg(test)]
 mod paging_size_bytes_tests {
-    use std::sync::Arc;
     use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::Arc;
 
     use tidb_sessionctx::StmtContextSessionState;
 
@@ -138,7 +141,11 @@ mod paging_size_bytes_tests {
             crate::StmtContext::for_query_with_session(
                 tidb_variable::mem_quota::StatementMemory::default(),
                 StmtContextSessionState {
-                    resource_group_name: if allows { "rg1".to_owned() } else { "rg2".to_owned() },
+                    resource_group_name: if allows {
+                        "rg1".to_owned()
+                    } else {
+                        "rg2".to_owned()
+                    },
                     ..StmtContextSessionState::default()
                 },
             )
@@ -148,7 +155,8 @@ mod paging_size_bytes_tests {
             "rg2" => Some(false),
             _ => None,
         })));
-        let bytes = |ctx: &crate::StmtContext| super::dist_sql_context(ctx).request.paging.size_bytes;
+        let bytes =
+            |ctx: &crate::StmtContext| super::dist_sql_context(ctx).request.paging.size_bytes;
         let allowed = bytes(&ctx(true));
         let denied = bytes(&ctx(false));
         let captured = ctx(true);
@@ -163,23 +171,38 @@ mod paging_size_bytes_tests {
                 table_indexes: Default::default(),
                 lazy: None,
                 codec: Default::default(),
-                resource_group_burst_limits: [("limited".to_owned(), 0), ("burstable".to_owned(), -1)].into(),
+                resource_group_burst_limits: [
+                    ("limited".to_owned(), 0),
+                    ("burstable".to_owned(), -1),
+                ]
+                .into(),
             };
             bytes(
                 &crate::StmtContext::for_query_with_session(
                     tidb_variable::mem_quota::StatementMemory::default(),
-                    StmtContextSessionState { resource_group_name: name.to_owned(), ..StmtContextSessionState::default() },
+                    StmtContextSessionState {
+                        resource_group_name: name.to_owned(),
+                        ..StmtContextSessionState::default()
+                    },
                 )
                 .with_latest_info_schema(tidb_sessionctx::LatestInfoSchema::new(Arc::new(latest))),
             )
         };
-        let schema_answers = [by_schema("LIMITED"), by_schema("burstable"), by_schema("missing"), by_schema("")];
+        let schema_answers = [
+            by_schema("LIMITED"),
+            by_schema("burstable"),
+            by_schema("missing"),
+            by_schema(""),
+        ];
         super::bind_resource_group_runtime_state(None);
         tidb_vardef::ENABLE_RESOURCE_CONTROL.store(false, SeqCst);
         let rc_off = bytes(&ctx(true));
         tidb_vardef::PAGING_SIZE_BYTES.store(previous, SeqCst);
         tidb_vardef::ENABLE_RESOURCE_CONTROL.store(previous_rc, SeqCst);
-        assert_eq!((allowed, denied, first, second, rc_off), (4_194_304, 0, 4_194_304, 4_194_304, 0));
+        assert_eq!(
+            (allowed, denied, first, second, rc_off),
+            (4_194_304, 0, 4_194_304, 4_194_304, 0)
+        );
         assert_eq!(schema_answers, [1_048_576, 0, 0, 0]);
     }
 }
@@ -189,18 +212,22 @@ pub(crate) fn executor_shapes(dag: &tipb::DagRequest) -> RequestEnvelope {
     RequestEnvelope::new(
         dag.executors
             .iter()
-            .map(|executor| {
-                match executor.tp.and_then(|tp| tipb::ExecType::try_from(tp).ok()) {
+            .map(
+                |executor| match executor.tp.and_then(|tp| tipb::ExecType::try_from(tp).ok()) {
                     Some(tipb::ExecType::TypeTableScan) => {
                         ExecutorShape::new(ExecutorKind::TableScan)
                     }
                     Some(tipb::ExecType::TypeLimit) => ExecutorShape::limit(
-                        executor.limit.as_ref().and_then(|limit| limit.limit).unwrap_or(0),
+                        executor
+                            .limit
+                            .as_ref()
+                            .and_then(|limit| limit.limit)
+                            .unwrap_or(0),
                         None,
                     ),
                     _ => ExecutorShape::new(ExecutorKind::Other),
-                }
-            })
+                },
+            )
             .collect(),
     )
 }
@@ -341,7 +368,8 @@ impl TableReaderExecutor {
             return true;
         }
         // A keep-order scan of unsigned integer handles can open two results.
-        meta.get_pk_col_info().is_some_and(|pk| !pk.read().field_type.is_unsigned())
+        meta.get_pk_col_info()
+            .is_some_and(|pk| !pk.read().field_type.is_unsigned())
     }
 }
 
@@ -388,7 +416,8 @@ impl TableReaderExecutor {
         handles: &mut [tidb_kv::Handle],
     ) -> Result<Self, ExecError> {
         handles.sort_by(|a, b| a.compare(b).unwrap_or(std::cmp::Ordering::Equal));
-        let (kv_ranges, hints) = tidb_distsql::table_handles_to_kv_ranges(e.physical_table_id, handles);
+        let (kv_ranges, hints) =
+            tidb_distsql::table_handles_to_kv_ranges(e.physical_table_id, handles);
         let (virtual_column_index, virtual_column_ret_field_types) =
             crate::mpp_gather::build_virtual_column_info(e.meta.schema(), &e.columns);
         let mut reader = Self {
@@ -428,7 +457,12 @@ impl TableReaderExecutor {
             .with_estimated_net_bytes(reader.net_data_size);
         let result = reader.select_result(
             &statement,
-            KvReq { dag: e.dag, key_ranges: kv_ranges, key_range_hints: hints, partition_id_and_ranges: Vec::new() },
+            KvReq {
+                dag: e.dag,
+                key_ranges: kv_ranges,
+                key_range_hints: hints,
+                partition_id_and_ranges: Vec::new(),
+            },
             true,
         )?;
         reader.results.push(ReaderResult::One(result));
@@ -444,9 +478,16 @@ impl TableReaderExecutor {
         const SIZEOF_POINTER: usize = 8;
         const SIZEOF_KEY_RANGE: usize = 48;
         let ranges = self.ranges.len() * SIZEOF_POINTER
-            + self.ranges.iter().map(|range| range.mem_usage() as usize).sum::<usize>();
+            + self
+                .ranges
+                .iter()
+                .map(|range| range.mem_usage() as usize)
+                .sum::<usize>();
         let kv_ranges = self.kv_ranges();
-        let key_bytes: usize = kv_ranges.iter().map(|range| range.start_key.len() + range.end_key.len()).sum();
+        let key_bytes: usize = kv_ranges
+            .iter()
+            .map(|range| range.start_key.len() + range.end_key.len())
+            .sum();
         let kv_ranges_cap = if kv_ranges.is_empty() {
             0
         } else {
@@ -457,7 +498,11 @@ impl TableReaderExecutor {
                 tidb_goruntime::go_runtime::GoSliceElementLayout::PointerBearing,
             )
         };
-        (SIZEOF_TABLE_READER_EXECUTOR + ranges + kv_ranges_cap * SIZEOF_KEY_RANGE + key_bytes + self.dag_size) as i64
+        (SIZEOF_TABLE_READER_EXECUTOR
+            + ranges
+            + kv_ranges_cap * SIZEOF_KEY_RANGE
+            + key_bytes
+            + self.dag_size) as i64
     }
 
     /// Go `buildTableReader` for a `kv.TiKV` reader or a `kv.TiFlash` one
@@ -497,7 +542,14 @@ impl TableReaderExecutor {
             .table_plan
             .as_deref()
             .ok_or_else(|| ExecError::Internal("the table reader has no plan".into()))?;
-        let mut reader = Self::over_plan(meta, ctx, is, table_plan, v.store_type, v.read_req_type == ReadReqType::BatchCop)?;
+        let mut reader = Self::over_plan(
+            meta,
+            ctx,
+            is,
+            table_plan,
+            v.store_type,
+            v.read_req_type == ReadReqType::BatchCop,
+        )?;
         let table = reader.table_info()?;
         // Go `ts.IsPartition()`: a statically pruned scan reads its partition.
         let is_partition = reader.physical_table_id != table.id;
@@ -506,8 +558,11 @@ impl TableReaderExecutor {
                 let info = v.plan_part_info.as_ref().ok_or_else(|| {
                     ExecError::Internal("a partitioned table reader has no partition info".into())
                 })?;
-                let partition_names: Vec<String> =
-                    info.partition_names.iter().map(|name| name.original.clone()).collect();
+                let partition_names: Vec<String> = info
+                    .partition_names
+                    .iter()
+                    .map(|name| name.original.clone())
+                    .collect();
                 let idx_arr = crate::driver::planner_bridge::partition_pruning(
                     is,
                     table.id,
@@ -536,7 +591,9 @@ impl TableReaderExecutor {
         let mut table_scans = Vec::new();
         crate::mpp_gather::get_table_scans(&self.table_plan, &mut table_scans);
         let [ts] = table_scans[..] else {
-            return Err(ExecError::Internal("TableReader should only contain 1 table scan".into()));
+            return Err(ExecError::Internal(
+                "TableReader should only contain 1 table scan".into(),
+            ));
         };
         Ok(ts
             .table
@@ -582,7 +639,9 @@ impl TableReaderExecutor {
         let mut table_scans = Vec::new();
         crate::mpp_gather::get_table_scans(table_plan, &mut table_scans);
         let [ts] = table_scans[..] else {
-            return Err(ExecError::Internal("TableReader should only contain 1 table scan".into()));
+            return Err(ExecError::Internal(
+                "TableReader should only contain 1 table scan".into(),
+            ));
         };
         let table = ts
             .table
@@ -605,10 +664,11 @@ impl TableReaderExecutor {
         if store_type == tidb_kv::store_type::StoreType::TiFlash {
             crate::mpp_gather::collect_plan_ids(table_plan, &mut plan_ids);
         } else {
-            plan_ids = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(table_plan)
-                .into_iter()
-                .map(|plan| plan.id() as isize)
-                .collect();
+            plan_ids =
+                tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(table_plan)
+                    .into_iter()
+                    .map(|plan| plan.id() as isize)
+                    .collect();
         }
         let (virtual_column_index, virtual_column_ret_field_types) =
             crate::mpp_gather::build_virtual_column_info(meta.schema(), &ts.columns);
@@ -616,10 +676,8 @@ impl TableReaderExecutor {
             meta,
             ctx: ctx.clone(),
             store_type,
-            net_data_size: table_plan.cop_net_data_size(
-                false,
-                crate::builder_utils::enable_chunk_rpc(ctx),
-            ),
+            net_data_size: table_plan
+                .cop_net_data_size(false, crate::builder_utils::enable_chunk_rpc(ctx)),
             client,
             tidb_store: None,
             table_plan: table_plan.clone(),
@@ -627,7 +685,9 @@ impl TableReaderExecutor {
             physical_table_id: ts.physical_table_id,
             is_common_handle: table.is_common_handle,
             ranges: ts.ranges.clone(),
-            range_rebuild: crate::driver::physical_builder::correlated_table_range_rebuilder(ts, ctx),
+            range_rebuild: crate::driver::physical_builder::correlated_table_range_rebuilder(
+                ts, ctx,
+            ),
             partitions: None,
             keep_order: ts.keep_order,
             desc: ts.desc,
@@ -708,9 +768,11 @@ impl TableReaderExecutor {
     ) -> Result<(), ExecError> {
         let statement = crate::remote_scan::pushdown_statement_context(&self.ctx)
             .with_estimated_net_bytes(self.net_data_size);
-        let plans = tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.table_plan);
-        let mut dag = crate::builder_utils::construct_dag_req(&self.ctx, &statement, &plans, self.store_type)
-            .map_err(crate::builder_utils::plan_exec_error)?;
+        let plans =
+            tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.table_plan);
+        let mut dag =
+            crate::builder_utils::construct_dag_req(&self.ctx, &statement, &plans, self.store_type)
+                .map_err(crate::builder_utils::plan_exec_error)?;
         dag.output_offsets = (0..self.meta.schema().columns.len() as u32).collect();
         if let Some(tidb_store) = &self.tidb_store {
             dag.user = tidb_store.user.clone();
@@ -720,7 +782,12 @@ impl TableReaderExecutor {
         self.cur = 0;
         let result = self.select_result(
             &statement,
-            KvReq { dag, key_ranges: kv_ranges, key_range_hints, partition_id_and_ranges: Vec::new() },
+            KvReq {
+                dag,
+                key_ranges: kv_ranges,
+                key_range_hints,
+                partition_id_and_ranges: Vec::new(),
+            },
             true,
         )?;
         self.results.push(ReaderResult::One(result));
@@ -745,10 +812,15 @@ impl TableReaderExecutor {
             .iter()
             .map(|item| {
                 let tidb_expr::expression::Expression::Column(column) = &item.expr else {
-                    return Err(ExecError::Internal("a sorted table read orders by a non-column".into()));
+                    return Err(ExecError::Internal(
+                        "a sorted table read orders by a non-column".into(),
+                    ));
                 };
-                let position = usize::try_from(schema.column_index(column))
-                    .map_err(|_| ExecError::Internal("a sorted table read's key is absent from its schema".into()))?;
+                let position = usize::try_from(schema.column_index(column)).map_err(|_| {
+                    ExecError::Internal(
+                        "a sorted table read's key is absent from its schema".into(),
+                    )
+                })?;
                 let mut column = schema.columns[position].clone();
                 column.index = i64::try_from(position).unwrap_or(i64::MAX);
                 Ok(tidb_expression_aggregation::ByItems {
@@ -776,18 +848,30 @@ impl TableReaderExecutor {
     fn select_result(
         &mut self,
         statement: &tidb_distsql::remote_scan::PushdownStatementContext,
-        KvReq { dag, key_ranges, key_range_hints, partition_id_and_ranges }: KvReq,
+        KvReq {
+            dag,
+            key_ranges,
+            key_range_hints,
+            partition_id_and_ranges,
+        }: KvReq,
         retain_ranges: bool,
     ) -> Result<SelectResponseIter, ExecError> {
         // Go `buildKVReq`: a table read on the DDL owner names its server.
-        let tidb_server_id = match self.tidb_store.as_ref().and_then(|tidb| tidb.ddl_owner_server_id.as_ref()) {
+        let tidb_server_id = match self
+            .tidb_store
+            .as_ref()
+            .and_then(|tidb| tidb.ddl_owner_server_id.as_ref())
+        {
             Some(owner) => Some(owner().map_err(|error| ExecError::Internal(error.into()))?),
             None => None,
         };
         // Keep hints aligned with their ranges when building the envelope.
         let key_ranges = Arc::new(
             if !key_range_hints.is_empty() && key_range_hints.len() == key_ranges.len() {
-                tidb_kv::PartitionedKeyRanges::new_non_partitioned_with_hints(key_ranges, key_range_hints)
+                tidb_kv::PartitionedKeyRanges::new_non_partitioned_with_hints(
+                    key_ranges,
+                    key_range_hints,
+                )
             } else {
                 tidb_kv::PartitionedKeyRanges::new_non_partitioned(key_ranges)
             },
@@ -852,13 +936,15 @@ impl TableReaderExecutor {
             };
             return self.select_sorted_requests(statement, kv_reqs, ReaderResult::One);
         }
-        let mut kv_reqs = self.build_kv_req_separately_for_grouped_ranges(statement, dag, grouped_ranges)?;
+        let mut kv_reqs =
+            self.build_kv_req_separately_for_grouped_ranges(statement, dag, grouped_ranges)?;
         // Even if it's an empty request, we still need to build a kvReq to
         // make the following execution logic work.
         if kv_reqs.is_empty() {
             kv_reqs.push(self.build_kv_req(statement, dag, &[])?);
         }
-        let mut results = self.select_sorted_requests(statement, kv_reqs, std::convert::identity)?;
+        let mut results =
+            self.select_sorted_requests(statement, kv_reqs, std::convert::identity)?;
         if results.len() == 1 {
             return Ok(results.drain(..).map(ReaderResult::One).collect());
         }
@@ -881,7 +967,9 @@ impl TableReaderExecutor {
         if matches!(requests.as_slice(), [request] if request.partition_id_and_ranges.is_empty()) {
             let mut request = requests.pop().expect("one table reader request");
             request.key_ranges.sort_by(compare_range_start);
-            return Ok(vec![map_result(self.select_result(statement, request, true)?)]);
+            return Ok(vec![map_result(
+                self.select_result(statement, request, true)?,
+            )]);
         }
 
         let sorted = sort_and_get_kv_ranges_from_reqs(&mut requests);
@@ -925,10 +1013,16 @@ impl TableReaderExecutor {
         let partitions = self.partitions.as_deref().unwrap_or_default();
         let mut kv_reqs = Vec::with_capacity(partitions.len());
         for &pid in partitions {
-            let key_ranges = table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
+            let key_ranges =
+                table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
             let mut dag = dag.clone();
             update_executor_table_id(&mut dag, &[pid])?;
-            kv_reqs.push(KvReq { dag, key_ranges, key_range_hints: Vec::new(), partition_id_and_ranges: Vec::new() });
+            kv_reqs.push(KvReq {
+                dag,
+                key_ranges,
+                key_range_hints: Vec::new(),
+                partition_id_and_ranges: Vec::new(),
+            });
         }
         Ok(kv_reqs)
     }
@@ -945,12 +1039,21 @@ impl TableReaderExecutor {
         let pids = self.partitions.clone().unwrap_or_default();
         let mut partition_id_and_ranges = Vec::with_capacity(pids.len());
         for &pid in &pids {
-            let key_ranges = table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
-            partition_id_and_ranges.push(tidb_kv::PartitionIdAndRanges { id: pid, key_ranges });
+            let key_ranges =
+                table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?;
+            partition_id_and_ranges.push(tidb_kv::PartitionIdAndRanges {
+                id: pid,
+                key_ranges,
+            });
         }
         let mut dag = dag.clone();
         update_executor_table_id(&mut dag, &pids)?;
-        Ok(KvReq { dag, key_ranges: Vec::new(), key_range_hints: Vec::new(), partition_id_and_ranges })
+        Ok(KvReq {
+            dag,
+            key_ranges: Vec::new(),
+            key_range_hints: Vec::new(),
+            partition_id_and_ranges,
+        })
     }
 
     /// Go `buildKVReq`: one request over the ranges, of every partition
@@ -963,10 +1066,24 @@ impl TableReaderExecutor {
     ) -> Result<KvReq, ExecError> {
         let zone = &statement.time_zone;
         let mut key_ranges = Vec::new();
-        for &pid in self.partitions.as_deref().unwrap_or(std::slice::from_ref(&self.physical_table_id)) {
-            key_ranges.extend(table_handle_ranges_to_kv_ranges(zone, pid, self.is_common_handle, ranges)?);
+        for &pid in self
+            .partitions
+            .as_deref()
+            .unwrap_or(std::slice::from_ref(&self.physical_table_id))
+        {
+            key_ranges.extend(table_handle_ranges_to_kv_ranges(
+                zone,
+                pid,
+                self.is_common_handle,
+                ranges,
+            )?);
         }
-        Ok(KvReq { dag: dag.clone(), key_ranges, key_range_hints: Vec::new(), partition_id_and_ranges: Vec::new() })
+        Ok(KvReq {
+            dag: dag.clone(),
+            key_ranges,
+            key_range_hints: Vec::new(),
+            partition_id_and_ranges: Vec::new(),
+        })
     }
 }
 
@@ -1011,15 +1128,23 @@ fn update_executor_table_id(dag: &mut tipb::DagRequest, pids: &[i64]) -> Result<
 impl tidb_executor_internal_exec::table_access::TableAccess for TableReaderExecutor {
     fn cop_count_and_rows(&self) -> Option<(u64, u64)> {
         let scan_id = *self.plan_ids.first()?;
-        Some(self.results.iter().flat_map(ReaderResult::select_results).fold((0, 0), |(requests, rows), result| {
-            let (more_requests, more_rows) = result.runtime_stats().get_cop_count_and_rows(scan_id);
-            (requests + more_requests, rows + more_rows)
-        }))
+        Some(
+            self.results
+                .iter()
+                .flat_map(ReaderResult::select_results)
+                .fold((0, 0), |(requests, rows), result| {
+                    let (more_requests, more_rows) =
+                        result.runtime_stats().get_cop_count_and_rows(scan_id);
+                    (requests + more_requests, rows + more_rows)
+                }),
+        )
     }
 }
 
 impl Executor for TableReaderExecutor {
-    fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
+    fn table_access(
+        &mut self,
+    ) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
         Some(self)
     }
 
@@ -1048,8 +1173,9 @@ impl Executor for TableReaderExecutor {
         } else {
             tidb_planner_core_operator_physicalop::flatten_list_push_down_plan(&self.table_plan)
         };
-        let mut dag = crate::builder_utils::construct_dag_req(&self.ctx, &statement, &plans, self.store_type)
-            .map_err(crate::builder_utils::plan_exec_error)?;
+        let mut dag =
+            crate::builder_utils::construct_dag_req(&self.ctx, &statement, &plans, self.store_type)
+                .map_err(crate::builder_utils::plan_exec_error)?;
         dag.output_offsets = (0..self.meta.schema().columns.len() as u32).collect();
         if let Some(tidb_store) = &self.tidb_store {
             dag.user = tidb_store.user.clone();
@@ -1072,10 +1198,14 @@ impl Executor for TableReaderExecutor {
         // Go `corColInAccess`: the ranges rebuilt over the outer row, and
         // `groupedRanges` with them when it was set.
         if let Some(rebuild) = &self.range_rebuild {
-            let ranges = rebuild().map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
+            let ranges =
+                rebuild().map_err(|error| ExecError::Internal(format!("{error:?}").into()))?;
             if !self.group_by_col_idxs.is_empty() {
-                self.grouped_ranges = tidb_planner::find_best_task::dispatch::group_ranges_by_cols(&ranges, &self.group_by_col_idxs)
-                    .map_err(|error| ExecError::Internal(error.into()))?;
+                self.grouped_ranges = tidb_planner::find_best_task::dispatch::group_ranges_by_cols(
+                    &ranges,
+                    &self.group_by_col_idxs,
+                )
+                .map_err(|error| ExecError::Internal(error.into()))?;
             }
             self.ranges = ranges;
         }
@@ -1089,7 +1219,8 @@ impl Executor for TableReaderExecutor {
         } else {
             Vec::new()
         };
-        let (mut first_part_grouped_ranges, mut second_part_grouped_ranges) = (Vec::new(), Vec::new());
+        let (mut first_part_grouped_ranges, mut second_part_grouped_ranges) =
+            (Vec::new(), Vec::new());
         for ranges in grouped_ranges {
             let (signed_ranges, unsigned_ranges) = tidb_distsql::split_ranges_across_int64_boundary(
                 ranges,
@@ -1113,17 +1244,25 @@ impl Executor for TableReaderExecutor {
                 // the range order. While in UnionScan, it doesn't use reverse
                 // scan and reverse the final result rows manually. So things
                 // are differ, we need to reverse the kv range here.
-                std::mem::swap(&mut first_part_grouped_ranges, &mut second_part_grouped_ranges);
+                std::mem::swap(
+                    &mut first_part_grouped_ranges,
+                    &mut second_part_grouped_ranges,
+                );
             }
             let mut kv_ranges = Vec::new();
-            for ranges in first_part_grouped_ranges.iter().chain(&second_part_grouped_ranges) {
+            for ranges in first_part_grouped_ranges
+                .iter()
+                .chain(&second_part_grouped_ranges)
+            {
                 let kv_req = self.build_kv_req(&statement, &dag, ranges)?;
                 kv_ranges.extend(kv_req.key_ranges);
             }
-            self.kv_ranges = Some(tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_ranges).into());
+            self.kv_ranges =
+                Some(tidb_kv::PartitionedKeyRanges::new_non_partitioned(kv_ranges).into());
             return Ok(());
         }
-        let first_result = self.build_resp_for_grouped_ranges(&statement, &dag, &first_part_grouped_ranges)?;
+        let first_result =
+            self.build_resp_for_grouped_ranges(&statement, &dag, &first_part_grouped_ranges)?;
         self.results.extend(first_result);
         if second_part_grouped_ranges.is_empty() {
             return Ok(());
@@ -1131,13 +1270,24 @@ impl Executor for TableReaderExecutor {
         // Each call to buildRespForGroupedRanges replaces e.kvRanges. Preserve the first part so
         // UnionScan can read transaction-local rows from both sides of the unsigned handle boundary.
         let first_kv_ranges = self.kv_ranges.take();
-        let second_result = self.build_resp_for_grouped_ranges(&statement, &dag, &second_part_grouped_ranges)?;
+        let second_result =
+            self.build_resp_for_grouped_ranges(&statement, &dag, &second_part_grouped_ranges)?;
         self.results.extend(second_result);
         // The split follows scan order, but UnionScan reverses the ranges for descending scans.
         // Keep the two parts in ascending handle order before passing them to UnionScan.
-        let first = first_kv_ranges.map(|ranges| ranges.first_partition_ranges().to_vec()).unwrap_or_default();
-        let second = self.kv_ranges.as_ref().map(|ranges| ranges.first_partition_ranges().to_vec()).unwrap_or_default();
-        let combined = if self.desc { [second, first].concat() } else { [first, second].concat() };
+        let first = first_kv_ranges
+            .map(|ranges| ranges.first_partition_ranges().to_vec())
+            .unwrap_or_default();
+        let second = self
+            .kv_ranges
+            .as_ref()
+            .map(|ranges| ranges.first_partition_ranges().to_vec())
+            .unwrap_or_default();
+        let combined = if self.desc {
+            [second, first].concat()
+        } else {
+            [first, second].concat()
+        };
         self.kv_ranges = Some(tidb_kv::PartitionedKeyRanges::new_non_partitioned(combined).into());
         Ok(())
     }

@@ -506,12 +506,32 @@ mod tests {
     fn test_task_info_s3_credentials_redacted() {
         use backup::storage_backend::Backend;
         for (name, endpoint, expected) in [
-            ("signed", "https://FAKE_USER:FAKE_PASS@host/path?sig=FAKE_SIGNATURE#FAKE_FRAGMENT", "https://host/path"),
-            ("malformed", "https://FAKE_USER:FAKE_PASS@host/path%zz?sig=FAKE_SIGNATURE", "(invalid URL)"),
+            (
+                "signed",
+                "https://FAKE_USER:FAKE_PASS@host/path?sig=FAKE_SIGNATURE#FAKE_FRAGMENT",
+                "https://host/path",
+            ),
+            (
+                "malformed",
+                "https://FAKE_USER:FAKE_PASS@host/path%zz?sig=FAKE_SIGNATURE",
+                "(invalid URL)",
+            ),
         ] {
             for (backend_name, backend) in [
-                ("s3", Backend::S3(backup::S3 { endpoint: endpoint.to_owned(), ..Default::default() })),
-                ("gcs", Backend::Gcs(backup::Gcs { endpoint: endpoint.to_owned(), ..Default::default() })),
+                (
+                    "s3",
+                    Backend::S3(backup::S3 {
+                        endpoint: endpoint.to_owned(),
+                        ..Default::default()
+                    }),
+                ),
+                (
+                    "gcs",
+                    Backend::Gcs(backup::Gcs {
+                        endpoint: endpoint.to_owned(),
+                        ..Default::default()
+                    }),
+                ),
                 (
                     "azure",
                     Backend::AzureBlobStorage(backup::AzureBlobStorage {
@@ -521,16 +541,24 @@ mod tests {
                 ),
             ] {
                 let info = backup::StreamBackupTaskInfo {
-                    storage: Some(backup::StorageBackend { backend: Some(backend) }),
+                    storage: Some(backup::StorageBackend {
+                        backend: Some(backend),
+                    }),
                     ..Default::default()
                 };
                 let original = info.clone();
                 let output = TaskInfoRedacted { info: Some(&info) }.to_string();
-                assert_eq!(original, info, "{backend_name}/{name}: logging must not mutate task endpoints");
+                assert_eq!(
+                    original, info,
+                    "{backend_name}/{name}: logging must not mutate task endpoints"
+                );
                 for secret in ["FAKE_USER", "FAKE_PASS", "FAKE_SIGNATURE", "FAKE_FRAGMENT"] {
                     assert!(!output.contains(secret), "{backend_name}/{name}: {output}");
                 }
-                assert!(output.contains(&format!("endpoint:\"{expected}\"")), "{backend_name}/{name}: {output}");
+                assert!(
+                    output.contains(&format!("endpoint:\"{expected}\"")),
+                    "{backend_name}/{name}: {output}"
+                );
             }
         }
         let s3 = backup::S3 {
@@ -541,13 +569,18 @@ mod tests {
         };
         let info = backup::StreamBackupTaskInfo {
             name: "backup-task".to_owned(),
-            storage: Some(backup::StorageBackend { backend: Some(Backend::S3(s3.clone())) }),
+            storage: Some(backup::StorageBackend {
+                backend: Some(Backend::S3(s3.clone())),
+            }),
             ..Default::default()
         };
         let original = info.clone();
         let redacted = TaskInfoRedacted { info: Some(&info) }.to_string();
         assert!(!redacted.contains(&s3.session_token), "{redacted}");
-        assert!(!redacted.contains(&s3.sse_kms_encryption_context), "{redacted}");
+        assert!(
+            !redacted.contains(&s3.sse_kms_encryption_context),
+            "{redacted}"
+        );
         assert!(redacted.contains(&s3.bucket), "{redacted}");
         assert!(redacted.contains(&info.name), "{redacted}");
         assert_eq!(original, info);
@@ -559,10 +592,12 @@ mod tests {
     #[test]
     fn test_task_info_encryption_credentials_redacted() {
         use backup::stream_backup_task_security_config::Encryption;
-        use tidb_proto::encryptionpb;
         use encryptionpb::master_key::Backend as MasterKeyBackend;
+        use tidb_proto::encryptionpb;
         let _guard = redaction_mode_guard();
-        let kms = |kms: encryptionpb::MasterKeyKms| encryptionpb::MasterKey { backend: Some(MasterKeyBackend::Kms(kms)) };
+        let kms = |kms: encryptionpb::MasterKeyKms| encryptionpb::MasterKey {
+            backend: Some(MasterKeyBackend::Kms(kms)),
+        };
         for enabled in [false, true] {
             init_redact(enabled);
             for (name, config) in [
@@ -594,14 +629,17 @@ mod tests {
                                     azure_kms: Some(encryptionpb::AzureKms {
                                         client_secret: "FAKE_AZURE_SECRET".to_owned(),
                                         client_certificate: "FAKE_CERTIFICATE".to_owned(),
-                                        client_certificate_password: "FAKE_CERT_PASSWORD".to_owned(),
+                                        client_certificate_password: "FAKE_CERT_PASSWORD"
+                                            .to_owned(),
                                         ..Default::default()
                                     }),
                                     ..Default::default()
                                 }),
                                 kms(encryptionpb::MasterKeyKms {
                                     vendor: "gcp".to_owned(),
-                                    gcp_kms: Some(encryptionpb::GcpKms { credential: "FAKE_GCP_CREDENTIAL".to_owned() }),
+                                    gcp_kms: Some(encryptionpb::GcpKms {
+                                        credential: "FAKE_GCP_CREDENTIAL".to_owned(),
+                                    }),
                                     ..Default::default()
                                 }),
                             ],
@@ -636,10 +674,19 @@ mod tests {
                 ] {
                     assert!(!output.contains(secret), "{name}/{enabled}: {output}");
                 }
-                assert!(!output.contains("security_config"), "{name}/{enabled}: {output}");
+                assert!(
+                    !output.contains("security_config"),
+                    "{name}/{enabled}: {output}"
+                );
                 assert!(output.contains(&info.name), "{name}/{enabled}: {output}");
-                assert!(output.contains("backup-bucket"), "{name}/{enabled}: {output}");
-                assert_eq!(original, info, "{name}/{enabled}: logging must not mutate encryption configuration");
+                assert!(
+                    output.contains("backup-bucket"),
+                    "{name}/{enabled}: {output}"
+                );
+                assert_eq!(
+                    original, info,
+                    "{name}/{enabled}: logging must not mutate encryption configuration"
+                );
             }
         }
         init_redact(false);

@@ -29,7 +29,12 @@ fn count(label: &str) -> f64 {
 fn compiled_statements_count_by_label_and_an_execute_by_its_prepared_statement() {
     let mut tk = TestKit::new();
     tk.must_exec("create table stmt_count_t (a int)");
-    let (insert, select, execute, begin) = (count("Insert"), count("Select"), count("Execute"), count("Begin"));
+    let (insert, select, execute, begin) = (
+        count("Insert"),
+        count("Select"),
+        count("Execute"),
+        count("Begin"),
+    );
     tk.must_exec("insert into stmt_count_t values (1)");
     tk.must_exec("prepare s from 'select a from stmt_count_t'");
     tk.must_query("execute s");

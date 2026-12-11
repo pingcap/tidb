@@ -688,7 +688,6 @@ mod tests {
     }
 }
 
-
 /// The session variables Go reads when it builds a reorganizing job's
 /// `ReorgMeta` (`NewDDLReorgMeta`, `initJobReorgMetaFromVariables`).
 #[derive(Clone, Debug, PartialEq)]

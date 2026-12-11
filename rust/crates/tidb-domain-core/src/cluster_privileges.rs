@@ -27,18 +27,18 @@
 //! a node that refuses to start because a Go TiDB granted `RESTRICTED_TABLES_ADMIN`
 //! is useless, and one that silently swallows it is dishonest.
 
-use tidb_privilege::load::cluster_image_from_registry;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use tidb_privilege::load::cluster_image_from_registry;
 
+use tidb_privilege::cluster_privilege_load::{load_all, PrivilegeTableRows, PrivilegeTables};
 use tidb_privilege::cluster_privilege_load::{
     ClusterPrivileges, LoadedColumnGrant, LoadedDbGrant, LoadedDefaultRole, LoadedDynamicGrant,
     LoadedRoleEdge, LoadedTableGrant, LoadedUser,
 };
-use tidb_privilege::cluster_privilege_load::{load_all, PrivilegeTableRows, PrivilegeTables};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool;
 use tidb_syssession::mysql_system_tables::{SystemTableError, SystemTableView};
 
@@ -174,8 +174,11 @@ pub fn decode_privilege_event<'a>(
             break;
         }
         if let Some(users) = tmp["UserList"].as_array() {
-            msg.user_list
-                .extend(users.iter().filter_map(|user| user.as_str().map(str::to_owned)));
+            msg.user_list.extend(
+                users
+                    .iter()
+                    .filter_map(|user| user.as_str().map(str::to_owned)),
+            );
         }
     }
     if msg.user_list.is_empty() && !is_new_version_events {
@@ -191,7 +194,10 @@ pub fn decode_privilege_event<'a>(
 /// # Errors
 ///
 /// The handle's load failed.
-pub fn priv_reload_event(registry: &PrivilegeRegistry, event: &PrivilegeEvent) -> Result<(), String> {
+pub fn priv_reload_event(
+    registry: &PrivilegeRegistry,
+    event: &PrivilegeEvent,
+) -> Result<(), String> {
     if !tidb_vardef::ACCELERATE_USER_CREATION_UPDATE.load(Ordering::Acquire) {
         registry.update_all()
     } else if event.all {
@@ -474,7 +480,9 @@ fn add_user_filter_condition(
             sql.push_str(" OR ");
         }
         sql.push_str("USER = '");
-        sql.push_str(&String::from_utf8_lossy(&tidb_sqlescape::escape_string(user)));
+        sql.push_str(&String::from_utf8_lossy(&tidb_sqlescape::escape_string(
+            user,
+        )));
         sql.push('\'');
     }
     sql
@@ -493,7 +501,10 @@ where
     F: FnMut(
         &str,
     ) -> Result<
-        (Vec<Vec<tidb_datatype::Datum>>, Vec<tidb_resolve::ResultFieldRef>),
+        (
+            Vec<Vec<tidb_datatype::Datum>>,
+            Vec<tidb_resolve::ResultFieldRef>,
+        ),
         tidb_sqlexec::SqlExecError,
     >,
 {
@@ -514,7 +525,9 @@ where
             Err(error)
                 if error
                     .downcast_ref::<tidb_store_driver_error::sql_query_error::SqlQueryError>()
-                    .is_some_and(|error| error.code == tidb_mysql::errors::errcode::ErrNoSuchTable) =>
+                    .is_some_and(|error| {
+                        error.code == tidb_mysql::errors::errcode::ErrNoSuchTable
+                    }) =>
             {
                 return Ok(None)
             }
@@ -526,7 +539,11 @@ where
             fields.iter().zip(0..).filter_map(|(field, position)| {
                 let field = field.read();
                 let field_type = field.column.as_ref()?.read().field_type.clone();
-                Some((field.column_as_name.lowercase().to_owned(), position, field_type))
+                Some((
+                    field.column_as_name.lowercase().to_owned(),
+                    position,
+                    field_type,
+                ))
             }),
             columns,
         );
@@ -687,7 +704,9 @@ mod tests {
             // `ALTER USER expiry IDENTIFIED BY ...` stamps a fresh
             // `Password_last_changed`, which the reload carries.
             let mut changed = cluster_image_from_registry(&registry);
-            changed.users[0] = changed.users[0].clone().with_password_last_changed(registry.clock().now_unix());
+            changed.users[0] = changed.users[0]
+                .clone()
+                .with_password_last_changed(registry.clock().now_unix());
             registry.replace_from(&registry_from_cluster(&changed).registry);
             assert_ne!(
                 cluster_image_from_registry(&registry).users[0].password_last_changed,
@@ -877,9 +896,12 @@ mod tests {
             ..ClusterPrivileges::default()
         };
         let built = registry_from_cluster(&loaded);
-        assert!(built
-            .registry
-            .request_dynamic_verification("bridge", "%", "SYSTEM_VARIABLES_ADMIN", false));
+        assert!(built.registry.request_dynamic_verification(
+            "bridge",
+            "%",
+            "SYSTEM_VARIABLES_ADMIN",
+            false
+        ));
         assert_eq!(built.skipped.len(), 1);
         assert_eq!(built.skipped[0].privilege, "NOT_A_REAL_PRIVILEGE");
         assert_eq!(built.skipped[0].account, "'bridge'@'%'");
@@ -945,8 +967,14 @@ mod tests {
             user_list: names.iter().map(|name| (*name).to_owned()).collect(),
             ..PrivilegeEvent::default()
         };
-        assert_eq!(users(&["a"]).encode(), r#"{"All":false,"ServerID":7,"UserList":["a"]}"#);
-        let all = PrivilegeEvent { all: true, ..PrivilegeEvent::default() };
+        assert_eq!(
+            users(&["a"]).encode(),
+            r#"{"All":false,"ServerID":7,"UserList":["a"]}"#
+        );
+        let all = PrivilegeEvent {
+            all: true,
+            ..PrivilegeEvent::default()
+        };
         assert_eq!(all.encode(), r#"{"All":true,"ServerID":0,"UserList":null}"#);
 
         let (a, b) = (users(&["a"]).encode(), users(&["b", "a"]).encode());
@@ -955,7 +983,10 @@ mod tests {
             ["a", "b", "a"]
         );
         // This server's own events are skipped: nothing to reload.
-        assert_eq!(decode_privilege_event([a.as_bytes()], 7), PrivilegeEvent::default());
+        assert_eq!(
+            decode_privilege_event([a.as_bytes()], 7),
+            PrivilegeEvent::default()
+        );
         assert!(decode_privilege_event([a.as_bytes(), all.encode().as_bytes()], 0).all);
         assert!(decode_privilege_event([b"".as_slice()], 0).all);
 
@@ -999,7 +1030,14 @@ mod tests {
 
     #[test]
     fn a_reload_picks_up_a_new_user_a_new_grant_a_revoke_and_a_drop() {
-        let registry = registry_from_cluster(&snapshot_with_users(vec![user("stale", "%", "", false, vec!["SELECT"])])).registry;
+        let registry = registry_from_cluster(&snapshot_with_users(vec![user(
+            "stale",
+            "%",
+            "",
+            false,
+            vec!["SELECT"],
+        )]))
+        .registry;
 
         let (sender, receiver) = mpsc::channel();
         let mut tick = 0u32;
@@ -1070,11 +1108,20 @@ mod tests {
 
     #[test]
     fn a_failed_load_is_counted_as_a_failure_and_keeps_the_previous_table() {
-        let registry = registry_from_cluster(&snapshot_with_users(vec![user("kept", "%", "", false, vec![])])).registry;
+        let registry = registry_from_cluster(&snapshot_with_users(vec![user(
+            "kept",
+            "%",
+            "",
+            false,
+            vec![],
+        )]))
+        .registry;
 
         let mut reloader = PrivilegeReloader::spawn_with_reload(
             Duration::from_millis(5),
-            publishing(registry.clone(), || Err("Load privilege table fail: mysql.user".to_owned())),
+            publishing(registry.clone(), || {
+                Err("Load privilege table fail: mysql.user".to_owned())
+            }),
         )
         .unwrap();
 

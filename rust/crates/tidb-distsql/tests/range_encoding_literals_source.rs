@@ -24,14 +24,17 @@
 //! `TestIndexRangesToKVRanges`), plus the numeric `kv.Request` field values
 //! those tests pin through their struct literals.
 
-use tidb_ranger::types::Range;
-use tidb_distsql::{index_ranges_to_kv_ranges, table_ranges_to_kv_ranges, DistSqlContext, RequestBuilder, RequestEnvelope};
-use tidb_kv::Priority;
-use tidb_kv::RequestType;
-use tidb_kv::ReplicaReadType;
-use tidb_paging::MIN_PAGING_SIZE;
-use tidb_paging::MIN_ALLOWED_MAX_PAGING_SIZE;
+use tidb_distsql::{
+    index_ranges_to_kv_ranges, table_ranges_to_kv_ranges, DistSqlContext, RequestBuilder,
+    RequestEnvelope,
+};
 use tidb_kv::IsolationLevel;
+use tidb_kv::Priority;
+use tidb_kv::ReplicaReadType;
+use tidb_kv::RequestType;
+use tidb_paging::MIN_ALLOWED_MAX_PAGING_SIZE;
+use tidb_paging::MIN_PAGING_SIZE;
+use tidb_ranger::types::Range;
 
 fn datum(value: i64) -> tidb_datatype::Datum {
     tidb_datatype::Datum::Int(value)
@@ -107,8 +110,8 @@ fn table_ranges_to_kv_ranges_matches_master_byte_literals() {
 /// id 15, before the encoded boundary.
 fn index_seek_prefix() -> Vec<u8> {
     vec![
-        0x74, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x5f, 0x69, 0x80, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x0f,
+        0x74, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x5f, 0x69, 0x80, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x0f,
     ]
 }
 
@@ -128,7 +131,8 @@ fn master_index_range(low_tail: u8, high_tail: u8) -> (Vec<u8>, Vec<u8>) {
 /// prefix `0x03` the Go source keeps inside every encoded boundary.
 #[test]
 fn index_ranges_to_kv_ranges_matches_master_byte_literals() {
-    let actual = index_ranges_to_kv_ranges(None, &[12], 15, &source_ranges()).expect("index ranges");
+    let actual =
+        index_ranges_to_kv_ranges(None, &[12], 15, &source_ranges()).expect("index ranges");
     let expected = [
         master_index_range(0x01, 0x03),
         master_index_range(0x03, 0x04),
@@ -161,17 +165,24 @@ fn index_ranges_to_kv_ranges_charges_go_key_capacities() {
         tracker.bytes_consumed()
     };
     assert_eq!(charge(&source_ranges()), 610);
-    let text = Datum::new_collation_string_datum("abcdefghij", tidb_charset::Collation::Utf8Mb4GeneralCi);
+    let text =
+        Datum::new_collation_string_datum("abcdefghij", tidb_charset::Collation::Utf8Mb4GeneralCi);
     let strings = [
         Range {
-            collators: vec![tidb_charset::Collation::Utf8Mb4GeneralCi, tidb_charset::Collation::Binary],
+            collators: vec![
+                tidb_charset::Collation::Utf8Mb4GeneralCi,
+                tidb_charset::Collation::Binary,
+            ],
             low_val: vec![text.clone(), datum(7)].into(),
             high_val: vec![text.clone(), datum(7)].into(),
             low_exclude: false,
             high_exclude: false,
         },
         Range {
-            collators: vec![tidb_charset::Collation::Utf8Mb4GeneralCi, tidb_charset::Collation::Binary],
+            collators: vec![
+                tidb_charset::Collation::Utf8Mb4GeneralCi,
+                tidb_charset::Collation::Binary,
+            ],
             low_val: vec![text.clone(), datum(8)].into(),
             high_val: vec![text, datum(9)].into(),
             low_exclude: false,
@@ -181,7 +192,8 @@ fn index_ranges_to_kv_ranges_charges_go_key_capacities() {
     assert_eq!(charge(&strings), 522);
     // A lone string's collation key outgrows the estimate: `EncodeBytes`
     // reallocates to exactly its groups.
-    let text = Datum::new_collation_string_datum("abcdefghij", tidb_charset::Collation::Utf8Mb4GeneralCi);
+    let text =
+        Datum::new_collation_string_datum("abcdefghij", tidb_charset::Collation::Utf8Mb4GeneralCi);
     let lone = Range {
         collators: vec![tidb_charset::Collation::Utf8Mb4GeneralCi],
         low_val: vec![text.clone()].into(),
@@ -191,7 +203,10 @@ fn index_ranges_to_kv_ranges_charges_go_key_capacities() {
     };
     assert_eq!(charge(&[lone]), 198);
     let decimal = Datum::Decimal(tidb_datatype::Decimal::parse_mysql("12.345").0);
-    assert_eq!(charge(&[range(vec![decimal.clone()], vec![decimal], false, false)]), 145);
+    assert_eq!(
+        charge(&[range(vec![decimal.clone()], vec![decimal], false, false)]),
+        145
+    );
 }
 
 /// Source: request-builder default fields across

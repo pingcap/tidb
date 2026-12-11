@@ -106,9 +106,12 @@ impl SchedIntervalPolicy {
             TimerError::message(err.to_string())
                 .wrap(format_args!("invalid schedule event expr '{expr}'"))
         })?;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/timer/api/overwrite-ttl-job-interval", |value| {
-            interval = value.int();
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/timer/api/overwrite-ttl-job-interval",
+            |value| {
+                interval = value.int();
+            },
+        );
         Ok(Self {
             expr: expr.to_string(),
             interval,

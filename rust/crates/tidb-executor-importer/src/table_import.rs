@@ -71,7 +71,10 @@ pub fn get_import_root_dir(cfg: &tidb_config::config_tree::config::Config) -> st
 
 /// Go `prepareSortDir`: creates the import root, and removes a stale sort
 /// directory of the same import.
-pub fn prepare_sort_dir(id: &str, cfg: &tidb_config::config_tree::config::Config) -> Result<std::path::PathBuf, String> {
+pub fn prepare_sort_dir(
+    id: &str,
+    cfg: &tidb_config::config_tree::config::Config,
+) -> Result<std::path::PathBuf, String> {
     let import_dir = get_import_root_dir(cfg);
     let sort_dir = import_dir.join(id);
     match std::fs::metadata(&import_dir) {
@@ -93,7 +96,11 @@ pub fn prepare_sort_dir(id: &str, cfg: &tidb_config::config_tree::config::Config
 
 fn create_dir_0700(dir: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(|e| e.to_string())
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| e.to_string())
 }
 
 /// Go `adjustDiskQuota`: at most 80% of the sort directory's disk; 0 means
@@ -101,7 +108,11 @@ fn create_dir_0700(dir: &std::path::Path) -> Result<(), String> {
 #[must_use]
 pub fn adjust_disk_quota(disk_quota: i64, sort_dir: &std::path::Path) -> i64 {
     let Ok(size) = tidb_lightning_common::get_storage_size(sort_dir) else {
-        return if disk_quota != 0 { disk_quota } else { DEFAULT_DISK_QUOTA };
+        return if disk_quota != 0 {
+            disk_quota
+        } else {
+            DEFAULT_DISK_QUOTA
+        };
     };
     let max_disk_quota = (size.capacity as f64 * 0.8) as i64;
     if disk_quota == 0 || disk_quota > max_disk_quota {
@@ -114,7 +125,10 @@ pub fn adjust_disk_quota(disk_quota: i64, sort_dir: &std::path::Path) -> i64 {
 impl LoadDataController {
     /// Go `getLocalBackendCfg`.
     #[must_use]
-    pub fn get_local_backend_cfg(&self, data_dir: std::path::PathBuf) -> tidb_ingestor_ingestctrl::local::BackendConfig {
+    pub fn get_local_backend_cfg(
+        &self,
+        data_dir: std::path::PathBuf,
+    ) -> tidb_ingestor_ingestctrl::local::BackendConfig {
         tidb_ingestor_ingestctrl::local::BackendConfig {
             local_store_dir: data_dir,
             resource_group_name: String::new(),
@@ -125,7 +139,8 @@ impl LoadDataController {
             dupe_detect_enabled: false,
             kv_write_batch_size: 16 << 10,
             should_check_write_stall: true,
-            pause_pd_scheduler_scope: tidb_ingestor_ingestctrl::local::PAUSE_PD_SCHEDULER_SCOPE_TABLE.into(),
+            pause_pd_scheduler_scope:
+                tidb_ingestor_ingestctrl::local::PAUSE_PD_SCHEDULER_SCOPE_TABLE.into(),
             // Go `config.DefaultSwitchTiKVModeInterval` under Raft-KV2.
             raft_kv2_switch_mode_duration: if self.plan.is_raft_kv2 {
                 tidb_ingestor_ingestctrl::tikv_mode::DEFAULT_SWITCH_TIKV_MODE_INTERVAL
@@ -146,20 +161,33 @@ pub struct StoreHelper {
 }
 
 fn no_import_service<T>() -> tidb_ingestor_ingestctrl::Result<T> {
-    Err(tidb_ingestor_ingestctrl::Error::Other("the store helper has no TiKV import service".into()))
+    Err(tidb_ingestor_ingestctrl::Error::Other(
+        "the store helper has no TiKV import service".into(),
+    ))
 }
 
 impl tidb_ingestor_ingestctrl::localhelper::SplitClient for StoreHelper {
-    fn split_keys_and_scatter(&self, _: &Context, _: &[Vec<u8>]) -> tidb_ingestor_ingestctrl::Result<Vec<u64>> {
+    fn split_keys_and_scatter(
+        &self,
+        _: &Context,
+        _: &[Vec<u8>],
+    ) -> tidb_ingestor_ingestctrl::Result<Vec<u64>> {
         no_import_service()
     }
-    fn wait_regions_scattered(&self, _: &Context, _: &[u64]) -> tidb_ingestor_ingestctrl::Result<usize> {
+    fn wait_regions_scattered(
+        &self,
+        _: &Context,
+        _: &[u64],
+    ) -> tidb_ingestor_ingestctrl::Result<usize> {
         no_import_service()
     }
 }
 
 impl tidb_ingestor_ingestctrl::region_job::ImportClient for StoreHelper {
-    fn get_region(&self, _: &[u8]) -> tidb_ingestor_ingestctrl::Result<tidb_ingestor_ingestctrl::region_job::RegionInfo> {
+    fn get_region(
+        &self,
+        _: &[u8],
+    ) -> tidb_ingestor_ingestctrl::Result<tidb_ingestor_ingestctrl::region_job::RegionInfo> {
         no_import_service()
     }
     fn invalidate_region(&self, _: &tidb_ingestor_ingestctrl::region_job::RegionInfo) {}
@@ -188,7 +216,10 @@ impl tidb_ingestor_ingestctrl::region_job::ImportClient for StoreHelper {
         &self,
         _: u64,
         _: tidb_proto::import_sstpb::DuplicateDetectRequest,
-        _: &mut (dyn FnMut(tidb_proto::import_sstpb::DuplicateDetectResponse) -> tidb_ingestor_ingestctrl::Result<()> + Send),
+        _: &mut (dyn FnMut(
+            tidb_proto::import_sstpb::DuplicateDetectResponse,
+        ) -> tidb_ingestor_ingestctrl::Result<()>
+                  + Send),
     ) -> tidb_ingestor_ingestctrl::Result<()> {
         no_import_service()
     }
@@ -198,7 +229,11 @@ impl tidb_ingestor_ingestctrl::region_job::ImportClient for StoreHelper {
     }
     /// Go `tikv.Codec.GetAPIVersion`: V2 under a keyspace, else V1.
     fn api_version(&self) -> i32 {
-        if self.keyspace.is_empty() { 0 } else { 2 }
+        if self.keyspace.is_empty() {
+            0
+        } else {
+            2
+        }
     }
     /// Go `tikv.Codec.EncodeKey`: the keyspace prefix, then the key.
     fn encode_key(&self, key: &[u8]) -> Vec<u8> {
@@ -209,17 +244,28 @@ impl tidb_ingestor_ingestctrl::region_job::ImportClient for StoreHelper {
 impl TableImporter {
     /// Go `NewTableImporterForTest`: a table importer over a test backend
     /// (`NewBackendForTest` over the store helper of `keyspace`).
-    pub fn new_for_test(controller: LoadDataController, id: &str, keyspace: Vec<u8>) -> Result<Self, String> {
+    pub fn new_for_test(
+        controller: LoadDataController,
+        id: &str,
+        keyspace: Vec<u8>,
+    ) -> Result<Self, String> {
         let meta = controller.table.meta().read().clone();
         let allocators = PanickingAllocators::new(meta.sep_auto_inc());
         let cfg = tidb_config::config_tree::config::get_global_config();
         let dir = prepare_sort_dir(id, &cfg)?;
         let backend_config = controller.get_local_backend_cfg(dir.clone());
-        let helper = Arc::new(StoreHelper { keyspace: keyspace.clone() });
-        let backend = tidb_ingestor_ingestctrl::local::Backend::new_for_test(backend_config, helper).map_err(|e| e.to_string())?;
+        let helper = Arc::new(StoreHelper {
+            keyspace: keyspace.clone(),
+        });
+        let backend =
+            tidb_ingestor_ingestctrl::local::Backend::new_for_test(backend_config, helper)
+                .map_err(|e| e.to_string())?;
         let disk_quota = adjust_disk_quota(controller.plan.disk_quota, &dir);
         Ok(Self {
-            table_info: TableInfo { id: meta.id, name: meta.name.original().to_owned() },
+            table_info: TableInfo {
+                id: meta.id,
+                name: meta.name.original().to_owned(),
+            },
             controller,
             id: id.to_owned(),
             backend: Arc::new(backend),
@@ -243,10 +289,14 @@ impl TableImporter {
         let cfg = tidb_config::config_tree::config::get_global_config();
         let dir = prepare_sort_dir(id, &cfg)?;
         let backend_config = controller.get_local_backend_cfg(dir.clone());
-        let backend = tidb_ingestor_ingestctrl::local::Backend::new(backend_config, import_client).map_err(|e| e.to_string())?;
+        let backend = tidb_ingestor_ingestctrl::local::Backend::new(backend_config, import_client)
+            .map_err(|e| e.to_string())?;
         let disk_quota = adjust_disk_quota(controller.plan.disk_quota, &dir);
         Ok(Self {
-            table_info: TableInfo { id: meta.id, name: meta.name.original().to_owned() },
+            table_info: TableInfo {
+                id: meta.id,
+                name: meta.name.original().to_owned(),
+            },
             controller,
             id: id.to_owned(),
             backend: Arc::new(backend),
@@ -261,12 +311,18 @@ impl TableImporter {
     /// Go `Allocators().Get(tp).Base()` of the row ID, auto-increment and
     /// auto-random allocators, as `PostProcess` rebases them.
     #[must_use]
-    pub fn max_ids(&self) -> std::collections::BTreeMap<tidb_lightning_backend_kv::AllocatorType, i64> {
+    pub fn max_ids(
+        &self,
+    ) -> std::collections::BTreeMap<tidb_lightning_backend_kv::AllocatorType, i64> {
         use tidb_lightning_backend_kv::AllocatorType;
-        [AllocatorType::RowId, AllocatorType::AutoIncrement, AllocatorType::AutoRandom]
-            .into_iter()
-            .map(|tp| (tp, self.allocators.get(tp).base()))
-            .collect()
+        [
+            AllocatorType::RowId,
+            AllocatorType::AutoIncrement,
+            AllocatorType::AutoRandom,
+        ]
+        .into_iter()
+        .map(|tp| (tp, self.allocators.get(tp).base()))
+        .collect()
     }
 }
 
@@ -308,20 +364,27 @@ impl From<VerifyChecksumError> for crate::DriverError {
 pub fn verify_checksum(
     plan: &super::Plan,
     local: &tidb_lightning_verification::KvChecksum,
-    get_remote: impl FnOnce() -> Result<tidb_ingestor_ingestctrl::checksum::RemoteChecksum, crate::DriverError>,
+    get_remote: impl FnOnce() -> Result<
+        tidb_ingestor_ingestctrl::checksum::RemoteChecksum,
+        crate::DriverError,
+    >,
 ) -> Result<(), VerifyChecksumError> {
     use super::PostOpLevel;
     if plan.checksum == PostOpLevel::Off {
         return Ok(());
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/importer/retryableError").is_some() {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/importer/retryableError")
+        .is_some()
+    {
         return Err(VerifyChecksumError::Remote(super::import::plain(
             tidb_lightning_common::WriteTooSlow.to_string(),
         )));
     }
     let remote = match get_remote() {
         Ok(remote) => remote,
-        Err(e) if plan.checksum != PostOpLevel::Optional => return Err(VerifyChecksumError::Remote(e)),
+        Err(e) if plan.checksum != PostOpLevel::Optional => {
+            return Err(VerifyChecksumError::Remote(e))
+        }
         Err(_) => return Ok(()),
     };
     if remote.is_equal(local) {
@@ -330,14 +393,16 @@ pub fn verify_checksum(
     if plan.checksum == PostOpLevel::Optional {
         return Ok(());
     }
-    Err(VerifyChecksumError::Mismatch(tidb_lightning_common::errors::ERR_CHECKSUM_MISMATCH.gen_with_stack_by_args(&[
-        remote.checksum.into(),
-        local.sum().into(),
-        remote.total_kvs.into(),
-        local.sum_kvs().into(),
-        remote.total_bytes.into(),
-        local.sum_size().into(),
-    ])))
+    Err(VerifyChecksumError::Mismatch(
+        tidb_lightning_common::errors::ERR_CHECKSUM_MISMATCH.gen_with_stack_by_args(&[
+            remote.checksum.into(),
+            local.sum().into(),
+            remote.total_kvs.into(),
+            local.sum_kvs().into(),
+            remote.total_bytes.into(),
+            local.sum_size().into(),
+        ]),
+    ))
 }
 
 /// The session `RemoteChecksumTableBySQL` runs `ADMIN CHECKSUM TABLE` in.
@@ -367,8 +432,15 @@ pub fn remote_checksum_table_by_sql(
     plan: &super::Plan,
 ) -> Result<tidb_ingestor_ingestctrl::checksum::RemoteChecksum, crate::DriverError> {
     use tidb_ingestor_ingestctrl::checksum::{RemoteChecksum, MIN_DISTSQL_SCAN_CONCURRENCY};
-    let table_name = plan.table_info.as_ref().map(|t| t.name.lowercase().to_owned()).unwrap_or_default();
-    let sql = format!("ADMIN CHECKSUM TABLE {}", tidb_lightning_common::unique_table(&plan.db_name, &table_name));
+    let table_name = plan
+        .table_info
+        .as_ref()
+        .map(|t| t.name.lowercase().to_owned())
+        .unwrap_or_default();
+    let sql = format!(
+        "ADMIN CHECKSUM TABLE {}",
+        tidb_lightning_common::unique_table(&plan.db_name, &table_name)
+    );
     let backup = se.distsql_scan_concurrency();
     let mut factor = 1;
     let mut result = Err(super::import::plain("checksum not run"));
@@ -376,15 +448,25 @@ pub fn remote_checksum_table_by_sql(
         result = (|| {
             // Go logs and goes on when the variable cannot be set.
             let _ = se.set_system_var("tidb_backoff_weight", &get_backoff_weight(plan).to_string());
-            se.set_distsql_scan_concurrency((plan.distsql_scan_concurrency / factor).max(MIN_DISTSQL_SCAN_CONCURRENCY));
+            se.set_distsql_scan_concurrency(
+                (plan.distsql_scan_concurrency / factor).max(MIN_DISTSQL_SCAN_CONCURRENCY),
+            );
             let rows = se.exec_sql(&sql)?;
-            let row = rows.first().ok_or_else(|| super::import::plain("empty checksum result"))?;
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/importer/errWhenChecksum").is_some() {
+            let row = rows
+                .first()
+                .ok_or_else(|| super::import::plain("empty checksum result"))?;
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/importer/errWhenChecksum")
+                .is_some()
+            {
                 return Err(super::import::plain(
                     "occur an error when checksum, coprocessor task terminated due to exceeding the deadline",
                 ));
             }
-            let text = |i: usize| row.get(i).and_then(|d| d.sql_string().ok()).unwrap_or_default();
+            let text = |i: usize| {
+                row.get(i)
+                    .and_then(|d| d.sql_string().ok())
+                    .unwrap_or_default()
+            };
             Ok(RemoteChecksum {
                 schema: text(0),
                 table: text(1),
@@ -445,9 +527,16 @@ pub fn get_global_auto_id_alloc_types(
         return Ok(allocators);
     }
     if table.contains_auto_random_bits() {
-        return Ok(vec![(AllocatorType::AutoRandom, table.is_auto_random_bit_col_unsigned(), 2)]);
+        return Ok(vec![(
+            AllocatorType::AutoRandom,
+            table.is_auto_random_bit_col_unsigned(),
+            2,
+        )]);
     }
-    Err(format!("internal error: table {} has no auto ID", table.name.original()))
+    Err(format!(
+        "internal error: table {} has no auto ID",
+        table.name.original()
+    ))
 }
 
 /// Go `RebaseAllocatorBases`: each global allocator rebased to the
@@ -457,11 +546,15 @@ pub fn rebase_allocator_bases(
     max_ids: &std::collections::BTreeMap<tidb_lightning_backend_kv::AllocatorType, i64>,
     plan: &super::Plan,
 ) -> Result<(), crate::DriverError> {
-    let Some(table) = plan.desired_table_info.as_ref() else { return Ok(()) };
+    let Some(table) = plan.desired_table_info.as_ref() else {
+        return Ok(());
+    };
     if !tidb_lightning_common::table_has_auto_id(table) {
         return Ok(());
     }
-    for (tp, unsigned, cache) in get_global_auto_id_alloc_types(plan.db_id, table).map_err(super::import::plain)? {
+    for (tp, unsigned, cache) in
+        get_global_auto_id_alloc_types(plan.db_id, table).map_err(super::import::plain)?
+    {
         if let Some(base) = max_ids.get(&tp) {
             rebaser.rebase(plan.db_id, table, tp, unsigned, cache, *base)?;
         }
@@ -478,7 +571,11 @@ pub fn post_process(
     local_checksum: &tidb_lightning_verification::KvGroupChecksum,
 ) -> Result<(), crate::DriverError> {
     rebase_allocator_bases(rebaser, max_ids, plan)?;
-    Ok(verify_checksum(plan, &local_checksum.merged_checksum(), || remote_checksum_table_by_sql(se, plan))?)
+    Ok(verify_checksum(
+        plan,
+        &local_checksum.merged_checksum(),
+        || remote_checksum_table_by_sql(se, plan),
+    )?)
 }
 
 fn source_type_of(t: i32) -> SourceType {
@@ -555,7 +652,10 @@ impl LoadDataController {
         };
         self.data_files
             .iter()
-            .map(|f| tidb_lightning_mydump::FileInfo { table_name: table_name.clone(), file_meta: f.clone() })
+            .map(|f| tidb_lightning_mydump::FileInfo {
+                table_name: table_name.clone(),
+                file_meta: f.clone(),
+            })
             .collect()
     }
 
@@ -572,7 +672,10 @@ impl LoadDataController {
             data_files: self.to_mydump_files(),
             ..Default::default()
         };
-        let store = self.data_store.clone().ok_or_else(|| "the import has no data store".to_owned())?;
+        let store = self
+            .data_store
+            .clone()
+            .ok_or_else(|| "the import has no data store".to_owned())?;
         let cfg = tidb_lightning_mydump::DataDivideConfig {
             column_cnt: meta.columns.len(),
             engine_data_size: self.get_adjusted_max_engine_size(),
@@ -593,20 +696,24 @@ impl LoadDataController {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
-        let mut engine_chunks: std::collections::BTreeMap<i32, Vec<Chunk>> = std::collections::BTreeMap::new();
+        let mut engine_chunks: std::collections::BTreeMap<i32, Vec<Chunk>> =
+            std::collections::BTreeMap::new();
         for region in regions {
-            engine_chunks.entry(region.engine_id).or_default().push(Chunk {
-                path: region.file_meta.path.clone(),
-                file_size: region.file_meta.file_size,
-                offset: region.chunk.offset,
-                end_offset: region.chunk.end_offset,
-                prev_row_id_max: region.chunk.prev_row_id_max,
-                row_id_max: region.chunk.row_id_max,
-                r#type: region.file_meta.r#type as i32,
-                compression: region.file_meta.compression as i32,
-                timestamp,
-                parquet_meta: region.file_meta.parquet_meta.clone(),
-            });
+            engine_chunks
+                .entry(region.engine_id)
+                .or_default()
+                .push(Chunk {
+                    path: region.file_meta.path.clone(),
+                    file_size: region.file_meta.file_size,
+                    offset: region.chunk.offset,
+                    end_offset: region.chunk.end_offset,
+                    prev_row_id_max: region.chunk.prev_row_id_max,
+                    row_id_max: region.chunk.row_id_max,
+                    r#type: region.file_meta.r#type as i32,
+                    compression: region.file_meta.compression as i32,
+                    timestamp,
+                    parquet_meta: region.file_meta.parquet_meta.clone(),
+                });
         }
         engine_chunks.insert(INDEX_ENGINE_ID, Vec::new());
         Ok(engine_chunks)
@@ -626,21 +733,41 @@ impl LoadDataController {
 
     /// Go `getParser`: the chunk's parser, past the ignored lines of a
     /// chunk at the start of its file, else at the chunk's offset.
-    pub fn get_parser(&self, ctx: &Context, chunk: &Chunk) -> Result<Box<dyn Parser + Send>, String> {
-        let store = self.data_store.clone().ok_or_else(|| "the import has no data store".to_owned())?;
+    pub fn get_parser(
+        &self,
+        ctx: &Context,
+        chunk: &Chunk,
+    ) -> Result<Box<dyn Parser + Send>, String> {
+        let store = self
+            .data_store
+            .clone()
+            .ok_or_else(|| "the import has no data store".to_owned())?;
         let file_meta = chunk.to_source_file_meta();
-        let mut parser = super::new_load_data_parser(ctx, &self.plan, &self.generate_csv_config(), &store, &file_meta)?;
+        let mut parser = super::new_load_data_parser(
+            ctx,
+            &self.plan,
+            &self.generate_csv_config(),
+            &store,
+            &file_meta,
+        )?;
         if chunk.offset == 0 {
-            super::handle_skip_n_rows(parser.as_mut(), self.plan.ignore_lines).map_err(|e| e.to_string())?;
+            super::handle_skip_n_rows(parser.as_mut(), self.plan.ignore_lines)
+                .map_err(|e| e.to_string())?;
             parser.set_row_id(chunk.prev_row_id_max);
         } else {
-            parser.set_pos(chunk.offset, chunk.prev_row_id_max).map_err(|e| e.to_string())?;
+            parser
+                .set_pos(chunk.offset, chunk.prev_row_id_max)
+                .map_err(|e| e.to_string())?;
         }
         Ok(parser)
     }
 
     /// Go `getKVEncoder`.
-    pub fn get_kv_encoder(&self, chunk: &Chunk, allocators: PanickingAllocators) -> Result<TableKVEncoder, String> {
+    pub fn get_kv_encoder(
+        &self,
+        chunk: &Chunk,
+        allocators: PanickingAllocators,
+    ) -> Result<TableKVEncoder, String> {
         let cfg = EncodingConfig {
             session_options: SessionOptions {
                 sql_mode: self.plan.sql_mode,
@@ -660,7 +787,8 @@ impl LoadDataController {
 impl TableImporter {
     /// Go `getKVEncoder`.
     pub fn get_kv_encoder(&self, chunk: &Chunk) -> Result<TableKVEncoder, String> {
-        self.controller.get_kv_encoder(chunk, self.allocators.clone())
+        self.controller
+            .get_kv_encoder(chunk, self.allocators.clone())
     }
 
     /// Go `GetKVEncoderForDupResolve`.
@@ -675,7 +803,8 @@ impl TableImporter {
             table: self.controller.table.meta().read().clone(),
             use_identity_auto_row_id: true,
         };
-        TableKVEncoder::new_for_dup_resolve(&cfg, &self.controller, self.allocators.clone()).map_err(|e| e.to_string())
+        TableKVEncoder::new_for_dup_resolve(&cfg, &self.controller, self.allocators.clone())
+            .map_err(|e| e.to_string())
     }
 
     /// Go `GetKeySpace`.
@@ -690,16 +819,30 @@ impl TableImporter {
 
     /// Go `OpenIndexEngine`. The Rust local engine has no compaction, so
     /// Go's compaction threshold is not computed.
-    pub fn open_index_engine(&self, ctx: &Context, engine_id: i32) -> Result<OpenedEngine<'_>, String> {
-        let cfg = EngineConfig { table_info: self.table_info.clone(), ..EngineConfig::default() };
+    pub fn open_index_engine(
+        &self,
+        ctx: &Context,
+        engine_id: i32,
+    ) -> Result<OpenedEngine<'_>, String> {
+        let cfg = EngineConfig {
+            table_info: self.table_info.clone(),
+            ..EngineConfig::default()
+        };
         self.engine_manager()
             .open_engine(ctx, &cfg, &self.controller.full_table_name(), engine_id)
             .map_err(|e| e.to_string())
     }
 
     /// Go `OpenDataEngine`.
-    pub fn open_data_engine(&self, ctx: &Context, engine_id: i32) -> Result<OpenedEngine<'_>, String> {
-        let cfg = EngineConfig { table_info: self.table_info.clone(), ..EngineConfig::default() };
+    pub fn open_data_engine(
+        &self,
+        ctx: &Context,
+        engine_id: i32,
+    ) -> Result<OpenedEngine<'_>, String> {
+        let cfg = EngineConfig {
+            table_info: self.table_info.clone(),
+            ..EngineConfig::default()
+        };
         self.engine_manager()
             .open_engine(ctx, &cfg, &self.controller.full_table_name(), engine_id)
             .map_err(|e| e.to_string())
@@ -709,17 +852,28 @@ impl TableImporter {
     /// data engine's imported KV count. A duplicate key found by the import
     /// becomes the conflicting row's error
     /// (`ingestctrl.ConvertToErrFoundConflictRecords`).
-    pub fn import_and_cleanup(&self, ctx: &Context, closed: &ClosedEngine<'_>) -> Result<i64, String> {
-        let import_err = closed.import(ctx, self.region_split_size, self.region_split_keys).err().map(|error| {
-            match tidb_ingestor_ingestctrl::duplicate::convert_to_err_found_conflict_records(&error, &self.controller.table) {
-                Some(converted) => converted.to_string(),
-                None => error.to_string(),
-            }
-        });
+    pub fn import_and_cleanup(
+        &self,
+        ctx: &Context,
+        closed: &ClosedEngine<'_>,
+    ) -> Result<i64, String> {
+        let import_err = closed
+            .import(ctx, self.region_split_size, self.region_split_keys)
+            .err()
+            .map(|error| {
+                match tidb_ingestor_ingestctrl::duplicate::convert_to_err_found_conflict_records(
+                    &error,
+                    &self.controller.table,
+                ) {
+                    Some(converted) => converted.to_string(),
+                    None => error.to_string(),
+                }
+            });
         let kv_count = if closed.id() == INDEX_ENGINE_ID {
             0
         } else {
-            self.backend.get_imported_kv_count(*closed.uuid().as_bytes())
+            self.backend
+                .get_imported_kv_count(*closed.uuid().as_bytes())
         };
         let cleanup_err = closed.cleanup(ctx).err().map(|error| error.to_string());
         match (import_err, cleanup_err) {
@@ -750,15 +904,19 @@ impl TableImporter {
                 return Err(e.into());
             }
         };
-        let checksum = std::sync::Mutex::new(tidb_lightning_verification::KvGroupChecksum::with_keyspace(&self.keyspace));
+        let checksum = std::sync::Mutex::new(
+            tidb_lightning_verification::KvGroupChecksum::with_keyspace(&self.keyspace),
+        );
         let (worker_ctx, cancel) = Context::with_cancel(ctx);
-        let failure: std::sync::Mutex<Option<super::chunk_process::ChunkError>> = std::sync::Mutex::new(None);
+        let failure: std::sync::Mutex<Option<super::chunk_process::ChunkError>> =
+            std::sync::Mutex::new(None);
         let source = super::engine_process::ChunkSource::Query(chunk_ch);
         std::thread::scope(|scope| {
             for _ in 0..self.controller.plan.thread_cnt.max(1) {
                 scope.spawn(|| {
                     let chunk = Chunk::default();
-                    let mut chunk_checksum = tidb_lightning_verification::KvGroupChecksum::with_keyspace(&self.keyspace);
+                    let mut chunk_checksum =
+                        tidb_lightning_verification::KvGroupChecksum::with_keyspace(&self.keyspace);
                     let result = super::engine_process::process_chunk_from(
                         &worker_ctx,
                         &chunk,
@@ -769,15 +927,24 @@ impl TableImporter {
                         &mut chunk_checksum,
                         None,
                     );
-                    checksum.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(&chunk_checksum);
+                    checksum
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .add(&chunk_checksum);
                     if let Err(e) = result {
-                        failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(e);
+                        failure
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get_or_insert(e);
                         cancel.cancel();
                     }
                 });
             }
         });
-        if let Some(e) = failure.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        if let Some(e) = failure
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
             close_and_cleanup_engine(ctx, data_engine);
             close_and_cleanup_engine(ctx, index_engine);
             return Err(e);
@@ -789,7 +956,11 @@ impl TableImporter {
                 return Err(e.to_string().into());
             }
         };
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/importer/mockImportFromSelectErr").is_some() {
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/executor/importer/mockImportFromSelectErr",
+        )
+        .is_some()
+        {
             close_and_cleanup_engine(ctx, index_engine);
             let _ = closed_data.cleanup(ctx);
             return Err("mock import from select error".to_owned().into());
@@ -805,7 +976,9 @@ impl TableImporter {
         self.import_and_cleanup(ctx, &closed_index)?;
         Ok(SelectedRowsImported {
             data_kv_count,
-            checksum: checksum.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner),
+            checksum: checksum
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
             max_ids: self.max_ids(),
         })
     }

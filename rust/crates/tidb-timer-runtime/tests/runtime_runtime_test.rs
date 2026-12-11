@@ -29,11 +29,16 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, bounded};
+use crossbeam_channel::{bounded, Receiver};
 use tidb_timer::client::TimerClient;
 use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
 use tidb_timer::hook::Hook;
 use tidb_timer::mem_store::new_memory_timer_store;
+use tidb_timer::store::{
+    Context, OperatorTp, OptionalVal, TimerCond, WatchTimerEvent, WatchTimerEventType,
+    WatchTimerResponse,
+};
+use tidb_timer::timer::{SchedEventStatus, SchedPolicyType, TimerRecord, TimerSpec};
 use tidb_timer_runtime::cache::RuntimeProcStatus;
 use tidb_timer_runtime::worker::{HookWorker, TriggerEventRequest, TriggerEventResponse};
 use tidb_timer_runtime::{
@@ -42,11 +47,6 @@ use tidb_timer_runtime::{
     set_in_test_intervals, set_max_trigger_event_interval, set_min_trigger_event_interval,
     set_re_watch_interval, TimerGroupRuntime, WaitGroup,
 };
-use tidb_timer::store::{
-    Context, OperatorTp, OptionalVal, TimerCond, WatchTimerEvent, WatchTimerEventType,
-    WatchTimerResponse,
-};
-use tidb_timer::timer::{SchedEventStatus, SchedPolicyType, TimerRecord, TimerSpec};
 
 use common::{new_test_timer, CondShape, Event, MockHook, MockStoreCore, Outcome};
 
@@ -132,17 +132,27 @@ fn wait_group_covers_concurrent_waiters_and_nested_callbacks() {
     for _ in 0..2 {
         started_wait.recv_timeout(Duration::from_secs(1)).unwrap();
     }
-    let returned_before_parent = completed_wait.recv_timeout(Duration::from_millis(40)).is_ok();
+    let returned_before_parent = completed_wait
+        .recv_timeout(Duration::from_millis(40))
+        .is_ok();
     release_parent.send(()).unwrap();
     child_started.recv_timeout(Duration::from_secs(1)).unwrap();
-    let returned_before_child = completed_wait.recv_timeout(Duration::from_millis(40)).is_ok();
+    let returned_before_child = completed_wait
+        .recv_timeout(Duration::from_millis(40))
+        .is_ok();
     release_child.send(()).unwrap();
     for waiter in waiters {
         waiter.join().unwrap();
     }
     group.wait();
-    assert!(!returned_before_parent, "a waiter missed the parent callback");
-    assert!(!returned_before_child, "a waiter missed the nested callback");
+    assert!(
+        !returned_before_parent,
+        "a waiter missed the parent callback"
+    );
+    assert!(
+        !returned_before_child,
+        "a waiter missed the nested callback"
+    );
 }
 
 #[test]
@@ -172,8 +182,8 @@ fn wait_group_allows_blocking_callbacks_to_run_concurrently() {
                 release.recv().unwrap();
             });
         }
-        let all_started = (0..CALLBACKS)
-            .all(|_| started_rx.recv_timeout(Duration::from_secs(1)).is_ok());
+        let all_started =
+            (0..CALLBACKS).all(|_| started_rx.recv_timeout(Duration::from_secs(1)).is_ok());
         for _ in 0..CALLBACKS {
             release_tx.send(()).unwrap();
         }

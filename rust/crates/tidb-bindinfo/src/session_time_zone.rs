@@ -21,9 +21,7 @@ impl RealTiKvSessionTimeZone {
     fn from_timeutil(zone: tidb_timeutil::TimeZone) -> Self {
         let zone = match zone {
             tidb_timeutil::TimeZone::Local => tidb_datatype::SessionTimeZone::Local,
-            tidb_timeutil::TimeZone::Named(zone) => {
-                tidb_datatype::SessionTimeZone::Named(zone)
-            }
+            tidb_timeutil::TimeZone::Named(zone) => tidb_datatype::SessionTimeZone::Named(zone),
             tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
                 tidb_datatype::SessionTimeZone::Fixed { name, offset_secs }
             }
@@ -38,9 +36,7 @@ impl RealTiKvSessionTimeZone {
 
     /// Parses the complete Go `timeutil.ParseTimeZone` domain.
     pub fn parse(value: &str) -> Result<Self, tidb_terror::TerrorError> {
-        Ok(Self::from_timeutil(tidb_timeutil::parse_time_zone(
-            value,
-        )?))
+        Ok(Self::from_timeutil(tidb_timeutil::parse_time_zone(value)?))
     }
 }
 
@@ -48,9 +44,9 @@ impl RealTiKvSessionTimeZone {
 pub fn time_zone_sql_error(
     error: tidb_terror::TerrorError,
 ) -> tidb_store_driver_error::sql_query_error::SqlQueryError {
-    tidb_store_driver_error::sql_query_error::SqlQueryError::from(tidb_terror::MysqlError::from_terror(
-        &error,
-    ))
+    tidb_store_driver_error::sql_query_error::SqlQueryError::from(
+        tidb_terror::MysqlError::from_terror(&error),
+    )
 }
 
 #[cfg(test)]

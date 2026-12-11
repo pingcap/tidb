@@ -17,10 +17,10 @@
 //! opener every session shares. Statements reach it only through the shared
 //! planner and executor (`tidb-executor::cluster_storage` / `remote_scan`).
 
-use tidb_copr::cop_client::RealTiKvSessionTransportFactory;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
+use tidb_copr::cop_client::RealTiKvSessionTransportFactory;
 
 use tidb_copr::cop_paging::CopRuntimeConfig;
 use tidb_copr::copr_cache::CoprCache;
@@ -176,7 +176,9 @@ impl ProductionReadProcessAuthority {
                 .map_err(|error| ProcessAuthorityError::Transport(error.to_string()))?
                 // `@@tidb_enable_async_commit` / `@@tidb_enable_1pc`, resolved once for
                 // the node exactly as `@@tidb_pessimistic_txn_fair_locking` is.
-                .with_commit_protocol(tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol());
+                .with_commit_protocol(
+                    tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
+                );
         startup(&transaction_opener).map_err(ProcessAuthorityError::Startup)?;
         Ok(Self {
             factory: Some(Arc::new(factory)),

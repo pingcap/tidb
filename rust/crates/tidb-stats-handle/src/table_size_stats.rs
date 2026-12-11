@@ -17,7 +17,9 @@
 //! read from this handle's table statistics.
 
 use tidb_infoschema::SessionExtendedInfoSchema;
-use tidb_stats_handle_storage::table_size_stats::{estimates_from, TableSizeSource, TableStorageEstimate};
+use tidb_stats_handle_storage::table_size_stats::{
+    estimates_from, TableSizeSource, TableStorageEstimate,
+};
 
 /// The estimates of every stored table in `catalog`, from the catalog's own
 /// table statistics (the in-process store's statistics handle).
@@ -36,7 +38,9 @@ impl TableSizeSource for CatalogTableStatistics<'_> {
     fn table_rows(&self, physical_id: i64) -> u64 {
         self.1
             .table_statistics(physical_id, || self.0.statistics_schema(physical_id))
-            .map_or(0, |statistics| statistics.hist_coll.realtime_count.max(0) as u64)
+            .map_or(0, |statistics| {
+                statistics.hist_coll.realtime_count.max(0) as u64
+            })
     }
 
     fn column_length(&self, physical_id: i64, column_id: i64) -> u64 {
@@ -55,4 +59,3 @@ impl TableSizeSource for CatalogTableStatistics<'_> {
             .unwrap_or(0)
     }
 }
-

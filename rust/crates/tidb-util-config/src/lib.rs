@@ -93,7 +93,14 @@ pub fn load_config_for_plan_replayer_load(
         // plan, but make the load itself fail (DDL is rejected under
         // tidb_low_resolution_tso / tidb_snapshot) or hide the loaded schema
         // from the stale infoschema the session would read afterwards.
-        if [INNODB_LOCK_WAIT_TIMEOUT, "tidb_low_resolution_tso", "tidb_snapshot", "tidb_read_staleness"].contains(&name.as_str()) {
+        if [
+            INNODB_LOCK_WAIT_TIMEOUT,
+            "tidb_low_resolution_tso",
+            "tidb_snapshot",
+            "tidb_read_staleness",
+        ]
+        .contains(&name.as_str())
+        {
             warn(format!("ignore set variable {name}:{value}"), None);
             continue;
         }

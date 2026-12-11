@@ -27,8 +27,8 @@ use tidb_ast::SelectStmt;
 use tidb_exprctx::Columns;
 use tidb_hack::go_to_lower;
 
-use tidb_infoschema::table_source::TableSource;
 use super::PlanBuilder;
+use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_operator_physicalop::{DeleteColPos, DeleteHandle, DeleteTablePos};
 
 impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
@@ -100,7 +100,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let visible = go_to_lower(table_ref.alias.as_deref().unwrap_or(name));
         let mut pairs: BTreeSet<(String, String)> = kept
             .iter()
-            .map(|offset| (visible.clone(), go_to_lower(&table.columns[*offset].read().name.original())))
+            .map(|offset| {
+                (
+                    visible.clone(),
+                    go_to_lower(&table.columns[*offset].read().name.original()),
+                )
+            })
             .collect();
         if extra_handle {
             pairs.insert((visible, go_to_lower(tidb_model::column::EXTRA_HANDLE_NAME)));
@@ -149,7 +154,10 @@ pub(crate) fn delete_read_keeps_non_public_column(
     if has_fk
         || table.is_partitioned()
         || table.has_mlog()
-        || info.indices.iter_deref().any(|index| !index.read().condition_expr_string.is_empty())
+        || info
+            .indices
+            .iter_deref()
+            .any(|index| !index.read().condition_expr_string.is_empty())
     {
         return true;
     }
@@ -161,7 +169,11 @@ pub(crate) fn delete_read_keeps_non_public_column(
     non_public.into_iter().any(|offset| {
         Some(offset) == handle
             || info.indices.iter_deref().any(|index| {
-                index.read().columns.iter_deref().any(|column| column.read().offset as usize == offset)
+                index
+                    .read()
+                    .columns
+                    .iter_deref()
+                    .any(|column| column.read().offset as usize == offset)
             })
     })
 }
@@ -242,7 +254,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
             let offset_of = |position: usize| {
                 let id = schema.columns[position].id;
-                table.columns.iter().position(|column| column.read().id == id)
+                table
+                    .columns
+                    .iter()
+                    .position(|column| column.read().id == id)
             };
             // Go skips pruning for a partitioned table, a table with an MV log,
             // a partial index and a foreign key anywhere in the statement.

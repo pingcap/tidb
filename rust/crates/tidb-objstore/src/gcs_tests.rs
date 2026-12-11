@@ -85,7 +85,14 @@ fn serve(faults: Arc<Faults>) -> String {
 fn write_and_close(store: &dyn Storage) -> crate::error::Result<()> {
     const PART: usize = 5 << 20;
     let ctx = Context::background();
-    let mut w = store.create(&ctx, "test-object", Some(&WriterOption { concurrency: 1, part_size: PART as i64 }))?;
+    let mut w = store.create(
+        &ctx,
+        "test-object",
+        Some(&WriterOption {
+            concurrency: 1,
+            part_size: PART as i64,
+        }),
+    )?;
     let part = vec![7; PART];
     let written = (0..3).try_for_each(|_| w.write(&ctx, &part).map(drop));
     let closed = w.close(&ctx);
@@ -96,11 +103,22 @@ fn write_and_close(store: &dyn Storage) -> crate::error::Result<()> {
 fn test_gcs_writer_aborts_on_error() {
     let faults = Arc::new(Faults::default());
     let endpoint = serve(Arc::clone(&faults));
-    let gcs = Gcs { bucket: "test-bucket".into(), endpoint, ..Default::default() };
-    let opts = Options { no_credentials: true, ..Default::default() };
+    let gcs = Gcs {
+        bucket: "test-bucket".into(),
+        endpoint,
+        ..Default::default()
+    };
+    let opts = Options {
+        no_credentials: true,
+        ..Default::default()
+    };
     let store = crate::new_gcs_storage(&Context::background(), &gcs, &opts).unwrap();
     let reset = || {
-        for f in [&faults.fail_stage, &faults.fail_finalize, &faults.fail_delete] {
+        for f in [
+            &faults.fail_stage,
+            &faults.fail_finalize,
+            &faults.fail_delete,
+        ] {
             f.store(false, SeqCst);
         }
         faults.deletes.store(0, SeqCst);
@@ -120,7 +138,11 @@ fn test_gcs_writer_aborts_on_error() {
     reset();
     faults.fail_finalize.store(true, SeqCst);
     let err = write_and_close(&store).unwrap_err();
-    assert!(err.message().contains("failed to finalize multipart upload"), "{err}");
+    assert!(
+        err.message()
+            .contains("failed to finalize multipart upload"),
+        "{err}"
+    );
     assert!(!err.message().contains("failed to cancel"), "{err}");
     assert_eq!(faults.deletes.load(SeqCst), 1);
 
@@ -129,8 +151,16 @@ fn test_gcs_writer_aborts_on_error() {
     faults.fail_finalize.store(true, SeqCst);
     faults.fail_delete.store(true, SeqCst);
     let err = write_and_close(&store).unwrap_err();
-    assert!(err.message().starts_with("failed to cancel multipart upload: "), "{err}");
-    assert!(err.message().contains("failed to finalize multipart upload"), "{err}");
+    assert!(
+        err.message()
+            .starts_with("failed to cancel multipart upload: "),
+        "{err}"
+    );
+    assert!(
+        err.message()
+            .contains("failed to finalize multipart upload"),
+        "{err}"
+    );
     assert_eq!(faults.deletes.load(SeqCst), 1);
 }
 
@@ -143,12 +173,33 @@ fn test_writer_refuses_the_part_past_the_limit() {
     use crate::objectio::Writer as _;
     let faults = Arc::new(Faults::default());
     let endpoint = serve(Arc::clone(&faults));
-    let gcs = Gcs { bucket: "test-bucket".into(), endpoint, ..Default::default() };
-    let opts = Options { no_credentials: true, ..Default::default() };
+    let gcs = Gcs {
+        bucket: "test-bucket".into(),
+        endpoint,
+        ..Default::default()
+    };
+    let opts = Options {
+        no_credentials: true,
+        ..Default::default()
+    };
     let store = crate::new_gcs_storage(&Context::background(), &gcs, &opts).unwrap();
     let ctx = Context::background();
-    let writer = crate::cloud::run(&ctx, store.op.writer_with("limited").chunk(4).into_future_writer()).unwrap();
-    let mut w = crate::cloud::CloudWriter { writer: Some(writer), err: None, ctx: ctx.clone(), max_parts: Some(2), parts: 0 };
+    let writer = crate::cloud::run(
+        &ctx,
+        store
+            .op
+            .writer_with("limited")
+            .chunk(4)
+            .into_future_writer(),
+    )
+    .unwrap();
+    let mut w = crate::cloud::CloudWriter {
+        writer: Some(writer),
+        err: None,
+        ctx: ctx.clone(),
+        max_parts: Some(2),
+        parts: 0,
+    };
     assert_eq!(w.write(&ctx, b"abcd").unwrap(), 4);
     assert_eq!(w.write(&ctx, b"efgh").unwrap(), 4);
     let err = w.write(&ctx, b"ijkl").unwrap_err();

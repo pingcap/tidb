@@ -39,14 +39,15 @@ pub fn check_cached_table_ddl(
             [name] => (current_db, name.as_str()),
             _ => return false,
         };
-        catalog.table_info_by_name(database, name).is_some_and(|(_, table)| {
-            table.read().table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE
-        })
+        catalog
+            .table_info_by_name(database, name)
+            .is_some_and(|(_, table)| {
+                table.read().table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE
+            })
     };
     let refused = |operation: &str| {
         Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_OPT_ON_CACHE_TABLE
-                .gen_with_stack_by_args(&[(operation).into()]),
+            &tidb_dbterror::ERR_OPT_ON_CACHE_TABLE.gen_with_stack_by_args(&[(operation).into()]),
         ))
     };
     match ddl.as_ref() {
@@ -64,7 +65,10 @@ pub fn check_cached_table_ddl(
         // looks at the table's cache state.
         tidb_ast::DdlStmt::CreateIndex(create)
             if cached(&create.table)
-                && matches!(create.kind, tidb_ast::IndexKind::Ordinary | tidb_ast::IndexKind::Unique) =>
+                && matches!(
+                    create.kind,
+                    tidb_ast::IndexKind::Ordinary | tidb_ast::IndexKind::Unique
+                ) =>
         {
             return refused("Create Index");
         }

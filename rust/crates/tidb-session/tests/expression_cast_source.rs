@@ -25,6 +25,8 @@ fn test_cast_time_as_year() {
     tk.must_exec("use test");
     tk.must_exec("create table t (y year)");
     tk.must_exec("insert into t values (cast('14:15' as time))");
-    tk.must_query("select 1 from t where y = YEAR(CURDATE())").check(["1"]);
-    tk.must_query("select cast(cast('14:15' as time) as year) = YEAR(CURDATE())").check(["1"]);
+    tk.must_query("select 1 from t where y = YEAR(CURDATE())")
+        .check(["1"]);
+    tk.must_query("select cast(cast('14:15' as time) as year) = YEAR(CURDATE())")
+        .check(["1"]);
 }

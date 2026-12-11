@@ -30,5 +30,7 @@ fn test_issue_28087_bit_in_binary_literal_parameters() {
     tk.must_exec("set @a=0x01, @b=0x01, @c=0x01");
     tk.must_query("execute stmt using @a,@b,@c").check(["1"]);
     tk.must_exec("set @a=0x00, @b=0x00, @c=0x01");
-    tk.must_query("execute stmt using @a,@b,@c").sort().check(["0", "1"]);
+    tk.must_query("execute stmt using @a,@b,@c")
+        .sort()
+        .check(["0", "1"]);
 }

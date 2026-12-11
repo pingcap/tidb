@@ -82,9 +82,8 @@ pub(crate) fn dispatch_with_cache(
             compile_regexp(pattern, &match_type)
         };
         if !cache_pattern {
-            return build().map(|regexp| {
-                MemoizedValue::Local(RegexpMemorizedSig { result: Ok(regexp) })
-            });
+            return build()
+                .map(|regexp| MemoizedValue::Local(RegexpMemorizedSig { result: Ok(regexp) }));
         }
         regexp_cache
             .get_or_init_cache(context_id, || {
@@ -189,14 +188,20 @@ pub(crate) fn find_ascii_literal(text: &[u8], pattern: &[u8], position: bool) ->
     })
 }
 
-pub(crate) fn replace_plain_literal(text: &[u8], pattern: &[u8], replacement: &[u8]) -> Option<Datum> {
+pub(crate) fn replace_plain_literal(
+    text: &[u8],
+    pattern: &[u8],
+    replacement: &[u8],
+) -> Option<Datum> {
     if !is_plain_regexp(pattern) || memchr::memchr(b'\\', replacement).is_some() {
         return None;
     }
     let pattern = std::str::from_utf8(pattern).ok()?;
     let text = lossy_text(text);
     let replacement = lossy_text(replacement);
-    Some(Datum::new_string_datum(text.replace(pattern, replacement.as_ref())))
+    Some(Datum::new_string_datum(
+        text.replace(pattern, replacement.as_ref()),
+    ))
 }
 
 fn required_string(value: &Datum) -> Result<Option<Cow<'_, str>>, EvalError> {
@@ -295,11 +300,18 @@ fn regexp_instr_with_compiler(
 
     let (_, trimmed) = trim_at(&text, pos)?;
     let regexp = compile(&pattern, &match_type)?;
-    let Some(matched) = regexp.regexp()?.find_nth(trimmed, (occurrence - 1) as usize) else {
+    let Some(matched) = regexp
+        .regexp()?
+        .find_nth(trimmed, (occurrence - 1) as usize)
+    else {
         return Ok(Datum::Int(0));
     };
 
-    let byte = if return_option == 0 { matched.start } else { matched.end };
+    let byte = if return_option == 0 {
+        matched.start
+    } else {
+        matched.end
+    };
     Ok(Datum::Int(pos + trimmed[..byte].chars().count() as i64))
 }
 
@@ -373,17 +385,31 @@ fn replace_matches(
     let suffix = &text[start..];
     match regexp {
         PositionalRegexp::Literal(finder) => replace_iter(
-            text, start, parts, occurrence,
-            finder.find_iter(suffix.as_bytes()).map(|at| at..at + finder.needle().len()),
+            text,
+            start,
+            parts,
+            occurrence,
+            finder
+                .find_iter(suffix.as_bytes())
+                .map(|at| at..at + finder.needle().len()),
         ),
         PositionalRegexp::AsciiFolded(literal) => replace_iter(
-            text, start, parts, occurrence, find_ascii_folded(suffix, literal),
+            text,
+            start,
+            parts,
+            occurrence,
+            find_ascii_folded(suffix, literal),
         ),
         PositionalRegexp::Regex(regexp)
-            if !parts.iter().any(|part| matches!(part, ReplacementPart::Group(1..))) =>
+            if !parts
+                .iter()
+                .any(|part| matches!(part, ReplacementPart::Group(1..))) =>
         {
             replace_iter(
-                text, start, parts, occurrence,
+                text,
+                start,
+                parts,
+                occurrence,
                 regexp.find_iter(suffix).map(|matched| matched.range()),
             )
         }
@@ -518,12 +544,18 @@ mod tests {
     #[test]
     fn literal_search_preserves_byte_matches_and_character_positions() {
         let text = "界end banana";
-        assert_eq!(super::find_ascii_literal(text.as_bytes(), b"ana", true), Some(Datum::Int(7)));
+        assert_eq!(
+            super::find_ascii_literal(text.as_bytes(), b"ana", true),
+            Some(Datum::Int(7))
+        );
         assert_eq!(
             super::find_ascii_literal(b"\xffneedle", b"needle", false),
             Some(Datum::new_string_datum("needle")),
         );
-        assert_eq!(super::find_ascii_literal(b"n", b"needle", true), Some(Datum::Int(0)));
+        assert_eq!(
+            super::find_ascii_literal(b"n", b"needle", true),
+            Some(Datum::Int(0))
+        );
         assert!(super::find_ascii_literal(b"abc", b"a.c", false).is_none());
         assert!(super::find_ascii_literal(b"abc", b"", true).is_none());
         assert!(super::replace_plain_literal(b"abc", b"a", b"\\0").is_none());
@@ -559,18 +591,38 @@ mod tests {
         let text = "界aAAa☃aa";
         assert_int(
             "REGEXP_INSTR",
-            &[string(text), string("Aa"), Datum::Int(1), Datum::Int(2), Datum::Int(1), string("i")],
+            &[
+                string(text),
+                string("Aa"),
+                Datum::Int(1),
+                Datum::Int(2),
+                Datum::Int(1),
+                string("i"),
+            ],
             Some(6),
         );
         assert_string(
             "REGEXP_REPLACE",
-            &[string(text), string("Aa"), string(r"<\0>"), Datum::Int(1), Datum::Int(0), string("i")],
+            &[
+                string(text),
+                string("Aa"),
+                string(r"<\0>"),
+                Datum::Int(1),
+                Datum::Int(0),
+                string("i"),
+            ],
             Some("界<aA><Aa>☃<aa>"),
         );
         for (text, pattern, expected) in [("μKk", "K", "K"), ("ſs界S", "S", "ſ")] {
             assert_string(
                 "REGEXP_SUBSTR",
-                &[string(text), string(pattern), Datum::Int(1), Datum::Int(1), string("i")],
+                &[
+                    string(text),
+                    string(pattern),
+                    Datum::Int(1),
+                    Datum::Int(1),
+                    string("i"),
+                ],
                 Some(expected),
             );
         }
@@ -581,7 +633,13 @@ mod tests {
         for (text, pattern, pos, occurrence, expected) in [
             ("文aa界a💡", "(a*)", 1, 0, "<:>文<aa:aa>界<a:a>💡<:>"),
             ("文aa界a💡", "(a*)", 1, 2, "文<aa:aa>界a💡"),
-            ("前catdog catdog", "(^cat|dog)", 2, 1, "前<cat:cat>dog catdog"),
+            (
+                "前catdog catdog",
+                "(^cat|dog)",
+                2,
+                1,
+                "前<cat:cat>dog catdog",
+            ),
             (
                 "aa word! 世界 word? aaword",
                 r"\b(word)\b",
@@ -1047,19 +1105,25 @@ mod tests {
             Err(EvalError::Conversion(_))
         ));
         assert!(matches!(
-            crate::tests::builtin("regexp_instr", &[
-                string("a"),
-                string("a"),
-                Datum::Int(1),
-                Datum::Int(1),
-                Datum::Int(2),
-            ]),
+            crate::tests::builtin(
+                "regexp_instr",
+                &[
+                    string("a"),
+                    string("a"),
+                    Datum::Int(1),
+                    Datum::Int(1),
+                    Datum::Int(2),
+                ]
+            ),
             Err(EvalError::Unsupported(
                 "Incorrect arguments to regexp_instr: return_option must be 1 or 0"
             ))
         ));
         assert!(matches!(
-            crate::tests::builtin("regexp_replace", &[string("abc"), string("(a)"), string(r"\2"),]),
+            crate::tests::builtin(
+                "regexp_replace",
+                &[string("abc"), string("(a)"), string(r"\2"),]
+            ),
             Err(EvalError::Unsupported(
                 "Substitution number is out of range"
             ))

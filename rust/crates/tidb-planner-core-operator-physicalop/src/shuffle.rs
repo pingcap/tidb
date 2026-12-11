@@ -15,8 +15,8 @@
 //! The shuffle boundary from `physicalop/physical_shuffle.go`.
 
 use super::{BasePhysicalPlan, PhysicalPlan};
-use tidb_planner_core_base::PlanError;
 use tidb_expr::expression::Expression;
+use tidb_planner_core_base::PlanError;
 
 /// Go `PartitionSplitterType`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

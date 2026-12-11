@@ -90,7 +90,8 @@ pub fn install_cpu_count(configured: usize, affinity_count: usize) {
 pub fn get_cpu_count() -> usize {
     #[cfg(feature = "failpoints")]
     if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu") {
-        return usize::try_from(value.int()).expect("mockNumCpu return value must be a non-negative int");
+        return usize::try_from(value.int())
+            .expect("mockNumCpu return value must be a non-negative int");
     }
     let count = CPU_COUNT.load(Ordering::Relaxed);
     if count > 0 {

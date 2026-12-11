@@ -16,10 +16,10 @@
 //! Go `domain.go`: acquireServerID, proposeServerID, refreshServerIDTTL,
 //! serverIDKeeper and releaseServerID. Connection IDs consume this live owner.
 
-use tidb_domain_serverinfo::serverinfo_syncer::{EtcdOps, Syncer};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+use tidb_domain_serverinfo::serverinfo_syncer::{EtcdOps, Syncer};
 use tidb_globalconn::{MAX_SERVER_ID32, MAX_SERVER_ID64};
 
 const SERVER_ID_PATH: &str = "/tidb/server_id";
@@ -338,9 +338,9 @@ impl Drop for ServerIdKeeper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_domain_serverinfo::serverinfo::ServerInfo;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicI64, AtomicUsize};
+    use tidb_domain_serverinfo::serverinfo::ServerInfo;
 
     #[derive(Default)]
     struct Etcd {

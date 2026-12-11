@@ -212,23 +212,14 @@ impl MemBuffer for MockBuffer {
     }
     fn release(&mut self, _: StagingHandle) {}
     fn cleanup(&mut self, _: StagingHandle) {}
-    fn inspect_stage(
-        &self,
-        _: StagingHandle,
-        _: &mut dyn FnMut(&Key, KeyFlags, &[u8]),
-    ) {
-    }
+    fn inspect_stage(&self, _: StagingHandle, _: &mut dyn FnMut(&Key, KeyFlags, &[u8])) {}
     fn snapshot_getter(&self) -> Self::SnapshotGetter {
         MockSnapshot::default()
     }
     fn snapshot_iter(&self, _: Option<&Key>, _: Option<&Key>) -> Self::SnapshotIterator {
         MockIterator::default()
     }
-    fn snapshot_iter_reverse(
-        &self,
-        _: Option<&Key>,
-        _: Option<&Key>,
-    ) -> Self::SnapshotIterator {
+    fn snapshot_iter_reverse(&self, _: Option<&Key>, _: Option<&Key>) -> Self::SnapshotIterator {
         MockIterator::default()
     }
     fn len(&self) -> usize {
@@ -451,10 +442,10 @@ struct MockClient;
 impl Client for MockClient {
     fn send(&self, _: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         // Go `Send` answers every failure as a response (`copErrorResponse`).
-        (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> {
-        Ok(Box::new(MockResponse))
-    })()
-        .unwrap_or_else(|error| tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error)))
+        (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> { Ok(Box::new(MockResponse)) })()
+            .unwrap_or_else(|error| {
+                tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error))
+            })
     }
     fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
         RequestTypeSupportedChecker.is_request_type_supported(request_type, sub_type)
@@ -618,7 +609,10 @@ fn TestInterface() {
     let mut storage = MockStorage::default();
     let _ = storage.client();
     assert_eq!(storage.uuid(), "");
-    assert_eq!(storage.current_version(GLOBAL_REPLICA_SCOPE), Ok(Version::new(1)));
+    assert_eq!(
+        storage.current_version(GLOBAL_REPLICA_SCOPE),
+        Ok(Version::new(1))
+    );
     let mut snapshot = storage.snapshot(Version::new(1));
     assert_eq!(
         snapshot.batch_get(

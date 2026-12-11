@@ -35,9 +35,9 @@ pub use collector::{Warning, WarningClass, WarningCollector, WarningLevel};
 
 pub use plancache::{PlanCacheTracker, PlanCacheType, RangeFallbackHandler};
 pub use warn::{
-    new_func_warn_appender_for_test, ConversionWarningAppender, IgnoreConversionWarnings, SqlWarn, StaticWarnHandler, WarnAppender, WarnErr,
-    WarnHandler, WarnHandlerExt, IGNORE_WARN, WARN_LEVEL_ERROR, WARN_LEVEL_NOTE,
-    WARN_LEVEL_WARNING, IGNORE_CONVERSION_WARNINGS,
+    new_func_warn_appender_for_test, ConversionWarningAppender, IgnoreConversionWarnings, SqlWarn,
+    StaticWarnHandler, WarnAppender, WarnErr, WarnHandler, WarnHandlerExt,
+    IGNORE_CONVERSION_WARNINGS, IGNORE_WARN, WARN_LEVEL_ERROR, WARN_LEVEL_NOTE, WARN_LEVEL_WARNING,
 };
 
 use std::any::Any;

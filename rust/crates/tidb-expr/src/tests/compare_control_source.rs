@@ -23,8 +23,8 @@ use std::cell::RefCell;
 
 use super::{chunk_e, e};
 use crate::builtin_compare::refine_comparisons;
-use crate::expression::Expression;
 use crate::column_resolver::{rewrite_expr_resolved, ColumnResolver};
+use crate::expression::Expression;
 use crate::{Columns, Datum};
 use tidb_ast::{QueryStmt, SelectField, Stmt};
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone};
@@ -175,10 +175,7 @@ fn test_compare_function_with_refine() {
         ("a >= '1.1'", "ge(col(Some(Long)), Const:INT:2)"),
         ("a = '1.1'", "Const:INT:0"),
         ("a <=> '1.1'", "Const:INT:0"),
-        (
-            "a != '1.1'",
-            "ne(cast(col(Some(Long))), Const:FLOAT:1.1)",
-        ),
+        ("a != '1.1'", "ne(cast(col(Some(Long))), Const:FLOAT:1.1)"),
         // Mirrored rows through `symmetricOp`.
         ("'1' < a", "lt(Const:INT:1, col(Some(Long)))"),
         ("'1' <= a", "le(Const:INT:1, col(Some(Long)))"),
@@ -193,10 +190,7 @@ fn test_compare_function_with_refine() {
         ("'1.1' >= a", "ge(Const:INT:1, col(Some(Long)))"),
         ("'1.1' = a", "Const:INT:0"),
         ("'1.1' <=> a", "Const:INT:0"),
-        (
-            "'1.1' != a",
-            "ne(Const:FLOAT:1.1, cast(col(Some(Long))))",
-        ),
+        ("'1.1' != a", "ne(Const:FLOAT:1.1, cast(col(Some(Long))))"),
         ("'123456789123456711111189' = a", "Const:INT:0"),
         ("123456789123456789.12345 = a", "Const:INT:0"),
         ("123456789123456789123456789.12345 > a", "Const:INT:1"),
@@ -331,10 +325,7 @@ fn test_compare() {
     //   asserted here:
     {
         let built = rewritten("d < '123'", &DecColD);
-        assert_eq!(
-            shape(&built),
-            "lt(col(Some(NewDecimal)), Const:DEC:123)"
-        );
+        assert_eq!(shape(&built), "lt(col(Some(NewDecimal)), Const:DEC:123)");
     }
     // - `<datetime column> <cmp> <const>`: the comparison builder folds the
     //   constant cast through its statement context.

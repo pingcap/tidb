@@ -18,7 +18,6 @@
 
 use std::sync::Arc;
 
-
 /// Go `getServerInfo` over the node's own configuration.
 ///
 /// Reuses the domain constructor over the canonical effective config, including
@@ -46,8 +45,8 @@ mod tests {
     use super::*;
 
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tidb_domain::server_id::{ServerIdAuthority, ServerIdIntervals, ServerIdKeeper};
     use tidb_ddl::etcd_ops::EtcdClientOps;
+    use tidb_domain::server_id::{ServerIdAuthority, ServerIdIntervals, ServerIdKeeper};
     use tidb_domain_serverinfo::serverinfo_syncer::{EtcdOps, Syncer};
 
     // Go domain/serverinfo tests embed etcd. The Rust integration uses the

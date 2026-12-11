@@ -94,7 +94,8 @@ impl GoRegexpVisitor<'_> {
         if self.copied_until == 0 {
             self.rewritten.reserve(self.pattern.len());
         }
-        self.rewritten.push_str(&self.pattern[self.copied_until..span.start.offset]);
+        self.rewritten
+            .push_str(&self.pattern[self.copied_until..span.start.offset]);
         self.rewritten.push_str(value);
         self.copied_until = span.end.offset;
     }
@@ -177,8 +178,7 @@ fn rewrite_pattern(pattern: &str) -> Result<Cow<'_, str>, String> {
     let mut previous_repeat = false;
     let needs_compatibility_parse = pattern.bytes().any(|byte| {
         let repeat = matches!(byte, b'*' | b'+');
-        let needs_parse = matches!(byte, b'\\' | b'[' | b'{' | b'?')
-            || (repeat && previous_repeat);
+        let needs_parse = matches!(byte, b'\\' | b'[' | b'{' | b'?') || (repeat && previous_repeat);
         previous_repeat = repeat;
         needs_parse
     });
@@ -271,7 +271,10 @@ fn validate_repeats(root: &Ast) -> Result<(), String> {
 // Preserve POSIX classes and escapes as syntactic units. Go's quoted literal
 // regions are escaped once here, before any class/flag rewriting.
 fn normalize_pattern(pattern: &str) -> Result<Cow<'_, str>, String> {
-    if !pattern.bytes().any(|byte| matches!(byte, b'\\' | b'[' | b'{')) {
+    if !pattern
+        .bytes()
+        .any(|byte| matches!(byte, b'\\' | b'[' | b'{'))
+    {
         return Ok(Cow::Borrowed(pattern));
     }
     let mut output = String::with_capacity(pattern.len());
@@ -543,8 +546,8 @@ pub fn is_match_with_flags(
 ) -> Result<bool, String> {
     if pattern.len() <= MAX_DIRECT_PATTERN_BYTES {
         let (body, folded, multiline) = leading_match_flags(pattern, case_insensitive, multi_line);
-        if let Some(matched) = match_literal(text, body, folded)
-            .or_else(|| match_perl_class(text, body, folded))
+        if let Some(matched) =
+            match_literal(text, body, folded).or_else(|| match_perl_class(text, body, folded))
         {
             return Ok(matched);
         }
@@ -555,7 +558,9 @@ pub fn is_match_with_flags(
         if let Some(matched) = literal::match_extended(text, body, left, right, folded)
             .or_else(|| unicode_class::match_pair(text, body, left, right, folded))
             .or_else(|| unicode_class::match_ascii_class(text, body, left, right, folded))
-            .or_else(|| literal::match_dot_run(text, body, left, right, folded, dot_matches_new_line))
+            .or_else(|| {
+                literal::match_dot_run(text, body, left, right, folded, dot_matches_new_line)
+            })
         {
             return Ok(matched);
         }
@@ -673,12 +678,19 @@ fn match_unanchored_literal(text: &str, literal: &str, case_insensitive: bool) -
     }
 
     // Go's only folds from ASCII letters to non-ASCII are K to K and S to ſ.
-    if literal.bytes().any(|b| matches!(b, b'k' | b'K' | b's' | b'S')) && !text.is_ascii() {
+    if literal
+        .bytes()
+        .any(|b| matches!(b, b'k' | b'K' | b's' | b'S'))
+        && !text.is_ascii()
+    {
         if let Some(first_fold) = text.find(['K', 'ſ']) {
             // A match using this fold can start at most one pattern length
             // earlier. All matching runes before the first fold are ASCII.
             let start = text.ceil_char_boundary(first_fold.saturating_sub(literal.len() - 1));
-            return Some(contains_unicode_folded_ascii(&text[start..], literal.as_bytes()));
+            return Some(contains_unicode_folded_ascii(
+                &text[start..],
+                literal.as_bytes(),
+            ));
         }
     }
     Some(false)
@@ -710,7 +722,11 @@ fn strip_anchors(mut pattern: &str, multi_line: bool) -> (&str, Boundary, Bounda
         .map(|inner| (inner, false))
         .or_else(|| pattern.strip_suffix('$').map(|inner| (inner, true)))
     {
-        let escapes = inner.bytes().rev().take_while(|&byte| byte == b'\\').count();
+        let escapes = inner
+            .bytes()
+            .rev()
+            .take_while(|&byte| byte == b'\\')
+            .count();
         if escapes % 2 != 0 {
             break;
         }
@@ -732,10 +748,11 @@ fn contains_ascii_folded(text: &[u8], literal: &[u8]) -> bool {
     // A repeated leading byte often makes a poor search anchor.
     if text[0].eq_ignore_ascii_case(&literal[0]) {
         let sample = &text[..text.len().min(16)];
-        if let Some(index) = literal
-            .iter()
-            .position(|byte| !sample.iter().any(|candidate| byte.eq_ignore_ascii_case(candidate)))
-        {
+        if let Some(index) = literal.iter().position(|byte| {
+            !sample
+                .iter()
+                .any(|candidate| byte.eq_ignore_ascii_case(candidate))
+        }) {
             anchor = index;
         }
     }
@@ -803,10 +820,14 @@ fn match_perl_class(text: &str, pattern: &str, case_insensitive: bool) -> Option
                     (ch.is_ascii_alphanumeric() || matches!(ch, '_' | 'ſ' | 'K')) == want_word
                 })
             } else {
-                let matches = |byte: u8| (byte.is_ascii_alphanumeric() || byte == b'_') == want_word;
+                let matches =
+                    |byte: u8| (byte.is_ascii_alphanumeric() || byte == b'_') == want_word;
                 let (chunks, tail) = text.as_bytes().as_chunks::<16>();
                 chunks.iter().any(|chunk| {
-                    chunk.iter().copied().fold(false, |found, byte| found | matches(byte))
+                    chunk
+                        .iter()
+                        .copied()
+                        .fold(false, |found, byte| found | matches(byte))
                 }) || tail.iter().copied().any(matches)
             }
         }
@@ -826,7 +847,11 @@ mod tests {
     #[test]
     fn prepared_anchored_filters_match_go() {
         for (pattern, hits, misses) in [
-            (r"^(prod|db\.json|)$", &["prod", "db.json", ""][..], &["production", "dbXjson"][..]),
+            (
+                r"^(prod|db\.json|)$",
+                &["prod", "db.json", ""][..],
+                &["production", "dbXjson"][..],
+            ),
             (r"(?:acct|prod)$", &["west-acct", "prod"], &["prod-east"]),
             (r"^(foo\|bar|dev)$", &["foo|bar", "dev"], &["foo", "bar"]),
             (r"(?i)^kiosk-1$", &["KioſK-1"], &["kiosk-11"]),

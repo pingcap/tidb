@@ -21,14 +21,14 @@ use tidb_jemalloc as _;
 use std::hint::black_box;
 use std::time::Instant;
 
-use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_charset::Collation;
-use tidb_planner_rule::pruned_ids_from_ranger;
-use tidb_model::partition::{PartitionDefinition, PartitionInfo};
-use tidb_table::partition_routing::{PartitionKind, PartitionExpr, RangeColumnBound};
+use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_expr::{column::Column, expression::Expression};
 use tidb_exprctx::NoColumns;
+use tidb_model::partition::{PartitionDefinition, PartitionInfo};
+use tidb_planner_rule::pruned_ids_from_ranger;
 use tidb_ranger::types::Range;
+use tidb_table::partition_routing::{PartitionExpr, PartitionKind, RangeColumnBound};
 
 const PARTITION_COUNTS: [usize; 5] = [2, 10, 100, 1_000, 8_000];
 const ITERATIONS: usize = 10_000;

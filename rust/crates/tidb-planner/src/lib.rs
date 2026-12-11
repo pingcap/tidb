@@ -80,70 +80,72 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod mview;
-pub mod util;
 pub mod access_path;
-pub mod import_into;
 pub mod cascades;
-pub mod configured_order_limit_contract;
 pub mod common_plans;
+pub mod configured_order_limit_contract;
 pub mod explain;
 pub mod expression_rewriter;
+pub mod import_into;
+pub mod mview;
+pub mod util;
 
 /// Go `core_init.go`'s package `init`, for the function variables lower
 /// packages call the planner through: `expression.BuildSimpleExpr`. Rust has
 /// no package initializers, so the server and every test that reaches a lower
 /// crate's simple-expression build run this once first; it is idempotent.
 pub fn init() {
-    tidb_expr::column_resolver::set_rewrite_expr_func(expression_rewriter::leave::build_simple_expr);
+    tidb_expr::column_resolver::set_rewrite_expr_func(
+        expression_rewriter::leave::build_simple_expr,
+    );
 }
 
-pub mod telemetry;
+pub mod calc_found_rows;
+pub mod catalog_ctx;
+pub mod chunk_reuse;
+pub mod dml_optimize;
 pub mod find_best_task;
+mod fine_grained_shuffle;
+pub mod flat_plan;
 pub mod from_scope;
-pub mod point_get_key;
-pub mod point_get_plan;
-pub mod stats;
-pub mod stmt_ctx;
 pub mod fulltext;
-pub mod rule;
+pub mod inject_extra_projection;
 pub mod memtable_infoschema_extractor;
 pub mod memtable_predicate_extractor;
-pub mod flat_plan;
 pub mod optimize;
 pub mod optimizer;
-pub mod privilege_check;
-pub mod plan_cache_utils;
-pub mod pb_to_plan;
-pub mod catalog_ctx;
-pub mod dml_optimize;
-pub mod statement_plan;
 #[cfg(test)]
 mod partidx_tests;
-pub mod post_optimize;
-mod fine_grained_shuffle;
+pub mod pb_to_plan;
 #[cfg(test)]
 mod physical_tests;
-pub mod chunk_reuse;
-pub mod resolve_indices;
-pub mod inject_extra_projection;
-pub mod shuffle_optimize;
-pub mod plan_cacheable_checker;
 pub mod plan_builder;
-pub mod plan_cache_lru;
 pub mod plan_cache;
 pub mod plan_cache_instance;
+pub mod plan_cache_lru;
 pub mod plan_cache_rebuild;
+pub mod plan_cache_utils;
+pub mod plan_cacheable_checker;
 pub mod plan_cost_ver1;
 pub mod plan_cost_ver2;
 pub mod plan_hint;
+pub mod point_get_key;
+pub mod point_get_plan;
 pub mod point_get_value;
+pub mod post_optimize;
 pub mod preprocess;
-pub mod calc_found_rows;
-pub mod transaction_control;
+pub mod privilege_check;
+pub mod resolve_indices;
+pub mod rule;
 pub mod show_predicate_extractor;
 pub mod show_schema;
+pub mod shuffle_optimize;
+pub mod statement_plan;
+pub mod stats;
+pub mod stmt_ctx;
 pub mod task_attach;
+pub mod telemetry;
+pub mod transaction_control;
 
 /// Typed Rust counterpart of Go `planner/util.SliceRecursiveFlattenIter`.
 ///

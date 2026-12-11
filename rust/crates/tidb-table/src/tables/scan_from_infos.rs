@@ -39,7 +39,11 @@ pub fn try_get_common_pk_column_ids(tbl: &TableInfo) -> Vec<i64> {
         .iter_deref()
         .map(|idx_col| {
             let offset = idx_col.read().offset as usize;
-            tbl.columns.get(offset).expect("index column offset in range").read().id
+            tbl.columns
+                .get(offset)
+                .expect("index column offset in range")
+                .read()
+                .id
         })
         .collect()
 }
@@ -56,7 +60,10 @@ pub fn primary_prefix_column_ids(tbl: &TableInfo) -> Vec<i64> {
         }
         for col in idx.columns.iter_deref() {
             let col = col.read();
-            let column = tbl.columns.get(col.offset as usize).expect("index column offset in range");
+            let column = tbl
+                .columns
+                .get(col.offset as usize)
+                .expect("index column offset in range");
             let column = column.read();
             if col.length > 0 && column.field_type.flen() > col.length {
                 prefix_cols.push(column.id);
@@ -76,7 +83,12 @@ pub fn build_table_scan_from_infos(
     let pk_col_ids = try_get_common_pk_column_ids(table_info);
     let mut ts_exec = tipb::TableScan {
         table_id: Some(table_info.id),
-        columns: tidb_util::misc::columns_to_proto(column_infos, table_info.pk_is_handle, false, is_tiflash_store),
+        columns: tidb_util::misc::columns_to_proto(
+            column_infos,
+            table_info.pk_is_handle,
+            false,
+            is_tiflash_store,
+        ),
         primary_column_ids: pk_col_ids,
         // gogoproto's non-nullable `next_read_engine` is always sent.
         next_read_engine: Some(tipb::EngineType::Local as i32),
@@ -99,7 +111,12 @@ pub fn build_partition_table_scan_from_infos(
     let pk_col_ids = try_get_common_pk_column_ids(table_info);
     let mut ts_exec = tipb::PartitionTableScan {
         table_id: Some(table_info.id),
-        columns: tidb_util::misc::columns_to_proto(column_infos, table_info.pk_is_handle, false, true),
+        columns: tidb_util::misc::columns_to_proto(
+            column_infos,
+            table_info.pk_is_handle,
+            false,
+            true,
+        ),
         primary_column_ids: pk_col_ids,
         is_fast_scan: Some(fast_scan),
         ..tipb::PartitionTableScan::default()
@@ -133,7 +150,8 @@ pub fn set_pb_columns_default_value(
             continue;
         }
 
-        let mut d = crate::origin_default::origin_default(&c, table_name).map_err(|err| err.to_string())?;
+        let mut d =
+            crate::origin_default::origin_default(&c, table_name).map_err(|err| err.to_string())?;
         // Go `getColDefaultValue`: a TIMESTAMP's stored literal (neither the
         // zero datetime nor CURRENT_TIMESTAMP) is in UTC -- the system zone
         // before ColumnInfoVersion1 -- and is converted to the statement's
@@ -152,12 +170,14 @@ pub fn set_pb_columns_default_value(
                     } else {
                         crate::column_default::system_location_as_session_zone()
                     };
-                    time.convert_time_zone(&source, zone).map_err(|err| err.to_string())?;
+                    time.convert_time_zone(&source, zone)
+                        .map_err(|err| err.to_string())?;
                 }
             }
         }
         pb_columns[i].default_val = Some(
-            tidb_codec::encode_value_as_bytes_in_timezone(zone, &d).map_err(|err| err.to_string())?,
+            tidb_codec::encode_value_as_bytes_in_timezone(zone, &d)
+                .map_err(|err| err.to_string())?,
         );
     }
     Ok(())
@@ -186,11 +206,17 @@ mod tests {
             generated_stored: false,
             ..ColumnInfo::default()
         };
-        let normal_col = ColumnInfo { id: 2, field_type: tp, ..ColumnInfo::default() };
+        let normal_col = ColumnInfo {
+            id: 2,
+            field_type: tp,
+            ..ColumnInfo::default()
+        };
         let cols = vec![GoShared::new(gen_col), GoShared::new(normal_col)];
         let table_info = TableInfo {
             id: 1,
-            columns: tidb_model::GoSharedPointerSlice::from_handles(cols.iter().cloned().map(Some).collect()),
+            columns: tidb_model::GoSharedPointerSlice::from_handles(
+                cols.iter().cloned().map(Some).collect(),
+            ),
             ..TableInfo::default()
         };
 

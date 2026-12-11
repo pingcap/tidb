@@ -68,7 +68,18 @@ impl CheckIndexRangeExec {
         handle_ranges: Vec<tidb_ast::AdminCheckHandleRange>,
         start_ts: u64,
     ) -> Self {
-        Self { meta, ctx, client, table, index, handle_ranges, src_chunk: None, result: None, cols: Vec::new(), start_ts }
+        Self {
+            meta,
+            ctx,
+            client,
+            table,
+            index,
+            handle_ranges,
+            src_chunk: None,
+            result: None,
+            cols: Vec::new(),
+            start_ts,
+        }
     }
 
     /// Go `buildDAGPB`.
@@ -91,7 +102,8 @@ impl CheckIndexRangeExec {
             .map_err(|error| ExecError::Internal(error.into()))?;
         }
         // Go `distsql.SetEncodeType`.
-        let (encode_type, chunk_memory_layout) = crate::dag_request::encode_type_pb(tidb_distsql::EncodeType::Chunk);
+        let (encode_type, chunk_memory_layout) =
+            crate::dag_request::encode_type_pb(tidb_distsql::EncodeType::Chunk);
         let dag = tipb::DagRequest {
             time_zone_name: Some(time_zone_name),
             time_zone_offset: Some(time_zone_offset),
@@ -131,34 +143,61 @@ impl CheckIndexRangeExec {
     }
 }
 
-fn encode_index_check_dag(mut dag: tipb::DagRequest, labels: &[GoSharedSlice<GoString>]) -> Vec<u8> {
+fn encode_index_check_dag(
+    mut dag: tipb::DagRequest,
+    labels: &[GoSharedSlice<GoString>],
+) -> Vec<u8> {
     if labels.iter().all(GoSharedSlice::is_empty) {
         return dag.encode_to_vec();
     }
     let [mut executor] = <[_; 1]>::try_from(std::mem::take(&mut dag.executors))
         .expect("index check has one executor");
-    let mut scan = executor.idx_scan.take().expect("index check has an index scan");
+    let mut scan = executor
+        .idx_scan
+        .take()
+        .expect("index check has an index scan");
     let columns = std::mem::take(&mut scan.columns);
     assert_eq!(columns.len(), labels.len());
-    let sizes = columns.iter().zip(labels).map(|(fields, labels)| {
-        let (label_size, packed_size) = labels.with_visible(column_label_size);
-        (fields.encoded_len() + label_size, packed_size)
-    }).collect::<Vec<_>>();
-    let scan_size = scan.encoded_len() + sizes.iter().map(|(size, _)| delimited_field_size(*size)).sum::<usize>();
+    let sizes = columns
+        .iter()
+        .zip(labels)
+        .map(|(fields, labels)| {
+            let (label_size, packed_size) = labels.with_visible(column_label_size);
+            (fields.encoded_len() + label_size, packed_size)
+        })
+        .collect::<Vec<_>>();
+    let scan_size = scan.encoded_len()
+        + sizes
+            .iter()
+            .map(|(size, _)| delimited_field_size(*size))
+            .sum::<usize>();
     let executor_size = executor.encoded_len() + delimited_field_size(scan_size);
     let mut output = Vec::with_capacity(dag.encoded_len() + delimited_field_size(executor_size));
 
-    tipb::DagRequest { start_ts_fallback: dag.start_ts_fallback.take(), ..Default::default() }
-        .encode_raw(&mut output);
+    tipb::DagRequest {
+        start_ts_fallback: dag.start_ts_fallback.take(),
+        ..Default::default()
+    }
+    .encode_raw(&mut output);
     let executor_length = begin_embedded_message(2, executor_size, &mut output); // DAGRequest.executors
-    tipb::Executor { tp: executor.tp.take(), tbl_scan: executor.tbl_scan.take(), ..Default::default() }
-        .encode_raw(&mut output);
+    tipb::Executor {
+        tp: executor.tp.take(),
+        tbl_scan: executor.tbl_scan.take(),
+        ..Default::default()
+    }
+    .encode_raw(&mut output);
     let scan_length = begin_embedded_message(3, scan_size, &mut output); // Executor.idx_scan
-    tipb::IndexScan { table_id: scan.table_id.take(), index_id: scan.index_id.take(), ..Default::default() }
-        .encode_raw(&mut output);
+    tipb::IndexScan {
+        table_id: scan.table_id.take(),
+        index_id: scan.index_id.take(),
+        ..Default::default()
+    }
+    .encode_raw(&mut output);
     for ((fields, labels), (size, packed_size)) in columns.iter().zip(labels).zip(sizes) {
         let column_length = begin_embedded_message(3, size, &mut output); // IndexScan.columns
-        labels.with_visible(|labels| encode_projected_column(fields, labels, packed_size, &mut output));
+        labels.with_visible(|labels| {
+            encode_projected_column(fields, labels, packed_size, &mut output)
+        });
         end_embedded_message(column_length, &mut output);
     }
     scan.encode_raw(&mut output);
@@ -205,7 +244,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(encode_index_check_dag(dag(shared), &[labels]), dag(owned).encode_to_vec());
+        assert_eq!(
+            encode_index_check_dag(dag(shared), &[labels]),
+            dag(owned).encode_to_vec()
+        );
     }
 }
 
@@ -216,9 +258,9 @@ impl Executor for CheckIndexRangeExec {
         self.cols.clear();
         for ic in self.index.columns.iter_deref() {
             let offset = usize::try_from(ic.read().offset).unwrap_or(usize::MAX);
-            let col = t_cols
-                .get(offset)
-                .ok_or_else(|| ExecError::Internal("an index column is not a public table column".into()))?;
+            let col = t_cols.get(offset).ok_or_else(|| {
+                ExecError::Internal("an index column is not a public table column".into())
+            })?;
             self.cols.push(col);
         }
         let col_type_for_handle = self
@@ -227,7 +269,9 @@ impl Executor for CheckIndexRangeExec {
             .columns
             .get(self.cols.len())
             .and_then(|column| column.ret_type.clone())
-            .ok_or_else(|| ExecError::Internal("the check index schema has no handle column".into()))?;
+            .ok_or_else(|| {
+                ExecError::Internal("the check index schema has no handle column".into())
+            })?;
         // Go's literal `ColumnInfo{ID, Name, FieldType}`.
         let mut handle = ColumnInfo::default();
         handle.id = tidb_model::column::EXTRA_HANDLE_ID;
@@ -281,7 +325,8 @@ impl Executor for CheckIndexRangeExec {
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         req.reset();
         let handle_idx = self.meta.schema().columns.len() - 1;
-        let (Some(result), Some(src_chunk)) = (self.result.as_mut(), self.src_chunk.as_mut()) else {
+        let (Some(result), Some(src_chunk)) = (self.result.as_mut(), self.src_chunk.as_mut())
+        else {
             return Ok(());
         };
         loop {
@@ -292,7 +337,11 @@ impl Executor for CheckIndexRangeExec {
             for i in 0..src_chunk.num_rows() {
                 let row = src_chunk.get_row(i);
                 let handle = row.get_int64(handle_idx);
-                if self.handle_ranges.iter().any(|hr| handle >= hr.begin && handle < hr.end) {
+                if self
+                    .handle_ranges
+                    .iter()
+                    .any(|hr| handle >= hr.begin && handle < hr.end)
+                {
                     req.append_row(row);
                 }
             }

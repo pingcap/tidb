@@ -45,7 +45,12 @@ pub fn plain_err(class: Class, code: u16, raw: &'static str) -> TerrorError {
 
 /// Go `ErrClass.NewStdErr(code, Message(errno.MySQLErrName[message_code].Raw
 /// + suffix, ...RedactArgPos))`.
-pub fn std_err_msg(class: Class, code: u16, message_code: u16, suffix: &'static str) -> TerrorError {
+pub fn std_err_msg(
+    class: Class,
+    code: u16,
+    message_code: u16,
+    suffix: &'static str,
+) -> TerrorError {
     let catalog = crate::catalog_message(message_code);
     let raw: &'static str = if suffix.is_empty() {
         catalog.raw

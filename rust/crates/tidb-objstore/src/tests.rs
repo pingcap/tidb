@@ -939,19 +939,40 @@ fn s3_copy_from_another_bucket() {
     src.write_file(&ctx, "dir/a b+c.sst", b"payload").unwrap();
     let copier = dst.as_copier().expect("an S3 storage is a Copier");
     copier
-        .copy_from(&ctx, &*src, &crate::storeapi::CopySpec { from: "dir/a b+c.sst".into(), to: "out/copied.sst".into() })
+        .copy_from(
+            &ctx,
+            &*src,
+            &crate::storeapi::CopySpec {
+                from: "dir/a b+c.sst".into(),
+                to: "out/copied.sst".into(),
+            },
+        )
         .unwrap();
     assert_eq!(dst.read_file(&ctx, "out/copied.sst").unwrap(), b"payload");
     // Within one bucket, the same request.
     let same = crate::new_from_url(&ctx, &url("copy-src", "again")).unwrap();
     same.as_copier()
         .unwrap()
-        .copy_from(&ctx, &*src, &crate::storeapi::CopySpec { from: "dir/a b+c.sst".into(), to: "x.sst".into() })
+        .copy_from(
+            &ctx,
+            &*src,
+            &crate::storeapi::CopySpec {
+                from: "dir/a b+c.sst".into(),
+                to: "x.sst".into(),
+            },
+        )
         .unwrap();
     assert_eq!(same.read_file(&ctx, "x.sst").unwrap(), b"payload");
     // A missing source is the service's error.
     let missing = copier
-        .copy_from(&ctx, &*src, &crate::storeapi::CopySpec { from: "nope".into(), to: "y.sst".into() })
+        .copy_from(
+            &ctx,
+            &*src,
+            &crate::storeapi::CopySpec {
+                from: "nope".into(),
+                to: "y.sst".into(),
+            },
+        )
         .unwrap_err()
         .to_string();
     assert!(missing.contains("NoSuchKey"), "{missing}");
@@ -966,20 +987,41 @@ fn s3_copy_from_another_bucket() {
 fn gcs_copy_from_another_bucket() {
     let endpoint = std::env::var("TIDB_TEST_GCS_ENDPOINT").expect("TIDB_TEST_GCS_ENDPOINT");
     let ctx = tidb_gocontext::Context::background();
-    let opts = crate::storeapi::Options { no_credentials: true, ..crate::storeapi::Options::default() };
+    let opts = crate::storeapi::Options {
+        no_credentials: true,
+        ..crate::storeapi::Options::default()
+    };
     let open = |bucket: &str, prefix: &str| {
-        let backend = crate::parse_backend(&format!("gcs://{bucket}/{prefix}?endpoint={endpoint}"), None).unwrap();
+        let backend = crate::parse_backend(
+            &format!("gcs://{bucket}/{prefix}?endpoint={endpoint}"),
+            None,
+        )
+        .unwrap();
         crate::new(&ctx, &backend, Some(&opts)).unwrap()
     };
     let (src, dst) = (open("copy-src", "from"), open("copy-dst", "to"));
     // fake-gcs-server keeps `opendal`'s escaped upload name literally, so the
     // live key has no byte to escape (`escape_segment` is unit-tested).
     src.write_file(&ctx, "dir/a.sst", b"payload").unwrap();
-    let spec = |from: &str, to: &str| crate::storeapi::CopySpec { from: from.into(), to: to.into() };
-    dst.as_copier().unwrap().copy_from(&ctx, &*src, &spec("dir/a.sst", "out/copied.sst")).unwrap();
+    let spec = |from: &str, to: &str| crate::storeapi::CopySpec {
+        from: from.into(),
+        to: to.into(),
+    };
+    dst.as_copier()
+        .unwrap()
+        .copy_from(&ctx, &*src, &spec("dir/a.sst", "out/copied.sst"))
+        .unwrap();
     assert_eq!(dst.read_file(&ctx, "out/copied.sst").unwrap(), b"payload");
-    let missing = dst.as_copier().unwrap().copy_from(&ctx, &*src, &spec("nope", "y.sst")).unwrap_err().to_string();
-    assert!(missing.contains("failed to copy copy-src/from/nope to copy-dst/to/y.sst"), "{missing}");
+    let missing = dst
+        .as_copier()
+        .unwrap()
+        .copy_from(&ctx, &*src, &spec("nope", "y.sst"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        missing.contains("failed to copy copy-src/from/nope to copy-dst/to/y.sst"),
+        "{missing}"
+    );
 }
 
 /// Go `AzureBlobStorage.CopyFrom` against a live Blob service:
@@ -990,7 +1032,8 @@ fn gcs_copy_from_another_bucket() {
 #[test]
 #[ignore = "needs a live Azure Blob endpoint"]
 fn azure_copy_from_another_container() {
-    const KEY: &str = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
+    const KEY: &str =
+        "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
     let endpoint = std::env::var("TIDB_TEST_AZURE_ENDPOINT").expect("TIDB_TEST_AZURE_ENDPOINT");
     let ctx = tidb_gocontext::Context::background();
     let open = |container: &str, prefix: &str| {
@@ -999,10 +1042,21 @@ fn azure_copy_from_another_container() {
     };
     let (src, dst) = (open("copy-src", "from"), open("copy-dst", "to"));
     src.write_file(&ctx, "dir/a b+c.sst", b"payload").unwrap();
-    let spec = |from: &str, to: &str| crate::storeapi::CopySpec { from: from.into(), to: to.into() };
-    dst.as_copier().unwrap().copy_from(&ctx, &*src, &spec("dir/a b+c.sst", "out/copied.sst")).unwrap();
+    let spec = |from: &str, to: &str| crate::storeapi::CopySpec {
+        from: from.into(),
+        to: to.into(),
+    };
+    dst.as_copier()
+        .unwrap()
+        .copy_from(&ctx, &*src, &spec("dir/a b+c.sst", "out/copied.sst"))
+        .unwrap();
     assert_eq!(dst.read_file(&ctx, "out/copied.sst").unwrap(), b"payload");
-    let missing = dst.as_copier().unwrap().copy_from(&ctx, &*src, &spec("nope", "y.sst")).unwrap_err().to_string();
+    let missing = dst
+        .as_copier()
+        .unwrap()
+        .copy_from(&ctx, &*src, &spec("nope", "y.sst"))
+        .unwrap_err()
+        .to_string();
     assert!(missing.contains("failed to copy blob from"), "{missing}");
 }
 
@@ -1011,15 +1065,29 @@ fn azure_copy_from_another_container() {
 #[test]
 fn cloud_storage_features_and_copier_follow_go() {
     let ctx = tidb_gocontext::Context::background();
-    let opts = crate::storeapi::Options { no_credentials: true, ..crate::storeapi::Options::default() };
-    let open = |uri: &str| crate::new(&ctx, &crate::parse_backend(uri, None).unwrap(), Some(&opts)).unwrap();
+    let opts = crate::storeapi::Options {
+        no_credentials: true,
+        ..crate::storeapi::Options::default()
+    };
+    let open = |uri: &str| {
+        crate::new(&ctx, &crate::parse_backend(uri, None).unwrap(), Some(&opts)).unwrap()
+    };
     let strong = crate::storeapi::FEATURE_STRONG_CONSISTENCY;
     let start_after = crate::storeapi::FEATURE_SUPPORTS_START_AFTER;
     for (uri, features) in [
         // A non-AWS provider: Go detects only the official S3's region.
-        ("s3://b/p?endpoint=http://127.0.0.1:1&force-path-style=true&provider=minio", strong | start_after),
-        ("gcs://b/p?endpoint=http://127.0.0.1:1", strong | start_after),
-        ("azure://b/p?account-name=a&account-key=a2V5&endpoint=http://127.0.0.1:1/a", strong),
+        (
+            "s3://b/p?endpoint=http://127.0.0.1:1&force-path-style=true&provider=minio",
+            strong | start_after,
+        ),
+        (
+            "gcs://b/p?endpoint=http://127.0.0.1:1",
+            strong | start_after,
+        ),
+        (
+            "azure://b/p?account-name=a&account-key=a2V5&endpoint=http://127.0.0.1:1/a",
+            strong,
+        ),
     ] {
         let storage = open(uri);
         assert_eq!(storage.features(), features, "{uri}");
@@ -1027,14 +1095,19 @@ fn cloud_storage_features_and_copier_follow_go() {
     }
 }
 
-
 /// Go `TestMalformedEndpointDoesNotLeakCredentials`: a malformed endpoint
 /// that `ParseBackend` accepts (Azure, GCS) is refused by the storage
 /// constructor before any request, and no error text holds the endpoint's
 /// credentials; S3-like schemes refuse it while parsing.
 #[test]
 fn test_malformed_endpoint_does_not_leak_credentials() {
-    for (scheme, reject_during_parse) in [("azure", false), ("gcs", false), ("s3", true), ("ks3", true), ("oss", true)] {
+    for (scheme, reject_during_parse) in [
+        ("azure", false),
+        ("gcs", false),
+        ("s3", true),
+        ("ks3", true),
+        ("oss", true),
+    ] {
         for endpoint in [
             "https://FAKE_USER:FAKE_PASS@host/path%zz?sig=FAKE_SIGNATURE",
             "https://FAKE_USER:FAKE_PASS@host:badport/path?sig=FAKE_SIGNATURE",
@@ -1050,7 +1123,10 @@ fn test_malformed_endpoint_does_not_leak_credentials() {
             } else {
                 let backend = parsed.unwrap_or_else(|err| panic!("{scheme}: {err}"));
                 let ctx = tidb_gocontext::Context::background();
-                let opts = crate::storeapi::Options { no_credentials: true, ..Default::default() };
+                let opts = crate::storeapi::Options {
+                    no_credentials: true,
+                    ..Default::default()
+                };
                 match crate::new(&ctx, &backend, Some(&opts)) {
                     Ok(_) => panic!("{scheme}: a malformed endpoint built a storage"),
                     Err(err) => err.to_string(),
@@ -1059,7 +1135,10 @@ fn test_malformed_endpoint_does_not_leak_credentials() {
             for secret in ["FAKE_USER", "FAKE_PASS", "FAKE_SIGNATURE", "FAKE_SAS"] {
                 assert!(!err.contains(secret), "{scheme} {endpoint:?}: {err}");
             }
-            assert!(err.contains("ErrStorageInvalidConfig"), "{scheme} {endpoint:?}: {err}");
+            assert!(
+                err.contains("ErrStorageInvalidConfig"),
+                "{scheme} {endpoint:?}: {err}"
+            );
         }
     }
 }
@@ -1071,7 +1150,13 @@ fn test_malformed_endpoint_does_not_leak_credentials() {
 #[test]
 fn test_malformed_s3_backend_does_not_leak_credentials() {
     use tidb_proto::backup::{storage_backend::Backend, StorageBackend, S3};
-    for provider in ["", "aws", "minio", tidb_objstore_s3like::KS3_SDK_PROVIDER, tidb_objstore_s3like::OSS_PROVIDER] {
+    for provider in [
+        "",
+        "aws",
+        "minio",
+        tidb_objstore_s3like::KS3_SDK_PROVIDER,
+        tidb_objstore_s3like::OSS_PROVIDER,
+    ] {
         for endpoint in [
             "https://FAKE_USER:FAKE_PASS@host/path%zz?sig=FAKE_SIGNATURE",
             "https://FAKE_USER:FAKE_PASS@host:badport/path?sig=FAKE_SIGNATURE",
@@ -1087,18 +1172,32 @@ fn test_malformed_s3_backend_does_not_leak_credentials() {
                 force_path_style: true,
                 ..Default::default()
             };
-            let backend = StorageBackend { backend: Some(Backend::S3(s3)) };
+            let backend = StorageBackend {
+                backend: Some(Backend::S3(s3)),
+            };
             let original = backend.clone();
             let ctx = tidb_gocontext::Context::background();
             let err = match crate::new(&ctx, &backend, Some(&crate::storeapi::Options::default())) {
                 Ok(_) => panic!("{provider:?}: a malformed endpoint built a storage"),
                 Err(err) => err.to_string(),
             };
-            for secret in ["FAKE_USER", "FAKE_PASS", "FAKE_SIGNATURE", "FAKE_ACCESS_KEY", "FAKE_SECRET_KEY"] {
+            for secret in [
+                "FAKE_USER",
+                "FAKE_PASS",
+                "FAKE_SIGNATURE",
+                "FAKE_ACCESS_KEY",
+                "FAKE_SECRET_KEY",
+            ] {
                 assert!(!err.contains(secret), "{provider:?} {endpoint:?}: {err}");
             }
-            assert!(err.contains("ErrStorageInvalidConfig"), "{provider:?} {endpoint:?}: {err}");
-            assert_eq!(original, backend, "invalid configuration must not mutate the backend");
+            assert!(
+                err.contains("ErrStorageInvalidConfig"),
+                "{provider:?} {endpoint:?}: {err}"
+            );
+            assert_eq!(
+                original, backend,
+                "invalid configuration must not mutate the backend"
+            );
         }
     }
 }
@@ -1106,8 +1205,19 @@ fn test_malformed_s3_backend_does_not_leak_credentials() {
 // Go 216168c78f8 (`TestIsS3Like`).
 #[test]
 fn is_s3_like_names_every_s3_like_scheme() {
-    for (raw, want) in [("s3://b/p", true), ("ks3://b/p", true), ("oss://b/p", true), ("tos://b/p", true), ("gcs://b/p", false), ("local:///p", false)] {
-        assert_eq!(crate::is_s3_like(&crate::parse_raw_url(raw).unwrap()), want, "{raw}");
+    for (raw, want) in [
+        ("s3://b/p", true),
+        ("ks3://b/p", true),
+        ("oss://b/p", true),
+        ("tos://b/p", true),
+        ("gcs://b/p", false),
+        ("local:///p", false),
+    ] {
+        assert_eq!(
+            crate::is_s3_like(&crate::parse_raw_url(raw).unwrap()),
+            want,
+            "{raw}"
+        );
     }
 }
 

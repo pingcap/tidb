@@ -140,7 +140,11 @@ fn new_slow_query_cache() -> SlowQueryCache {
 }
 
 /// Go `newSlowQueryCacheWithLimits`.
-fn new_slow_query_cache_with_limits(capacity: usize, max_mem: i64, write_chan_size: usize) -> SlowQueryCache {
+fn new_slow_query_cache_with_limits(
+    capacity: usize,
+    max_mem: i64,
+    write_chan_size: usize,
+) -> SlowQueryCache {
     let (write_tx, write_rx) = bounded(write_chan_size);
     let (read_tx, read_rx) = bounded(SLOW_QUERY_CACHE_READ_CHAN_SIZE);
     SlowQueryCache {
@@ -191,7 +195,11 @@ impl SlowQueryCache {
             return;
         }
         let (stop_tx, stop_rx) = bounded::<()>(0);
-        let (state, read_rx, write_rx) = (Arc::clone(&self.state), self.read_rx.clone(), self.write_rx.clone());
+        let (state, read_rx, write_rx) = (
+            Arc::clone(&self.state),
+            self.read_rx.clone(),
+            self.write_rx.clone(),
+        );
         let handle = std::thread::Builder::new()
             .name("slow-query-cache".into())
             .spawn(move || run(&state, &read_rx, &write_rx, &stop_rx))
@@ -206,7 +214,11 @@ impl SlowQueryCache {
         if !self.check_running() {
             return;
         }
-        let worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         if let Some((stop_tx, handle)) = worker {
             drop(stop_tx);
             let _ = handle.join();
@@ -243,7 +255,9 @@ impl SlowQueryCache {
         }
         let len = keys.len();
         let (done, values) = bounded(1);
-        self.read_tx.send(SlowQueryCacheReadTask { keys, done }).ok()?;
+        self.read_tx
+            .send(SlowQueryCacheReadTask { keys, done })
+            .ok()?;
         // A worker that panicked mid-read restarts; Go's reader then sees the
         // zero values its task still held.
         Some(values.recv().unwrap_or_else(|_| vec![String::new(); len]))
@@ -363,7 +377,10 @@ impl SlowQueryCacheState {
         // it. The map always refers to the latest insert and is not part of
         // `memory_usage`. `handle_write` has already charged this statement.
         self.locations.insert(key.clone(), self.slow_queries.len());
-        self.slow_queries.push(SlowQuery { key, unredacted_sql: sql });
+        self.slow_queries.push(SlowQuery {
+            key,
+            unredacted_sql: sql,
+        });
     }
 
     fn overwrite(&mut self, key: SlowQueryKey, sql: String) {
@@ -375,7 +392,10 @@ impl SlowQueryCacheState {
             self.locations.remove(old_key);
         }
         self.locations.insert(key.clone(), index);
-        self.slow_queries[index] = SlowQuery { key, unredacted_sql: sql };
+        self.slow_queries[index] = SlowQuery {
+            key,
+            unredacted_sql: sql,
+        };
         self.advance_write_pos();
     }
 
@@ -383,7 +403,8 @@ impl SlowQueryCacheState {
     /// overwritten. The index map is not included.
     fn get_replacement_delta(&self, index: usize, key: &SlowQueryKey, sql: &str) -> i64 {
         let old = &self.slow_queries[index];
-        get_slow_query_value_mem_usage(key, sql) - get_slow_query_value_mem_usage(&old.key, &old.unredacted_sql)
+        get_slow_query_value_mem_usage(key, sql)
+            - get_slow_query_value_mem_usage(&old.key, &old.unredacted_sql)
     }
 
     fn advance_write_pos(&mut self) {
@@ -452,11 +473,17 @@ mod tests {
     // node has no diagnostic mode, and the lookup takes no context.
 
     fn handle_write(cache: &SlowQueryCache, key: &SlowQueryKey, sql: &str) {
-        cache.lock().handle_write(SlowQueryCacheWriteTask { key: key.clone(), sql: sql.to_owned() });
+        cache.lock().handle_write(SlowQueryCacheWriteTask {
+            key: key.clone(),
+            sql: sql.to_owned(),
+        });
     }
 
     fn task(key: &SlowQueryKey, sql: &str) -> SlowQueryCacheWriteTask {
-        SlowQueryCacheWriteTask { key: key.clone(), sql: sql.to_owned() }
+        SlowQueryCacheWriteTask {
+            key: key.clone(),
+            sql: sql.to_owned(),
+        }
     }
 
     /// Go `lookupSlowQueryCache`.
@@ -498,7 +525,8 @@ mod tests {
         let key = slow_query_key_of(123, 1.25, "0123456789abcdef");
         handle_write(&cache, &key, "select 123;");
 
-        let values = lookup_slow_query_cache(&cache, &[&key, &slow_query_key_of(456, 2.5, "another")]);
+        let values =
+            lookup_slow_query_cache(&cache, &[&key, &slow_query_key_of(456, 2.5, "another")]);
         assert_eq!(values, ["select 123;", ""]);
         assert_eq!(key.digest, "0123456789");
     }
@@ -514,7 +542,8 @@ mod tests {
         // Both values stay. The index map is not charged.
         assert_eq!(
             memory_usage(&cache),
-            get_slow_query_value_mem_usage(&key, "select 1;") + get_slow_query_value_mem_usage(&key, "select 2;")
+            get_slow_query_value_mem_usage(&key, "select 1;")
+                + get_slow_query_value_mem_usage(&key, "select 2;")
         );
     }
 
@@ -536,7 +565,10 @@ mod tests {
 
         assert_eq!(cache.lock().slow_queries.len(), SLOW_QUERY_CACHE_CAPACITY);
         assert_eq!(cache.lock().write_pos, 0);
-        assert_eq!(lookup_slow_query_cache(&cache, &[&slow_query_key_of(0, 1.0, "0")])[0], "x");
+        assert_eq!(
+            lookup_slow_query_cache(&cache, &[&slow_query_key_of(0, 1.0, "0")])[0],
+            "x"
+        );
 
         let new_key = slow_query_key_of(
             SLOW_QUERY_CACHE_CAPACITY as u64,
@@ -544,7 +576,10 @@ mod tests {
             &SLOW_QUERY_CACHE_CAPACITY.to_string(),
         );
         handle_write(&cache, &new_key, "new");
-        assert_eq!(lookup_slow_query_cache(&cache, &[&slow_query_key_of(0, 1.0, "0")])[0], "");
+        assert_eq!(
+            lookup_slow_query_cache(&cache, &[&slow_query_key_of(0, 1.0, "0")])[0],
+            ""
+        );
         assert_eq!(lookup_slow_query_cache(&cache, &[&new_key])[0], "new");
         assert_eq!(cache.lock().write_pos, 1);
     }
@@ -557,10 +592,10 @@ mod tests {
         let dropped_key = slow_query_key_of(4, 1.0, "dropped");
         let (first_sql, second_sql, third_sql) = ("12345", "12345", "123456");
         let dropped_sql = "123456789012";
-        let two_entries =
-            get_slow_query_value_mem_usage(&first, first_sql) + get_slow_query_value_mem_usage(&second, second_sql);
-        let after_third =
-            get_slow_query_value_mem_usage(&second, second_sql) + get_slow_query_value_mem_usage(&third, third_sql);
+        let two_entries = get_slow_query_value_mem_usage(&first, first_sql)
+            + get_slow_query_value_mem_usage(&second, second_sql);
+        let after_third = get_slow_query_value_mem_usage(&second, second_sql)
+            + get_slow_query_value_mem_usage(&third, third_sql);
         let after_dropped = get_slow_query_value_mem_usage(&third, third_sql)
             + get_slow_query_value_mem_usage(&dropped_key, dropped_sql);
         assert!(after_dropped > after_third);
@@ -576,7 +611,10 @@ mod tests {
         assert_eq!(cache.lock().slow_queries.len(), 2);
         assert_eq!(cache.lock().capacity, 4);
         assert!(cache.lock().frozen);
-        assert_eq!(lookup_slow_query_cache(&cache, &[&first, &second, &third]), ["", second_sql, third_sql]);
+        assert_eq!(
+            lookup_slow_query_cache(&cache, &[&first, &second, &third]),
+            ["", second_sql, third_sql]
+        );
 
         // Replacing the next slot would pass the frozen ceiling, so the SQL
         // is discarded.
@@ -601,7 +639,11 @@ mod tests {
         let keys: Vec<SlowQueryKey> = (0..sqls.len())
             .map(|i| slow_query_key_of(i as u64 + 1, 1.0, &char::from(b'A' + i as u8).to_string()))
             .collect();
-        let mem: Vec<i64> = keys.iter().zip(sqls).map(|(key, sql)| get_slow_query_value_mem_usage(key, sql)).collect();
+        let mem: Vec<i64> = keys
+            .iter()
+            .zip(sqls)
+            .map(|(key, sql)| get_slow_query_value_mem_usage(key, sql))
+            .collect();
         for key in &keys {
             assert_eq!(key.digest.len(), 1);
         }
@@ -615,7 +657,10 @@ mod tests {
         assert!(!short_cache.lock().frozen);
         assert_eq!(short_cache.lock().slow_queries.len(), 2);
         assert_eq!(short_cache.lock().write_pos, 0);
-        assert_eq!(lookup_slow_query_cache(&short_cache, &[&keys[0], &keys[1]]), [sqls[0], sqls[1]]);
+        assert_eq!(
+            lookup_slow_query_cache(&short_cache, &[&keys[0], &keys[1]]),
+            [sqls[0], sqls[1]]
+        );
 
         write_at(2);
         assert!(short_cache.lock().frozen);
@@ -637,7 +682,10 @@ mod tests {
         assert_eq!(short_cache.lock().write_pos, 1);
         assert_eq!(memory_usage(&short_cache), mem[5] + mem[6]);
         let all: Vec<&SlowQueryKey> = keys.iter().collect();
-        assert_eq!(lookup_slow_query_cache(&short_cache, &all), ["", "", "", "", "", sqls[5], sqls[6]]);
+        assert_eq!(
+            lookup_slow_query_cache(&short_cache, &all),
+            ["", "", "", "", "", sqls[5], sqls[6]]
+        );
     }
 
     #[test]
@@ -645,24 +693,31 @@ mod tests {
         let key = slow_query_key_of(1, 1.0, "0123456789zzz");
         let other = slow_query_key_of(2, 1.0, "other-digest");
         let (older_sql, latest_sql, other_sql) = ("0123456789", "abcdefghij", "12345");
-        let two_copies =
-            get_slow_query_value_mem_usage(&key, older_sql) + get_slow_query_value_mem_usage(&key, latest_sql);
-        let after_other =
-            get_slow_query_value_mem_usage(&key, latest_sql) + get_slow_query_value_mem_usage(&other, other_sql);
+        let two_copies = get_slow_query_value_mem_usage(&key, older_sql)
+            + get_slow_query_value_mem_usage(&key, latest_sql);
+        let after_other = get_slow_query_value_mem_usage(&key, latest_sql)
+            + get_slow_query_value_mem_usage(&other, other_sql);
         let cache = new_slow_query_cache_with_limits(4, two_copies, 8);
         handle_write(&cache, &key, older_sql);
         handle_write(&cache, &key, latest_sql);
         handle_write(&cache, &other, other_sql);
 
-        assert_eq!(lookup_slow_query_cache(&cache, &[&key, &other]), [latest_sql, other_sql]);
+        assert_eq!(
+            lookup_slow_query_cache(&cache, &[&key, &other]),
+            [latest_sql, other_sql]
+        );
         assert_eq!(memory_usage(&cache), after_other);
 
         let replacement = slow_query_key_of(3, 1.0, "replacement");
         handle_write(&cache, &replacement, other_sql);
-        assert_eq!(lookup_slow_query_cache(&cache, &[&key, &other, &replacement]), ["", other_sql, other_sql]);
+        assert_eq!(
+            lookup_slow_query_cache(&cache, &[&key, &other, &replacement]),
+            ["", other_sql, other_sql]
+        );
         assert_eq!(
             memory_usage(&cache),
-            get_slow_query_value_mem_usage(&other, other_sql) + get_slow_query_value_mem_usage(&replacement, other_sql)
+            get_slow_query_value_mem_usage(&other, other_sql)
+                + get_slow_query_value_mem_usage(&replacement, other_sql)
         );
     }
 
@@ -718,7 +773,8 @@ mod tests {
         let _started = start_slow_query_cache_for_test(&cache);
         eventually(|| {
             let got = cache.get_unredacted_queries(vec![first.clone(), second.clone()]);
-            cache.write_tx.is_empty() && got.as_deref() == Some(&[first_sql.clone(), second_sql.clone()][..])
+            cache.write_tx.is_empty()
+                && got.as_deref() == Some(&[first_sql.clone(), second_sql.clone()][..])
         });
         assert_eq!(memory_usage(&cache), first_mem + second_mem);
 
@@ -728,11 +784,19 @@ mod tests {
         let extra_sql = "x";
         assert!(cache.try_to_cache(task(&extra_key, extra_sql)));
         eventually(|| {
-            let got = cache.get_unredacted_queries(vec![first.clone(), second.clone(), extra_key.clone()]);
+            let got = cache.get_unredacted_queries(vec![
+                first.clone(),
+                second.clone(),
+                extra_key.clone(),
+            ]);
             cache.write_tx.is_empty()
-                && got.as_deref() == Some(&[String::new(), second_sql.clone(), extra_sql.to_owned()][..])
+                && got.as_deref()
+                    == Some(&[String::new(), second_sql.clone(), extra_sql.to_owned()][..])
         });
-        assert_eq!(memory_usage(&cache), second_mem + get_slow_query_value_mem_usage(&extra_key, extra_sql));
+        assert_eq!(
+            memory_usage(&cache),
+            second_mem + get_slow_query_value_mem_usage(&extra_key, extra_sql)
+        );
         assert!(cache.lock().frozen);
 
         // One statement larger than the whole budget is queued, then
@@ -747,7 +811,9 @@ mod tests {
         let _dropped_started = start_slow_query_cache_for_test(&dropped);
         eventually(|| {
             let got = dropped.get_unredacted_queries(vec![dropped_key.clone()]);
-            dropped.write_tx.is_empty() && got.as_deref() == Some(&[String::new()][..]) && memory_usage(&dropped) == 0
+            dropped.write_tx.is_empty()
+                && got.as_deref() == Some(&[String::new()][..])
+                && memory_usage(&dropped) == 0
         });
 
         // Capacity evicts the older statement. Bytes are charged only when
@@ -765,7 +831,8 @@ mod tests {
         let _ring_started = start_slow_query_cache_for_test(&ring);
         eventually(|| {
             let got = ring.get_unredacted_queries(vec![older.clone(), newer.clone()]);
-            ring.write_tx.is_empty() && got.as_deref() == Some(&[String::new(), newer_sql.to_owned()][..])
+            ring.write_tx.is_empty()
+                && got.as_deref() == Some(&[String::new(), newer_sql.to_owned()][..])
         });
         assert_eq!(memory_usage(&ring), newer_mem);
     }
@@ -777,12 +844,17 @@ mod tests {
         // An empty cache still answers through the worker: one empty string
         // per key.
         let missing = slow_query_key_of(1, 1.0, "missing");
-        assert_eq!(cache.get_unredacted_queries(vec![missing]), Some(vec![String::new()]));
+        assert_eq!(
+            cache.get_unredacted_queries(vec![missing]),
+            Some(vec![String::new()])
+        );
         assert!(cache.read_tx.is_empty());
 
         let key = slow_query_key_of(7, 1.5, "0123456789abcdef");
         cache.put_into_cache(key.clone(), "select 1;".to_owned());
-        eventually(|| cache.get_unredacted_queries(vec![key.clone()]) == Some(vec!["select 1;".to_owned()]));
+        eventually(|| {
+            cache.get_unredacted_queries(vec![key.clone()]) == Some(vec!["select 1;".to_owned()])
+        });
     }
 
     #[test]

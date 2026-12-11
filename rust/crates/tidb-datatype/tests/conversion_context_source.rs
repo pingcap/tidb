@@ -17,8 +17,11 @@
 
 use std::sync::Mutex;
 
-use tidb_datatype::{parse_hex_str, ConversionContext, ConversionFlags, ConversionLocation, DEFAULT_STATEMENT_FLAGS, STRICT_FLAGS};
 use tidb_context::ConversionWarningAppender;
+use tidb_datatype::{
+    parse_hex_str, ConversionContext, ConversionFlags, ConversionLocation, DEFAULT_STATEMENT_FLAGS,
+    STRICT_FLAGS,
+};
 use tidb_terror::{TerrorClass, TerrorError};
 
 #[derive(Default)]

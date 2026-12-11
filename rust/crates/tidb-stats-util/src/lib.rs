@@ -192,13 +192,18 @@ impl Serialize for JsonColumn {
     }
 }
 
-const BASE64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /// Go `encoding/json`'s `[]byte` form: standard padded base64.
 fn base64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
         for i in 0..4 {
             if i <= chunk.len() {
@@ -227,12 +232,18 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
                     padding += 1;
                     0
                 }
-                _ if padding > 0 => return Err(format!("illegal base64 data at input byte {}", index * 4 + offset)),
+                _ if padding > 0 => {
+                    return Err(format!(
+                        "illegal base64 data at input byte {}",
+                        index * 4 + offset
+                    ))
+                }
                 _ => BASE64_ALPHABET
                     .iter()
                     .position(|&a| a == c)
-                    .ok_or_else(|| format!("illegal base64 data at input byte {}", index * 4 + offset))?
-                    as u32,
+                    .ok_or_else(|| {
+                        format!("illegal base64 data at input byte {}", index * 4 + offset)
+                    })? as u32,
             };
             n = (n << 6) | value;
         }
@@ -503,7 +514,13 @@ mod tests {
 
     #[test]
     fn base64_lengths_count_the_final_two_padding_bytes() {
-        for (text, len) in [("", 0), ("YQ==", 1), ("YWI=", 2), ("YWJj", 3), ("AAAA====", 4)] {
+        for (text, len) in [
+            ("", 0),
+            ("YQ==", 1),
+            ("YWI=", 2),
+            ("YWJj", 3),
+            ("AAAA====", 4),
+        ] {
             assert_eq!(base64_decoded_len(text), len);
         }
     }

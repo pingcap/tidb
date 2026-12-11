@@ -9,8 +9,8 @@
 
 use crate::cluster_ddl_source::plan_ddl;
 use crate::fixture_ddl::{DdlPlan, FixtureDdl};
-use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_context::WarningLevel;
+use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_meta::key;
 
 // The fixture helpers stay with the file that owns the bootstrap; the
@@ -51,7 +51,10 @@ fn alter_table_comment_replaces_the_stored_comment() {
     // Go clears the comment rather than refusing the empty form.
     let write = plan(&mut store, "ALTER TABLE u6.t COMMENT=''", 300);
     apply(&mut store, &write);
-    assert_eq!(stored_table(&write, table_id)["comment"], serde_json::json!(""));
+    assert_eq!(
+        stored_table(&write, table_id)["comment"],
+        serde_json::json!("")
+    );
 }
 
 /// Go `onRebaseAutoID` over `autoid.AutoIncrementType`, plus the
@@ -96,8 +99,16 @@ fn rebase_auto_increment_moves_the_counter_and_floors_without_force() {
     // recorded base and the counter therefore stay put.
     let write = plan(&mut store, "ALTER TABLE u6.t AUTO_INCREMENT = 10", 300);
     assert_eq!(
-        write.warnings.iter().map(tidb_context::SqlWarn::parts).collect::<Vec<_>>(),
-        vec![(WarningLevel::Warning, 1105, "Can't reset AUTO_INCREMENT to 10 without FORCE option, using 500 instead".to_owned())]
+        write
+            .warnings
+            .iter()
+            .map(tidb_context::SqlWarn::parts)
+            .collect::<Vec<_>>(),
+        vec![(
+            WarningLevel::Warning,
+            1105,
+            "Can't reset AUTO_INCREMENT to 10 without FORCE option, using 500 instead".to_owned()
+        )]
     );
     apply(&mut store, &write);
     assert_eq!(
@@ -107,7 +118,11 @@ fn rebase_auto_increment_moves_the_counter_and_floors_without_force() {
     assert_eq!(counter(&store), Some(499));
 
     // FORCE sets it exactly, backwards, and raises no warning.
-    let write = plan(&mut store, "ALTER TABLE u6.t FORCE AUTO_INCREMENT = 10", 400);
+    let write = plan(
+        &mut store,
+        "ALTER TABLE u6.t FORCE AUTO_INCREMENT = 10",
+        400,
+    );
     assert!(write.warnings.is_empty(), "FORCE does what it was told");
     apply(&mut store, &write);
     assert_eq!(
@@ -170,9 +185,13 @@ fn engine_attribute_resolves_table_and_partition_storage_classes() {
         vec![serde_json::json!("STANDARD"), serde_json::json!("IA")]
     );
 
-    let error = plan_ddl(&mut store, &statement("ALTER TABLE u6.t STORAGE_CLASS = 'AI'"), 900)
-        .expect_err("an unknown tier is refused")
-        .to_sql_error();
+    let error = plan_ddl(
+        &mut store,
+        &statement("ALTER TABLE u6.t STORAGE_CLASS = 'AI'"),
+        900,
+    )
+    .expect_err("an unknown tier is refused")
+    .to_sql_error();
     assert_eq!(error.code, 8271, "{error:?}");
     assert!(
         error.message.contains("invalid storage class tier: AI"),
@@ -199,16 +218,13 @@ fn accepted_no_op_alters_publish_nothing_and_order_by_warns_under_a_primary_key(
     let write = plan(&mut store, "CREATE TABLE u6.bare (v BIGINT)", 200);
     apply(&mut store, &write);
 
-    let satisfied = |store: &mut MetaStore, sql: &str, ts: u64| match plan_ddl(
-        store,
-        &statement(sql),
-        ts,
-    )
-    .expect("the statement plans")
-    {
-        DdlPlan::AlreadySatisfied { detail, warnings } => (detail, warnings),
-        DdlPlan::Write(_) => panic!("`{sql}` must publish nothing"),
-    };
+    let satisfied =
+        |store: &mut MetaStore, sql: &str, ts: u64| match plan_ddl(store, &statement(sql), ts)
+            .expect("the statement plans")
+        {
+            DdlPlan::AlreadySatisfied { detail, warnings } => (detail, warnings),
+            DdlPlan::Write(_) => panic!("`{sql}` must publish nothing"),
+        };
 
     for (offset, sql) in [
         "ALTER TABLE u6.keyed ENGINE = InnoDB",
@@ -223,8 +239,16 @@ fn accepted_no_op_alters_publish_nothing_and_order_by_warns_under_a_primary_key(
 
     let (_, warnings) = satisfied(&mut store, "ALTER TABLE u6.keyed ORDER BY v", 400);
     assert_eq!(
-        warnings.iter().map(tidb_context::SqlWarn::parts).collect::<Vec<_>>(),
-        vec![(WarningLevel::Warning, 1105, "ORDER BY ignored as there is a user-defined clustered index in the table 'keyed'".to_owned())]
+        warnings
+            .iter()
+            .map(tidb_context::SqlWarn::parts)
+            .collect::<Vec<_>>(),
+        vec![(
+            WarningLevel::Warning,
+            1105,
+            "ORDER BY ignored as there is a user-defined clustered index in the table 'keyed'"
+                .to_owned()
+        )]
     );
 
     // No primary key column, so Go raises nothing at all.
@@ -265,14 +289,22 @@ fn set_and_drop_column_default_rewrite_the_stored_column() {
             .clone()
     };
 
-    let write = plan(&mut store, "ALTER TABLE u6.t ALTER COLUMN a SET DEFAULT 7", 200);
+    let write = plan(
+        &mut store,
+        "ALTER TABLE u6.t ALTER COLUMN a SET DEFAULT 7",
+        200,
+    );
     apply(&mut store, &write);
     let column = column_of(&write, "a");
     assert_eq!(column["default"], serde_json::json!("7"));
 
     // Go stores no value and marks the column, which is what makes a later
     // omitted INSERT report 1364 under strict mode.
-    let write = plan(&mut store, "ALTER TABLE u6.t ALTER COLUMN a DROP DEFAULT", 300);
+    let write = plan(
+        &mut store,
+        "ALTER TABLE u6.t ALTER COLUMN a DROP DEFAULT",
+        300,
+    );
     apply(&mut store, &write);
     let column = column_of(&write, "a");
     assert_eq!(column["default"], serde_json::json!(null));
@@ -334,7 +366,11 @@ fn rename_index_rewrites_the_name_and_rejects_a_collision() {
             .collect::<Vec<_>>()
     };
 
-    let write = plan(&mut store, "ALTER TABLE u6.t RENAME INDEX ia TO renamed", 200);
+    let write = plan(
+        &mut store,
+        "ALTER TABLE u6.t RENAME INDEX ia TO renamed",
+        200,
+    );
     apply(&mut store, &write);
     assert_eq!(names(&write), ["renamed", "ib"]);
 
@@ -409,7 +445,11 @@ fn alter_database_charset_settles_the_pair_and_no_ops_when_already_true() {
     assert_eq!(database["collate"], serde_json::json!("latin1_bin"));
 
     // COLLATE alone settles the charset it belongs to.
-    let write = plan(&mut store, "ALTER DATABASE u6 COLLATE utf8mb4_general_ci", 300);
+    let write = plan(
+        &mut store,
+        "ALTER DATABASE u6 COLLATE utf8mb4_general_ci",
+        300,
+    );
     apply(&mut store, &write);
     let database = stored_database(&write);
     assert_eq!(database["charset"], serde_json::json!("utf8mb4"));
@@ -423,7 +463,10 @@ fn alter_database_charset_settles_the_pair_and_no_ops_when_already_true() {
     .expect("an already-satisfied charset plans")
     {
         DdlPlan::AlreadySatisfied { detail, .. } => {
-            assert!(detail.contains("is already utf8mb4/utf8mb4_general_ci"), "{detail}");
+            assert!(
+                detail.contains("is already utf8mb4/utf8mb4_general_ci"),
+                "{detail}"
+            );
         }
         DdlPlan::Write(_) => panic!("a no-op charset must publish nothing"),
     }
@@ -575,7 +618,10 @@ fn convert_to_character_set_rewrites_columns_and_refuses_a_narrowing() {
     .expect("an already-satisfied conversion plans")
     {
         DdlPlan::AlreadySatisfied { detail, .. } => {
-            assert!(detail.contains("is already utf8mb4/utf8mb4_bin"), "{detail}");
+            assert!(
+                detail.contains("is already utf8mb4/utf8mb4_bin"),
+                "{detail}"
+            );
         }
         DdlPlan::Write(_) => panic!("a no-op conversion must publish nothing"),
     }
@@ -661,7 +707,9 @@ fn create_table_like_copies_the_definition_and_resets_the_identity() {
     let view = tidb_model::TableInfo {
         name: tidb_ast::CiString::new("v"),
         state: tidb_model::SchemaState::PUBLIC,
-        view: Some(tidb_model::GoShared::new(tidb_model::table::ViewInfo::default())),
+        view: Some(tidb_model::GoShared::new(
+            tidb_model::table::ViewInfo::default(),
+        )),
         ..tidb_model::TableInfo::default()
     };
     let ddl = FixtureDdl::new(&mut store, 300);
@@ -686,8 +734,12 @@ fn create_table_like_copies_the_definition_and_resets_the_identity() {
     );
 
     // The new name still collides the ordinary way.
-    let error = plan_ddl(&mut store, &statement("CREATE TABLE u6.cp LIKE u6.src"), 500)
-        .expect_err("an existing name is refused");
+    let error = plan_ddl(
+        &mut store,
+        &statement("CREATE TABLE u6.cp LIKE u6.src"),
+        500,
+    )
+    .expect_err("an existing name is refused");
     assert!(
         error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS)
             && error.to_string().contains("u6.cp"),
@@ -730,9 +782,9 @@ fn drop_primary_key_refuses_a_clustered_one_and_drops_a_nonclustered_one() {
         DdlPlanError::Admission(ref admission) => {
             assert_eq!(admission.code, 8200, "{admission:?}");
             assert!(
-                admission
-                    .reason
-                    .contains("Unsupported drop primary key when the table is using clustered index"),
+                admission.reason.contains(
+                    "Unsupported drop primary key when the table is using clustered index"
+                ),
                 "{admission:?}"
             );
         }
@@ -741,7 +793,11 @@ fn drop_primary_key_refuses_a_clustered_one_and_drops_a_nonclustered_one() {
 
     // No primary key at all is Go's ErrCantDropFieldOrKey, the same 1091
     // DROP INDEX answers for a name that is not there.
-    let write = plan(&mut store, "CREATE TABLE u6.bare (id BIGINT, v BIGINT)", 300);
+    let write = plan(
+        &mut store,
+        "CREATE TABLE u6.bare (id BIGINT, v BIGINT)",
+        300,
+    );
     apply(&mut store, &write);
     let error = plan_ddl(
         &mut store,
@@ -826,8 +882,6 @@ fn a_missing_table_is_1146_everywhere_except_drop_table() {
         (error.code, error.message.as_str()),
         (1051, "Unknown table 'u6.nosuch'")
     );
-
-
 }
 
 /// A `DATETIME(n) DEFAULT CURRENT_TIMESTAMP(n)` column must produce a
@@ -970,7 +1024,8 @@ fn rename_owner_batch_self_reference_and_moved_child_share_publication() {
             .table_info_by_name("u6", "child")
             .unwrap()
             .1
-            .read().foreign_keys
+            .read()
+            .foreign_keys
             .get(0)
             .unwrap()
             .read()
@@ -981,7 +1036,8 @@ fn rename_owner_batch_self_reference_and_moved_child_share_publication() {
     );
     apply(&mut store, &write);
     let reloaded =
-        tidb_infoschema_issyncer::catalog_reload::reload_cluster_catalog(&mut store, &before, None).unwrap();
+        tidb_infoschema_issyncer::catalog_reload::reload_cluster_catalog(&mut store, &before, None)
+            .unwrap();
     let peer = reloaded.catalog().unwrap();
     assert!(peer.table_info_by_name("u6", "parent").is_none());
     assert!(peer.table_info_by_name("u6", "child").is_none());

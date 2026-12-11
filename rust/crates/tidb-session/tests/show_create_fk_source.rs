@@ -44,6 +44,9 @@ fn show_create_carries_the_fk_definition() {
     setup(&mut session);
 
     let shown = strings(&mut session, "show create table c");
-    assert!(shown.contains("CONSTRAINT `fk_pa` FOREIGN KEY (`pa`) REFERENCES `p` (`a`)"), "{shown}");
+    assert!(
+        shown.contains("CONSTRAINT `fk_pa` FOREIGN KEY (`pa`) REFERENCES `p` (`a`)"),
+        "{shown}"
+    );
     assert!(shown.contains("ON DELETE CASCADE"), "{shown}");
 }

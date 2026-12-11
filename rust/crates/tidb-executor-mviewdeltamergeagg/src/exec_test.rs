@@ -26,7 +26,9 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_expression_aggregation::{names, AggFuncDesc, AggFunctionMode, BaseFuncDesc};
 
-use crate::exec::{ChunkResult, Exec, Mapping, MergeRuntimeStats, MergeWriterStats, ResultWriter, RowOpType};
+use crate::exec::{
+    ChunkResult, Exec, Mapping, MergeRuntimeStats, MergeWriterStats, ResultWriter, RowOpType,
+};
 use crate::merge::error_text;
 
 /// Go `mockSource`: hands out its chunks, then nothing.
@@ -38,8 +40,16 @@ struct MockSource {
 
 /// Go `newMockSource`.
 fn new_mock_source(fts: &[FieldType], chks: Vec<Chunk>) -> Box<dyn Executor> {
-    let cols = fts.iter().enumerate().map(|(i, ft)| tidb_expr::column::Column::new(i as i64 + 1, ft.clone())).collect();
-    Box::new(MockSource { meta: ExecutorMeta::new(Schema::new(cols), 0, 32, 1024), chunks: chks, idx: 0 })
+    let cols = fts
+        .iter()
+        .enumerate()
+        .map(|(i, ft)| tidb_expr::column::Column::new(i as i64 + 1, ft.clone()))
+        .collect();
+    Box::new(MockSource {
+        meta: ExecutorMeta::new(Schema::new(cols), 0, 32, 1024),
+        chunks: chks,
+        idx: 0,
+    })
 }
 
 impl Executor for MockSource {
@@ -88,10 +98,18 @@ impl Executor for MockSource {
 struct CollectWriter(Arc<Mutex<Vec<ChunkResult>>>);
 
 impl ResultWriter for CollectWriter {
-    fn write_chunk(&mut self, result: &ChunkResult, _: &mut MergeWriterStats) -> Result<(), ExecError> {
+    fn write_chunk(
+        &mut self,
+        result: &ChunkResult,
+        _: &mut MergeWriterStats,
+    ) -> Result<(), ExecError> {
         self.0.lock().unwrap().push(ChunkResult {
             input: result.input.copy_construct(),
-            computed_cols: result.computed_cols.iter().map(|col| col.as_ref().map(|c| c.copy_construct())).collect(),
+            computed_cols: result
+                .computed_cols
+                .iter()
+                .map(|col| col.as_ref().map(|c| c.copy_construct()))
+                .collect(),
             row_ops: result.row_ops.clone(),
             update_touched_bitmap: result.update_touched_bitmap.clone(),
             update_touched_stride: result.update_touched_stride,
@@ -116,12 +134,19 @@ fn agg_desc(name: &str, args: Vec<Expression>) -> AggFuncDesc {
     let ret_type = match name {
         names::COUNT => ft(FieldTypeCode::LongLong),
         _ => match args.first() {
-            Some(Expression::Column(column)) => column.ret_type.clone().unwrap_or_else(|| ft(FieldTypeCode::LongLong)),
+            Some(Expression::Column(column)) => column
+                .ret_type
+                .clone()
+                .unwrap_or_else(|| ft(FieldTypeCode::LongLong)),
             _ => ft(FieldTypeCode::LongLong),
         },
     };
     AggFuncDesc {
-        base: BaseFuncDesc { name: name.to_owned(), args, ret_type },
+        base: BaseFuncDesc {
+            name: name.to_owned(),
+            args,
+            ret_type,
+        },
         mode: AggFunctionMode::Complete,
         has_distinct: false,
         order_by_items: Vec::new(),
@@ -131,7 +156,10 @@ fn agg_desc(name: &str, args: Vec<Expression>) -> AggFuncDesc {
 
 /// Go `COUNT(1)`.
 fn count_star() -> AggFuncDesc {
-    agg_desc(names::COUNT, vec![Expression::Constant(Constant::new_one())])
+    agg_desc(
+        names::COUNT,
+        vec![Expression::Constant(Constant::new_one())],
+    )
 }
 
 /// Go `&expression.Column{Index: index, RetType: tp}`.
@@ -140,7 +168,12 @@ fn col_arg(index: i64, tp: FieldType) -> Expression {
 }
 
 fn mapping(agg: AggFuncDesc, col_id: &[i64], dependency_col_id: &[i64]) -> Mapping {
-    Mapping { agg_func: Some(agg), col_id: col_id.to_vec(), dependency_col_id: dependency_col_id.to_vec(), ..Mapping::default() }
+    Mapping {
+        agg_func: Some(agg),
+        col_id: col_id.to_vec(),
+        dependency_col_id: dependency_col_id.to_vec(),
+        ..Mapping::default()
+    }
 }
 
 /// Go `Open`, `Next` x2, `Close` with `ExecutorConcurrency = 2`; the collected
@@ -187,20 +220,39 @@ fn test_merge_runtime_stats() {
     stats.reader_time = ms(3);
     stats.writer_time = ms(4);
     stats.merge_worker_time = vec![ms(5), ms(7)];
-    stats.writer_detail =
-        MergeWriterStats { chunks: 1, row_ops: 11, noop_rows: 1, insert_rows: 3, update_rows: 5, delete_rows: 2 };
+    stats.writer_detail = MergeWriterStats {
+        chunks: 1,
+        row_ops: 11,
+        noop_rows: 1,
+        insert_rows: 3,
+        update_rows: 5,
+        delete_rows: 2,
+    };
     let mut other = MergeRuntimeStats::new(3);
     other.reader_time = ms(2);
     other.writer_time = ms(1);
     other.merge_worker_time = vec![ms(1), ms(2), ms(9)];
-    other.writer_detail =
-        MergeWriterStats { chunks: 2, row_ops: 9, noop_rows: 2, insert_rows: 1, update_rows: 4, delete_rows: 2 };
+    other.writer_detail = MergeWriterStats {
+        chunks: 2,
+        row_ops: 9,
+        noop_rows: 2,
+        insert_rows: 1,
+        update_rows: 4,
+        delete_rows: 2,
+    };
     stats.merge(&other);
     assert_eq!(ms(5), stats.reader_time);
     assert_eq!(ms(5), stats.writer_time);
     assert_eq!(vec![ms(6), ms(9), ms(9)], stats.merge_worker_time);
     assert_eq!(
-        MergeWriterStats { chunks: 3, row_ops: 20, noop_rows: 3, insert_rows: 4, update_rows: 9, delete_rows: 4 },
+        MergeWriterStats {
+            chunks: 3,
+            row_ops: 20,
+            noop_rows: 3,
+            insert_rows: 4,
+            update_rows: 9,
+            delete_rows: 4
+        },
         stats.writer_detail
     );
     let clone = stats.clone();
@@ -214,7 +266,15 @@ fn test_count_and_nullable_sum() {
     // [4] mv_count(*), [5] mv_sum(b), [6] mv_count(b).
     let ft_int = ft(FieldTypeCode::LongLong);
     let ft_dec = ft(FieldTypeCode::NewDecimal);
-    let fts = vec![ft_int.clone(), ft_dec.clone(), ft_int.clone(), ft_int.clone(), ft_int.clone(), ft_dec.clone(), ft_int.clone()];
+    let fts = vec![
+        ft_int.clone(),
+        ft_dec.clone(),
+        ft_int.clone(),
+        ft_int.clone(),
+        ft_int.clone(),
+        ft_dec.clone(),
+        ft_int.clone(),
+    ];
     let mut chk = Chunk::new_chunk_with_capacity(&fts, 3);
     chk.append_int64(0, 0);
     chk.append_my_decimal(1, &MyDecimal::from_int(-10));
@@ -243,8 +303,16 @@ fn test_count_and_nullable_sum() {
     let mut exec = Exec::new(new_mock_source(&fts, vec![chk]));
     exec.agg_mappings = vec![
         mapping(count_star(), &[4], &[0]),
-        mapping(agg_desc(names::COUNT, vec![col_arg(0, ft_int.clone())]), &[6], &[2]),
-        mapping(agg_desc(names::SUM, vec![col_arg(1, ft_dec.clone())]), &[5], &[1, 6]),
+        mapping(
+            agg_desc(names::COUNT, vec![col_arg(0, ft_int.clone())]),
+            &[6],
+            &[2],
+        ),
+        mapping(
+            agg_desc(names::SUM, vec![col_arg(1, ft_dec.clone())]),
+            &[5],
+            &[1, 6],
+        ),
     ];
     exec.delta_agg_col_count = 3;
     exec.worker_cnt = 2;
@@ -256,7 +324,10 @@ fn test_count_and_nullable_sum() {
         res.row_ops.iter().map(|op| op.tp).collect::<Vec<_>>()
     );
     let count_star_col = res.computed_cols[4].as_ref().unwrap();
-    assert_eq!([1, 0, 2], [0, 1, 2].map(|row| count_star_col.get_int64(row)));
+    assert_eq!(
+        [1, 0, 2],
+        [0, 1, 2].map(|row| count_star_col.get_int64(row))
+    );
     let sum_col = res.computed_cols[5].as_ref().unwrap();
     assert!((0..3).all(|row| sum_col.is_null(row)));
 }
@@ -266,7 +337,13 @@ fn test_count_and_non_null_sum_real() {
     // Schema: [0] delta_count(*), [1] delta_sum(x), [2] group_key, [3] mv_count(*), [4] mv_sum(x).
     let ft_int = ft(FieldTypeCode::LongLong);
     let ft_real = ft(FieldTypeCode::Double);
-    let fts = vec![ft_int.clone(), ft_real.clone(), ft_int.clone(), ft_int.clone(), ft_real.clone()];
+    let fts = vec![
+        ft_int.clone(),
+        ft_real.clone(),
+        ft_int.clone(),
+        ft_int.clone(),
+        ft_real.clone(),
+    ];
     let mut chk = Chunk::new_chunk_with_capacity(&fts, 3);
     chk.append_int64(0, 1);
     chk.append_float64(1, 2.0);
@@ -290,7 +367,13 @@ fn test_count_and_non_null_sum_real() {
     exec.agg_mappings = vec![
         mapping(count_star(), &[3], &[0]),
         mapping(
-            agg_desc(names::SUM, vec![col_arg(1, ft_flags(FieldTypeCode::Double, FieldTypeFlags::NOT_NULL))]),
+            agg_desc(
+                names::SUM,
+                vec![col_arg(
+                    1,
+                    ft_flags(FieldTypeCode::Double, FieldTypeFlags::NOT_NULL),
+                )],
+            ),
             &[4],
             &[1],
         ),
@@ -328,7 +411,13 @@ fn test_reject_sum_unsigned_delta() {
     exec.agg_mappings = vec![
         mapping(count_star(), &[2], &[0]),
         mapping(
-            agg_desc(names::SUM, vec![col_arg(1, ft_flags(FieldTypeCode::LongLong, FieldTypeFlags::NOT_NULL))]),
+            agg_desc(
+                names::SUM,
+                vec![col_arg(
+                    1,
+                    ft_flags(FieldTypeCode::LongLong, FieldTypeFlags::NOT_NULL),
+                )],
+            ),
             &[3],
             &[1],
         ),
@@ -345,7 +434,11 @@ fn test_reject_nullable_sum_count_dependency_from_delta() {
     let mut exec = Exec::new(new_mock_source(&fts, Vec::new()));
     exec.agg_mappings = vec![
         mapping(count_star(), &[3], &[0]),
-        mapping(agg_desc(names::SUM, vec![col_arg(1, ft_int)]), &[4], &[1, 2]),
+        mapping(
+            agg_desc(names::SUM, vec![col_arg(1, ft_int)]),
+            &[4],
+            &[1, 2],
+        ),
     ];
     exec.delta_agg_col_count = 3;
     assert!(open_err(exec).contains("must come from previously computed columns"));
@@ -370,7 +463,13 @@ fn push_row(chk: &mut Chunk, cells: &[Cell]) {
 }
 
 fn sum_not_null_int() -> AggFuncDesc {
-    agg_desc(names::SUM, vec![col_arg(1, ft_flags(FieldTypeCode::LongLong, FieldTypeFlags::NOT_NULL))])
+    agg_desc(
+        names::SUM,
+        vec![col_arg(
+            1,
+            ft_flags(FieldTypeCode::LongLong, FieldTypeFlags::NOT_NULL),
+        )],
+    )
 }
 
 #[test]
@@ -385,7 +484,10 @@ fn test_count_and_non_null_sum_unsigned_int() {
     push_row(&mut chk, &[I(1), I(5), N, N]);
     push_row(&mut chk, &[I(-1), I(-2), I(1), U(2)]);
     let mut exec = Exec::new(new_mock_source(&fts, vec![chk]));
-    exec.agg_mappings = vec![mapping(count_star(), &[2], &[0]), mapping(sum_not_null_int(), &[3], &[1])];
+    exec.agg_mappings = vec![
+        mapping(count_star(), &[2], &[0]),
+        mapping(sum_not_null_int(), &[3], &[1]),
+    ];
     exec.delta_agg_col_count = 2;
     exec.worker_cnt = 2;
     let results = run(exec).unwrap();
@@ -406,7 +508,15 @@ fn test_count_and_nullable_sum_unsigned_int() {
     // [4] mv_count(*), [5] mv_sum(b unsigned), [6] mv_count(b).
     let ft_int = ft(FieldTypeCode::LongLong);
     let ft_uint = ft_flags(FieldTypeCode::LongLong, FieldTypeFlags::UNSIGNED);
-    let fts = vec![ft_int.clone(), ft_int.clone(), ft_int.clone(), ft_int.clone(), ft_int.clone(), ft_uint, ft_int.clone()];
+    let fts = vec![
+        ft_int.clone(),
+        ft_int.clone(),
+        ft_int.clone(),
+        ft_int.clone(),
+        ft_int.clone(),
+        ft_uint,
+        ft_int.clone(),
+    ];
     let mut chk = Chunk::new_chunk_with_capacity(&fts, 3);
     push_row(&mut chk, &[I(0), I(-3), I(-1), I(1), I(1), U(10), I(2)]);
     push_row(&mut chk, &[I(0), I(0), I(-1), I(2), I(1), U(5), I(1)]);
@@ -414,8 +524,16 @@ fn test_count_and_nullable_sum_unsigned_int() {
     let mut exec = Exec::new(new_mock_source(&fts, vec![chk]));
     exec.agg_mappings = vec![
         mapping(count_star(), &[4], &[0]),
-        mapping(agg_desc(names::COUNT, vec![col_arg(0, ft_int.clone())]), &[6], &[2]),
-        mapping(agg_desc(names::SUM, vec![col_arg(1, ft_int)]), &[5], &[1, 6]),
+        mapping(
+            agg_desc(names::COUNT, vec![col_arg(0, ft_int.clone())]),
+            &[6],
+            &[2],
+        ),
+        mapping(
+            agg_desc(names::SUM, vec![col_arg(1, ft_int)]),
+            &[5],
+            &[1, 6],
+        ),
     ];
     exec.delta_agg_col_count = 3;
     exec.worker_cnt = 2;
@@ -445,18 +563,32 @@ fn test_reject_sum_delta_dependency_from_computed() {
     let ft_int = ft(FieldTypeCode::LongLong);
     let got = open_err_with(
         vec![ft_int.clone(); 4],
-        vec![mapping(count_star(), &[2], &[0]), mapping(agg_desc(names::SUM, vec![col_arg(1, ft_int)]), &[3], &[2])],
+        vec![
+            mapping(count_star(), &[2], &[0]),
+            mapping(agg_desc(names::SUM, vec![col_arg(1, ft_int)]), &[3], &[2]),
+        ],
         2,
     );
-    assert!(got.contains("SUM mapping delta dependency col 2: must come from delta aggregation input"), "{got}");
+    assert!(
+        got.contains("SUM mapping delta dependency col 2: must come from delta aggregation input"),
+        "{got}"
+    );
 }
 
 #[test]
 fn test_reject_sum_type_mismatch() {
     let ft_int = ft(FieldTypeCode::LongLong);
     let got = open_err_with(
-        vec![ft_int.clone(), ft_int.clone(), ft_int.clone(), ft(FieldTypeCode::Double)],
-        vec![mapping(count_star(), &[2], &[0]), mapping(agg_desc(names::SUM, vec![col_arg(1, ft_int)]), &[3], &[1])],
+        vec![
+            ft_int.clone(),
+            ft_int.clone(),
+            ft_int.clone(),
+            ft(FieldTypeCode::Double),
+        ],
+        vec![
+            mapping(count_star(), &[2], &[0]),
+            mapping(agg_desc(names::SUM, vec![col_arg(1, ft_int)]), &[3], &[1]),
+        ],
         2,
     );
     assert!(got.contains("SUM mapping type mismatch"), "{got}");
@@ -469,17 +601,26 @@ fn test_reject_count_type_mismatch() {
         vec![mapping(count_star(), &[1], &[0])],
         1,
     );
-    assert!(got.contains("COUNT mapping dependency: eval type must be int"), "{got}");
+    assert!(
+        got.contains("COUNT mapping dependency: eval type must be int"),
+        "{got}"
+    );
 }
 
 #[test]
 fn test_reject_count_unsigned_type() {
     let got = open_err_with(
-        vec![ft_flags(FieldTypeCode::LongLong, FieldTypeFlags::UNSIGNED), ft(FieldTypeCode::LongLong)],
+        vec![
+            ft_flags(FieldTypeCode::LongLong, FieldTypeFlags::UNSIGNED),
+            ft(FieldTypeCode::LongLong),
+        ],
         vec![mapping(count_star(), &[1], &[0])],
         1,
     );
-    assert!(got.contains("COUNT mapping dependency: type must be signed integer"), "{got}");
+    assert!(
+        got.contains("COUNT mapping dependency: type must be signed integer"),
+        "{got}"
+    );
 }
 
 #[test]
@@ -487,10 +628,16 @@ fn test_reject_count_dependency_from_computed() {
     let ft_int = ft(FieldTypeCode::LongLong);
     let got = open_err_with(
         vec![ft_int.clone(); 4],
-        vec![mapping(count_star(), &[2], &[0]), mapping(agg_desc(names::COUNT, vec![col_arg(1, ft_int)]), &[3], &[2])],
+        vec![
+            mapping(count_star(), &[2], &[0]),
+            mapping(agg_desc(names::COUNT, vec![col_arg(1, ft_int)]), &[3], &[2]),
+        ],
         2,
     );
-    assert!(got.contains("COUNT mapping dependency col 2: must come from delta aggregation input"), "{got}");
+    assert!(
+        got.contains("COUNT mapping dependency col 2: must come from delta aggregation input"),
+        "{got}"
+    );
 }
 
 #[test]
@@ -498,7 +645,12 @@ fn test_reject_nil_agg_func() {
     let ft_int = ft(FieldTypeCode::LongLong);
     let got = open_err_with(
         vec![ft_int.clone(), ft_int],
-        vec![Mapping { agg_func: None, col_id: vec![1], dependency_col_id: vec![0], ..Mapping::default() }],
+        vec![Mapping {
+            agg_func: None,
+            col_id: vec![1],
+            dependency_col_id: vec![0],
+            ..Mapping::default()
+        }],
         0,
     );
     assert!(got.contains("requires AggFunc"), "{got}");
@@ -509,10 +661,17 @@ fn test_reject_first_count_not_all_rows() {
     let ft_int = ft(FieldTypeCode::LongLong);
     let got = open_err_with(
         vec![ft_int.clone(), ft_int.clone()],
-        vec![mapping(agg_desc(names::COUNT, vec![col_arg(0, ft_int)]), &[1], &[0])],
+        vec![mapping(
+            agg_desc(names::COUNT, vec![col_arg(0, ft_int)]),
+            &[1],
+            &[0],
+        )],
         0,
     );
-    assert!(got.contains("must be COUNT(*)/COUNT(non-NULL constant)"), "{got}");
+    assert!(
+        got.contains("must be COUNT(*)/COUNT(non-NULL constant)"),
+        "{got}"
+    );
 }
 
 #[test]
@@ -521,7 +680,10 @@ fn test_allow_first_count_const_two() {
     let fts = vec![ft_int.clone(), ft_int.clone()];
     let count_two = agg_desc(
         names::COUNT,
-        vec![Expression::Constant(Constant::new(tidb_datatype::Datum::Int(2), ft_int))],
+        vec![Expression::Constant(Constant::new(
+            tidb_datatype::Datum::Int(2),
+            ft_int,
+        ))],
     );
     let mut exec = Exec::new(new_mock_source(&fts, Vec::new()));
     exec.agg_mappings = vec![mapping(count_two, &[1], &[0])];
@@ -536,14 +698,25 @@ fn test_reject_dependency_from_mv_side() {
     let got = open_err_with(
         vec![ft_int.clone(); 3],
         // Dependency col 2 is on MView side (DeltaAggColCount = 1).
-        vec![mapping(count_star(), &[1], &[0]), mapping(sum_not_null_int(), &[2], &[2])],
+        vec![
+            mapping(count_star(), &[1], &[0]),
+            mapping(sum_not_null_int(), &[2], &[2]),
+        ],
         1,
     );
     assert!(got.contains("expect delta agg range"), "{got}");
 }
 
 /// Go `executil.MarkTouchedRowsByColumn(rows, bitmap, stride, bit, chk.Column(0), chk.Column(1), ft, notNull, ...)`.
-fn mark(chk: &Chunk, rows: &[usize], bitmap: &mut [u8], stride: usize, bit_pos: usize, tp: &FieldType, not_null: bool) {
+fn mark(
+    chk: &Chunk,
+    rows: &[usize],
+    bitmap: &mut [u8],
+    stride: usize,
+    bit_pos: usize,
+    tp: &FieldType,
+    not_null: bool,
+) {
     tidb_executor_internal_util::mark_touched_rows_by_column(
         rows,
         bitmap,
@@ -586,7 +759,11 @@ fn test_mark_update_touched_rows_by_column_decimal_value_comparison() {
     let compact = MyDecimal::from_string(b"50").0;
     let compact_dec = tidb_datatype::Decimal::from_my_decimal(&compact);
     let (encoded, _) = compact_dec.to_bin(32, 0).unwrap();
-    let padded = tidb_datatype::Decimal::from_bin(&encoded, 32, 0).unwrap().0.to_my_decimal().unwrap();
+    let padded = tidb_datatype::Decimal::from_bin(&encoded, 32, 0)
+        .unwrap()
+        .0
+        .to_my_decimal()
+        .unwrap();
     assert_eq!(std::cmp::Ordering::Equal, padded.compare(&compact));
     let fifty_one = MyDecimal::from_string(b"51").0;
     let rows: Vec<[Option<&MyDecimal>; 2]> = vec![
@@ -609,7 +786,15 @@ fn test_mark_update_touched_rows_by_column_decimal_value_comparison() {
         }
     }
     let mut bitmap = vec![0_u8; rows.len()];
-    mark(&chk, &[0, 1, 2, 3, 4, 5, 6, 7], &mut bitmap, 1, 0, &tp, false);
+    mark(
+        &chk,
+        &[0, 1, 2, 3, 4, 5, 6, 7],
+        &mut bitmap,
+        1,
+        0,
+        &tp,
+        false,
+    );
     assert_eq!(vec![0, 0, 0, 0, 1, 0, 1, 1], bitmap);
 }
 
@@ -629,7 +814,11 @@ fn test_mark_update_touched_rows_by_column_float_value_comparison() {
     ];
     for code in [FieldTypeCode::Float, FieldTypeCode::Double] {
         for not_null in [false, true] {
-            let tp = if not_null { ft_flags(code, FieldTypeFlags::NOT_NULL) } else { ft(code) };
+            let tp = if not_null {
+                ft_flags(code, FieldTypeFlags::NOT_NULL)
+            } else {
+                ft(code)
+            };
             let mut chk = Chunk::new_chunk_with_capacity(&[tp.clone(), tp.clone()], rows.len());
             for &(old, new, old_null, new_null) in &rows {
                 for (col, value, is_null) in [(0, old, old_null), (1, new, new_null)] {
@@ -644,12 +833,29 @@ fn test_mark_update_touched_rows_by_column_float_value_comparison() {
             }
             for (stride, bit_pos, expected) in [
                 (1, 3, vec![0x48_u8, 0x40, 0x48, 0x40, 0x40, 0x48]),
-                (2, 11, vec![0x40, 0x48, 0x40, 0x40, 0x40, 0x48, 0x40, 0x40, 0x40, 0x40, 0x40, 0x48]),
+                (
+                    2,
+                    11,
+                    vec![
+                        0x40, 0x48, 0x40, 0x40, 0x40, 0x48, 0x40, 0x40, 0x40, 0x40, 0x40, 0x48,
+                    ],
+                ),
             ] {
                 let update_rows = [7, 0, 3, 2, 5, 6];
                 let mut bitmap = vec![0x40_u8; update_rows.len() * stride];
-                mark(&chk, &update_rows, &mut bitmap, stride, bit_pos, &tp, not_null);
-                assert_eq!(expected, bitmap, "{code:?} not_null={not_null} stride={stride}");
+                mark(
+                    &chk,
+                    &update_rows,
+                    &mut bitmap,
+                    stride,
+                    bit_pos,
+                    &tp,
+                    not_null,
+                );
+                assert_eq!(
+                    expected, bitmap,
+                    "{code:?} not_null={not_null} stride={stride}"
+                );
             }
         }
     }
@@ -659,7 +865,11 @@ fn test_mark_update_touched_rows_by_column_float_value_comparison() {
 fn test_mark_update_touched_rows_by_column_bit_value_comparison() {
     for (flen, old_value, new_value) in [
         (8, vec![2_u8], vec![3_u8]),
-        (64, vec![0x80, 0, 0, 0, 0, 0, 0, 2], vec![0x80, 0, 0, 0, 0, 0, 0, 3]),
+        (
+            64,
+            vec![0x80, 0, 0, 0, 0, 0, 0, 2],
+            vec![0x80, 0, 0, 0, 0, 0, 0, 3],
+        ),
     ] {
         for not_null in [false, true] {
             let mut tp = ft(FieldTypeCode::Bit);
@@ -667,9 +877,23 @@ fn test_mark_update_touched_rows_by_column_bit_value_comparison() {
             let (old, new) = (Some(old_value.as_slice()), Some(new_value.as_slice()));
             let (rows, want): (Vec<[Option<&[u8]>; 2]>, Vec<u8>) = if not_null {
                 tp.add_flags(FieldTypeFlags::NOT_NULL);
-                (vec![[old, new], [old, old], [new, new], [new, old]], vec![1, 0, 0, 1])
+                (
+                    vec![[old, new], [old, old], [new, new], [new, old]],
+                    vec![1, 0, 0, 1],
+                )
             } else {
-                (vec![[None, None], [old, new], [old, old], [None, old], [old, None], [None, None], [old, new]], vec![0, 1, 0, 1, 1, 0, 1])
+                (
+                    vec![
+                        [None, None],
+                        [old, new],
+                        [old, old],
+                        [None, old],
+                        [old, None],
+                        [None, None],
+                        [old, new],
+                    ],
+                    vec![0, 1, 0, 1, 1, 0, 1],
+                )
             };
             let mut chk = Chunk::new_chunk_with_capacity(&[tp.clone(), tp.clone()], rows.len());
             for row in &rows {
@@ -690,7 +914,10 @@ fn test_mark_update_touched_rows_by_column_bit_value_comparison() {
     let mut tp = ft(FieldTypeCode::Bit);
     tp.set_flen(64);
     tp.add_flags(FieldTypeFlags::UNSIGNED | FieldTypeFlags::NOT_NULL);
-    let physical = ft_flags(FieldTypeCode::LongLong, FieldTypeFlags::UNSIGNED | FieldTypeFlags::NOT_NULL);
+    let physical = ft_flags(
+        FieldTypeCode::LongLong,
+        FieldTypeFlags::UNSIGNED | FieldTypeFlags::NOT_NULL,
+    );
     let mut chk = Chunk::new_chunk_with_capacity(&[physical.clone(), physical], 3);
     for [old, new] in [[0_u64, 0], [1 << 63, 1 << 63], [1 << 63, (1 << 63) + 1]] {
         chk.append_uint64(0, old);
@@ -738,7 +965,13 @@ fn test_no_op_when_agg_value_unchanged() {
     exec.agg_mappings = vec![
         mapping(count_star(), &[2], &[0]),
         mapping(
-            agg_desc(names::SUM, vec![col_arg(1, ft_flags(FieldTypeCode::Double, FieldTypeFlags::NOT_NULL))]),
+            agg_desc(
+                names::SUM,
+                vec![col_arg(
+                    1,
+                    ft_flags(FieldTypeCode::Double, FieldTypeFlags::NOT_NULL),
+                )],
+            ),
             &[3],
             &[1],
         ),
@@ -747,13 +980,20 @@ fn test_no_op_when_agg_value_unchanged() {
     let results = run(exec).unwrap();
     assert_eq!(1, results.len());
     let res = &results[0];
-    assert_eq!(vec![RowOpType::Update], res.row_ops.iter().map(|op| op.tp).collect::<Vec<_>>());
+    assert_eq!(
+        vec![RowOpType::Update],
+        res.row_ops.iter().map(|op| op.tp).collect::<Vec<_>>()
+    );
     assert_eq!(1, res.update_touched_stride);
     assert_eq!(2, res.update_touched_bit_cnt);
     assert_eq!(0, res.update_touched_bitmap[0]);
 
     let mut table_writer = crate::writer::TableResultWriter::for_touched_test(vec![0, 1]);
-    let changed = table_writer.build_touched_from_bitmap(&res.update_touched_bitmap, res.update_touched_stride, 0);
+    let changed = table_writer.build_touched_from_bitmap(
+        &res.update_touched_bitmap,
+        res.update_touched_stride,
+        0,
+    );
     assert!(!changed);
     assert_eq!(vec![false, false], table_writer.touched);
 }
@@ -774,11 +1014,21 @@ impl crate::writer::TargetTable for MockTargetTable {
         Ok(())
     }
 
-    fn update_record(&mut self, _: &tidb_kv::Handle, _: &[tidb_datatype::Datum], _: &[tidb_datatype::Datum], _: &[bool]) -> Result<(), ExecError> {
+    fn update_record(
+        &mut self,
+        _: &tidb_kv::Handle,
+        _: &[tidb_datatype::Datum],
+        _: &[tidb_datatype::Datum],
+        _: &[bool],
+    ) -> Result<(), ExecError> {
         Ok(())
     }
 
-    fn remove_record(&mut self, _: &tidb_kv::Handle, _: &[tidb_datatype::Datum]) -> Result<(), ExecError> {
+    fn remove_record(
+        &mut self,
+        _: &tidb_kv::Handle,
+        _: &[tidb_datatype::Datum],
+    ) -> Result<(), ExecError> {
         Ok(())
     }
 
@@ -799,13 +1049,29 @@ impl crate::writer::TargetTable for MockTargetTable {
 fn test_table_result_writer_column_offsets() {
     for (name, offsets, want_err) in [
         ("dense", [0, 1], ""),
-        ("reordered", [1, 0], "column `a` offset 1 != writable ordinal 0"),
-        ("gapped", [0, 2], "column `b` offset 2 != writable ordinal 1"),
+        (
+            "reordered",
+            [1, 0],
+            "column `a` offset 1 != writable ordinal 0",
+        ),
+        (
+            "gapped",
+            [0, 2],
+            "column `b` offset 2 != writable ordinal 1",
+        ),
     ] {
         let tp = ft(FieldTypeCode::LongLong);
         let target = MockTargetTable(vec![
-            crate::writer::TargetColumn { name: "a".to_owned(), offset: offsets[0], field_type: tp.clone() },
-            crate::writer::TargetColumn { name: "b".to_owned(), offset: offsets[1], field_type: tp.clone() },
+            crate::writer::TargetColumn {
+                name: "a".to_owned(),
+                offset: offsets[0],
+                field_type: tp.clone(),
+            },
+            crate::writer::TargetColumn {
+                name: "b".to_owned(),
+                offset: offsets[1],
+                field_type: tp.clone(),
+            },
         ]);
         let mut handle_col = tidb_expr::column::Column::new(2, tp.clone());
         handle_col.index = 1;
@@ -819,7 +1085,11 @@ fn test_table_result_writer_column_offsets() {
         match writer {
             Err(error) => {
                 assert!(!want_err.is_empty(), "{name}: {}", error_text(&error));
-                assert!(error_text(&error).contains(want_err), "{name}: {}", error_text(&error));
+                assert!(
+                    error_text(&error).contains(want_err),
+                    "{name}: {}",
+                    error_text(&error)
+                );
             }
             Ok(_) => assert!(want_err.is_empty(), "{name}"),
         }
@@ -827,8 +1097,9 @@ fn test_table_result_writer_column_offsets() {
 }
 
 use crate::recompute::{
-    MinMaxBatchBuildRequest, MinMaxBatchExecBuilder, MinMaxRecomputeExec, MinMaxRecomputeSingleRowExec,
-    MinMaxRecomputeSingleRowWorker, MinMaxRecomputeSpec, MinMaxRecomputeStrategy,
+    MinMaxBatchBuildRequest, MinMaxBatchExecBuilder, MinMaxRecomputeExec,
+    MinMaxRecomputeSingleRowExec, MinMaxRecomputeSingleRowWorker, MinMaxRecomputeSpec,
+    MinMaxRecomputeStrategy,
 };
 
 /// An executor over fixed rows of int64 cells (`None` = NULL), one batch
@@ -840,8 +1111,14 @@ struct RowsExec {
 }
 
 fn rows_exec(col_cnt: usize, rows: Vec<Vec<Option<i64>>>) -> RowsExec {
-    let cols = (0..col_cnt).map(|i| tidb_expr::column::Column::new(i as i64 + 1, ft(FieldTypeCode::LongLong))).collect();
-    RowsExec { meta: ExecutorMeta::new(Schema::new(cols), 0, 32, 1024), rows, idx: 0 }
+    let cols = (0..col_cnt)
+        .map(|i| tidb_expr::column::Column::new(i as i64 + 1, ft(FieldTypeCode::LongLong)))
+        .collect();
+    RowsExec {
+        meta: ExecutorMeta::new(Schema::new(cols), 0, 32, 1024),
+        rows,
+        idx: 0,
+    }
 }
 
 impl Executor for RowsExec {
@@ -965,18 +1242,33 @@ impl MinMaxBatchExecBuilder for MockBatchRecomputeBuilder {
             .lookup_keys
             .iter()
             .map(|key| {
-                let tidb_datatype::Datum::Int(k) = key.keys[0] else { panic!("int keys") };
-                let value = if self.null_keys.contains(&k) { None } else { Some(self.values.get(&k).copied().unwrap_or(0)) };
+                let tidb_datatype::Datum::Int(k) = key.keys[0] else {
+                    panic!("int keys")
+                };
+                let value = if self.null_keys.contains(&k) {
+                    None
+                } else {
+                    Some(self.values.get(&k).copied().unwrap_or(0))
+                };
                 vec![Some(k), value]
             })
             .collect();
-        rows.extend(self.extra_rows.iter().map(|[k, v]| vec![Some(*k), Some(*v)]));
+        rows.extend(
+            self.extra_rows
+                .iter()
+                .map(|[k, v]| vec![Some(*k), Some(*v)]),
+        );
         if self.reverse_output {
             rows.reverse();
         }
         let mut exec = rows_exec(2, rows);
         if !self.ret_tp.is_empty() {
-            let cols = self.ret_tp.iter().enumerate().map(|(i, tp)| tidb_expr::column::Column::new(i as i64 + 1, tp.clone())).collect();
+            let cols = self
+                .ret_tp
+                .iter()
+                .enumerate()
+                .map(|(i, tp)| tidb_expr::column::Column::new(i as i64 + 1, tp.clone()))
+                .collect();
             exec.meta = ExecutorMeta::new(Schema::new(cols), 0, 32, 1024);
         }
         Ok(Box::new(exec))
@@ -988,18 +1280,27 @@ fn single_row_worker(
     values: &[(i64, Vec<i64>)],
     calls: &Arc<std::sync::atomic::AtomicUsize>,
 ) -> MinMaxRecomputeSingleRowWorker {
-    let key_col = tidb_expr::column::CorrelatedColumn::new(tidb_expr::column::Column::new(100, ft(FieldTypeCode::LongLong)));
+    let key_col = tidb_expr::column::CorrelatedColumn::new(tidb_expr::column::Column::new(
+        100,
+        ft(FieldTypeCode::LongLong),
+    ));
     let exec = MockSingleRowRecomputeExec {
         inner: rows_exec(1, Vec::new()),
         key: key_col.data.clone().expect("bound"),
         values: values.iter().cloned().collect(),
         calls: Arc::clone(calls),
     };
-    MinMaxRecomputeSingleRowWorker { key_cols: vec![key_col], exec: Mutex::new(Box::new(exec)) }
+    MinMaxRecomputeSingleRowWorker {
+        key_cols: vec![key_col],
+        exec: Mutex::new(Box::new(exec)),
+    }
 }
 
 fn not_null_int_arg(index: i64) -> Expression {
-    col_arg(index, ft_flags(FieldTypeCode::LongLong, FieldTypeFlags::NOT_NULL))
+    col_arg(
+        index,
+        ft_flags(FieldTypeCode::LongLong, FieldTypeFlags::NOT_NULL),
+    )
 }
 
 #[test]
@@ -1028,7 +1329,10 @@ fn test_reject_min_max_delta_dependency_from_computed() {
             batch_builder: Some(Box::new(MockBatchRecomputeBuilder::default())),
         });
         let got = open_err(exec);
-        assert!(got.contains("must come from delta aggregation input"), "dep {dep_idx}: {got}");
+        assert!(
+            got.contains("must come from delta aggregation input"),
+            "dep {dep_idx}: {got}"
+        );
     }
 }
 
@@ -1037,7 +1341,14 @@ fn test_reject_min_max_for_stage1() {
     let ft_int = ft(FieldTypeCode::LongLong);
     let got = open_err_with(
         vec![ft_int.clone(); 4],
-        vec![mapping(count_star(), &[1], &[0]), mapping(agg_desc(names::MIN, vec![col_arg(0, ft_int)]), &[2, 3], &[0])],
+        vec![
+            mapping(count_star(), &[1], &[0]),
+            mapping(
+                agg_desc(names::MIN, vec![col_arg(0, ft_int)]),
+                &[2, 3],
+                &[0],
+            ),
+        ],
         1,
     );
     assert!(got.contains("requires MinMaxRecompute metadata"), "{got}");
@@ -1069,11 +1380,38 @@ fn test_max_fast_path_and_single_row_recompute() {
         &fts,
         &[
             // row0: fast update max 10 -> 12
-            &[Some(0), Some(12), Some(1), None, Some(0), Some(1), Some(3), Some(10)],
+            &[
+                Some(0),
+                Some(12),
+                Some(1),
+                None,
+                Some(0),
+                Some(1),
+                Some(3),
+                Some(10),
+            ],
             // row1: fallback (remove old max 10), single-row recompute returns 9
-            &[Some(0), None, Some(0), Some(10), Some(1), Some(2), Some(3), Some(10)],
+            &[
+                Some(0),
+                None,
+                Some(0),
+                Some(10),
+                Some(1),
+                Some(2),
+                Some(3),
+                Some(10),
+            ],
             // row2: no change
-            &[Some(0), None, Some(0), None, Some(0), Some(3), Some(3), Some(5)],
+            &[
+                Some(0),
+                None,
+                Some(0),
+                None,
+                Some(0),
+                Some(3),
+                Some(3),
+                Some(5),
+            ],
         ],
     );
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1083,20 +1421,32 @@ fn test_max_fast_path_and_single_row_recompute() {
         Mapping {
             min_max_recompute: Some(MinMaxRecomputeSpec {
                 strategy: MinMaxRecomputeStrategy::SingleRow,
-                single_row: Some(MinMaxRecomputeSingleRowExec { workers: vec![single_row_worker(&[(2, vec![9])], &calls)] }),
+                single_row: Some(MinMaxRecomputeSingleRowExec {
+                    workers: vec![single_row_worker(&[(2, vec![9])], &calls)],
+                }),
                 ..MinMaxRecomputeSpec::default()
             }),
-            ..mapping(agg_desc(names::MAX, vec![not_null_int_arg(1)]), &[7], &[1, 2, 3, 4])
+            ..mapping(
+                agg_desc(names::MAX, vec![not_null_int_arg(1)]),
+                &[7],
+                &[1, 2, 3, 4],
+            )
         },
     ];
     exec.delta_agg_col_count = 6;
     exec.worker_cnt = 1;
-    exec.min_max_recompute =
-        Some(MinMaxRecomputeExec { key_input_col_ids: vec![5], key_result_col_idxes: vec![0], batch_builder: None });
+    exec.min_max_recompute = Some(MinMaxRecomputeExec {
+        key_input_col_ids: vec![5],
+        key_result_col_idxes: vec![0],
+        batch_builder: None,
+    });
     let results = run(exec).unwrap();
     assert_eq!(1, results.len());
     let res = &results[0];
-    assert_eq!(vec![RowOpType::Update; 3], res.row_ops.iter().map(|op| op.tp).collect::<Vec<_>>());
+    assert_eq!(
+        vec![RowOpType::Update; 3],
+        res.row_ops.iter().map(|op| op.tp).collect::<Vec<_>>()
+    );
     let max_col = res.computed_cols[7].as_ref().unwrap();
     assert_eq!([12, 9, 5], [0, 1, 2].map(|row| max_col.get_int64(row)));
     assert_eq!(1, calls.load(std::sync::atomic::Ordering::SeqCst));
@@ -1119,7 +1469,11 @@ fn max_batch_exec(chk: Chunk, builder: MockBatchRecomputeBuilder) -> Exec<'stati
                 batch_result_col_idxes: vec![1],
                 ..MinMaxRecomputeSpec::default()
             }),
-            ..mapping(agg_desc(names::MAX, vec![not_null_int_arg(1)]), &[7], &[1, 2, 3, 4])
+            ..mapping(
+                agg_desc(names::MAX, vec![not_null_int_arg(1)]),
+                &[7],
+                &[1, 2, 3, 4],
+            )
         },
     ];
     exec.delta_agg_col_count = 6;
@@ -1141,7 +1495,16 @@ fn next_err(mut exec: Exec) -> String {
 }
 
 /// One fallback row removing the old max `10` for key 1.
-const FALLBACK_KEY1: [Option<i64>; 8] = [Some(0), None, Some(0), Some(10), Some(1), Some(1), Some(3), Some(10)];
+const FALLBACK_KEY1: [Option<i64>; 8] = [
+    Some(0),
+    None,
+    Some(0),
+    Some(10),
+    Some(1),
+    Some(1),
+    Some(3),
+    Some(10),
+];
 
 #[test]
 fn test_max_batch_recompute() {
@@ -1151,14 +1514,29 @@ fn test_max_batch_recompute() {
             // row0: fallback, batch recompute returns 8
             &FALLBACK_KEY1,
             // row1: fast update max 10 -> 12
-            &[Some(0), Some(12), Some(1), None, Some(0), Some(2), Some(3), Some(10)],
+            &[
+                Some(0),
+                Some(12),
+                Some(1),
+                None,
+                Some(0),
+                Some(2),
+                Some(3),
+                Some(10),
+            ],
         ],
     );
-    let builder = MockBatchRecomputeBuilder { values: [(1, 8), (2, 12)].into(), ..MockBatchRecomputeBuilder::default() };
+    let builder = MockBatchRecomputeBuilder {
+        values: [(1, 8), (2, 12)].into(),
+        ..MockBatchRecomputeBuilder::default()
+    };
     let results = run(max_batch_exec(chk, builder)).unwrap();
     assert_eq!(1, results.len());
     let res = &results[0];
-    assert_eq!(vec![RowOpType::Update; 2], res.row_ops.iter().map(|op| op.tp).collect::<Vec<_>>());
+    assert_eq!(
+        vec![RowOpType::Update; 2],
+        res.row_ops.iter().map(|op| op.tp).collect::<Vec<_>>()
+    );
     let max_col = res.computed_cols[7].as_ref().unwrap();
     assert_eq!([8, 12], [0, 1].map(|row| max_col.get_int64(row)));
 }
@@ -1167,7 +1545,19 @@ fn test_max_batch_recompute() {
 fn test_max_batch_recompute_with_out_of_order_result_rows() {
     let chk = int_chunk(
         &max_schema(),
-        &[&FALLBACK_KEY1, &[Some(0), None, Some(0), Some(20), Some(1), Some(2), Some(4), Some(20)]],
+        &[
+            &FALLBACK_KEY1,
+            &[
+                Some(0),
+                None,
+                Some(0),
+                Some(20),
+                Some(1),
+                Some(2),
+                Some(4),
+                Some(20),
+            ],
+        ],
     );
     let builder = MockBatchRecomputeBuilder {
         reverse_output: true,
@@ -1176,7 +1566,10 @@ fn test_max_batch_recompute_with_out_of_order_result_rows() {
     };
     let results = run(max_batch_exec(chk, builder)).unwrap();
     let res = &results[0];
-    assert_eq!(vec![RowOpType::Update; 2], res.row_ops.iter().map(|op| op.tp).collect::<Vec<_>>());
+    assert_eq!(
+        vec![RowOpType::Update; 2],
+        res.row_ops.iter().map(|op| op.tp).collect::<Vec<_>>()
+    );
     let max_col = res.computed_cols[7].as_ref().unwrap();
     assert_eq!([8, 15], [0, 1].map(|row| max_col.get_int64(row)));
 }
@@ -1227,16 +1620,25 @@ fn test_reject_max_single_row_recompute_multiple_rows() {
         Mapping {
             min_max_recompute: Some(MinMaxRecomputeSpec {
                 strategy: MinMaxRecomputeStrategy::SingleRow,
-                single_row: Some(MinMaxRecomputeSingleRowExec { workers: vec![single_row_worker(&[(1, vec![8, 9])], &calls)] }),
+                single_row: Some(MinMaxRecomputeSingleRowExec {
+                    workers: vec![single_row_worker(&[(1, vec![8, 9])], &calls)],
+                }),
                 ..MinMaxRecomputeSpec::default()
             }),
-            ..mapping(agg_desc(names::MAX, vec![not_null_int_arg(1)]), &[7], &[1, 2, 3, 4])
+            ..mapping(
+                agg_desc(names::MAX, vec![not_null_int_arg(1)]),
+                &[7],
+                &[1, 2, 3, 4],
+            )
         },
     ];
     exec.delta_agg_col_count = 6;
     exec.worker_cnt = 1;
-    exec.min_max_recompute =
-        Some(MinMaxRecomputeExec { key_input_col_ids: vec![5], key_result_col_idxes: vec![0], batch_builder: None });
+    exec.min_max_recompute = Some(MinMaxRecomputeExec {
+        key_input_col_ids: vec![5],
+        key_result_col_idxes: vec![0],
+        batch_builder: None,
+    });
     let got = next_err(exec);
     assert!(got.contains("returns more than one row"), "{got}");
 }
@@ -1260,7 +1662,14 @@ fn test_min_max_bit_merge() {
             ft_bit.set_collation_name("binary");
             ft_bit.add_flags(FieldTypeFlags::UNSIGNED);
             let ft_int = ft(FieldTypeCode::LongLong);
-            let fts = vec![ft_bit.clone(), ft_int.clone(), ft_bit.clone(), ft_int.clone(), ft_bit.clone(), ft_int];
+            let fts = vec![
+                ft_bit.clone(),
+                ft_int.clone(),
+                ft_bit.clone(),
+                ft_int.clone(),
+                ft_bit.clone(),
+                ft_int,
+            ];
             let byte_size = ((flen + 7) / 8) as usize;
             let low = binary_literal(low, byte_size);
             let high = binary_literal(high, byte_size);
@@ -1298,7 +1707,10 @@ fn test_min_max_bit_merge() {
             }
             let desc = agg_desc(agg_name, vec![col_arg(0, ft_bit.clone())]);
             let mut exec = Exec::new(new_mock_source(&[], Vec::new()));
-            exec.agg_mappings = vec![Mapping { col_id: vec![5], ..Mapping::default() }];
+            exec.agg_mappings = vec![Mapping {
+                col_id: vec![5],
+                ..Mapping::default()
+            }];
             exec.delta_agg_col_count = 4;
             let merger = exec
                 .build_min_max_merger(
@@ -1312,11 +1724,28 @@ fn test_min_max_bit_merge() {
             worker_data.prepare_min_max_recompute(1);
             let mut output = vec![None];
             merger
-                .merge_chunk(&input, &[input.column(5).copy_construct()], &mut output, &mut worker_data)
+                .merge_chunk(
+                    &input,
+                    &[input.column(5).copy_construct()],
+                    &mut output,
+                    &mut worker_data,
+                )
                 .unwrap();
-            assert_eq!(vec![vec![3_usize]], worker_data.min_max_mapping_idx_to_rows, "{name} {agg_name}");
-            let mut want: Vec<Option<&Vec<u8>>> =
-                vec![Some(&low), Some(&low), Some(&high), None, None, None, Some(&low), Some(&high)];
+            assert_eq!(
+                vec![vec![3_usize]],
+                worker_data.min_max_mapping_idx_to_rows,
+                "{name} {agg_name}"
+            );
+            let mut want: Vec<Option<&Vec<u8>>> = vec![
+                Some(&low),
+                Some(&low),
+                Some(&high),
+                None,
+                None,
+                None,
+                Some(&low),
+                Some(&high),
+            ];
             if agg_name == names::MAX {
                 want[0] = Some(&high);
                 want[1] = Some(&high);
@@ -1326,7 +1755,11 @@ fn test_min_max_bit_merge() {
             for (row_idx, value) in want.into_iter().enumerate() {
                 match value {
                     None => assert!(out.is_null(row_idx), "{name} {agg_name} row {row_idx}"),
-                    Some(value) => assert_eq!(value.as_slice(), out.get_raw(row_idx).as_ref(), "{name} {agg_name} row {row_idx}"),
+                    Some(value) => assert_eq!(
+                        value.as_slice(),
+                        out.get_raw(row_idx).as_ref(),
+                        "{name} {agg_name} row {row_idx}"
+                    ),
                 }
             }
         }
@@ -1337,7 +1770,19 @@ fn test_min_max_bit_merge() {
 fn test_min_max_fallback_to_count_star_without_final_count_dependency() {
     // Delete all rows in this group. MAX should short-circuit to NULL using fallback COUNT(*),
     // and must not trigger recompute.
-    let chk = int_chunk(&max_schema(), &[&[Some(-3), None, Some(0), Some(10), Some(1), Some(1), Some(3), Some(10)]]);
+    let chk = int_chunk(
+        &max_schema(),
+        &[&[
+            Some(-3),
+            None,
+            Some(0),
+            Some(10),
+            Some(1),
+            Some(1),
+            Some(3),
+            Some(10),
+        ]],
+    );
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut exec = Exec::new(new_mock_source(&max_schema(), vec![chk]));
     exec.agg_mappings = vec![
@@ -1345,46 +1790,73 @@ fn test_min_max_fallback_to_count_star_without_final_count_dependency() {
         Mapping {
             min_max_recompute: Some(MinMaxRecomputeSpec {
                 strategy: MinMaxRecomputeStrategy::SingleRow,
-                single_row: Some(MinMaxRecomputeSingleRowExec { workers: vec![single_row_worker(&[(1, vec![9])], &calls)] }),
+                single_row: Some(MinMaxRecomputeSingleRowExec {
+                    workers: vec![single_row_worker(&[(1, vec![9])], &calls)],
+                }),
                 ..MinMaxRecomputeSpec::default()
             }),
-            ..mapping(agg_desc(names::MAX, vec![not_null_int_arg(1)]), &[7], &[1, 2, 3, 4])
+            ..mapping(
+                agg_desc(names::MAX, vec![not_null_int_arg(1)]),
+                &[7],
+                &[1, 2, 3, 4],
+            )
         },
     ];
     exec.delta_agg_col_count = 6;
     exec.worker_cnt = 1;
-    exec.min_max_recompute =
-        Some(MinMaxRecomputeExec { key_input_col_ids: vec![5], key_result_col_idxes: vec![0], batch_builder: None });
+    exec.min_max_recompute = Some(MinMaxRecomputeExec {
+        key_input_col_ids: vec![5],
+        key_result_col_idxes: vec![0],
+        batch_builder: None,
+    });
     let results = run(exec).unwrap();
     assert_eq!(0, calls.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(1, results.len());
     let res = &results[0];
-    assert_eq!(vec![RowOpType::Delete], res.row_ops.iter().map(|op| op.tp).collect::<Vec<_>>());
+    assert_eq!(
+        vec![RowOpType::Delete],
+        res.row_ops.iter().map(|op| op.tp).collect::<Vec<_>>()
+    );
     assert!(res.computed_cols[7].as_ref().unwrap().is_null(0));
 }
 
 #[test]
 fn test_min_max_fallback_to_count_star_for_nullable_expr() {
     let chk = int_chunk(&max_schema(), &[&FALLBACK_KEY1]);
-    let builder = MockBatchRecomputeBuilder { null_keys: [1].into(), ..MockBatchRecomputeBuilder::default() };
+    let builder = MockBatchRecomputeBuilder {
+        null_keys: [1].into(),
+        ..MockBatchRecomputeBuilder::default()
+    };
     let calls = Arc::clone(&builder.calls);
     let mut exec = max_batch_exec(chk, builder);
     // RetType without NotNullFlag means nullable expression.
-    exec.agg_mappings[1].agg_func = Some(agg_desc(names::MAX, vec![col_arg(1, ft(FieldTypeCode::LongLong))]));
+    exec.agg_mappings[1].agg_func = Some(agg_desc(
+        names::MAX,
+        vec![col_arg(1, ft(FieldTypeCode::LongLong))],
+    ));
     let results = run(exec).unwrap();
     assert_eq!(1, calls.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(1, results.len());
     let res = &results[0];
-    assert_eq!(vec![RowOpType::Update], res.row_ops.iter().map(|op| op.tp).collect::<Vec<_>>());
+    assert_eq!(
+        vec![RowOpType::Update],
+        res.row_ops.iter().map(|op| op.tp).collect::<Vec<_>>()
+    );
     assert!(res.computed_cols[7].as_ref().unwrap().is_null(0));
 }
 
 #[test]
 fn test_reject_min_max_final_count_for_non_nullable_expr() {
-    let mut exec = max_batch_exec(int_chunk(&max_schema(), &[]), MockBatchRecomputeBuilder::default());
+    let mut exec = max_batch_exec(
+        int_chunk(&max_schema(), &[]),
+        MockBatchRecomputeBuilder::default(),
+    );
     exec.agg_mappings[1].dependency_col_id = vec![1, 2, 3, 4, 6];
     let got = open_err(exec);
-    assert!(got.contains("max(non-nullable expr) must not set final-count dependency"), "{got}");
+    assert!(
+        got.contains("max(non-nullable expr) must not set final-count dependency"),
+        "{got}"
+    );
 }
 
 #[test]
@@ -1401,13 +1873,18 @@ fn test_reject_min_max_recompute_validation() {
     let meta = |builder: bool| MinMaxRecomputeExec {
         key_input_col_ids: vec![0],
         key_result_col_idxes: vec![0],
-        batch_builder: builder.then(|| Box::new(MockBatchRecomputeBuilder::default()) as Box<dyn MinMaxBatchExecBuilder>),
+        batch_builder: builder.then(|| {
+            Box::new(MockBatchRecomputeBuilder::default()) as Box<dyn MinMaxBatchExecBuilder>
+        }),
     };
     let cases: Vec<(&str, usize, Vec<Mapping>, MinMaxRecomputeExec, &str)> = vec![
         (
             "non-minmax mapping with recompute metadata",
             2,
-            vec![Mapping { min_max_recompute: batch(vec![1]), ..mapping(count_star(), &[1], &[0]) }],
+            vec![Mapping {
+                min_max_recompute: batch(vec![1]),
+                ..mapping(count_star(), &[1], &[0])
+            }],
             meta(true),
             "set for non-MIN/MAX",
         ),
@@ -1416,7 +1893,10 @@ fn test_reject_min_max_recompute_validation() {
             3,
             vec![
                 mapping(count_star(), &[1], &[0]),
-                Mapping { min_max_recompute: batch(vec![1]), ..mapping(min_desc(), &[2], &[0]) },
+                Mapping {
+                    min_max_recompute: batch(vec![1]),
+                    ..mapping(min_desc(), &[2], &[0])
+                },
             ],
             meta(false),
             "batch strategy requires BatchBuilder",
@@ -1426,7 +1906,10 @@ fn test_reject_min_max_recompute_validation() {
             3,
             vec![
                 mapping(count_star(), &[1], &[0]),
-                Mapping { min_max_recompute: batch(vec![0]), ..mapping(min_desc(), &[2], &[0]) },
+                Mapping {
+                    min_max_recompute: batch(vec![0]),
+                    ..mapping(min_desc(), &[2], &[0])
+                },
             ],
             meta(true),
             "conflicts with key prefix",
@@ -1467,7 +1950,13 @@ fn test_encode_chunk_key_rows() {
             None => chk.append_null(1),
         }
     }
-    let keys = crate::recompute::encode_chunk_key_rows(&chk, &[0, 1], &key_types, &[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+    let keys = crate::recompute::encode_chunk_key_rows(
+        &chk,
+        &[0, 1],
+        &key_types,
+        &[0, 1, 2, 3, 4, 5, 6, 7],
+    )
+    .unwrap();
     assert_eq!(keys[0], keys[7]);
     let mut seen = std::collections::HashSet::new();
     for (i, key) in keys.iter().enumerate().take(rows.len() - 1) {
@@ -1475,7 +1964,8 @@ fn test_encode_chunk_key_rows() {
         assert!(seen.insert(key.clone()), "duplicate key for row {i}");
     }
     let used_rows = [7, 3, 1, 4];
-    let subset = crate::recompute::encode_chunk_key_rows(&chk, &[0, 1], &key_types, &used_rows).unwrap();
+    let subset =
+        crate::recompute::encode_chunk_key_rows(&chk, &[0, 1], &key_types, &used_rows).unwrap();
     for (i, &row_idx) in used_rows.iter().enumerate() {
         assert_eq!(keys[row_idx], subset[i]);
     }
@@ -1496,8 +1986,19 @@ fn test_min_max_string_collation() {
             let mut ft_str = ft(FieldTypeCode::VarString);
             ft_str.set_collation_name(collation);
             let ft_int = ft(FieldTypeCode::LongLong);
-            let fts = vec![ft_str.clone(), ft_int.clone(), ft_str.clone(), ft_int.clone(), ft_str.clone(), ft_int];
-            let (better, worse) = if agg_name == names::MAX { ("z", "0") } else { ("0", "z") };
+            let fts = vec![
+                ft_str.clone(),
+                ft_int.clone(),
+                ft_str.clone(),
+                ft_int.clone(),
+                ft_str.clone(),
+                ft_int,
+            ];
+            let (better, worse) = if agg_name == names::MAX {
+                ("z", "0")
+            } else {
+                ("0", "z")
+            };
             struct Row<'a> {
                 old: &'a str,
                 added: &'a str,
@@ -1509,7 +2010,15 @@ fn test_min_max_string_collation() {
                 recompute: bool,
                 binary_fast: bool,
             }
-            let row = |old, added, removed, added_cnt, removed_cnt, count, want, recompute, binary_fast| Row {
+            let row = |old,
+                       added,
+                       removed,
+                       added_cnt,
+                       removed_cnt,
+                       count,
+                       want,
+                       recompute,
+                       binary_fast| Row {
                 old,
                 added,
                 removed,
@@ -1537,7 +2046,7 @@ fn test_min_max_string_collation() {
                 row("a", worse, worse, 1, 1, 1, "a", false, false),
                 row("a", replacement, "", 1, 0, 2, "a", false, false),
                 row("a", "", "a", 0, 1, 0, "", false, false), // The group was deleted.
-                row("", "", "", 0, 0, 1, "", false, false),    // The group contains only NULL values.
+                row("", "", "", 0, 0, 1, "", false, false), // The group contains only NULL values.
                 row("", replacement, "", 1, 0, 1, replacement, false, false),
             ];
             let mut input = Chunk::new_chunk_with_capacity(&fts, rows.len());
@@ -1559,7 +2068,10 @@ fn test_min_max_string_collation() {
             }
             let desc = agg_desc(agg_name, vec![col_arg(0, ft_str.clone())]);
             let mut exec = Exec::new(new_mock_source(&[], Vec::new()));
-            exec.agg_mappings = vec![Mapping { col_id: vec![5], ..Mapping::default() }];
+            exec.agg_mappings = vec![Mapping {
+                col_id: vec![5],
+                ..Mapping::default()
+            }];
             exec.delta_agg_col_count = 4;
             let merger = exec
                 .build_min_max_merger(
@@ -1573,9 +2085,18 @@ fn test_min_max_string_collation() {
             worker_data.prepare_min_max_recompute(1);
             let mut output = vec![None];
             merger
-                .merge_chunk(&input, &[input.column(5).copy_construct()], &mut output, &mut worker_data)
+                .merge_chunk(
+                    &input,
+                    &[input.column(5).copy_construct()],
+                    &mut output,
+                    &mut worker_data,
+                )
                 .unwrap();
-            assert_eq!(vec![recompute_rows], worker_data.min_max_mapping_idx_to_rows, "{collation} {agg_name}");
+            assert_eq!(
+                vec![recompute_rows],
+                worker_data.min_max_mapping_idx_to_rows,
+                "{collation} {agg_name}"
+            );
             let out = output[0].as_ref().unwrap();
             for (row_idx, row) in rows.iter().enumerate() {
                 if out.is_null(row_idx) {
@@ -1584,7 +2105,11 @@ fn test_min_max_string_collation() {
                         "{collation} {agg_name} row {row_idx}"
                     );
                 } else {
-                    assert_eq!(row.want.as_bytes(), out.get_raw(row_idx).as_ref(), "{collation} {agg_name} row {row_idx}");
+                    assert_eq!(
+                        row.want.as_bytes(),
+                        out.get_raw(row_idx).as_ref(),
+                        "{collation} {agg_name} row {row_idx}"
+                    );
                 }
             }
         }

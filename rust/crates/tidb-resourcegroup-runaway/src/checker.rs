@@ -80,11 +80,16 @@ impl Checker {
             marked_by_identify_in_runaway_settings: AtomicBool::new(false),
             marked_by_query_watch_rule: AtomicBool::new(false),
         };
-        if let Some(rule) = checker.settings.as_ref().map(|settings| settings.rule.clone().unwrap_or_default()) {
+        if let Some(rule) = checker
+            .settings
+            .as_ref()
+            .map(|settings| settings.rule.clone().unwrap_or_default())
+        {
             // avoid setting deadline if the threshold is 0
             if rule.exec_elapsed_time_ms != 0 {
-                checker.deadline =
-                    Some(start_time + chrono::Duration::milliseconds(rule.exec_elapsed_time_ms as i64));
+                checker.deadline = Some(
+                    start_time + chrono::Duration::milliseconds(rule.exec_elapsed_time_ms as i64),
+                );
             }
             checker.ru_threshold = rule.request_unit;
             checker.processed_keys_threshold = rule.processed_keys;
@@ -93,13 +98,19 @@ impl Checker {
     }
 
     fn settings_action(&self) -> rmpb::RunawayAction {
-        self.settings.as_ref().map_or(rmpb::RunawayAction::NoneAction, |settings| {
-            rmpb::RunawayAction::try_from(settings.action).unwrap_or(rmpb::RunawayAction::NoneAction)
-        })
+        self.settings
+            .as_ref()
+            .map_or(rmpb::RunawayAction::NoneAction, |settings| {
+                rmpb::RunawayAction::try_from(settings.action)
+                    .unwrap_or(rmpb::RunawayAction::NoneAction)
+            })
     }
 
     fn settings_switch_group_name(&self) -> String {
-        self.settings.as_ref().map(|settings| settings.switch_group_name.clone()).unwrap_or_default()
+        self.settings
+            .as_ref()
+            .map(|settings| settings.switch_group_name.clone())
+            .unwrap_or_default()
     }
 
     fn watch_action(&self) -> rmpb::RunawayAction {
@@ -108,7 +119,8 @@ impl Checker {
     }
 
     fn is_marked_by_identify_in_runaway_settings(&self) -> bool {
-        self.marked_by_identify_in_runaway_settings.load(Ordering::SeqCst)
+        self.marked_by_identify_in_runaway_settings
+            .load(Ordering::SeqCst)
     }
 
     /// Go `BeforeExecutor`: whether the query is in the watch list before
@@ -119,8 +131,9 @@ impl Checker {
     pub fn before_executor(&self) -> Result<String, TerrorError> {
         // Check if the query matches any specified watch rules.
         for convict in self.get_convict_identifiers() {
-            let Some((mut action, mut switch_group_name, exceed_cause)) =
-                self.manager.examine_watch_list(&self.resource_group_name, convict)
+            let Some((mut action, mut switch_group_name, exceed_cause)) = self
+                .manager
+                .examine_watch_list(&self.resource_group_name, convict)
             else {
                 continue;
             };
@@ -141,7 +154,9 @@ impl Checker {
                 rmpb::RunawayAction::CoolDown => return Ok(String::new()),
                 rmpb::RunawayAction::DryRun => return Ok(String::new()),
                 // Switch the resource group before executing.
-                rmpb::RunawayAction::SwitchGroup => return Ok(self.check_switch_group_name(&switch_group_name)),
+                rmpb::RunawayAction::SwitchGroup => {
+                    return Ok(self.check_switch_group_name(&switch_group_name))
+                }
                 // Continue to examine other convicts.
                 rmpb::RunawayAction::NoneAction => {}
             }
@@ -153,7 +168,11 @@ impl Checker {
         if group_name.is_empty() {
             return String::new();
         }
-        match self.manager.resource_group_ctl.get_resource_group(group_name) {
+        match self
+            .manager
+            .resource_group_ctl
+            .get_resource_group(group_name)
+        {
             Ok(Some(_)) => group_name.to_owned(),
             Ok(None) | Err(_) => String::new(),
         }
@@ -184,7 +203,10 @@ impl Checker {
                 if let Some(deadline) = self.deadline {
                     let until = deadline - now;
                     // if the execution time is close to the threshold, set a timeout
-                    if until < chrono::Duration::from_std(tikv_client::tikv::READ_TIMEOUT_MEDIUM).expect("fits") {
+                    if until
+                        < chrono::Duration::from_std(tikv_client::tikv::READ_TIMEOUT_MEDIUM)
+                            .expect("fits")
+                    {
                         req.max_execution_duration_ms = until.num_milliseconds() as u64;
                     }
                 }
@@ -194,8 +216,10 @@ impl Checker {
         // Safe to call concurrently: `CheckThresholds` may have marked it.
         self.mark_runaway_by_identify_in_runaway_settings(now, &exceed_cause);
         match self.settings_action() {
-            rmpb::RunawayAction::Kill => Err(tidb_exeerrors::ERR_RESOURCE_GROUP_QUERY_RUNAWAY_INTERRUPTED
-                .fast_gen_by_args(&[exceed_cause.into()])),
+            rmpb::RunawayAction::Kill => {
+                Err(tidb_exeerrors::ERR_RESOURCE_GROUP_QUERY_RUNAWAY_INTERRUPTED
+                    .fast_gen_by_args(&[exceed_cause.into()]))
+            }
             rmpb::RunawayAction::CoolDown => {
                 resource_control_context(req).override_priority = 1; // set priority to lowest
                 Ok(())
@@ -236,7 +260,10 @@ impl Checker {
                 return (String::new(), false);
             }
             self.mark_runaway_by_identify_in_runaway_settings(now, &exceed_cause);
-            return (exceed_cause, self.settings_action() == rmpb::RunawayAction::Kill);
+            return (
+                exceed_cause,
+                self.settings_action() == rmpb::RunawayAction::Kill,
+            );
         }
         (String::new(), false)
     }
@@ -249,15 +276,21 @@ impl Checker {
             return;
         };
         // The latest group settings changed: do not mark quarantine.
-        match self.manager.resource_group_ctl.get_resource_group(&self.resource_group_name) {
+        match self
+            .manager
+            .resource_group_ctl
+            .get_resource_group(&self.resource_group_name)
+        {
             Ok(Some(group)) if group.runaway_settings.as_ref() == Some(settings) => {}
             _ => return,
         }
-        let ttl = std::time::Duration::from_millis(u64::try_from(watch.lasting_duration_ms).unwrap_or(0));
+        let ttl =
+            std::time::Duration::from_millis(u64::try_from(watch.lasting_duration_ms).unwrap_or(0));
         self.manager.mark_quarantine(
             &self.resource_group_name,
             &self.get_setting_convict_identifier(),
-            rmpb::RunawayWatchType::try_from(watch.r#type).unwrap_or(rmpb::RunawayWatchType::NoneWatch),
+            rmpb::RunawayWatchType::try_from(watch.r#type)
+                .unwrap_or(rmpb::RunawayWatchType::NoneWatch),
             self.settings_action(),
             &settings.switch_group_name,
             ttl,
@@ -266,23 +299,45 @@ impl Checker {
         );
     }
 
-    fn mark_runaway_by_identify_in_runaway_settings(&self, now: DateTime<Local>, exceed_cause: &str) {
+    fn mark_runaway_by_identify_in_runaway_settings(
+        &self,
+        now: DateTime<Local>,
+        exceed_cause: &str,
+    ) {
         let swapped = self
             .marked_by_identify_in_runaway_settings
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok();
         if swapped {
-            self.mark_runaway("identify", self.settings_action(), &self.settings_switch_group_name(), now, exceed_cause);
+            self.mark_runaway(
+                "identify",
+                self.settings_action(),
+                &self.settings_switch_group_name(),
+                now,
+                exceed_cause,
+            );
             if !self.marked_by_query_watch_rule.load(Ordering::SeqCst) {
                 self.mark_quarantine(now, exceed_cause);
             }
         }
     }
 
-    fn mark_runaway_by_query_watch_rule(&self, action: rmpb::RunawayAction, switch_group_name: &str, exceed_cause: &str) {
-        self.marked_by_query_watch_rule.store(true, Ordering::SeqCst);
+    fn mark_runaway_by_query_watch_rule(
+        &self,
+        action: rmpb::RunawayAction,
+        switch_group_name: &str,
+        exceed_cause: &str,
+    ) {
+        self.marked_by_query_watch_rule
+            .store(true, Ordering::SeqCst);
         self.watch_action.store(action as i32, Ordering::SeqCst);
-        self.mark_runaway("watch", action, switch_group_name, Local::now(), exceed_cause);
+        self.mark_runaway(
+            "watch",
+            action,
+            switch_group_name,
+            Local::now(),
+            exceed_cause,
+        );
     }
 
     fn mark_runaway(
@@ -294,18 +349,25 @@ impl Checker {
         exceed_cause: &str,
     ) {
         let action_str = match action {
-            rmpb::RunawayAction::SwitchGroup => format!("{}({switch_group_name})", action.as_str_name()),
+            rmpb::RunawayAction::SwitchGroup => {
+                format!("{}({switch_group_name})", action.as_str_name())
+            }
             action => action.as_str_name().to_owned(),
         }
         .to_lowercase();
         tidb_metrics::server::TIDB_SERVER_QUERY_RUNAWAY_CHECK
             .with_label_values(&[&self.resource_group_name, match_type, &action_str])
             .inc();
-        self.manager.mark_runaway(self, &action_str, match_type, now, exceed_cause);
+        self.manager
+            .mark_runaway(self, &action_str, match_type, now, exceed_cause);
     }
 
     fn get_setting_convict_identifier(&self) -> String {
-        let Some(watch) = self.settings.as_ref().and_then(|settings| settings.watch.as_ref()) else {
+        let Some(watch) = self
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.watch.as_ref())
+        else {
             return String::new();
         };
         match rmpb::RunawayWatchType::try_from(watch.r#type) {
@@ -339,34 +401,54 @@ impl Checker {
     /// Go `CheckThresholds`: checks the coprocessor response's error and the
     /// accumulated usage. `err` is the response's error text; the answer is
     /// the error that replaces it, `None` to keep it.
-    pub fn check_thresholds(&self, ru_detail: Option<&RuDetails>, process_keys: i64, err: Option<&str>) -> Option<TerrorError> {
+    pub fn check_thresholds(
+        &self,
+        ru_detail: Option<&RuDetails>,
+        process_keys: i64,
+        err: Option<&str>,
+    ) -> Option<TerrorError> {
         // Go `checkThresholds`: an int sleeps that many milliseconds, and
         // past 50 the response's error is the deadline's; a bool makes the
         // response's processed keys 100.
         const DEADLINE: &str = "Coprocessor task terminated due to exceeding the deadline";
         let mut process_keys = process_keys;
         let mut injected = None;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/resourcegroup/runaway/checkThresholds", |value| {
-            if let Some(millis) = value.as_int() {
-                std::thread::sleep(std::time::Duration::from_millis(millis.max(0) as u64));
-                if millis > 50 {
-                    injected = Some(TerrorError::compatible(tidb_terror::TerrorCode::new(1105), DEADLINE));
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/resourcegroup/runaway/checkThresholds",
+            |value| {
+                if let Some(millis) = value.as_int() {
+                    std::thread::sleep(std::time::Duration::from_millis(millis.max(0) as u64));
+                    if millis > 50 {
+                        injected = Some(TerrorError::compatible(
+                            tidb_terror::TerrorCode::new(1105),
+                            DEADLINE,
+                        ));
+                    }
+                } else if value.as_bool().is_some() {
+                    process_keys = 100;
                 }
-            } else if value.as_bool().is_some() {
-                process_keys = 100;
-            }
-        });
-        let err = if injected.is_some() { Some(DEADLINE) } else { err };
+            },
+        );
+        let err = if injected.is_some() {
+            Some(DEADLINE)
+        } else {
+            err
+        };
         let Some(_) = self.settings.as_ref() else {
             return injected;
         };
         let now = Local::now();
         // decide whether to check the time.
         let check_time = err
-            .is_some_and(|err| err.starts_with("Coprocessor task terminated due to exceeding the deadline"))
+            .is_some_and(|err| {
+                err.starts_with("Coprocessor task terminated due to exceeding the deadline")
+            })
             .then_some(now);
         // add the processed keys to the total processed keys.
-        let total_processed_keys = self.total_processed_keys.fetch_add(process_keys, Ordering::SeqCst) + process_keys;
+        let total_processed_keys = self
+            .total_processed_keys
+            .fetch_add(process_keys, Ordering::SeqCst)
+            + process_keys;
         let exceed_cause = self.exceeds_thresholds(check_time, ru_detail, total_processed_keys);
         // No need to mark as runaway if the query is not exceeded any threshold.
         if exceed_cause.is_empty() {
@@ -375,14 +457,22 @@ impl Checker {
         self.mark_runaway_by_identify_in_runaway_settings(now, &exceed_cause);
         // Other actions are handled in `BeforeCopRequest`.
         if self.settings_action() == rmpb::RunawayAction::Kill {
-            return Some(tidb_exeerrors::ERR_RESOURCE_GROUP_QUERY_RUNAWAY_INTERRUPTED.fast_gen_by_args(&[exceed_cause.into()]));
+            return Some(
+                tidb_exeerrors::ERR_RESOURCE_GROUP_QUERY_RUNAWAY_INTERRUPTED
+                    .fast_gen_by_args(&[exceed_cause.into()]),
+            );
         }
         injected
     }
 
     /// Go `exceedsThresholds`; `now` is `None` for Go's `NullTime`, which no
     /// deadline is before.
-    fn exceeds_thresholds(&self, now: Option<DateTime<Local>>, ru: Option<&RuDetails>, processed_keys: i64) -> String {
+    fn exceeds_thresholds(
+        &self,
+        now: Option<DateTime<Local>>,
+        ru: Option<&RuDetails>,
+        processed_keys: i64,
+    ) -> String {
         if let (Some(deadline), Some(now)) = (self.deadline, now) {
             if deadline <= now {
                 // Go `exceedCause{cause: exceedCauseTime}.String()`.
@@ -394,12 +484,19 @@ impl Checker {
             }
         }
         if let Some(ru) = ru {
-            if self.ru_threshold != 0 && (ru.write_ru() + ru.read_ru()) as i64 >= self.ru_threshold {
+            if self.ru_threshold != 0 && (ru.write_ru() + ru.read_ru()) as i64 >= self.ru_threshold
+            {
                 return format!("RequestUnit = {ru}({})", self.ru_threshold);
             }
         }
-        if processed_keys != 0 && self.processed_keys_threshold != 0 && processed_keys >= self.processed_keys_threshold {
-            return format!("ProcessedKeys = {processed_keys}({})", self.processed_keys_threshold);
+        if processed_keys != 0
+            && self.processed_keys_threshold != 0
+            && processed_keys >= self.processed_keys_threshold
+        {
+            return format!(
+                "ProcessedKeys = {processed_keys}({})",
+                self.processed_keys_threshold
+            );
         }
         String::new()
     }
@@ -412,7 +509,8 @@ impl Checker {
 
 /// Go `req.ResourceControlContext`, created when absent.
 fn resource_control_context(req: &mut kvrpcpb::Context) -> &mut kvrpcpb::ResourceControlContext {
-    req.resource_control_context.get_or_insert_with(Default::default)
+    req.resource_control_context
+        .get_or_insert_with(Default::default)
 }
 
 impl tidb_kv::RunawayChecker for Checker {
@@ -424,7 +522,12 @@ impl tidb_kv::RunawayChecker for Checker {
         Checker::before_cop_request(self, req)
     }
 
-    fn check_thresholds(&self, ru_detail: Option<&RuDetails>, process_keys: i64, err: Option<&str>) -> Option<TerrorError> {
+    fn check_thresholds(
+        &self,
+        ru_detail: Option<&RuDetails>,
+        process_keys: i64,
+        err: Option<&str>,
+    ) -> Option<TerrorError> {
         Checker::check_thresholds(self, ru_detail, process_keys, err)
     }
 

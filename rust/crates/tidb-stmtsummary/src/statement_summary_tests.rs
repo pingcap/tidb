@@ -956,11 +956,28 @@ fn mock_time_for_statements_summary_picks_the_window() {
     let info = generate_any_exec_info();
     ss_map.add_statement(&info);
     let mut key = StmtDigestKey::new();
-    key.init(&info.schema_name, &info.digest, &info.prev_sql_digest, &info.plan_digest, &info.resource_group_name, "");
+    key.init(
+        &info.schema_name,
+        &info.digest,
+        &info.prev_sql_digest,
+        &info.plan_digest,
+        &info.resource_group_name,
+        "",
+    );
     let summary = ss_map.summary_map_get(&key).expect("summary must exist");
     let summary = summary.lock().unwrap();
-    let element = summary.history.back().expect("history must exist").lock().unwrap();
-    assert!(element.begin_time <= 1000 && 1000 < element.end_time, "{} {}", element.begin_time, element.end_time);
+    let element = summary
+        .history
+        .back()
+        .expect("history must exist")
+        .lock()
+        .unwrap();
+    assert!(
+        element.begin_time <= 1000 && 1000 < element.end_time,
+        "{} {}",
+        element.begin_time,
+        element.end_time
+    );
 }
 
 /// Go `TestAddStatementPlanEncodeError`: a lazy plan encoding failure
@@ -1251,7 +1268,10 @@ impl WindowMetricsSink for RecordingWindowMetricsSink {
 fn map_with_recorded_metrics() -> (StmtSummaryByDigestMap, RecordingWindowMetricsSink) {
     let evicted = Arc::new(Mutex::new(StmtSummaryByDigestEvicted::new()));
     let recorder = RecordingWindowMetricsSink::default();
-    let ss_map = StmtSummaryByDigestMap::new_stmt_summary_by_digest_map(Box::new(evicted), Box::new(recorder.clone()));
+    let ss_map = StmtSummaryByDigestMap::new_stmt_summary_by_digest_map(
+        Box::new(evicted),
+        Box::new(recorder.clone()),
+    );
     (ss_map, recorder)
 }
 

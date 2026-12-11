@@ -20,7 +20,10 @@ use super::sql_kit::exec_all;
 use super::*;
 
 fn session(stack: &UnistoreClusterStack, connection: u64) -> Session {
-    let mut session = stack.factory.open_session(session_context(connection)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(connection))
+        .expect("session opens");
     rows(&mut session, "use test");
     session
 }
@@ -61,26 +64,50 @@ fn an_explicit_case_insensitive_collation_controls_comparison() {
         &mut tk,
         "CREATE TABLE collated (a VARCHAR(10) COLLATE utf8mb4_bin) PARTITION BY RANGE COLUMNS(a) (PARTITION p_upper VALUES LESS THAN ('a'), PARTITION p_lower VALUES LESS THAN (MAXVALUE))",
     );
-    rows(&mut tk, "INSERT INTO collated VALUES ('AA'), ('aa'), ('AAA'), ('aaa')");
-    rows(&mut tk, "CREATE TABLE plain (a VARCHAR(10) COLLATE utf8mb4_bin)");
-    rows(&mut tk, "INSERT INTO plain VALUES ('AA'), ('aa'), ('AAA'), ('aaa')");
+    rows(
+        &mut tk,
+        "INSERT INTO collated VALUES ('AA'), ('aa'), ('AAA'), ('aaa')",
+    );
+    rows(
+        &mut tk,
+        "CREATE TABLE plain (a VARCHAR(10) COLLATE utf8mb4_bin)",
+    );
+    rows(
+        &mut tk,
+        "INSERT INTO plain VALUES ('AA'), ('aa'), ('AAA'), ('aaa')",
+    );
     let values = |tk: &mut Session, sql: &str| {
         let mut values: Vec<String> = q(tk, sql).into_iter().map(|row| row[0].clone()).collect();
         values.sort();
         values
     };
-    assert_eq!(values(&mut tk, "SELECT a FROM collated WHERE a = 'AA' COLLATE utf8mb4_general_ci"), ["AA", "aa"]);
     assert_eq!(
-        values(&mut tk, "SELECT a FROM collated WHERE a IN ('AAA' COLLATE utf8mb4_general_ci, 'aa')"),
+        values(
+            &mut tk,
+            "SELECT a FROM collated WHERE a = 'AA' COLLATE utf8mb4_general_ci"
+        ),
+        ["AA", "aa"]
+    );
+    assert_eq!(
+        values(
+            &mut tk,
+            "SELECT a FROM collated WHERE a IN ('AAA' COLLATE utf8mb4_general_ci, 'aa')"
+        ),
         ["AA", "AAA", "aa", "aaa"]
     );
     assert_eq!(
-        values(&mut tk, "SELECT a FROM collated HAVING a IN ('AAA' COLLATE utf8mb4_general_ci, 'aa')"),
+        values(
+            &mut tk,
+            "SELECT a FROM collated HAVING a IN ('AAA' COLLATE utf8mb4_general_ci, 'aa')"
+        ),
         ["AA", "AAA", "aa", "aaa"]
     );
     for table in ["collated", "plain"] {
         assert_eq!(
-            values(&mut tk, &format!("SELECT a FROM {table} WHERE a LIKE 'aa' COLLATE utf8mb4_general_ci")),
+            values(
+                &mut tk,
+                &format!("SELECT a FROM {table} WHERE a LIKE 'aa' COLLATE utf8mb4_general_ci")
+            ),
             ["AA", "aa"],
             "{table}"
         );
@@ -93,16 +120,28 @@ fn an_explicit_case_insensitive_collation_controls_comparison() {
 fn row_in_matches_go_tuple_and_null_semantics() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 503);
-    rows(&mut tk, "CREATE TABLE stock (id INT PRIMARY KEY, w_id INT, i_id INT)");
+    rows(
+        &mut tk,
+        "CREATE TABLE stock (id INT PRIMARY KEY, w_id INT, i_id INT)",
+    );
     rows(
         &mut tk,
         "INSERT INTO stock VALUES (1, 1, 1), (2, 2, 2), (3, 1, 3), (4, 1, NULL), (5, 2, NULL), (6, NULL, 2), (7, NULL, NULL), (8, 3, NULL)",
     );
     assert_eq!(
-        q(&mut tk, "SELECT id FROM stock WHERE (w_id, i_id) IN ((1, 1), (2, 2)) ORDER BY id FOR UPDATE"),
+        q(
+            &mut tk,
+            "SELECT id FROM stock WHERE (w_id, i_id) IN ((1, 1), (2, 2)) ORDER BY id FOR UPDATE"
+        ),
         [["1"], ["2"]]
     );
-    assert_eq!(q(&mut tk, "SELECT id FROM stock WHERE (w_id, i_id) NOT IN ((1, 1), (2, 2)) ORDER BY id"), [["3"], ["8"]]);
+    assert_eq!(
+        q(
+            &mut tk,
+            "SELECT id FROM stock WHERE (w_id, i_id) NOT IN ((1, 1), (2, 2)) ORDER BY id"
+        ),
+        [["3"], ["8"]]
+    );
 }
 
 #[test]
@@ -110,7 +149,10 @@ fn row_in_rejects_a_different_column_count_like_go() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 504);
     let error = error(&mut tk, "SELECT (1, 2) IN ((1, 2, 3))");
-    assert_eq!((error.code, error.message.as_str()), (1241, "Operand should contain 2 column(s)"));
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (1241, "Operand should contain 2 column(s)")
+    );
 }
 
 #[test]
@@ -130,8 +172,14 @@ fn select_from_table_order_limit() {
     let mut tk = session(&stack, 506);
     rows(&mut tk, "CREATE TABLE t (a BIGINT, b BIGINT)");
     rows(&mut tk, "INSERT INTO t VALUES (1, 30), (2, 20), (3, 10)");
-    assert_eq!(q(&mut tk, "SELECT a FROM t ORDER BY b"), [["3"], ["2"], ["1"]]);
-    assert_eq!(q(&mut tk, "SELECT a FROM t ORDER BY b DESC LIMIT 2"), [["1"], ["2"]]);
+    assert_eq!(
+        q(&mut tk, "SELECT a FROM t ORDER BY b"),
+        [["3"], ["2"], ["1"]]
+    );
+    assert_eq!(
+        q(&mut tk, "SELECT a FROM t ORDER BY b DESC LIMIT 2"),
+        [["1"], ["2"]]
+    );
 }
 
 /// HAVING on the non-aggregate path filters and resolves names against the
@@ -143,18 +191,33 @@ fn plain_having_filters_and_sees_only_the_select_list() {
     let mut tk = session(&stack, 507);
     rows(&mut tk, "CREATE TABLE ht (a INT, b INT)");
     rows(&mut tk, "INSERT INTO ht VALUES (1, 10), (2, 20)");
-    assert_eq!(q(&mut tk, "SELECT a, b FROM ht HAVING b > 15"), [["2", "20"]]);
+    assert_eq!(
+        q(&mut tk, "SELECT a, b FROM ht HAVING b > 15"),
+        [["2", "20"]]
+    );
     assert_eq!(q(&mut tk, "SELECT a FROM ht HAVING a > 1"), [["2"]]);
     assert_eq!(q(&mut tk, "SELECT * FROM ht HAVING b > 15"), [["2", "20"]]);
     assert_eq!(q(&mut tk, "SELECT a FROM ht HAVING 1"), [["1"], ["2"]]);
     assert!(q(&mut tk, "SELECT a FROM ht HAVING 0").is_empty());
     assert!(q(&mut tk, "SELECT a FROM ht HAVING NULL").is_empty());
-    assert_eq!(q(&mut tk, "SELECT a, b FROM ht HAVING b > 15 LIMIT 1"), [["2", "20"]]);
-    assert_eq!(q(&mut tk, "SELECT a, b FROM ht HAVING a > 0 ORDER BY b DESC"), [["2", "20"], ["1", "10"]]);
+    assert_eq!(
+        q(&mut tk, "SELECT a, b FROM ht HAVING b > 15 LIMIT 1"),
+        [["2", "20"]]
+    );
+    assert_eq!(
+        q(&mut tk, "SELECT a, b FROM ht HAVING a > 0 ORDER BY b DESC"),
+        [["2", "20"], ["1", "10"]]
+    );
     assert_eq!(q(&mut tk, "SELECT b AS a FROM ht HAVING a > 15"), [["20"]]);
     assert_eq!(q(&mut tk, "SELECT a+1 AS a FROM ht HAVING a > 2"), [["3"]]);
-    assert_eq!(q(&mut tk, "SELECT a AS z, b FROM ht HAVING z > 1"), [["2", "20"]]);
-    assert_eq!(q(&mut tk, "SELECT 1 AS one FROM ht HAVING one = 1"), [["1"], ["1"]]);
+    assert_eq!(
+        q(&mut tk, "SELECT a AS z, b FROM ht HAVING z > 1"),
+        [["2", "20"]]
+    );
+    assert_eq!(
+        q(&mut tk, "SELECT 1 AS one FROM ht HAVING one = 1"),
+        [["1"], ["1"]]
+    );
     assert_eq!(q(&mut tk, "SELECT a FROM ht t1 HAVING t1.a > 1"), [["2"]]);
     for (sql, name) in [
         ("SELECT a FROM ht HAVING b > 0", "b"),
@@ -166,17 +229,24 @@ fn plain_having_filters_and_sees_only_the_select_list() {
     ] {
         let error = error(&mut tk, sql);
         assert_eq!(error.code, 1054, "{sql}");
-        assert_eq!(error.message, format!("Unknown column '{name}' in 'having clause'"), "{sql}");
+        assert_eq!(
+            error.message,
+            format!("Unknown column '{name}' in 'having clause'"),
+            "{sql}"
+        );
     }
 }
 
 fn having_tables(tk: &mut Session) {
-    exec_all(tk, &[
-        "CREATE TABLE ht (a INT, b INT)",
-        "CREATE TABLE hs (x INT, y INT)",
-        "INSERT INTO ht VALUES (1, 10), (2, 20)",
-        "INSERT INTO hs VALUES (10, 5)",
-    ]);
+    exec_all(
+        tk,
+        &[
+            "CREATE TABLE ht (a INT, b INT)",
+            "CREATE TABLE hs (x INT, y INT)",
+            "INSERT INTO ht VALUES (1, 10), (2, 20)",
+            "INSERT INTO hs VALUES (10, 5)",
+        ],
+    );
 }
 
 /// An empty correlated scalar subquery in HAVING is NULL and drops its row;
@@ -191,31 +261,95 @@ fn an_empty_correlated_having_subquery_is_null_and_drops_its_row() {
     let second = vec![vec!["2".to_owned(), "20".to_owned()]];
     let none = Vec::<Vec<String>>::new();
     for (sql, want) in [
-        ("SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) > 0", &first),
-        ("SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) = 5", &first),
-        ("SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) <> 5", &none),
-        ("SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) > 100", &none),
-        ("SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) IS NULL", &second),
-        ("SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) IS NOT NULL", &first),
-        ("SELECT a, b FROM ht HAVING (SELECT count(*) FROM hs WHERE hs.x = ht.b) > 0", &first),
-        ("SELECT a, b FROM ht HAVING EXISTS (SELECT 1 FROM hs WHERE hs.x = ht.b)", &first),
-        ("SELECT a, b FROM ht HAVING NOT EXISTS (SELECT 1 FROM hs WHERE hs.x = ht.b)", &second),
-        ("SELECT a, b FROM ht HAVING ht.b IN (SELECT x FROM hs)", &first),
-        ("SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = b) > 0", &first),
-        ("SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.a) > 0", &none),
+        (
+            "SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) > 0",
+            &first,
+        ),
+        (
+            "SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) = 5",
+            &first,
+        ),
+        (
+            "SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) <> 5",
+            &none,
+        ),
+        (
+            "SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) > 100",
+            &none,
+        ),
+        (
+            "SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) IS NULL",
+            &second,
+        ),
+        (
+            "SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) IS NOT NULL",
+            &first,
+        ),
+        (
+            "SELECT a, b FROM ht HAVING (SELECT count(*) FROM hs WHERE hs.x = ht.b) > 0",
+            &first,
+        ),
+        (
+            "SELECT a, b FROM ht HAVING EXISTS (SELECT 1 FROM hs WHERE hs.x = ht.b)",
+            &first,
+        ),
+        (
+            "SELECT a, b FROM ht HAVING NOT EXISTS (SELECT 1 FROM hs WHERE hs.x = ht.b)",
+            &second,
+        ),
+        (
+            "SELECT a, b FROM ht HAVING ht.b IN (SELECT x FROM hs)",
+            &first,
+        ),
+        (
+            "SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = b) > 0",
+            &first,
+        ),
+        (
+            "SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.a) > 0",
+            &none,
+        ),
     ] {
         assert_eq!(&displayed(rows(&mut tk, sql)), want, "{sql}");
     }
-    assert_eq!(displayed(rows(&mut tk, "SELECT a FROM ht HAVING (SELECT count(*) FROM hs) > 0")), [["1"], ["2"]]);
-    assert_eq!(displayed(rows(&mut tk, "SELECT b AS bb FROM ht HAVING (SELECT y FROM hs WHERE hs.x = bb) > 0")), [["10"]]);
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "SELECT a FROM ht HAVING (SELECT count(*) FROM hs) > 0"
+        )),
+        [["1"], ["2"]]
+    );
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "SELECT b AS bb FROM ht HAVING (SELECT y FROM hs WHERE hs.x = bb) > 0"
+        )),
+        [["10"]]
+    );
     for (sql, name) in [
-        ("SELECT a FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) > 0", "ht.b"),
-        ("SELECT a FROM ht HAVING (SELECT y FROM hs WHERE hs.x = b) > 0", "b"),
-        ("SELECT a FROM ht HAVING EXISTS (SELECT 1 FROM hs WHERE hs.x = ht.b)", "ht.b"),
-        ("SELECT b AS bb FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) > 0", "ht.b"),
+        (
+            "SELECT a FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) > 0",
+            "ht.b",
+        ),
+        (
+            "SELECT a FROM ht HAVING (SELECT y FROM hs WHERE hs.x = b) > 0",
+            "b",
+        ),
+        (
+            "SELECT a FROM ht HAVING EXISTS (SELECT 1 FROM hs WHERE hs.x = ht.b)",
+            "ht.b",
+        ),
+        (
+            "SELECT b AS bb FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) > 0",
+            "ht.b",
+        ),
     ] {
         let refused = error(&mut tk, sql);
-        assert_eq!((refused.code, refused.message), (1054, format!("Unknown column '{name}' in 'having clause'")), "{sql}");
+        assert_eq!(
+            (refused.code, refused.message),
+            (1054, format!("Unknown column '{name}' in 'having clause'")),
+            "{sql}"
+        );
     }
 }
 
@@ -225,7 +359,13 @@ fn a_having_scalar_subquery_does_not_leak_its_value_as_a_result_column() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 631);
     having_tables(&mut tk);
-    assert_eq!(displayed(rows(&mut tk, "SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) > 0")), [["1", "10"]]);
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "SELECT a, b FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) > 0"
+        )),
+        [["1", "10"]]
+    );
 }
 
 /// Go `TableSampleExecutor` over REGIONS: the first row of each region
@@ -242,15 +382,50 @@ fn table_sample_regions_uses_the_ordinary_physical_executor_path() {
         "CREATE TABLE partition_sample (a BIGINT) PARTITION BY RANGE (a) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (20))",
         "INSERT INTO partition_sample VALUES (2), (1), (12), (11)",
     ]);
-    assert_eq!(displayed(rows(&mut tk, "SELECT a FROM smp TABLESAMPLE REGIONS()")), [["1"]]);
-    assert!(rows(&mut tk, "SELECT a FROM smp TABLESAMPLE REGIONS() WHERE a = 2").is_empty());
-    assert_eq!(displayed(rows(&mut tk, "SELECT count(*) FROM smp TABLESAMPLE REGIONS()")), [["1"]]);
+    assert_eq!(
+        displayed(rows(&mut tk, "SELECT a FROM smp TABLESAMPLE REGIONS()")),
+        [["1"]]
+    );
+    assert!(rows(
+        &mut tk,
+        "SELECT a FROM smp TABLESAMPLE REGIONS() WHERE a = 2"
+    )
+    .is_empty());
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "SELECT count(*) FROM smp TABLESAMPLE REGIONS()"
+        )),
+        [["1"]]
+    );
     assert!(rows(&mut tk, "SELECT a FROM empty_sample TABLESAMPLE REGIONS()").is_empty());
-    assert_eq!(displayed(rows(&mut tk, "SELECT a FROM partition_sample TABLESAMPLE REGIONS() ORDER BY a")), [["2"], ["12"]]);
-    assert_eq!(displayed(rows(&mut tk, "SELECT a FROM partition_sample PARTITION (p1) TABLESAMPLE REGIONS()")), [["12"]]);
-    for sql in ["SELECT a FROM smp TABLESAMPLE BERNOULLI (10 PERCENT)", "SELECT a FROM smp TABLESAMPLE SYSTEM (2 ROWS) REPEATABLE(7)"] {
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "SELECT a FROM partition_sample TABLESAMPLE REGIONS() ORDER BY a"
+        )),
+        [["2"], ["12"]]
+    );
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "SELECT a FROM partition_sample PARTITION (p1) TABLESAMPLE REGIONS()"
+        )),
+        [["12"]]
+    );
+    for sql in [
+        "SELECT a FROM smp TABLESAMPLE BERNOULLI (10 PERCENT)",
+        "SELECT a FROM smp TABLESAMPLE SYSTEM (2 ROWS) REPEATABLE(7)",
+    ] {
         let refused = error(&mut tk, sql);
-        assert_eq!((refused.code, refused.message.as_str()), (8128, "Invalid TABLESAMPLE: Only supports REGIONS sampling method"), "{sql}");
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (
+                8128,
+                "Invalid TABLESAMPLE: Only supports REGIONS sampling method"
+            ),
+            "{sql}"
+        );
     }
     // Go `TestValidator`'s REGIONS rows (8b89a749233): REGIONS takes no
     // sample size and no REPEATABLE seed, as a statement or when prepared.
@@ -267,11 +442,17 @@ fn table_sample_regions_uses_the_ordinary_physical_executor_path() {
         let refused = error(&mut tk, sql);
         assert_eq!(
             (refused.code, refused.message.as_str()),
-            (8128, "Invalid TABLESAMPLE: REGIONS sampling does not support sample size or REPEATABLE"),
+            (
+                8128,
+                "Invalid TABLESAMPLE: REGIONS sampling does not support sample size or REPEATABLE"
+            ),
             "{sql}"
         );
     }
-    assert_eq!(displayed(rows(&mut tk, "SELECT a FROM smp")), [["1"], ["2"], ["3"]]);
+    assert_eq!(
+        displayed(rows(&mut tk, "SELECT a FROM smp")),
+        [["1"], ["2"], ["3"]]
+    );
 }
 
 /// Go's 1054 names the clause the unknown column appeared in.
@@ -284,13 +465,29 @@ fn an_unknown_column_names_its_clause() {
         ("SELECT no_col FROM uc", "no_col", "field list"),
         ("SELECT a FROM uc WHERE nc = 1", "nc", "where clause"),
         ("SELECT uc.nc FROM uc", "uc.nc", "field list"),
-        ("SELECT count(*) FROM uc GROUP BY no_col", "no_col", "group statement"),
-        ("SELECT a FROM uc GROUP BY a, no_col", "no_col", "group statement"),
-        ("SELECT a FROM uc GROUP BY t11.c1, a", "t11.c1", "group statement"),
+        (
+            "SELECT count(*) FROM uc GROUP BY no_col",
+            "no_col",
+            "group statement",
+        ),
+        (
+            "SELECT a FROM uc GROUP BY a, no_col",
+            "no_col",
+            "group statement",
+        ),
+        (
+            "SELECT a FROM uc GROUP BY t11.c1, a",
+            "t11.c1",
+            "group statement",
+        ),
         ("SELECT count(*) FROM uc WHERE nc = 1", "nc", "where clause"),
     ] {
         let refused = error(&mut tk, sql);
-        assert_eq!((refused.code, refused.message), (1054, format!("Unknown column '{column}' in '{clause}'")), "{sql}");
+        assert_eq!(
+            (refused.code, refused.message),
+            (1054, format!("Unknown column '{column}' in '{clause}'")),
+            "{sql}"
+        );
     }
 }
 
@@ -299,12 +496,30 @@ fn an_unknown_column_names_its_clause() {
 fn a_derived_aggregate_answers_its_output() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 634);
-    exec_all(&mut tk, &[
-        "CREATE TABLE dt (id BIGINT PRIMARY KEY, g BIGINT, v BIGINT)",
-        "INSERT INTO dt VALUES (1,1,10),(2,1,20),(3,2,30),(4,2,40),(5,2,50)",
-    ]);
-    let sums = rows(&mut tk, "SELECT * FROM (SELECT g, sum(v) AS t FROM dt GROUP BY g) s ORDER BY g");
-    assert!(sums.iter().all(|row| matches!(row[1], Datum::Decimal(_))), "{sums:?}");
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE dt (id BIGINT PRIMARY KEY, g BIGINT, v BIGINT)",
+            "INSERT INTO dt VALUES (1,1,10),(2,1,20),(3,2,30),(4,2,40),(5,2,50)",
+        ],
+    );
+    let sums = rows(
+        &mut tk,
+        "SELECT * FROM (SELECT g, sum(v) AS t FROM dt GROUP BY g) s ORDER BY g",
+    );
+    assert!(
+        sums.iter().all(|row| matches!(row[1], Datum::Decimal(_))),
+        "{sums:?}"
+    );
     assert_eq!(displayed(sums), [["1", "30"], ["2", "120"]]);
-    assert_eq!(rows(&mut tk, "SELECT * FROM (SELECT g, count(*) AS t FROM dt GROUP BY g) s ORDER BY g"), vec![vec![Datum::Int(1), Datum::Int(2)], vec![Datum::Int(2), Datum::Int(3)]]);
+    assert_eq!(
+        rows(
+            &mut tk,
+            "SELECT * FROM (SELECT g, count(*) AS t FROM dt GROUP BY g) s ORDER BY g"
+        ),
+        vec![
+            vec![Datum::Int(1), Datum::Int(2)],
+            vec![Datum::Int(2), Datum::Int(3)]
+        ]
+    );
 }

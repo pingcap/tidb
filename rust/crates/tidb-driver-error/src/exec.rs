@@ -66,7 +66,10 @@ pub fn coprocessor_evaluation_error(error: EvalError) -> ExecError {
     // `ClassTiKV.Synthesize(code, msg)` keeps the TiKV class whatever the code:
     // a registered one answers under its own number, any other under 1105 --
     // `Error()` prints `[tikv:<code>]` either way.
-    ExecError::Mysql(tidb_dbterror::ErrClass::synthesize_tikv(mysql.code, mysql.message))
+    ExecError::Mysql(tidb_dbterror::ErrClass::synthesize_tikv(
+        mysql.code,
+        mysql.message,
+    ))
 }
 
 #[cfg(test)]
@@ -74,7 +77,7 @@ mod tests {
     use super::*;
     use tidb_datatype::DatumKind;
     use tidb_exprctx::JsonError;
-use tidb_exprctx::SequenceEvalError;
+    use tidb_exprctx::SequenceEvalError;
 
     fn rendered(error: ExecError) -> MysqlError {
         DriverError::Exec(error).to_mysql_error()
@@ -150,8 +153,7 @@ use tidb_exprctx::SequenceEvalError;
         assert_eq!(
             rendered(ExecError::Eval(EvalError::DivisionByZero)),
             MysqlError::from_terror(
-                &tidb_expr::expression_errors::ERR_DIVISION_BY_ZERO
-                    .gen_with_stack_by_args(&[])
+                &tidb_expr::expression_errors::ERR_DIVISION_BY_ZERO.gen_with_stack_by_args(&[])
             )
             .from_evaluation()
         );
@@ -247,12 +249,19 @@ use tidb_exprctx::SequenceEvalError;
             EvalError::Unsupported("Unknown charset ünïcödé"),
             EvalError::Unsupported("a window frame in RANGE units"),
         ] {
-            assert_eq!(rendered(ExecError::Eval(error.clone())), error.to_mysql_error());
+            assert_eq!(
+                rendered(ExecError::Eval(error.clone())),
+                error.to_mysql_error()
+            );
         }
-        assert!(!rendered(ExecError::Eval(EvalError::Unsupported("Unknown charset x")))
-            .is_from_evaluation());
+        assert!(
+            !rendered(ExecError::Eval(EvalError::Unsupported("Unknown charset x")))
+                .is_from_evaluation()
+        );
         let pushed = coprocessor_evaluation_error(EvalError::DivisionByZero);
-        let ExecError::Mysql(pushed) = pushed else { panic!("{pushed:?}") };
+        let ExecError::Mysql(pushed) = pushed else {
+            panic!("{pushed:?}")
+        };
         assert_eq!(
             pushed,
             tidb_dbterror::ErrClass::synthesize_tikv(1365, "Division by 0")

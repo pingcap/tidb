@@ -61,7 +61,8 @@ pub fn get_used_list(used_cols: &[Column], schema: &Schema) -> Vec<bool> {
     // the same answer as Schema.Contains, without scanning usedCols for every
     // schema column (93855ad9651). Below the threshold the linear scan avoids
     // building and probing a set.
-    let used_ids: Option<std::collections::HashSet<i64>> = (used_cols.len() >= USED_LIST_SET_THRESHOLD)
+    let used_ids: Option<std::collections::HashSet<i64>> = (used_cols.len()
+        >= USED_LIST_SET_THRESHOLD)
         .then(|| used_cols.iter().map(|col| col.unique_id).collect());
     let mut used = vec![false; schema.len()];
     for i in 0..schema.columns.len() {
@@ -71,7 +72,9 @@ pub fn get_used_list(used_cols: &[Column], schema: &Schema) -> Vec<bool> {
         let column = &schema.columns[i];
         used[i] = match &used_ids {
             Some(ids) => ids.contains(&column.unique_id),
-            None => used_cols.iter().any(|candidate| candidate.unique_id == column.unique_id),
+            None => used_cols
+                .iter()
+                .any(|candidate| candidate.unique_id == column.unique_id),
         };
         if !used[i] {
             continue;

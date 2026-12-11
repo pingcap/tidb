@@ -51,7 +51,11 @@ struct LookUpJoinTask {
 type TaskDone = Receiver<Result<LookUpJoinTask, ExecError>>;
 
 /// What the outer worker hands an inner worker.
-type InnerTask = (OuterBatch, TrackerCharge, SyncSender<Result<LookUpJoinTask, ExecError>>);
+type InnerTask = (
+    OuterBatch,
+    TrackerCharge,
+    SyncSender<Result<LookUpJoinTask, ExecError>>,
+);
 
 /// Go `IndexLookUpJoin`.
 pub struct IndexLookUpJoin<C: Columns + Clone + Send + Sync + 'static> {
@@ -85,7 +89,10 @@ pub struct IndexLookUpJoin<C: Columns + Clone + Send + Sync + 'static> {
     /// See [`JoinExec::set_index_ranges`].
     worker_ranges_bytes: i64,
     /// Go `StmtCtx.RuntimeStatsColl` and the plan the stats register on.
-    runtime_stats: Option<(Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, i64)>,
+    runtime_stats: Option<(
+        Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
+        i64,
+    )>,
     stats: Option<Arc<IndexLookUpJoinRuntimeStats>>,
     prepared: bool,
     /// Go `AdaptiveLimitEligible`: the outer physical property must keep
@@ -94,7 +101,9 @@ pub struct IndexLookUpJoin<C: Columns + Clone + Send + Sync + 'static> {
     adaptive_limit_eligible: bool,
     /// Go `AdaptiveLimitController`: bounds outer tasks and, for a double
     /// read, is shared with the outer IndexLookUp.
-    adaptive_limit_controller: Option<Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>>,
+    adaptive_limit_controller: Option<
+        Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>,
+    >,
     /// Go `cancelFunc` of the workers' context.
     worker_cancel: Option<tidb_gocontext::CancelFunc>,
 }
@@ -125,7 +134,10 @@ pub struct IndexLookUpJoinBuild<C: Columns> {
     pub max_batch_size: usize,
     /// Go `IndexRanges`, of which every inner worker keeps a copy.
     pub index_ranges: Vec<tidb_ranger::types::Range>,
-    pub runtime_stats: Option<(Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, i64)>,
+    pub runtime_stats: Option<(
+        Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
+        i64,
+    )>,
     /// Go `AdaptiveLimitEligible`: `GetChildReqProps(outer).NeedKeepOrder()`.
     pub adaptive_limit_eligible: bool,
 }
@@ -143,7 +155,10 @@ pub(super) struct IndexLookUpJoinParts<C: Columns> {
     pub(super) concurrency: usize,
     pub(super) max_batch_size: usize,
     pub(super) worker_ranges_bytes: i64,
-    pub(super) runtime_stats: Option<(Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>, i64)>,
+    pub(super) runtime_stats: Option<(
+        Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
+        i64,
+    )>,
     pub(super) stats: Option<Arc<IndexLookUpJoinRuntimeStats>>,
     /// [`IndexLookUpJoinBuild::hash_key_flags`].
     pub(super) hash_key_flags: Vec<(u64, u64)>,
@@ -152,7 +167,10 @@ pub(super) struct IndexLookUpJoinParts<C: Columns> {
 impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoinParts<C> {
     /// `build_lookup_map`: whether tasks build Go's inner lookup map
     /// (`IndexLookUpJoin`), not the hash join's outer one.
-    pub(super) fn new(build: IndexLookUpJoinBuild<C>, build_lookup_map: bool) -> Result<Self, ExecError> {
+    pub(super) fn new(
+        build: IndexLookUpJoinBuild<C>,
+        build_lookup_map: bool,
+    ) -> Result<Self, ExecError> {
         let IndexLookUpJoinBuild {
             meta,
             outer,
@@ -179,7 +197,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoinParts<C> {
             ));
         }
         if hash_key_flags.len() != equalities.len() {
-            return Err(ExecError::internal("an index lookup join hash key has no type flags"));
+            return Err(ExecError::internal(
+                "an index lookup join hash key has no type flags",
+            ));
         }
         let tracker = memory.operator_tracker(meta.id());
         let stats = runtime_stats
@@ -208,9 +228,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoinParts<C> {
             stats: stats.clone(),
             inner_opened: std::sync::atomic::AtomicBool::new(false),
         });
-        let worker_ranges_bytes = index_ranges
-            .first()
-            .map_or(0, |range| 2 * tidb_datatype::estimated_mem_usage(&range.low_val, index_ranges.len()));
+        let worker_ranges_bytes = index_ranges.first().map_or(0, |range| {
+            2 * tidb_datatype::estimated_mem_usage(&range.low_val, index_ranges.len())
+        });
         Ok(Self {
             meta,
             outer,
@@ -277,7 +297,12 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
         self.adaptive_limit_controller.is_some()
     }
 
-    pub fn set_adaptive_limit_controller(&mut self, controller: Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>) {
+    pub fn set_adaptive_limit_controller(
+        &mut self,
+        controller: Arc<
+            tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController,
+        >,
+    ) {
         self.adaptive_limit_controller = Some(controller);
     }
 
@@ -288,18 +313,28 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
 
     /// Go `IndexLookUpJoin.Next`'s body; `progress` is its
     /// `pendingConsumedRows` / `pendingOutputRows`.
-    fn next_join(&mut self, req: &mut Chunk, progress: &mut (usize, usize)) -> Result<(), ExecError> {
+    fn next_join(
+        &mut self,
+        req: &mut Chunk,
+        progress: &mut (usize, usize),
+    ) -> Result<(), ExecError> {
         if !self.prepared {
             self.start_workers(req.required_rows())?;
             self.prepared = true;
         }
         if self.is_outer_join {
-            self.required_rows.store(req.required_rows(), Ordering::SeqCst);
+            self.required_rows
+                .store(req.required_rows(), Ordering::SeqCst);
         }
         req.reset();
         let adaptive = self.adaptive_limit_controller.is_some();
         loop {
-            if adaptive && self.task.as_ref().is_some_and(|task| self.cursor >= task.outer.len()) {
+            if adaptive
+                && self
+                    .task
+                    .as_ref()
+                    .is_some_and(|task| self.cursor >= task.outer.len())
+            {
                 // The rows a NULL join key keeps out of the visit are consumed
                 // with the task.
                 if let Some(task) = &self.task {
@@ -337,7 +372,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
                 *inner_iter = Some((matched, start));
             }
             let (rows, at) = inner_iter.take().expect("an inner iterator");
-            let mut iter = LendingIterator::RowPtr(Iterator4RowPtr::resume(&task.inner.rows, rows, at));
+            let mut iter =
+                LendingIterator::RowPtr(Iterator4RowPtr::resume(&task.inner.rows, rows, at));
             let outer_row = task.outer.row(*cursor);
             if iter.current().is_some() {
                 let (matched, is_null) =
@@ -396,14 +432,14 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
             .take()
             .ok_or_else(|| ExecError::internal("index lookup join has no outer child"))?;
         // Go `e.ctx, e.cancelFunc = context.WithCancel(ctx)`.
-        let (worker_ctx, worker_cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let (worker_ctx, worker_cancel) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         self.worker_cancel = Some(worker_cancel);
         let inner_ctx = worker_ctx.clone();
         let outer = OuterWorker {
-            adaptive: self
-                .adaptive_limit_controller
-                .clone()
-                .map(|controller| AdaptiveOuter::new(controller, worker_ctx, Arc::clone(&self.shared.tracker))),
+            adaptive: self.adaptive_limit_controller.clone().map(|controller| {
+                AdaptiveOuter::new(controller, worker_ctx, Arc::clone(&self.shared.tracker))
+            }),
             shared: Arc::clone(&self.shared),
             outer_filter: self.outer_filter.clone(),
             outer_not_null: self.outer_not_null.clone(),
@@ -416,19 +452,24 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
         let span = tidb_tracing::current_span();
         self.outer_worker = Some(
             tidb_goruntime::goroutine::go(move || {
-                    let _span = tidb_tracing::with_thread_span(span);
-                    outer.run(child.as_mut(), &inner_tx, &result_tx);
-                    child
-                })
-                .map_err(|error| ExecError::internal(format!("index lookup join outer worker: {error}")))?,
+                let _span = tidb_tracing::with_thread_span(span);
+                outer.run(child.as_mut(), &inner_tx, &result_tx);
+                child
+            })
+            .map_err(|error| {
+                ExecError::internal(format!("index lookup join outer worker: {error}"))
+            })?,
         );
         for _ in 0..concurrency {
             // Go `newInnerWorker`.
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/inlNewInnerPanic", |value| {
-                if value.bool() {
-                    panic!("test inlNewInnerPanic");
-                }
-            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/executor/join/inlNewInnerPanic",
+                |value| {
+                    if value.bool() {
+                        panic!("test inlNewInnerPanic");
+                    }
+                },
+            );
             // Go `newInnerWorker`: each worker's copy of the ranges is
             // charged to the statement for as long as the statement runs.
             self.shared
@@ -443,10 +484,12 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
             let span = tidb_tracing::current_span();
             self.inner_workers.push(
                 tidb_goruntime::goroutine::go(move || {
-                        let _span = tidb_tracing::with_thread_span(span);
-                        inner_worker_run(&shared, &source, &finished, &ctx, &inner_rx);
-                    })
-                    .map_err(|error| ExecError::internal(format!("index lookup join inner worker: {error}")))?,
+                    let _span = tidb_tracing::with_thread_span(span);
+                    inner_worker_run(&shared, &source, &finished, &ctx, &inner_rx);
+                })
+                .map_err(|error| {
+                    ExecError::internal(format!("index lookup join inner worker: {error}"))
+                })?,
             );
         }
         Ok(())
@@ -455,7 +498,11 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexLookUpJoin<C> {
     /// Go `getFinishedTask`: the current task while it has outer rows left,
     /// else the next one in order once its inner worker is done.
     fn get_finished_task(&mut self) -> Result<bool, ExecError> {
-        if self.task.as_ref().is_some_and(|task| self.cursor < task.outer.len()) {
+        if self
+            .task
+            .as_ref()
+            .is_some_and(|task| self.cursor < task.outer.len())
+        {
             return Ok(true);
         }
         // The previous task has been processed, so release its memory.
@@ -503,7 +550,9 @@ impl<C: Columns> OuterWorker<C> {
         inner_ch: &crossbeam_channel::Sender<InnerTask>,
         result_ch: &SyncSender<TaskDone>,
     ) {
-        let outcome = catch_unwind(AssertUnwindSafe(|| self.run_tasks(child, inner_ch, result_ch)));
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            self.run_tasks(child, inner_ch, result_ch)
+        }));
         let error = match outcome {
             Ok(Ok(())) => return,
             Ok(Err(error)) => error,
@@ -581,13 +630,17 @@ fn inner_worker_run<C: Columns>(
             },
             recv(ctx_done) -> _ => return,
         };
-        let result = catch_unwind(AssertUnwindSafe(|| handle_task(shared, source, outer, charge)))
-            .unwrap_or_else(|panic| {
-                // Go `iw.lookup.Finished.Store(true)`.
-                finished.store(true, Ordering::SeqCst);
-                // Go `util.GetRecoverError(r)`.
-                Err(tidb_driver_error::panic_recovery::get_recover_error(panic.as_ref()))
-            });
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            handle_task(shared, source, outer, charge)
+        }))
+        .unwrap_or_else(|panic| {
+            // Go `iw.lookup.Finished.Store(true)`.
+            finished.store(true, Ordering::SeqCst);
+            // Go `util.GetRecoverError(r)`.
+            Err(tidb_driver_error::panic_recovery::get_recover_error(
+                panic.as_ref(),
+            ))
+        });
         let _ = done.send(result);
     }
 }
@@ -627,7 +680,8 @@ pub(super) fn handle_lookup<C: Columns>(
         let mut fetch = |reader: &mut dyn Executor, outer: &OuterBatch| {
             let mut inner = None;
             loop {
-                let (window, rows, done) = fetch_index_inner(shared, reader, max_fetch_rows, inner.take())?;
+                let (window, rows, done) =
+                    fetch_index_inner(shared, reader, max_fetch_rows, inner.take())?;
                 on_window(outer, &window, done)?;
                 if done {
                     return Ok::<_, ExecError>((window, rows));
@@ -639,12 +693,16 @@ pub(super) fn handle_lookup<C: Columns>(
         // lookup contents and read to the end (which closes it).
         let IndexLookupSource::Builder(builder) = source;
         let builder = Arc::clone(builder);
-        let (keys, bound_values) = probes.into_iter().map(|probe| (probe.key, probe.bounds)).unzip();
-        let mut inner_exec = builder.build_executor_for_index_join(crate::index_lookup::IndexJoinProbes {
-            keys,
-            bound_values,
-            mem_tracker,
-        })?;
+        let (keys, bound_values) = probes
+            .into_iter()
+            .map(|probe| (probe.key, probe.bounds))
+            .unzip();
+        let mut inner_exec =
+            builder.build_executor_for_index_join(crate::index_lookup::IndexJoinProbes {
+                keys,
+                bound_values,
+                mem_tracker,
+            })?;
         Ok(fetch(inner_exec.as_mut(), outer)?.0)
     })();
     outer.inner_worker_tracker = None;
@@ -682,8 +740,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
     fn close(&mut self) -> Result<(), ExecError> {
         if let (Some((source, plan_id)), Some(stats)) = (&self.runtime_stats, &self.stats) {
             let mut snapshot = stats.snapshot();
-            snapshot.adaptive_limit_snapshot =
-                self.adaptive_limit_controller.as_deref().map(|controller| controller.snapshot());
+            snapshot.adaptive_limit_snapshot = self
+                .adaptive_limit_controller
+                .as_deref()
+                .map(|controller| controller.snapshot());
             source.register_stats(*plan_id, Box::new(snapshot));
         }
         self.finished.store(true, Ordering::SeqCst);
@@ -696,7 +756,11 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
         if let Some(worker) = self.outer_worker.take() {
             match worker.join() {
                 Ok(child) => self.outer_child = Some(child),
-                Err(_) => return Err(ExecError::internal("the index lookup join outer worker panicked")),
+                Err(_) => {
+                    return Err(ExecError::internal(
+                        "the index lookup join outer worker panicked",
+                    ))
+                }
             }
         }
         for worker in self.inner_workers.drain(..) {
@@ -716,7 +780,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
         let (source, plan_id) = self
             .runtime_stats
             .as_ref()
-            .map_or((None, 0), |(source, plan_id)| (Some(source.as_ref()), *plan_id));
+            .map_or((None, 0), |(source, plan_id)| {
+                (Some(source.as_ref()), *plan_id)
+            });
         self.joiner.register_joined_rows(source, plan_id);
         child_closed?;
         closed
@@ -751,7 +817,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for IndexLookUpJoin<C>
 mod adaptive_limit_tests {
     use super::*;
     use tidb_datatype::FieldTypeCode;
-    use tidb_executor_internal_exec::adaptive_limit_controller::{AdaptiveLimitConfig, AdaptiveLimitController};
+    use tidb_executor_internal_exec::adaptive_limit_controller::{
+        AdaptiveLimitConfig, AdaptiveLimitController,
+    };
     use tidb_exprctx::NoColumns;
 
     /// Go `oversizedOuterReader`: one chunk of eight rows, whatever the rows
@@ -795,25 +863,51 @@ mod adaptive_limit_tests {
         }
     }
 
-    fn new_worker() -> (OversizedOuterReader, AdaptiveOuter, Arc<AdaptiveLimitController>, Arc<Tracker>, tidb_gocontext::CancelFunc) {
+    fn new_worker() -> (
+        OversizedOuterReader,
+        AdaptiveOuter,
+        Arc<AdaptiveLimitController>,
+        Arc<Tracker>,
+        tidb_gocontext::CancelFunc,
+    ) {
         let column = tidb_expr::column::Column::new(0, FieldType::new(FieldTypeCode::LongLong));
-        let reader = OversizedOuterReader { meta: ExecutorMeta::new(Schema::new(vec![column]), 1, 32, 32), calls: 0 };
-        let controller = Arc::new(AdaptiveLimitController::new_outer_join(AdaptiveLimitConfig {
-            demand_rows: 3,
-            initial_outer_window: 3,
-            max_outer_window: 3,
-            ..AdaptiveLimitConfig::default()
-        }));
+        let reader = OversizedOuterReader {
+            meta: ExecutorMeta::new(Schema::new(vec![column]), 1, 32, 32),
+            calls: 0,
+        };
+        let controller = Arc::new(AdaptiveLimitController::new_outer_join(
+            AdaptiveLimitConfig {
+                demand_rows: 3,
+                initial_outer_window: 3,
+                max_outer_window: 3,
+                ..AdaptiveLimitConfig::default()
+            },
+        ));
         let tracker = Tracker::new(-1, -1);
-        let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let (ctx, cancel) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         let adaptive = AdaptiveOuter::new(Arc::clone(&controller), ctx, Arc::clone(&tracker));
         (reader, adaptive, controller, tracker, cancel)
     }
 
-    fn build(reader: &mut OversizedOuterReader, adaptive: &mut AdaptiveOuter) -> Result<OuterBatch, ExecError> {
+    fn build(
+        reader: &mut OversizedOuterReader,
+        adaptive: &mut AdaptiveOuter,
+    ) -> Result<OuterBatch, ExecError> {
         let types = [FieldType::new(FieldTypeCode::LongLong)];
         let mut batch_size = 3;
-        build_outer_task(reader, &types, &[], &[], &NoColumns, true, &mut batch_size, 3, 0, Some(adaptive))
+        build_outer_task(
+            reader,
+            &types,
+            &[],
+            &[],
+            &NoColumns,
+            true,
+            &mut batch_size,
+            3,
+            0,
+            Some(adaptive),
+        )
     }
 
     /// Go `TestAdaptiveLimitOuterWorkerOversizedChunk` (33bdc22d43d): an

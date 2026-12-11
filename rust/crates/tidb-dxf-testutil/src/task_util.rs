@@ -44,7 +44,16 @@ pub fn create_sub_task(
     tp: &TaskType,
     concurrency: isize,
 ) -> i64 {
-    insert_subtask(gm, task_id, step, exec_id, meta, &SUBTASK_STATE_PENDING, tp, concurrency)
+    insert_subtask(
+        gm,
+        task_id,
+        step,
+        exec_id,
+        meta,
+        &SUBTASK_STATE_PENDING,
+        tp,
+        concurrency,
+    )
 }
 
 /// Go `InsertSubtask`: a subtask of any state in the subtask table.
@@ -105,7 +114,17 @@ pub fn create_sub_task_with_summary(
     tp: &TaskType,
     concurrency: isize,
 ) -> i64 {
-    insert_subtask_with_summary(gm, task_id, step, exec_id, meta, summary, state, tp, concurrency)
+    insert_subtask_with_summary(
+        gm,
+        task_id,
+        step,
+        exec_id,
+        meta,
+        summary,
+        state,
+        tp,
+        concurrency,
+    )
 }
 
 /// Go `InsertSubtaskWithSummary`: a subtask of any state with the summary,

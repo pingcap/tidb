@@ -157,6 +157,10 @@ fn sql_dump_tokens_keep_their_values_and_offsets_across_refills() {
             assert_eq!(parser.pos(), *pos, "block size {block_size}");
             assert_eq!(parser.last_row(), row, "block size {block_size}");
         }
-        assert_eq!(parser.read_row(), Err(CsvError::Eof), "block size {block_size}");
+        assert_eq!(
+            parser.read_row(),
+            Err(CsvError::Eof),
+            "block size {block_size}"
+        );
     }
 }

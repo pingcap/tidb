@@ -20,8 +20,8 @@
 //! rather than duplicated here.
 
 use super::*;
-use tidb_datatype::SessionTimeZone;
 use std::cell::RefCell;
+use tidb_datatype::SessionTimeZone;
 use tidb_datatype::{Time, TimeType};
 
 /// A session pinned to UTC with a FIXED statement clock: everything Go's
@@ -59,7 +59,8 @@ fn dispatched(name: &str, vals: &[Datum], cols: &dyn Columns) -> Datum {
 fn unix_timestamp_with_decimal(arg: &Datum, decimal: i64, cols: &dyn Columns) -> Datum {
     let mut tp = crate::tests::kind_to_field_type(arg);
     tp.set_decimal(decimal);
-    let arg = crate::expression::Expression::Constant(crate::constant::Constant::new(arg.clone(), tp));
+    let arg =
+        crate::expression::Expression::Constant(crate::constant::Constant::new(arg.clone(), tp));
     crate::tests::eval_builtin_func_over("unix_timestamp", vec![arg], cols)
         .expect("unix_timestamp takes one argument")
         .expect("source row must evaluate")
@@ -167,7 +168,10 @@ fn unix_timestamp_value_table_under_utc() {
     for (arg, want_label) in [
         (Datum::Int(151_113), "INT:1447372800"),
         (Datum::Int(20_151_113), "INT:1447372800"),
-        (Datum::new_string_datum("2015-11-13 10:20:19"), "INT:1447410019"),
+        (
+            Datum::new_string_datum("2015-11-13 10:20:19"),
+            "INT:1447410019",
+        ),
         (
             Datum::new_string_datum("2015-11-13 10:20:19.012"),
             "DEC:1447410019.012",
@@ -220,14 +224,21 @@ fn unix_timestamp_compact_numeric_and_zero_date_rows_match_master() {
     for (decimal, arg, want) in [
         (0, Datum::Real(151113102019.0), "INT:1447410019"),
         (2, Datum::Real(151113102019.12), "DEC:1447410019.12"),
-        (0, Datum::Decimal(crate::Decimal::from_literal("151113102019")), "INT:1447410019"),
+        (
+            0,
+            Datum::Decimal(crate::Decimal::from_literal("151113102019")),
+            "INT:1447410019",
+        ),
         (
             7,
             Datum::Decimal(crate::Decimal::from_literal("151113102019.1234567")),
             "DEC:1447410019.123457",
         ),
     ] {
-        assert_eq!(unix_timestamp_with_decimal(&arg, decimal, &utc).label(), want);
+        assert_eq!(
+            unix_timestamp_with_decimal(&arg, decimal, &utc).label(),
+            want
+        );
     }
 }
 
@@ -767,7 +778,10 @@ fn time_format_hour_family_rows_match_master() {
     ] {
         let got = dispatched(
             "TIME_FORMAT",
-            &[Datum::new_string_datum(time), Datum::new_string_datum(format)],
+            &[
+                Datum::new_string_datum(time),
+                Datum::new_string_datum(format),
+            ],
             &NoColumns,
         );
         assert_eq!(
@@ -816,7 +830,9 @@ fn with_time_zone_clock_builtins_render_the_session_zone() {
 
     // SYSDATE(2) reads the host clock in the session zone: Go asserts it
     // sits within two seconds of `time.Now().In(loc)`.
-    let sysdate = dispatched("SYSDATE", &[Datum::Int(2)], &ctx).sql_string().unwrap();
+    let sysdate = dispatched("SYSDATE", &[Datum::Int(2)], &ctx)
+        .sql_string()
+        .unwrap();
     let parsed = chrono::NaiveDateTime::parse_from_str(&sysdate, "%Y-%m-%d %H:%M:%S%.f")
         .unwrap_or_else(|_| panic!("SYSDATE(2) in Asia/Tokyo: {sysdate}"));
     assert_eq!(sysdate.len(), "2021-03-01 17:01:09.00".len(), "{sysdate}");
@@ -831,7 +847,9 @@ fn with_time_zone_clock_builtins_render_the_session_zone() {
     );
     // CURRENT_TIME(2) renders a Duration at fsp 2; CURTIME() stays default.
     assert_eq!(
-        dispatched("CURRENT_TIME", &[Datum::Int(2)], &ctx).sql_string().unwrap(),
+        dispatched("CURRENT_TIME", &[Datum::Int(2)], &ctx)
+            .sql_string()
+            .unwrap(),
         "17:01:09.00"
     );
     assert_eq!(
@@ -929,27 +947,27 @@ fn tidb_bounded_staleness_safets_windows_and_monotonicity() {
     impl SafeTsContext {
         fn new(safe: Time) -> Self {
             let mut props = crate::test_identity::TestSession::default().props();
-            let store: std::sync::Arc<dyn tidb_expropt::KvStorage> = std::sync::Arc::new(SafeTsStore(Self::tso(safe)));
-            props.add(std::sync::Arc::new(tidb_expropt::KvStorePropProvider::new(move || std::sync::Arc::clone(&store))));
+            let store: std::sync::Arc<dyn tidb_expropt::KvStorage> =
+                std::sync::Arc::new(SafeTsStore(Self::tso(safe)));
+            props.add(std::sync::Arc::new(tidb_expropt::KvStorePropProvider::new(
+                move || std::sync::Arc::clone(&store),
+            )));
             SafeTsContext { props }
         }
 
         fn tso(safe: Time) -> u64 {
             let c = safe.core_time();
-            let utc = chrono::NaiveDate::from_ymd_opt(
-                c.year() as i32,
-                c.month() as u32,
-                c.day() as u32,
-            )
-            .unwrap()
-            .and_hms_micro_opt(
-                c.hour() as u32,
-                c.minute() as u32,
-                c.second() as u32,
-                c.microsecond() as u32,
-            )
-            .unwrap()
-            .and_utc();
+            let utc =
+                chrono::NaiveDate::from_ymd_opt(c.year() as i32, c.month() as u32, c.day() as u32)
+                    .unwrap()
+                    .and_hms_micro_opt(
+                        c.hour() as u32,
+                        c.minute() as u32,
+                        c.second() as u32,
+                        c.microsecond() as u32,
+                    )
+                    .unwrap()
+                    .and_utc();
             tikv_client::oracle::compose_ts(utc.timestamp_millis(), 0)
         }
     }
@@ -1061,9 +1079,13 @@ fn str_datetime_add_duration_warns_once_with_frozen_arg_text() {
 
     let sink = WarnSink(RefCell::new(Vec::new()));
     let zero_duration = v("'00:00:00'");
-    let result = eval_builtin_func("ADDTIME", &[Datum::new_string_datum("abc"), zero_duration], &sink)
-        .unwrap()
-        .unwrap();
+    let result = eval_builtin_func(
+        "ADDTIME",
+        &[Datum::new_string_datum("abc"), zero_duration],
+        &sink,
+    )
+    .unwrap()
+    .unwrap();
     assert!(result.is_null());
     let warnings = sink.0.borrow();
     assert_eq!(warnings.len(), 1, "exactly one warning: {warnings:?}");
@@ -1096,7 +1118,12 @@ fn current_tso_reports_session_transaction_tso() {
             &self,
             key: tidb_exprctx::OptionalEvalPropKey,
         ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-            crate::test_identity::TestSession { current_ts: self.0, ..Default::default() }.props().get(key)
+            crate::test_identity::TestSession {
+                current_ts: self.0,
+                ..Default::default()
+            }
+            .props()
+            .get(key)
         }
     }
 
@@ -1106,5 +1133,8 @@ fn current_tso_reports_session_transaction_tso() {
         Datum::Int(452_605_852_463_012_352)
     );
     // No active transaction: Go's zero value.
-    assert_eq!(dispatched("TIDB_CURRENT_TSO", &[], &SessionTso(0)), Datum::Int(0));
+    assert_eq!(
+        dispatched("TIDB_CURRENT_TSO", &[], &SessionTso(0)),
+        Datum::Int(0)
+    );
 }

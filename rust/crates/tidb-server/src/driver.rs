@@ -22,10 +22,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_ast::Stmt;
-use tidb_session::domain::session_api::{ActiveQueryCancellation, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext};
+use tidb_globalconn::Allocator;
+use tidb_session::domain::session_api::{
+    ActiveQueryCancellation, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext,
+};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_variable::wire_status::WireStatus;
-use tidb_globalconn::Allocator;
 
 /// Query capability retained entirely inside one fixed worker thread.
 pub trait QuerySession {
@@ -64,7 +66,9 @@ pub trait QuerySession {
     fn auth_without_verification(&mut self) {}
 
     /// Shared SQL state used by connection-owned migration handlers.
-    fn migration_session(&mut self) -> Option<&mut tidb_session::Session> { None }
+    fn migration_session(&mut self) -> Option<&mut tidb_session::Session> {
+        None
+    }
 
     /// Go `SessionVars.SQLCPUUsages`, which TopSQL numbers each command's
     /// statement in.
@@ -219,7 +223,11 @@ pub trait QuerySession {
 
     /// Go `clientConn.prefetchPointPlanKeys` for a multi-statement query's
     /// statements, before the first runs.
-    fn prefetch_point_plan_keys(&mut self, _statements: &[String], _sql: &str) -> Result<(), SqlQueryError> {
+    fn prefetch_point_plan_keys(
+        &mut self,
+        _statements: &[String],
+        _sql: &str,
+    ) -> Result<(), SqlQueryError> {
         Ok(())
     }
 
@@ -409,12 +417,10 @@ pub trait QuerySession {
     /// then ignore: a connection that reports success and silently resolves
     /// nothing is worse than one that refuses.
     fn select_database(&mut self, name: &str) -> Result<(), SqlQueryError> {
-        Err(SqlQueryError::from(
-            tidb_terror::MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[name.into()]),
-            ),
-        ))
+        Err(SqlQueryError::from(tidb_terror::MysqlError::from_terror(
+            &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
+                .gen_with_stack_by_args(&[name.into()]),
+        )))
     }
 
     /// Selects NO schema, the state Go leaves a connection in whose handshake

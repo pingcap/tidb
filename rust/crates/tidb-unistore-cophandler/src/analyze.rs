@@ -16,8 +16,8 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use tidb_datatype::CollationCollator;
 use super::*;
+use tidb_datatype::CollationCollator;
 use tidb_datatype::Datum;
 use tidb_stats::cmsketch::{hash_bytes, Murmur3Hasher128};
 use tidb_stats::row_sample_collector::{HashedSlotValue, RowSampleCollector, SamplePolicy};
@@ -72,7 +72,10 @@ fn hash_column_key(hash: &mut Murmur3Hasher128, prefix: &mut Vec<u8>, key: &[u8]
     }
 }
 
-pub(super) fn handle(store: &dyn tidb_unistore_dbreader::DbReader, req: &coprocessor::Request) -> coprocessor::Response {
+pub(super) fn handle(
+    store: &dyn tidb_unistore_dbreader::DbReader,
+    req: &coprocessor::Request,
+) -> coprocessor::Response {
     match execute(store, req) {
         Ok(data) => coprocessor::Response {
             data: data.into(),
@@ -112,8 +115,11 @@ fn execute(
         .iter()
         .map(|c| (c.column_id(), field_type_from_pb_column(c)))
         .collect();
-    let policy = SamplePolicy::new_row_sample_collector(columns.sample_size() as usize, columns.sample_rate())
-        .ok_or_else(|| other_error("invalid sample policy"))?;
+    let policy = SamplePolicy::new_row_sample_collector(
+        columns.sample_size() as usize,
+        columns.sample_rate(),
+    )
+    .ok_or_else(|| other_error("invalid sample policy"))?;
     let column_count = columns.columns_info.len();
     let mut collected_groups = Vec::new();
     let mut single_column_groups = Vec::new();
@@ -178,9 +184,12 @@ fn execute(
                     }
                     _ => Vec::new(),
                 };
-                let decoded =
-                    tidb_tablecodec::decode_owned_table_row_to_map(pair.value, &types, Some(&timezone))
-                        .map_err(|e| other_error(&e.to_string()))?;
+                let decoded = tidb_tablecodec::decode_owned_table_row_to_map(
+                    pair.value,
+                    &types,
+                    Some(&timezone),
+                )
+                .map_err(|e| other_error(&e.to_string()))?;
                 let mut values = Vec::with_capacity(column_count);
                 for column in &columns.columns_info {
                     let value = if column.pk_handle() {
@@ -214,12 +223,14 @@ fn execute(
                     } else if decoded.contains_key(&column.column_id()) {
                         Cow::Borrowed(&Datum::Null)
                     } else if !column.default_val().is_empty() {
-                        Cow::Owned(tidb_tablecodec::decode_column_value(
-                            column.default_val(),
-                            &types[&column.column_id()],
-                            Some(&timezone),
+                        Cow::Owned(
+                            tidb_tablecodec::decode_column_value(
+                                column.default_val(),
+                                &types[&column.column_id()],
+                                Some(&timezone),
+                            )
+                            .map_err(|e| other_error(&e.to_string()))?,
                         )
-                        .map_err(|e| other_error(&e.to_string()))?)
                     } else {
                         Cow::Borrowed(&Datum::Null)
                     };
@@ -238,7 +249,9 @@ fn execute(
                         (0, true, 0)
                     } else if let Some(bytes) = string_or_binary_bytes(value) {
                         let original_size = tidb_codec::estimate_value_size(value)
-                            .map_err(|e| other_error(&e.to_string()))? as i64 - 1;
+                            .map_err(|e| other_error(&e.to_string()))?
+                            as i64
+                            - 1;
                         let key = types[&column.column_id()].collation().immutable_key(bytes);
                         let borrowed_payload_len = if key.len() >= 2048
                             && key.len() <= bytes.len()
@@ -256,7 +269,11 @@ fn execute(
                         } else {
                             append_compact_datum(&mut encoded_keys, &key);
                         }
-                        (original_size, std::ptr::eq(bytes, key.as_ref()), borrowed_payload_len)
+                        (
+                            original_size,
+                            std::ptr::eq(bytes, key.as_ref()),
+                            borrowed_payload_len,
+                        )
                     } else {
                         tidb_codec::append_value_refs_in_timezone(
                             &timezone,
@@ -306,7 +323,8 @@ fn execute(
                             .filter(|&position| position < keyed_columns.len())
                             .ok_or_else(|| other_error("invalid ANALYZE column group"))?;
                         let column = &keyed_columns[position];
-                        let (key, payload) = column.key_and_payload(&encoded_keys, &values[position]);
+                        let (key, payload) =
+                            column.key_and_payload(&encoded_keys, &values[position]);
                         hash_column_key(&mut hash, &mut key_prefix, key, payload);
                         size += column.original_size;
                     }
@@ -409,7 +427,8 @@ fn execute_index(
         .as_ref()
         .ok_or_else(|| other_error("missing ANALYZE index"))?;
     let stats_version = index.version.unwrap_or(1);
-    let column_count = usize::try_from(index.num_columns()).map_err(|_| other_error("invalid index column count"))?;
+    let column_count = usize::try_from(index.num_columns())
+        .map_err(|_| other_error("invalid index column count"))?;
     let mut builder = tidb_stats::SortedHistogramBuilder::new(
         index.bucket_size(),
         0,
@@ -429,7 +448,8 @@ fn execute_index(
     let mut current: Option<tidb_stats::TopNEntry> = None;
     let mut row = Vec::new();
     for_each_key(store, req, |key| {
-        let key = crate::mpp_exec::decode_index_keyspace_prefix(key).map_err(|error| other_error(&error))?;
+        let key = crate::mpp_exec::decode_index_keyspace_prefix(key)
+            .map_err(|error| other_error(&error))?;
         let (values, _) = tidb_tablecodec::cut_index_key_refs(&key, column_count)
             .map_err(|e| other_error(&e.to_string()))?;
         row.clear();
@@ -439,19 +459,25 @@ fn execute_index(
                 cms.insert_bytes(&row);
             }
         }
-        let encoded = tidb_codec::encode_value(&[Datum::Bytes(row.clone())]).map_err(|e| other_error(&e.to_string()))?;
+        let encoded = tidb_codec::encode_value(&[Datum::Bytes(row.clone())])
+            .map_err(|e| other_error(&e.to_string()))?;
         tidb_stats::insert_encoded_value(&mut fm_sketch, &encoded);
         if stats_version >= 2 {
             match current.as_mut() {
                 Some(run) if run.encoded == row => run.count += 1,
                 _ => {
-                    if let Some(run) = current.replace(tidb_stats::TopNEntry { encoded: row.clone(), count: 1 }) {
+                    if let Some(run) = current.replace(tidb_stats::TopNEntry {
+                        encoded: row.clone(),
+                        count: 1,
+                    }) {
                         topn_values.push(run);
                     }
                 }
             }
         }
-        builder.iterate(Datum::Bytes(row.clone())).map_err(|e| other_error(&e.to_string()))
+        builder
+            .iterate(Datum::Bytes(row.clone()))
+            .map_err(|e| other_error(&e.to_string()))
     })?;
     if stats_version >= 2 {
         topn_values.extend(current);
@@ -470,7 +496,11 @@ fn execute_index(
         hist: Some(histogram_to_proto(builder.histogram())),
         cms,
         collector: Some(tipb::SampleCollector {
-            fm_sketch: Some(tipb::FmSketch { mask: Some(fm_sketch.mask()), hashset: fm_sketch.sorted_hashes(), multi_hashset: Vec::new() }),
+            fm_sketch: Some(tipb::FmSketch {
+                mask: Some(fm_sketch.mask()),
+                hashset: fm_sketch.sorted_hashes(),
+                multi_hashset: Vec::new(),
+            }),
             ..Default::default()
         }),
     }
@@ -485,7 +515,9 @@ fn index_cmsketch_to_proto(
     tipb::CmSketch {
         rows: cms
             .counter_rows()
-            .map(|row| tipb::CmSketchRow { counters: row.to_vec() })
+            .map(|row| tipb::CmSketchRow {
+                counters: row.to_vec(),
+            })
             .collect(),
         top_n: topn_values
             .into_iter()
@@ -628,8 +660,8 @@ fn execute_index_ndv(
                 let mut remaining = bytes.as_slice();
                 let mut key = Vec::new();
                 for _ in 0..index.num_columns() {
-                    let (part, rest) = tidb_codec::cut_one(remaining)
-                        .map_err(|e| other_error(&e.to_string()))?;
+                    let (part, rest) =
+                        tidb_codec::cut_one(remaining).map_err(|e| other_error(&e.to_string()))?;
                     key.extend_from_slice(part);
                     remaining = rest;
                 }
@@ -724,10 +756,18 @@ mod tests {
         let prefix = tidb_tablecodec::table_key::encode_index_seek_key(42, 3, &[]);
         for (id, value) in [(1, "aa"), (2, "aa"), (3, "bb")] {
             let mut key = prefix.clone();
-            key.extend(tidb_codec::encode_key(&[Datum::Bytes(value.as_bytes().to_vec()), Datum::Int(id)]).unwrap());
+            key.extend(
+                tidb_codec::encode_key(&[Datum::Bytes(value.as_bytes().to_vec()), Datum::Int(id)])
+                    .unwrap(),
+            );
             store
                 .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
-                    mutations: vec![KvrpcMutation { op: KvrpcOp::Put as i32, key: key.clone(), value: vec![0], ..Default::default() }],
+                    mutations: vec![KvrpcMutation {
+                        op: KvrpcOp::Put as i32,
+                        key: key.clone(),
+                        value: vec![0],
+                        ..Default::default()
+                    }],
                     primary_lock: key.clone(),
                     start_version: 10,
                     ..Default::default()
@@ -756,7 +796,10 @@ mod tests {
             &coprocessor::Request {
                 data: request.encode_to_vec().into(),
                 start_ts: 20,
-                ranges: vec![coprocessor::KeyRange { start: prefix.into(), end: end.into() }],
+                ranges: vec![coprocessor::KeyRange {
+                    start: prefix.into(),
+                    end: end.into(),
+                }],
                 ..Default::default()
             },
         );
@@ -769,12 +812,19 @@ mod tests {
         assert_eq!(cms.rows.len(), 5);
         assert_eq!(cms.top_n.len(), 1);
         assert_eq!(cms.top_n[0].count(), 2);
-        assert_eq!(cms.top_n[0].data(), tidb_codec::encode_key(&[Datum::Bytes(b"aa".to_vec())]).unwrap());
+        assert_eq!(
+            cms.top_n[0].data(),
+            tidb_codec::encode_key(&[Datum::Bytes(b"aa".to_vec())]).unwrap()
+        );
     }
 
     #[test]
     fn full_sampling_preserves_interleaved_group_slots() {
-        check_full_sampling_group_slots(tidb_charset::Collation::Utf8Mb4GeneralCi, -45, "Value É  ");
+        check_full_sampling_group_slots(
+            tidb_charset::Collation::Utf8Mb4GeneralCi,
+            -45,
+            "Value É  ",
+        );
     }
 
     #[test]
@@ -783,7 +833,11 @@ mod tests {
         check_full_sampling_group_slots(tidb_charset::Collation::Utf8Mb4Bin, -46, &value);
     }
 
-    fn check_full_sampling_group_slots(text: tidb_charset::Collation, collation_id: i32, value: &str) {
+    fn check_full_sampling_group_slots(
+        text: tidb_charset::Collation,
+        collation_id: i32,
+        value: &str,
+    ) {
         use std::cell::RefCell;
         use tidb_unistore_dbreader::{DbReader, KvPair, ScanReq};
 
@@ -796,26 +850,27 @@ mod tests {
 
         let key =
             |id| tidb_tablecodec::table_key::encode_row_key_with_handle(42, &RecordHandle::Int(id));
-        let row = [
-            Datum::new_collation_string_datum(value, text),
-            Datum::Null,
-        ];
+        let row = [Datum::new_collation_string_datum(value, text), Datum::Null];
         let reader = Rows(RefCell::new(vec![KvPair {
             key: key(7),
             value: tidb_tablecodec::encode_table_row(None, &row, &[2, 3], true, None).unwrap(),
             error: None,
             commit_ts: 0,
         }]));
-        let columns_info = [(1, 8, -63, true), (2, 252, collation_id, false), (3, 252, -63, false)]
-            .into_iter()
-            .map(|(id, tp, collation, pk)| tipb::ColumnInfo {
-                column_id: Some(id),
-                tp: Some(tp),
-                collation: Some(collation),
-                pk_handle: Some(pk),
-                ..Default::default()
-            })
-            .collect();
+        let columns_info = [
+            (1, 8, -63, true),
+            (2, 252, collation_id, false),
+            (3, 252, -63, false),
+        ]
+        .into_iter()
+        .map(|(id, tp, collation, pk)| tipb::ColumnInfo {
+            column_id: Some(id),
+            tp: Some(tp),
+            collation: Some(collation),
+            pk_handle: Some(pk),
+            ..Default::default()
+        })
+        .collect();
         let column_groups = [vec![2], vec![1, 0], vec![0], vec![2], vec![1]]
             .into_iter()
             .map(|column_offsets| tipb::AnalyzeColumnGroup {
@@ -838,7 +893,10 @@ mod tests {
             &reader,
             &coprocessor::Request {
                 data: request.encode_to_vec().into(),
-                ranges: vec![coprocessor::KeyRange { start: key(0).into(), end: key(8).into() }],
+                ranges: vec![coprocessor::KeyRange {
+                    start: key(0).into(),
+                    end: key(8).into(),
+                }],
                 ..Default::default()
             },
         );
@@ -868,7 +926,10 @@ mod tests {
         let mut group = slot;
         let handle = tidb_codec::encode_value(&[Datum::Int(7)]).unwrap();
         group.extend(tidb_codec::encode_value(&[Datum::Bytes(handle)]).unwrap());
-        assert_eq!(collector.fm_sketch[4].hashset, [tidb_stats::cmsketch::hash_bytes(&group).h1]);
+        assert_eq!(
+            collector.fm_sketch[4].hashset,
+            [tidb_stats::cmsketch::hash_bytes(&group).h1]
+        );
     }
 
     fn check_index_ndv(common: bool, nulls: bool) {
@@ -929,7 +990,10 @@ mod tests {
             &coprocessor::Request {
                 data: request.encode_to_vec().into(),
                 start_ts: 20,
-                ranges: vec![coprocessor::KeyRange { start: prefix.into(), end: end.into() }],
+                ranges: vec![coprocessor::KeyRange {
+                    start: prefix.into(),
+                    end: end.into(),
+                }],
                 ..Default::default()
             },
         );

@@ -28,7 +28,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
     /// An error of `kind` with Go's message.
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
-        Self { kind, message: message.into() }
+        Self {
+            kind,
+            message: message.into(),
+        }
     }
 
     /// Go `errors.New` / `errors.Errorf`.
@@ -51,7 +54,10 @@ impl Error {
     /// Go `errors.Annotate(err, msg)`: `msg: err`, keeping the kind.
     #[must_use]
     pub fn annotate(self, msg: impl fmt::Display) -> Self {
-        Self { kind: self.kind, message: format!("{msg}: {}", self.message) }
+        Self {
+            kind: self.kind,
+            message: format!("{msg}: {}", self.message),
+        }
     }
 
     /// The error's text.

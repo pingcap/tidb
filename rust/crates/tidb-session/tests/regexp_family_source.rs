@@ -33,7 +33,10 @@ fn regexp_operators_and_functions() {
     let mut session = Session::new();
 
     assert_eq!(
-        try_sql(&mut session, "select 'hello' regexp '^h.*o$', 'hello' rlike 'xyz'"),
+        try_sql(
+            &mut session,
+            "select 'hello' regexp '^h.*o$', 'hello' rlike 'xyz'"
+        ),
         "i:1|i:0"
     );
     // Every digit is replaced.

@@ -31,8 +31,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 use tidb_datatype::{
-    core_time_from_datetime, Datum, FieldName, FieldType, FieldTypeCode,
-    SessionTimeZone, Time, TimeType,
+    core_time_from_datetime, Datum, FieldName, FieldType, FieldTypeCode, SessionTimeZone, Time,
+    TimeType,
 };
 use tidb_expr::constant::Constant;
 use tidb_expr::expr_util::normal_form::split_dnf_items;
@@ -247,7 +247,12 @@ impl ExtractHelper {
         extract_cols: &BTreeMap<i64, String>,
         function: &ScalarFunction,
     ) -> Option<(String, Vec<Datum>, bool)> {
-        Self::extract_col_binary_op_cons_expr_with(enable_scalar_push_down, extract_cols, function, None)
+        Self::extract_col_binary_op_cons_expr_with(
+            enable_scalar_push_down,
+            extract_cols,
+            function,
+            None,
+        )
     }
 
     /// Go `extractHelper.extractColBinaryOpConsExpr` with the helper's
@@ -288,7 +293,9 @@ impl ExtractHelper {
                 let value = constant.eval_in(ctx).ok()?;
                 // The extracted range belongs to this execution's bindings.
                 // Even an empty-range plan must not cache it for the next one.
-                ctx.set_skip_plan_cache("statement summary time range depends on deferred constants");
+                ctx.set_skip_plan_cache(
+                    "statement summary time range depends on deferred constants",
+                );
                 value
             }
             (Some(_), _) => return None,
@@ -439,9 +446,15 @@ impl ExtractHelper {
                     to_lower,
                 )
             };
-            let is_prefilter = pattern.as_ref().is_some_and(|(_, is_prefilter)| *is_prefilter);
+            let is_prefilter = pattern
+                .as_ref()
+                .is_some_and(|(_, is_prefilter)| *is_prefilter);
             if let Some((pattern, _)) = &pattern {
-                patterns.push(if to_lower { go_to_lower(pattern) } else { pattern.clone() });
+                patterns.push(if to_lower {
+                    go_to_lower(pattern)
+                } else {
+                    pattern.clone()
+                });
             }
             // A prefilter narrows the scan but is not exactly equivalent to the
             // predicate, so it is pushed down *and* kept for a scalar recheck.
@@ -545,7 +558,16 @@ impl ExtractHelper {
         extract_col_name: &str,
         timezone: &SessionTimeZone,
     ) -> (Vec<Expression>, i64, i64) {
-        Self::extract_time_range_with(ctx, schema, names, predicates, extract_col_name, timezone, false, false)
+        Self::extract_time_range_with(
+            ctx,
+            schema,
+            names,
+            predicates,
+            extract_col_name,
+            timezone,
+            false,
+            false,
+        )
     }
 
     /// Go `extractHelper.extractTimeRange` under the helper's
@@ -597,7 +619,9 @@ impl ExtractHelper {
                 }
                 .to_owned();
             }
-            let Some(timestamp) = datum_to_unix_nanos(ctx, &datums[0], timezone, conservative_time_range) else {
+            let Some(timestamp) =
+                datum_to_unix_nanos(ctx, &datums[0], timezone, conservative_time_range)
+            else {
                 remained.push(expr);
                 continue;
             };
@@ -1623,8 +1647,9 @@ impl SlowQueryExtractor {
             tidb_datatype::Datum::Null => return Ok(0),
             other => return Err(format!("invalid slow query time handle {other:?}")),
         };
-        let time = tidb_datatype::Time::from_packed_uint(packed, tidb_datatype::TimeType::DateTime, 6)
-            .map_err(|error| format!("{error:?}"))?;
+        let time =
+            tidb_datatype::Time::from_packed_uint(packed, tidb_datatype::TimeType::DateTime, 6)
+                .map_err(|error| format!("{error:?}"))?;
         let core = time.core_time();
         let date = chrono::NaiveDate::from_ymd_opt(
             core.year(),
@@ -1906,10 +1931,18 @@ impl StatementsSummaryExtractor {
         }
         // Go master (8d826c0273a): an open end is MinDatetime / MaxDatetime.
         if start == 0 {
-            start_time = NaiveDate::from_ymd_opt(1, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap().and_utc();
+            start_time = NaiveDate::from_ymd_opt(1, 1, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc();
         }
         if end == 0 {
-            end_time = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap().and_hms_micro_opt(23, 59, 59, 999_999).unwrap().and_utc();
+            end_time = NaiveDate::from_ymd_opt(9999, 12, 31)
+                .unwrap()
+                .and_hms_micro_opt(23, 59, 59, 999_999)
+                .unwrap()
+                .and_utc();
         }
         Some(TimeRange {
             start_time,
@@ -2433,7 +2466,13 @@ fn mem_table_scans<'a>(
     out: &mut Vec<&'a tidb_planner_core_operator_physicalop::PhysicalMemTable>,
 ) {
     if let PhysicalPlan::MemTable(scan) = plan {
-        if scan.table.read().name.original().eq_ignore_ascii_case(table) {
+        if scan
+            .table
+            .read()
+            .name
+            .original()
+            .eq_ignore_ascii_case(table)
+        {
             out.push(scan);
         }
     }
@@ -2461,7 +2500,9 @@ fn mem_table_extractors<'a>(
 /// The concrete extractor behind a memory-table scan's Go
 /// `base.MemTablePredicateExtractor` (Go's type assertion).
 #[must_use]
-pub fn extractor_of(scan: &tidb_planner_core_operator_physicalop::PhysicalMemTable) -> Option<&MemTableExtractor> {
+pub fn extractor_of(
+    scan: &tidb_planner_core_operator_physicalop::PhysicalMemTable,
+) -> Option<&MemTableExtractor> {
     scan.extractor
         .as_deref()?
         .as_any()
@@ -2512,10 +2553,7 @@ pub fn mem_table_scan_reads(plan: &PhysicalPlan) -> Vec<MemTableScanRead> {
 pub fn cluster_table_filters(plan: &PhysicalPlan, table: &str) -> Vec<ClusterTableFilter> {
     let mut extractors = Vec::new();
     mem_table_extractors(plan, table, &mut extractors);
-    extractors
-        .into_iter()
-        .map(ClusterTableFilter::of)
-        .collect()
+    extractors.into_iter().map(ClusterTableFilter::of).collect()
 }
 
 /// Each `CLUSTER_LOG` scan's extractor in `plan`.
@@ -2557,10 +2595,20 @@ mod tests {
     #[test]
     fn a_time_that_does_not_convert_keeps_its_predicate() {
         let utc = SessionTimeZone::utc();
-        assert!(datum_to_unix_nanos(&tidb_exprctx::NoColumns, &Datum::new_string_datum("2026-11-05 01:00:00"), &utc, false)
-            .is_some());
+        assert!(datum_to_unix_nanos(
+            &tidb_exprctx::NoColumns,
+            &Datum::new_string_datum("2026-11-05 01:00:00"),
+            &utc,
+            false
+        )
+        .is_some());
         assert_eq!(
-            datum_to_unix_nanos(&tidb_exprctx::NoColumns, &Datum::new_string_datum("2026-11-05 25:00:00"), &utc, false),
+            datum_to_unix_nanos(
+                &tidb_exprctx::NoColumns,
+                &Datum::new_string_datum("2026-11-05 25:00:00"),
+                &utc,
+                false
+            ),
             None
         );
     }
@@ -2582,12 +2630,18 @@ mod tests {
                 ..tidb_datatype::FieldNameMetadata::default()
             });
             let column = tidb_expr::column::Column::new(7, string_type());
-            Self { schema: Schema::new(vec![column]), names: vec![name] }
+            Self {
+                schema: Schema::new(vec![column]),
+                names: vec![name],
+            }
         }
 
         fn like(&self, func: &str, pattern: &str, escape: u8) -> Expression {
             let column = Expression::Column(self.schema.columns[0].clone());
-            let pattern = Expression::Constant(Constant::new(Datum::new_string_datum(pattern), string_type()));
+            let pattern = Expression::Constant(Constant::new(
+                Datum::new_string_datum(pattern),
+                string_type(),
+            ));
             let escape = Expression::Constant(Constant::new(
                 Datum::Int(i64::from(escape)),
                 FieldType::new(FieldTypeCode::LongLong),
@@ -2613,7 +2667,13 @@ mod tests {
 
         /// The pushed-down patterns and how many predicates stay for a
         /// scalar recheck.
-        fn extract(&self, column: &str, predicate: Expression, to_lower: bool, need_like_to_regexp: bool) -> (Vec<String>, usize) {
+        fn extract(
+            &self,
+            column: &str,
+            predicate: Expression,
+            to_lower: bool,
+            need_like_to_regexp: bool,
+        ) -> (Vec<String>, usize) {
             let (remained, patterns) = ExtractHelper::extract_like_pattern_col(
                 &self.schema,
                 &self.names,
@@ -2634,13 +2694,25 @@ mod tests {
     fn cluster_log_like_patterns_honour_ilike_and_escape() {
         let f = LikeFixture::new("message");
         let log = |predicate| f.extract("message", predicate, false, true);
-        assert_eq!(log(f.like("ilike", "%error%", b'\\')), (vec!["(?i:^.*error.*$)".to_string()], 1));
-        assert_eq!(log(f.like("ilike", "%error#%%", b'#')), (vec!["(?i:^.*error%.*$)".to_string()], 1));
         assert_eq!(
-            log(f.or(f.like("ilike", "%pd%", b'\\'), f.like("like", "%tikv%", b'\\'))),
+            log(f.like("ilike", "%error%", b'\\')),
+            (vec!["(?i:^.*error.*$)".to_string()], 1)
+        );
+        assert_eq!(
+            log(f.like("ilike", "%error#%%", b'#')),
+            (vec!["(?i:^.*error%.*$)".to_string()], 1)
+        );
+        assert_eq!(
+            log(f.or(
+                f.like("ilike", "%pd%", b'\\'),
+                f.like("like", "%tikv%", b'\\')
+            )),
             (vec!["(?i:^.*pd.*$)|^.*tikv.*$".to_string()], 1)
         );
-        assert_eq!(log(f.like("like", "%a#%b%", b'#')), (vec!["^.*a%b.*$".to_string()], 0));
+        assert_eq!(
+            log(f.like("like", "%a#%b%", b'#')),
+            (vec!["^.*a%b.*$".to_string()], 0)
+        );
     }
 
     /// Go `TestInfoSchemaTableExtractor`/`TestColumns` (ece360bd7f5): a
@@ -2650,8 +2722,17 @@ mod tests {
     fn case_folded_like_patterns_keep_the_like_for_a_recheck() {
         let f = LikeFixture::new("table_name");
         let names = |predicate| f.extract("table_name", predicate, true, true);
-        assert_eq!(names(f.like("like", "T%", b'\\')), (vec!["^t.*$".to_string()], 1));
-        assert_eq!(names(f.like("ilike", "T%", b'\\')), (vec!["^t.*$".to_string()], 0));
-        assert_eq!(names(f.like("like", "%#_%", b'#')), (vec!["^.*_.*$".to_string()], 1));
+        assert_eq!(
+            names(f.like("like", "T%", b'\\')),
+            (vec!["^t.*$".to_string()], 1)
+        );
+        assert_eq!(
+            names(f.like("ilike", "T%", b'\\')),
+            (vec!["^t.*$".to_string()], 0)
+        );
+        assert_eq!(
+            names(f.like("like", "%#_%", b'#')),
+            (vec!["^.*_.*$".to_string()], 1)
+        );
     }
 }

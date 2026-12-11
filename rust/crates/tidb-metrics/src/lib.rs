@@ -33,22 +33,25 @@ pub mod gc_worker;
 pub mod globalsort;
 pub mod materialized_view;
 pub mod memory;
-pub mod metricsutil;
 pub mod meta;
+pub mod metricsutil;
 pub mod owner;
 pub mod panic;
+pub mod ru_v2;
 pub mod server;
 pub mod session;
 pub mod stats;
 pub mod stmtsummary;
 pub mod telemetry;
 pub mod topsql;
-pub mod ru_v2;
 
 /// client_golang's `MetricVec.DeletePartialMatch(labels)`: removes every
 /// series of the vector whose labels include all of `labels`, and returns
 /// how many it removed.
-pub fn delete_partial_match<M: prometheus::core::Metric + Clone, B: prometheus::core::MetricVecBuilder<M = M>>(
+pub fn delete_partial_match<
+    M: prometheus::core::Metric + Clone,
+    B: prometheus::core::MetricVecBuilder<M = M>,
+>(
     vec: &prometheus::core::MetricVec<B>,
     labels: &[(&str, &str)],
 ) -> usize {
@@ -58,15 +61,19 @@ pub fn delete_partial_match<M: prometheus::core::Metric + Clone, B: prometheus::
         for metric in family.get_metric() {
             let pairs = metric.get_label();
             let matches = labels.iter().all(|(name, value)| {
-                pairs.iter().any(|pair| pair.name() == *name && pair.value() == *value)
+                pairs
+                    .iter()
+                    .any(|pair| pair.name() == *name && pair.value() == *value)
             });
             if !matches {
                 continue;
             }
             // A collected series lists its labels by name, not in the
             // vector's declaration order, so it is removed by name.
-            let series: std::collections::HashMap<&str, &str> =
-                pairs.iter().map(|pair| (pair.name(), pair.value())).collect();
+            let series: std::collections::HashMap<&str, &str> = pairs
+                .iter()
+                .map(|pair| (pair.name(), pair.value()))
+                .collect();
             if vec.remove(&series).is_ok() {
                 removed += 1;
             }
@@ -91,7 +98,14 @@ mod delete_partial_match_tests {
         let remaining: Vec<String> = prometheus::core::Collector::collect(&vec)[0]
             .get_metric()
             .iter()
-            .map(|metric| metric.get_label().iter().map(|pair| pair.value().to_owned()).collect::<Vec<_>>().join("/"))
+            .map(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .map(|pair| pair.value().to_owned())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
             .collect();
         // Collected labels are listed by name: event, then task_id.
         assert_eq!(remaining, ["retry/2"]);

@@ -77,7 +77,10 @@ impl RegionTaskRequest for TransportRequest {
         if limit > 0 {
             tasks.truncate(usize::try_from(limit).expect("positive limit fits usize"));
         }
-        Ok(tasks.into_iter().map(|task| task.ranges.to_ranges()).collect())
+        Ok(tasks
+            .into_iter()
+            .map(|task| task.ranges.to_ranges())
+            .collect())
     }
 
     fn split_region_ranges(
@@ -98,8 +101,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use tidb_kv::TransportBinding;
     use crate::{CancelHandle, KvRequestBuilder, RequestType, GLOBAL_REPLICA_SCOPE};
+    use tidb_kv::TransportBinding;
 
     #[test]
     fn transport_request_starts_unbound_and_rejects_send() {

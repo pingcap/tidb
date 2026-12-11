@@ -30,12 +30,12 @@
 //!   (`enforce.go:37`) is raised through the caller's
 //!   [`MppWarningSink`].
 
-use crate::{BasePhysicalPlan, PhysicalPlan, PhysicalSort};
-use tidb_planner_property::PhysicalProperty;
-use tidb_planner_core_operator_logicalop::plan_context::PushDownWarningSink;
-use tidb_planner_core_base::{PlanError, PlanIdAllocator};
 use crate::task::{MppTask, Task};
+use crate::{BasePhysicalPlan, PhysicalPlan, PhysicalSort};
+use tidb_planner_core_base::{PlanError, PlanIdAllocator};
+use tidb_planner_core_operator_logicalop::plan_context::PushDownWarningSink;
 use tidb_planner_property::task_type::TaskType;
+use tidb_planner_property::PhysicalProperty;
 
 impl MppTask {
     /// Go `MppTask.EnforceExchanger(prop, fd)` (`enforce.go:63`): insert an
@@ -92,19 +92,12 @@ impl MppTask {
             .ok_or_else(|| PlanError::internal("MppTask.EnforceExchanger: empty plan"))?
             .deep_clone();
         let exchange_type = match required.mpp_partition_tp.exchange_kind() {
-            tidb_planner_property::ExchangeKind::Broadcast => {
-                crate::ExchangeType::Broadcast
-            }
+            tidb_planner_property::ExchangeKind::Broadcast => crate::ExchangeType::Broadcast,
             tidb_planner_property::ExchangeKind::Hash => crate::ExchangeType::Hash,
-            tidb_planner_property::ExchangeKind::PassThrough => {
-                crate::ExchangeType::PassThrough
-            }
+            tidb_planner_property::ExchangeKind::PassThrough => crate::ExchangeType::PassThrough,
         };
-        let mut sender_base = crate::BasePhysicalPlan::new(
-            allocator,
-            "ExchangeSender",
-            child.query_block_offset(),
-        );
+        let mut sender_base =
+            crate::BasePhysicalPlan::new(allocator, "ExchangeSender", child.query_block_offset());
         sender_base.base.set_stats(child.stats_info().cloned());
         sender_base.base.set_schema(child.schema().cloned());
         sender_base.set_children(vec![child]);
@@ -112,7 +105,10 @@ impl MppTask {
             base: sender_base,
             exchange_type,
             hash_cols: required.mpp_partition_cols.clone(),
-            compression_mode: session.map_or(tidb_vardef::modes::ExchangeCompressionMode::NONE, |session| session.mpp_exchange_compression_mode()),
+            compression_mode: session.map_or(
+                tidb_vardef::modes::ExchangeCompressionMode::NONE,
+                |session| session.mpp_exchange_compression_mode(),
+            ),
             target_tasks: Vec::new(),
             tasks: Vec::new(),
         });
@@ -262,7 +258,6 @@ pub fn enforce_property_in(
     attacher.attach2_task(sort, vec![task], allocator, evaluate)
 }
 
-
 /// Go `util.GetPushDownCtx(sctx)`'s warning half: the reporter a push-down
 /// check hands each refusal to.
 pub fn push_down_reporter(session: Option<&dyn MppWarningSink>) -> impl Fn(String) + '_ {
@@ -316,8 +311,8 @@ impl MppWarningSink for tidb_sessionctx::StmtContext {
 mod tests {
     use super::*;
     use crate::{BasePhysicalPlan, ExchangeType, PhysicalPlan, PhysicalTableDual};
-    use tidb_planner_property::{MppPartitionColumn, MppPartitionType};
     use tidb_planner_property::stats_info::StatsInfo;
+    use tidb_planner_property::{MppPartitionColumn, MppPartitionType};
 
     fn mpp_task(allocator: &PlanIdAllocator) -> MppTask {
         let mut base = BasePhysicalPlan::new(allocator, "Dual", 0);
@@ -332,7 +327,10 @@ mod tests {
     #[test]
     fn mpp_enforcer_builds_the_source_exchange_pair() {
         let allocator = PlanIdAllocator::new();
-        let source_stats = std::sync::Arc::new(tidb_planner_property::stats_info::StatsInfo::new(1000.0, []));
+        let source_stats = std::sync::Arc::new(tidb_planner_property::stats_info::StatsInfo::new(
+            1000.0,
+            [],
+        ));
         let task = mpp_task(&allocator).with_stats_context(crate::task::TaskStatsContext {
             root_filter_stats: Some(source_stats.clone()),
             scale_ndv_skew_ratio: 0.25,
@@ -347,7 +345,8 @@ mod tests {
             .enforce_exchanger(&required, &allocator, None)
             .expect("hash partitioning inserts an exchange");
         assert!(std::sync::Arc::ptr_eq(
-            enforced.stats_context.root_filter_stats.as_ref().unwrap(), &source_stats,
+            enforced.stats_context.root_filter_stats.as_ref().unwrap(),
+            &source_stats,
         ));
         assert_eq!(enforced.stats_context.scale_ndv_skew_ratio, 0.25);
         assert_eq!(enforced.partition_type(), MppPartitionType::Hash);

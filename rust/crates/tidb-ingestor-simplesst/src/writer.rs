@@ -365,9 +365,7 @@ pub mod go_bytes {
     ///
     /// # Errors
     /// The value is not base64 or null.
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<u8>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         Option::<String>::deserialize(deserializer)?.map_or(Ok(Vec::new()), |text| {
             base64::engine::general_purpose::STANDARD
                 .decode(text)
@@ -590,7 +588,8 @@ impl Writer {
         };
         crate::file::encode_to_buf(&mut data.as_mut_slice(), key, val);
         self.update_common_prefix(key);
-        self.kv_locations.push(CondenseLocation { key_hint: 0, loc });
+        self.kv_locations
+            .push(CondenseLocation { key_hint: 0, loc });
         self.kv_size += (key.len() + val.len()) as i64;
         self.batch_size += length as u64;
         Ok(())
@@ -725,20 +724,25 @@ impl Writer {
         let exact_hints = self.update_key_hints();
         let prefix_len = self.common_prefix.len();
         {
-            let mut compare = |location: &CondenseLocation, other: &CondenseLocation, a: &[u8], b: &[u8]| {
-                let res = match location.key_hint.cmp(&other.key_hint) {
-                    std::cmp::Ordering::Equal if exact_hints => std::cmp::Ordering::Equal,
-                    std::cmp::Ordering::Equal => key_of(a)[prefix_len..].cmp(&key_of(b)[prefix_len..]),
-                    ordering => return ordering,
+            let mut compare =
+                |location: &CondenseLocation, other: &CondenseLocation, a: &[u8], b: &[u8]| {
+                    let res = match location.key_hint.cmp(&other.key_hint) {
+                        std::cmp::Ordering::Equal if exact_hints => std::cmp::Ordering::Equal,
+                        std::cmp::Ordering::Equal => {
+                            key_of(a)[prefix_len..].cmp(&key_of(b)[prefix_len..])
+                        }
+                        ordering => return ordering,
+                    };
+                    if res.is_eq() && !dup_found {
+                        dup_found = true;
+                        dup_loc = *location;
+                    }
+                    res
                 };
-                if res.is_eq() && !dup_found {
-                    dup_found = true;
-                    dup_loc = *location;
-                }
-                res
-            };
             if exact_hints {
-                tidb_goruntime::go_pdqsort::go_sort_func_by(&mut self.kv_locations, |i, j| compare(i, j, &[], &[]));
+                tidb_goruntime::go_pdqsort::go_sort_func_by(&mut self.kv_locations, |i, j| {
+                    compare(i, j, &[], &[])
+                });
             } else if let Some(slices) = self.kv_buffer.try_borrow_slices() {
                 tidb_goruntime::go_pdqsort::go_sort_func_by(&mut self.kv_locations, |i, j| {
                     compare(i, j, slices.get_slice(i), slices.get_slice(j))
@@ -1109,14 +1113,20 @@ mod key_hint_tests {
         key
     }
 
-    fn new_writer(store: &Arc<dyn Storage>, on_dup: OnDuplicateKey, prefix: &str) -> (Writer, Arc<Mutex<Option<WriterSummary>>>) {
+    fn new_writer(
+        store: &Arc<dyn Storage>,
+        on_dup: OnDuplicateKey,
+        prefix: &str,
+    ) -> (Writer, Arc<Mutex<Option<WriterSummary>>>) {
         let summary = Arc::new(Mutex::new(None));
         let sink = Arc::clone(&summary);
         let writer = WriterBuilder::new()
             .set_block_size(4096)
             .set_memory_size_limit(4096)
             .set_on_dup(on_dup)
-            .set_on_close_func(Arc::new(move |s: &WriterSummary| *sink.lock().unwrap() = Some(s.clone())))
+            .set_on_close_func(Arc::new(move |s: &WriterSummary| {
+                *sink.lock().unwrap() = Some(s.clone())
+            }))
             .build(Arc::clone(store), prefix, "0");
         (writer, summary)
     }
@@ -1151,8 +1161,20 @@ mod key_hint_tests {
     fn test_writer_key_hints() {
         let ctx = Context::background();
         let cases: Vec<(&str, Vec<Vec<u8>>, &[u8], bool, OnDuplicateKey)> = vec![
-            ("no-common-prefix", vec![b"z".to_vec(), b"a".to_vec(), b"m".to_vec()], b"", true, OnDuplicateKey::Error),
-            ("empty-key", vec![b"b".to_vec(), b"".to_vec(), b"a".to_vec()], b"", false, OnDuplicateKey::Error),
+            (
+                "no-common-prefix",
+                vec![b"z".to_vec(), b"a".to_vec(), b"m".to_vec()],
+                b"",
+                true,
+                OnDuplicateKey::Error,
+            ),
+            (
+                "empty-key",
+                vec![b"b".to_vec(), b"".to_vec(), b"a".to_vec()],
+                b"",
+                false,
+                OnDuplicateKey::Error,
+            ),
             (
                 "short-suffixes-trailing-zero",
                 vec![
@@ -1228,10 +1250,13 @@ mod key_hint_tests {
             let mut expected_keys = keys.clone();
             expected_keys.sort();
             for files in &summary.multiple_files_stats[0].filenames {
-                let read: Vec<Vec<u8>> = read_kv_file(&store, &files[0]).into_iter().map(|(key, value)| {
-                    assert_eq!(value, [b"value:".as_slice(), &key].concat(), "{name}");
-                    key
-                }).collect();
+                let read: Vec<Vec<u8>> = read_kv_file(&store, &files[0])
+                    .into_iter()
+                    .map(|(key, value)| {
+                        assert_eq!(value, [b"value:".as_slice(), &key].concat(), "{name}");
+                        key
+                    })
+                    .collect();
                 assert_eq!(read, expected_keys, "{name}");
             }
         }
@@ -1260,8 +1285,12 @@ mod key_hint_tests {
         assert_eq!(summary.min, dup_keys[0]);
         assert_eq!(summary.max, dup_keys[0]);
 
-        let (mut rec_writer, summary) = new_writer(&mem_store(), OnDuplicateKey::Record, "/dup-rec");
-        for key in dup_keys.iter().chain([auto_random_key(0x80400000_00000005)].iter()) {
+        let (mut rec_writer, summary) =
+            new_writer(&mem_store(), OnDuplicateKey::Record, "/dup-rec");
+        for key in dup_keys
+            .iter()
+            .chain([auto_random_key(0x80400000_00000005)].iter())
+        {
             rec_writer.write_row(&ctx, key, b"v").unwrap();
         }
         rec_writer.close(&ctx).unwrap();
@@ -1271,19 +1300,35 @@ mod key_hint_tests {
 
         // fallback-hint-collision-duplicate-modes: keys share the eight-byte
         // hint "01234567" beyond "prefix/" while one is a true duplicate.
-        let dup_keys: [&[u8]; 4] = [b"prefix/01234567z", b"prefix/01234567a", b"prefix/z", b"prefix/01234567a"];
-        let (mut err_writer, _) = new_writer(&mem_store(), OnDuplicateKey::Error, "/fallback-dup-err");
+        let dup_keys: [&[u8]; 4] = [
+            b"prefix/01234567z",
+            b"prefix/01234567a",
+            b"prefix/z",
+            b"prefix/01234567a",
+        ];
+        let (mut err_writer, _) =
+            new_writer(&mem_store(), OnDuplicateKey::Error, "/fallback-dup-err");
         for key in dup_keys {
             err_writer.write_row(&ctx, key, &kv(key).1).unwrap();
         }
         assert!(!err_writer.update_key_hints());
-        let error = err_writer.flush_kvs(&ctx, false).expect_err("a duplicate").to_string();
+        let error = err_writer
+            .flush_kvs(&ctx, false)
+            .expect_err("a duplicate")
+            .to_string();
         assert!(error.contains(&hex::encode("prefix/01234567a")), "{error}");
-        assert!(error.contains(&hex::encode("v:prefix/01234567a")), "{error}");
-        assert!(matches!(err_writer.close(&ctx), Err(Error::FoundDuplicateKeys { .. })));
+        assert!(
+            error.contains(&hex::encode("v:prefix/01234567a")),
+            "{error}"
+        );
+        assert!(matches!(
+            err_writer.close(&ctx),
+            Err(Error::FoundDuplicateKeys { .. })
+        ));
 
         let rm_store = mem_store();
-        let (mut rm_writer, summary) = new_writer(&rm_store, OnDuplicateKey::Remove, "/fallback-dup-rm");
+        let (mut rm_writer, summary) =
+            new_writer(&rm_store, OnDuplicateKey::Remove, "/fallback-dup-rm");
         for key in dup_keys {
             rm_writer.write_row(&ctx, key, &kv(key).1).unwrap();
         }
@@ -1297,8 +1342,12 @@ mod key_hint_tests {
         );
 
         let rec_store = mem_store();
-        let (mut rec_writer, summary) = new_writer(&rec_store, OnDuplicateKey::Record, "/fallback-dup-rec");
-        for key in dup_keys.iter().chain([b"prefix/01234567a".as_slice()].iter()) {
+        let (mut rec_writer, summary) =
+            new_writer(&rec_store, OnDuplicateKey::Record, "/fallback-dup-rec");
+        for key in dup_keys
+            .iter()
+            .chain([b"prefix/01234567a".as_slice()].iter())
+        {
             rec_writer.write_row(&ctx, key, &kv(key).1).unwrap();
         }
         assert!(!rec_writer.update_key_hints());
@@ -1309,12 +1358,21 @@ mod key_hint_tests {
         assert_eq!(summary.conflict_info.files.len(), 1);
         assert_eq!(
             read_kv_file(&rec_store, &summary.multiple_files_stats[0].filenames[0][0]),
-            vec![kv(b"prefix/01234567a"), kv(b"prefix/01234567a"), kv(b"prefix/01234567z"), kv(b"prefix/z")]
+            vec![
+                kv(b"prefix/01234567a"),
+                kv(b"prefix/01234567a"),
+                kv(b"prefix/01234567z"),
+                kv(b"prefix/z")
+            ]
         );
-        assert_eq!(read_kv_file(&rec_store, &summary.conflict_info.files[0]), vec![kv(b"prefix/01234567a")]);
+        assert_eq!(
+            read_kv_file(&rec_store, &summary.conflict_info.files[0]),
+            vec![kv(b"prefix/01234567a")]
+        );
 
         let ign_store = mem_store();
-        let (mut ign_writer, summary) = new_writer(&ign_store, OnDuplicateKey::Ignore, "/fallback-dup-ign");
+        let (mut ign_writer, summary) =
+            new_writer(&ign_store, OnDuplicateKey::Ignore, "/fallback-dup-ign");
         for key in dup_keys {
             ign_writer.write_row(&ctx, key, &kv(key).1).unwrap();
         }
@@ -1324,7 +1382,12 @@ mod key_hint_tests {
         assert_eq!(summary.total_cnt, 4);
         assert_eq!(
             read_kv_file(&ign_store, &summary.multiple_files_stats[0].filenames[0][0]),
-            vec![kv(b"prefix/01234567a"), kv(b"prefix/01234567a"), kv(b"prefix/01234567z"), kv(b"prefix/z")]
+            vec![
+                kv(b"prefix/01234567a"),
+                kv(b"prefix/01234567a"),
+                kv(b"prefix/01234567z"),
+                kv(b"prefix/z")
+            ]
         );
     }
 }

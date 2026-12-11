@@ -14,8 +14,8 @@
 
 use foldhash::fast::SeedableRandomState;
 use foldhash::SharedSeed;
-use hashbrown::HashMap;
 use hashbrown::hash_map::RawEntryMut;
+use hashbrown::HashMap;
 use std::alloc::Layout;
 use std::borrow::Borrow;
 use std::cell::Cell;

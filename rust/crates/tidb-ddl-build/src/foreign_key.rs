@@ -83,13 +83,14 @@ pub fn build_fk_info(
     let ref_parts = refer.parts.as_deref().unwrap_or(&[]);
     if keys.len() != ref_parts.len() {
         return Err(refusal(tidb_terror::MysqlError::from_terror(
-            &tidb_infoschema::infoschema_errors::ERR_FOREIGN_KEY_NOT_MATCH
-                .gen_with_stack_by_args(&[
+            &tidb_infoschema::infoschema_errors::ERR_FOREIGN_KEY_NOT_MATCH.gen_with_stack_by_args(
+                &[
                     fk_name.to_owned().into(),
                     ("Key reference and table reference don't match".to_owned())
                         .to_string()
                         .into(),
-                ]),
+                ],
+            ),
         )));
     }
     let ref_table = refer
@@ -142,34 +143,41 @@ pub fn build_fk_info(
                         ]),
                 )));
             }
-            if matches!(on_update, ReferOptionType::Cascade | ReferOptionType::SetNull | ReferOptionType::SetDefault) {
+            if matches!(
+                on_update,
+                ReferOptionType::Cascade | ReferOptionType::SetNull | ReferOptionType::SetDefault
+            ) {
                 return Err(refusal(tidb_terror::MysqlError::from_terror(
                     &tidb_dbterror::ERR_WRONG_FK_OPTION_FOR_GENERATED_COLUMN
-                        .gen_with_stack_by_args(&[(format!(
-                            "ON UPDATE {}",
-                            on_update.sql()
-                        ))
-                        .to_string()
-                        .into()]),
+                        .gen_with_stack_by_args(&[(format!("ON UPDATE {}", on_update.sql()))
+                            .to_string()
+                            .into()]),
                 )));
             }
-            if matches!(on_delete, ReferOptionType::SetNull | ReferOptionType::SetDefault) {
+            if matches!(
+                on_delete,
+                ReferOptionType::SetNull | ReferOptionType::SetDefault
+            ) {
                 return Err(refusal(tidb_terror::MysqlError::from_terror(
                     &tidb_dbterror::ERR_WRONG_FK_OPTION_FOR_GENERATED_COLUMN
-                        .gen_with_stack_by_args(&[(format!(
-                            "ON DELETE {}",
-                            on_delete.sql()
-                        ))
-                        .to_string()
-                        .into()]),
+                        .gen_with_stack_by_args(&[(format!("ON DELETE {}", on_delete.sql()))
+                            .to_string()
+                            .into()]),
                 )));
             }
         } else if base_cols.contains(column.name.lowercase())
-            && (matches!(on_update, ReferOptionType::Cascade | ReferOptionType::SetNull | ReferOptionType::SetDefault) || matches!(on_delete, ReferOptionType::Cascade | ReferOptionType::SetNull | ReferOptionType::SetDefault))
+            && (matches!(
+                on_update,
+                ReferOptionType::Cascade | ReferOptionType::SetNull | ReferOptionType::SetDefault
+            ) || matches!(
+                on_delete,
+                ReferOptionType::Cascade | ReferOptionType::SetNull | ReferOptionType::SetDefault
+            ))
         {
             return Err(cannot_add());
         }
-        if column.field_type.has_flag(FieldTypeFlags::NOT_NULL) && (on_delete == ReferOptionType::SetNull || on_update == ReferOptionType::SetNull)
+        if column.field_type.has_flag(FieldTypeFlags::NOT_NULL)
+            && (on_delete == ReferOptionType::SetNull || on_update == ReferOptionType::SetNull)
         {
             return Err(refusal(tidb_terror::MysqlError::from_terror(
                 &tidb_infoschema::infoschema_errors::ERR_FOREIGN_KEY_COLUMN_NOT_NULL
@@ -196,7 +204,11 @@ pub fn build_fk_info(
         on_delete: on_delete.into(),
         on_update: on_update.into(),
         state: SchemaState::PUBLIC,
-        version: if tidb_vardef::ENABLE_FOREIGN_KEY.load(std::sync::atomic::Ordering::SeqCst) { FK_VERSION1 } else { 0 },
+        version: if tidb_vardef::ENABLE_FOREIGN_KEY.load(std::sync::atomic::Ordering::SeqCst) {
+            FK_VERSION1
+        } else {
+            0
+        },
         ..FKInfo::default()
     })
 }
@@ -205,7 +217,11 @@ pub fn build_fk_info(
 /// and `addIndexForForeignKey` (`create_table.go:1740`). `schema` is the
 /// child's schema, which Go's preprocessor fills into an unqualified
 /// `REFERENCES` (`preprocess.go:2097`).
-pub fn build_fk_infos(create: &CreateTableStmt, schema: &str, table: &mut TableInfo) -> Refusal<()> {
+pub fn build_fk_infos(
+    create: &CreateTableStmt,
+    schema: &str,
+    table: &mut TableInfo,
+) -> Refusal<()> {
     let mut foreign_key_id = table.max_foreign_key_id;
     for constraint in &create.table_constraints {
         let TableConstraint::ForeignKey(definition) = constraint else {
@@ -230,7 +246,13 @@ pub fn build_fk_infos(create: &CreateTableStmt, schema: &str, table: &mut TableI
             Some([schema, _]) => schema.clone(),
             _ => schema.to_owned(),
         };
-        let fk = build_fk_info(&fk_name, &definition.parts, &definition.reference, &ref_schema, table)?;
+        let fk = build_fk_info(
+            &fk_name,
+            &definition.parts,
+            &definition.reference,
+            &ref_schema,
+            table,
+        )?;
         table.foreign_keys.push_go(fk);
     }
     add_index_for_foreign_key(table)
@@ -249,7 +271,8 @@ fn add_missing_foreign_key_indexes(table: &mut TableInfo) -> Refusal<()> {
     use std::ops::ControlFlow;
 
     let handle = if table.pk_is_handle {
-        table.get_pk_col_info()
+        table
+            .get_pk_col_info()
             .map(|column| column.read().name.clone())
     } else {
         None
@@ -314,13 +337,13 @@ fn add_missing_foreign_key_indexes(table: &mut TableInfo) -> Refusal<()> {
 
 /// Go `checkTableForeignKey` (`foreign_key.go:260`).
 pub fn check_table_foreign_key(refer: &TableInfo, table: &TableInfo, fk: &FKInfo) -> Refusal<()> {
-    if refer.temp_table_type != TempTableType::NONE || table.temp_table_type != TempTableType::NONE {
+    if refer.temp_table_type != TempTableType::NONE || table.temp_table_type != TempTableType::NONE
+    {
         return Err(cannot_add());
     }
     if refer.ttl_info.is_some() {
         return Err(refusal(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_UNSUPPORTED_TTL_REFERENCED_BY_FK
-                .gen_with_stack_by_args(&[]),
+            &tidb_dbterror::ERR_UNSUPPORTED_TTL_REFERENCED_BY_FK.gen_with_stack_by_args(&[]),
         )));
     }
     if refer.partition.is_some() || table.partition.is_some() {
@@ -352,17 +375,17 @@ pub fn check_table_foreign_key(refer: &TableInfo, table: &TableInfo, fk: &FKInfo
                     ]),
             )));
         }
-        let Some(col) = cols.get(i).and_then(|name| find_column_info(&table.columns, name.original()))
+        let Some(col) = cols
+            .get(i)
+            .and_then(|name| find_column_info(&table.columns, name.original()))
         else {
             return Err(refusal(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS.gen_with_stack_by_args(&[
-                    (cols
-                        .get(i)
-                        .map(|n| n.original().to_owned())
-                        .unwrap_or_default())
-                    .to_string()
-                    .into(),
-                ]),
+                &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS.gen_with_stack_by_args(&[(cols
+                    .get(i)
+                    .map(|n| n.original().to_owned())
+                    .unwrap_or_default())
+                .to_string()
+                .into()]),
             )));
         };
         let col = col.read();

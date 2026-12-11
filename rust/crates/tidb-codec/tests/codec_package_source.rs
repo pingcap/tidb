@@ -14,13 +14,16 @@
 
 //! Exact named obligations from every `pkg/util/codec/*_test.go` file.
 
-use tidb_datatype::RuntimeCollator;
 use std::cmp::Ordering;
+use tidb_datatype::RuntimeCollator;
 
 use chrono::{FixedOffset, Utc};
-use tidb_codec::*;
-use tidb_datatype::{parse_datetime, BinaryJSON, BinaryLiteral, CoreTime, Datum, Decimal, FieldType, FieldTypeCode, FieldTypeFlags, MySqlDuration, SessionTimeZone, Time, TimeType, VectorFloat32};
 use tidb_charset::Collation;
+use tidb_codec::*;
+use tidb_datatype::{
+    parse_datetime, BinaryJSON, BinaryLiteral, CoreTime, Datum, Decimal, FieldType, FieldTypeCode,
+    FieldTypeFlags, MySqlDuration, SessionTimeZone, Time, TimeType, VectorFloat32,
+};
 
 fn varchar(collation: Collation) -> FieldType {
     FieldType::new(FieldTypeCode::Varchar)
@@ -444,13 +447,15 @@ fn test_decode_one_to_chunk() {
 #[test]
 fn decode_byte_cells_preserves_selection_suffix_and_errors() {
     let field = varchar(Collation::Utf8Mb4Bin);
-    let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(
-        std::slice::from_ref(&field),
-        16,
-    );
+    let mut chunk =
+        tidb_chunk::chunk::Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 16);
     chunk.set_sel(Some(Vec::new()));
     for flag in [BYTES_FLAG, COMPACT_BYTES_FLAG] {
-        let encode = if flag == BYTES_FLAG { encode_bytes } else { encode_compact_bytes };
+        let encode = if flag == BYTES_FLAG {
+            encode_bytes
+        } else {
+            encode_compact_bytes
+        };
         for length in [0, 1, 7, 8, 31, 32, 33, 4096] {
             let expected: Vec<_> = (0..length).map(|index| (0xff - index) as u8).collect();
             let mut input = vec![flag];
@@ -471,7 +476,13 @@ fn decode_byte_cells_preserves_selection_suffix_and_errors() {
         Err(CodecError::InvalidEncoding("invalid bytes padding")),
     );
     assert_eq!(
-        decode_one_to_chunk(&[COMPACT_BYTES_FLAG, 4, 0xff], &mut chunk, 0, &field, Some(&Utc)),
+        decode_one_to_chunk(
+            &[COMPACT_BYTES_FLAG, 4, 0xff],
+            &mut chunk,
+            0,
+            &field,
+            Some(&Utc)
+        ),
         Err(CodecError::InsufficientBytes),
     );
     let selection: Vec<_> = (0..16).collect();
@@ -497,9 +508,8 @@ fn decode_packed_json_and_vectors_preserves_payload_and_validates_before_append(
         ),
     ];
     for (field, valid, invalid, message) in cases {
-        let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(
-            std::slice::from_ref(&field), 2,
-        );
+        let mut chunk =
+            tidb_chunk::chunk::Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 2);
         chunk.set_sel(Some(Vec::new()));
         let mut input = valid.to_vec();
         input.push(NIL_FLAG);
@@ -518,9 +528,8 @@ fn decode_packed_json_and_vectors_preserves_payload_and_validates_before_append(
 #[test]
 fn default_json_decoder_reuses_only_checked_object_metadata() {
     let field = FieldType::new(FieldTypeCode::Json);
-    let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(
-        std::slice::from_ref(&field), 2,
-    );
+    let mut chunk =
+        tidb_chunk::chunk::Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 2);
     let mut decoder = ChunkValueDecoder::default();
     let object = |offset| {
         let members = (0..32)
@@ -533,7 +542,9 @@ fn default_json_decoder_reuses_only_checked_object_metadata() {
     for value in [object(0), object(9)] {
         let mut input = encode(value.clone());
         input.push(NIL_FLAG);
-        let rest = decoder.decode_one(&input, &mut chunk, 0, &field, Some(&Utc)).unwrap();
+        let rest = decoder
+            .decode_one(&input, &mut chunk, 0, &field, Some(&Utc))
+            .unwrap();
         assert_eq!(rest, &[NIL_FLAG]);
         assert_eq!(chunk.get_row(chunk.num_rows() - 1).get_json(0), value);
     }
@@ -546,10 +557,10 @@ fn default_json_decoder_reuses_only_checked_object_metadata() {
     let last_entry = 2 + 8 + 32 * 6 + 31 * 5;
     invalid_offset[last_entry + 1..last_entry + 5].copy_from_slice(&u32::MAX.to_le_bytes());
     let mut invalid_float = input.clone();
-    let float_offset = u32::from_le_bytes(input[last_entry + 1..last_entry + 5].try_into().unwrap()) as usize;
+    let float_offset =
+        u32::from_le_bytes(input[last_entry + 1..last_entry + 5].try_into().unwrap()) as usize;
     invalid_float[last_entry] = tidb_datatype::JSON_TYPE_CODE_FLOAT64;
-    invalid_float[2 + float_offset..2 + float_offset + 8]
-        .copy_from_slice(&f64::NAN.to_le_bytes());
+    invalid_float[2 + float_offset..2 + float_offset + 8].copy_from_slice(&f64::NAN.to_le_bytes());
     for broken in [invalid, invalid_offset, invalid_float] {
         assert_eq!(
             decoder.decode_one(&broken, &mut chunk, 0, &field, Some(&Utc)),
@@ -561,7 +572,8 @@ fn default_json_decoder_reuses_only_checked_object_metadata() {
     // A permissive wire layout may point a key into the integer payloads.
     // Reusing the preceding prefix for that layout would miss later damage.
     let first_entry = 2 + 8 + 32 * 6;
-    let first_value = u32::from_le_bytes(input[first_entry + 1..first_entry + 5].try_into().unwrap());
+    let first_value =
+        u32::from_le_bytes(input[first_entry + 1..first_entry + 5].try_into().unwrap());
     let mut overlapping = input;
     overlapping[10..14].copy_from_slice(&first_value.to_le_bytes());
     overlapping[14..16].copy_from_slice(&1_u16.to_le_bytes());
@@ -582,9 +594,8 @@ fn default_json_decoder_reuses_only_checked_object_metadata() {
 #[test]
 fn decode_duration_cells_retains_fractional_precision_errors() {
     let field = FieldType::new(FieldTypeCode::Duration).with_decimal(-2);
-    let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(
-        std::slice::from_ref(&field), 1,
-    );
+    let mut chunk =
+        tidb_chunk::chunk::Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 1);
     let mut encoded = vec![DURATION_FLAG];
     encode_int(&mut encoded, -123_456_789);
     assert_eq!(
@@ -775,7 +786,11 @@ fn test_datum_hash_equals() {
             Datum::new_decimal(Decimal::from_signed_literal("1.0")),
             true,
         ),
-        (Datum::new_bytes_datum(b"a"), Datum::new_bytes_datum(b"b"), false),
+        (
+            Datum::new_bytes_datum(b"a"),
+            Datum::new_bytes_datum(b"b"),
+            false,
+        ),
     ] {
         assert_eq!(hash_code(&left) == hash_code(&right), equal);
     }
@@ -837,7 +852,10 @@ fn test_hash_chunk_row_collation() {
 
 #[test]
 fn test_hash_chunk_columns_collation() {
-    let rows = vec![vec![Datum::new_string_datum("a")], vec![Datum::new_string_datum("A ")]];
+    let rows = vec![
+        vec![Datum::new_string_datum("a")],
+        vec![Datum::new_string_datum("A ")],
+    ];
     let (hashes, _) =
         hash_column(&rows, &varchar(Collation::Utf8Mb4GeneralCi), 0, None, false).unwrap();
     assert_eq!(hashes[0], hashes[1]);

@@ -17,9 +17,9 @@
 //! `TxnManagerOps` view of the transaction manager, snapshot slot and catalog
 //! follower the cluster connection holds alongside its [`Session`].
 
+use tidb_driver_error::DriverError;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_store_driver_txn::cluster_storage::BufferCheckpoint;
-use tidb_driver_error::DriverError;
 
 use crate::statement_lifecycle::{finish_snapshot, CatalogFollowing, SnapshotSlot};
 use crate::txn::driver_error_of;

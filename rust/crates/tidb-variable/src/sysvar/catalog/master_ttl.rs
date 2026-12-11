@@ -17,24 +17,22 @@
 
 use super::super::{SysVarDef, TypeFlag};
 
-pub(super) static ENTRIES: [SysVarDef; 1] = [
-    SysVarDef {
-        name: "tidb_ttl_enable_index_scan",
-        global_config_name: "",
-        scope: 1,
-        value: "ON",
-        var_type: TypeFlag::Bool,
-        read_only: false,
-        allow_auto_value: false,
-        min_value: 0,
-        max_value: 0,
-        possible_values: &[],
-        auto_convert_negative_bool: false,
-        validation: None,
-        set_session: None,
-        set_global: Some(super::super::process_hooks::set_tidb_ttl_enable_index_scan),
-        get_session: None,
-        get_global: Some(super::super::process_hooks::get_tidb_ttl_enable_index_scan),
-        get_state_value: None,
-    },
-];
+pub(super) static ENTRIES: [SysVarDef; 1] = [SysVarDef {
+    name: "tidb_ttl_enable_index_scan",
+    global_config_name: "",
+    scope: 1,
+    value: "ON",
+    var_type: TypeFlag::Bool,
+    read_only: false,
+    allow_auto_value: false,
+    min_value: 0,
+    max_value: 0,
+    possible_values: &[],
+    auto_convert_negative_bool: false,
+    validation: None,
+    set_session: None,
+    set_global: Some(super::super::process_hooks::set_tidb_ttl_enable_index_scan),
+    get_session: None,
+    get_global: Some(super::super::process_hooks::get_tidb_ttl_enable_index_scan),
+    get_state_value: None,
+}];

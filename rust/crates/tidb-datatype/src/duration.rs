@@ -719,7 +719,10 @@ pub fn parse_mysql_duration<TZ: TimeZone>(
             let datetime =
                 crate::parse_datetime(input, timezone, allow_zero_in_date, allow_invalid_date)
                     .map_err(DurationValueError::Time)?;
-            let duration = datetime.time.to_duration().map_err(DurationValueError::Time)?;
+            let duration = datetime
+                .time
+                .to_duration()
+                .map_err(DurationValueError::Time)?;
             let duration = duration.round_frac(target_fsp).map_err(|error| {
                 DurationValueError::Duration(match error {
                     DurationRoundError::InvalidFsp(error) => DurationParseError::InvalidFsp(error),

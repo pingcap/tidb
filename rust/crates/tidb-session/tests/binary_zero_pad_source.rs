@@ -20,7 +20,10 @@ fn binary_pads_with_nul_bytes() {
         hex_row.contains("54, 49, 48, 48, 48, 48, 48, 48"),
         "{hex_row}"
     );
-    assert_eq!(first_count(&mut session, "select count(*) from t where b = 'a'"), "Int(0)");
+    assert_eq!(
+        first_count(&mut session, "select count(*) from t where b = 'a'"),
+        "Int(0)"
+    );
     assert_eq!(
         first_count(&mut session, r"select count(*) from t where b = 'a\0\0\0'"),
         "Int(1)"

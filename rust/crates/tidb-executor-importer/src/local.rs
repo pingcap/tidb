@@ -12,8 +12,7 @@ pub(super) fn find_local_data_files(
 ) -> Result<(PathBuf, Vec<RawFile>), DriverError> {
     if !in_import_into {
         return Err(DriverError::from(
-            tidb_exeerrors::ERR_LOAD_DATA_FROM_SERVER_DISK
-                .gen_with_stack_by_args(&[path.into()]),
+            tidb_exeerrors::ERR_LOAD_DATA_FROM_SERVER_DISK.gen_with_stack_by_args(&[path.into()]),
         ));
     }
     let p = Path::new(path);
@@ -51,7 +50,8 @@ pub(super) fn find_local_data_files(
     let mut url = tidb_objstore::parse_raw_url(path).map_err(|e| invalid_uri(&e))?;
     url.path = base.to_string_lossy().into_owned().into_bytes();
     url.raw_path.clear();
-    let backend = tidb_objstore::parse_backend_from_url(&mut url, None).map_err(|e| invalid_uri(&e))?;
+    let backend =
+        tidb_objstore::parse_backend_from_url(&mut url, None).map_err(|e| invalid_uri(&e))?;
     let storage_base = match backend.backend {
         Some(tidb_proto::backup::storage_backend::Backend::Local(local)) => local.path,
         _ => return Err(invalid_uri("the data source is not on server disk")),

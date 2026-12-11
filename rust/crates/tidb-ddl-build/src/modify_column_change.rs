@@ -45,7 +45,11 @@ const UTF_MAX: i64 = 4;
 /// # Errors
 ///
 /// Go's `validateModifyColumn` refusals.
-pub fn analyze_modify_column(tbl: &TableInfo, old_col: &ColumnInfo, new_col: &ColumnInfo) -> Result<u8, MysqlError> {
+pub fn analyze_modify_column(
+    tbl: &TableInfo,
+    old_col: &ColumnInfo,
+    new_col: &ColumnInfo,
+) -> Result<u8, MysqlError> {
     let change = classify_column_change(tbl, old_col, new_col);
     validate_modify_column(old_col, new_col, change)?;
     Ok(change)
@@ -65,7 +69,8 @@ pub fn resolve_modify_column_type(
     sql_mode: SqlMode,
 ) -> Result<u8, MysqlError> {
     let base_type = analyze_modify_column(tbl, old_col, new_col)?;
-    let modify_type = apply_execution_restrictions(tbl, old_col, new_col, stored_type, sql_mode, base_type);
+    let modify_type =
+        apply_execution_restrictions(tbl, old_col, new_col, stored_type, sql_mode, base_type);
     if needs_varchar_to_char_precheck(old_col, new_col, modify_type) {
         return Ok(modify_type::PRECHECK);
     }
@@ -97,7 +102,8 @@ pub fn is_meta_only_change(tbl: &TableInfo, old_col: &ColumnInfo, new_col: &Colu
 /// Go `isNullToNotNullChange`.
 #[must_use]
 pub fn is_null_to_not_null_change(old_col: &ColumnInfo, new_col: &ColumnInfo) -> bool {
-    !old_col.field_type.has_flag(FieldTypeFlags::NOT_NULL) && new_col.field_type.has_flag(FieldTypeFlags::NOT_NULL)
+    !old_col.field_type.has_flag(FieldTypeFlags::NOT_NULL)
+        && new_col.field_type.has_flag(FieldTypeFlags::NOT_NULL)
 }
 
 // =============================================================================
@@ -108,17 +114,25 @@ pub fn is_null_to_not_null_change(old_col: &ColumnInfo, new_col: &ColumnInfo) ->
 /// at all (either metadata-only or via reorganization). Non-GBK charset and
 /// collation changes are allowed and routed to the appropriate execution
 /// path by [`classify_column_change`].
-fn validate_modify_column(from: &ColumnInfo, to: &ColumnInfo, change: u8) -> Result<(), MysqlError> {
+fn validate_modify_column(
+    from: &ColumnInfo,
+    to: &ColumnInfo,
+    change: u8,
+) -> Result<(), MysqlError> {
     let (from_ft, to_ft) = (&from.field_type, &to.field_type);
     if !tidb_charset::valid_charset_and_collation(to_ft.charset_name(), to_ft.collation_name()) {
-        return Err(MysqlError::from_terror(&tidb_dbterror::ERR_UNKNOWN_CHARACTER_SET.gen_with_stack(format!(
-            "Unknown character set: '{}', collation: '{}'",
-            to_ft.charset_name(),
-            to_ft.collation_name()
-        ))));
+        return Err(MysqlError::from_terror(
+            &tidb_dbterror::ERR_UNKNOWN_CHARACTER_SET.gen_with_stack(format!(
+                "Unknown character set: '{}', collation: '{}'",
+                to_ft.charset_name(),
+                to_ft.collation_name()
+            )),
+        ));
     }
 
-    if from_ft.code() != to_ft.code() && !is_cross_type_change_supported(from_ft.code(), to_ft.code()) {
+    if from_ft.code() != to_ft.code()
+        && !is_cross_type_change_supported(from_ft.code(), to_ft.code())
+    {
         let msg = format!(
             "change from original type {} to {} is currently unsupported yet",
             from_ft.compact_str(false),
@@ -133,20 +147,29 @@ fn validate_modify_column(from: &ColumnInfo, to: &ColumnInfo, change: u8) -> Res
     let (from_chs, to_chs) = (from_ft.charset_name(), to_ft.charset_name());
     if from_chs == "gbk" || to_chs == "gbk" {
         if from_chs != to_chs {
-            return Err(MysqlError::from_terror(&tidb_dbterror::ERR_UNSUPPORTED_MODIFY_CHARSET.gen_with_stack_by_args(
-                &[format!("charset from {from_chs} to {to_chs}").into()],
-            )));
+            return Err(MysqlError::from_terror(
+                &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_CHARSET
+                    .gen_with_stack_by_args(&[
+                        format!("charset from {from_chs} to {to_chs}").into()
+                    ]),
+            ));
         }
         if from_ft.collation_name() != to_ft.collation_name() {
-            return Err(MysqlError::from_terror(&tidb_dbterror::ERR_UNSUPPORTED_MODIFY_CHARSET.gen_with_stack_by_args(
-                &[format!("change collate from {} to {}", from_ft.collation_name(), to_ft.collation_name()).into()],
-            )));
+            return Err(MysqlError::from_terror(
+                &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_CHARSET.gen_with_stack_by_args(&[format!(
+                    "change collate from {} to {}",
+                    from_ft.collation_name(),
+                    to_ft.collation_name()
+                )
+                .into()]),
+            ));
         }
     }
 
     if change != modify_type::NO_REORG && from_ft.has_flag(FieldTypeFlags::PRI_KEY) {
         return Err(MysqlError::from_terror(
-            &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_COLUMN.gen_with_stack_by_args(&["this column has primary key flag".into()]),
+            &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_COLUMN
+                .gen_with_stack_by_args(&["this column has primary key flag".into()]),
         ));
     }
     Ok(())
@@ -279,7 +302,8 @@ fn is_charset_metadata_compatible(old_col: &ColumnInfo, new_col: &ColumnInfo) ->
     if matches!(old.code(), FieldTypeCode::Enum | FieldTypeCode::Set) {
         return true;
     }
-    new.charset_name() == "utf8mb4" && (old.charset_name() == "utf8" || old.charset_name() == "latin1")
+    new.charset_name() == "utf8mb4"
+        && (old.charset_name() == "utf8" || old.charset_name() == "latin1")
 }
 
 /// Go `classifyByStringRowValue`.
@@ -364,7 +388,9 @@ fn needs_index_reorg(old_col: &ColumnInfo, new_col: &ColumnInfo) -> bool {
 
 /// Go `hasRelatedIndex`.
 fn has_related_index(tbl: &TableInfo, col_id: i64) -> bool {
-    tbl.indices.iter_deref().any(|idx| idx.read().has_column_in_index_columns(tbl, col_id))
+    tbl.indices
+        .iter_deref()
+        .any(|idx| idx.read().has_column_in_index_columns(tbl, col_id))
 }
 
 // =============================================================================
@@ -398,7 +424,12 @@ fn apply_execution_restrictions(
     }
 
     // FIXME(joechenrh): handle partition and TiFlash replica case.
-    if tbl.partition.is_some() || tbl.tiflash_replica.as_ref().is_some_and(|replica| replica.read().count > 0) {
+    if tbl.partition.is_some()
+        || tbl
+            .tiflash_replica
+            .as_ref()
+            .is_some_and(|replica| replica.read().count > 0)
+    {
         return modify_type::REORG;
     }
 
@@ -440,10 +471,15 @@ fn has_incompatible_stats_encoding(old_col: &ColumnInfo, new_col: &ColumnInfo) -
 /// should start in the precheck kind to verify no existing values have
 /// trailing spaces before deciding between a no-row-reorg path and full
 /// reorg.
-fn needs_varchar_to_char_precheck(old_col: &ColumnInfo, new_col: &ColumnInfo, modify_type: u8) -> bool {
+fn needs_varchar_to_char_precheck(
+    old_col: &ColumnInfo,
+    new_col: &ColumnInfo,
+    modify_type: u8,
+) -> bool {
     old_col.field_type.code() == FieldTypeCode::Varchar
         && new_col.field_type.code() == FieldTypeCode::String
-        && (modify_type == modify_type::NO_REORG_WITH_CHECK || modify_type == modify_type::INDEX_REORG)
+        && (modify_type == modify_type::NO_REORG_WITH_CHECK
+            || modify_type == modify_type::INDEX_REORG)
 }
 
 // =============================================================================
@@ -463,7 +499,8 @@ fn is_char_or_varchar_change(from: &ColumnInfo, to: &ColumnInfo) -> bool {
 
 /// Go `isVarcharToChar`.
 fn is_varchar_to_char(old_col: &ColumnInfo, new_col: &ColumnInfo) -> bool {
-    old_col.field_type.code().is_type_varchar() && new_col.field_type.code() == FieldTypeCode::String
+    old_col.field_type.code().is_type_varchar()
+        && new_col.field_type.code() == FieldTypeCode::String
 }
 
 /// Go `isNonBinaryCharChange`.
@@ -502,5 +539,6 @@ pub fn convert_between_char_and_varchar(old_type: FieldTypeCode, new_type: Field
 /// removes or changes any existing element ordinal.
 #[must_use]
 pub fn is_elems_changed_to_modify_column<T: PartialEq>(old_elems: &[T], new_elems: &[T]) -> bool {
-    new_elems.len() < old_elems.len() || old_elems.iter().zip(new_elems).any(|(old, new)| old != new)
+    new_elems.len() < old_elems.len()
+        || old_elems.iter().zip(new_elems).any(|(old, new)| old != new)
 }

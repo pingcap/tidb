@@ -173,7 +173,9 @@ impl<'de> Deserialize<'de> for JsonFieldType {
                     let ascii = key.is_ascii();
                     let matches = |tag: &str| {
                         key.eq_ignore_ascii_case(tag)
-                            || (!ascii && key.len() > tag.len() && tidb_mysql::equal_fold(&key, tag))
+                            || (!ascii
+                                && key.len() > tag.len()
+                                && tidb_mysql::equal_fold(&key, tag))
                     };
                     if matches("Tp") {
                         if let Some(next) = map.next_value::<Option<u8>>()? {
@@ -268,7 +270,12 @@ impl From<JsonFieldType> for FieldType {
         result.decimal = field.Decimal;
         // These two values came from deserialized JSON strings.
         result.set_charset_name(field.Charset.as_utf8().expect("JSON charset must be UTF-8"));
-        result.set_collation_name(field.Collate.as_utf8().expect("JSON collation must be UTF-8"));
+        result.set_collation_name(
+            field
+                .Collate
+                .as_utf8()
+                .expect("JSON collation must be UTF-8"),
+        );
         result.elems = field.Elems;
         result.elems_is_binary_literal = field.ElemsIsBinaryLit;
         result.array = field.Array;
@@ -301,13 +308,16 @@ mod tests {
 
     #[test]
     fn escaped_keys_follow_go_unicode_folding_and_duplicate_order() {
-        let field = FieldType::from_json(br#"{
+        let field = FieldType::from_json(
+            br#"{
             "Elems":["old"],
             "eLeM\u017f":[null,"new"],
             "Elems\u0130sBinaryLit":"unknown field",
             "El\u0065msIsBinaryLit":[false,true],
             "ElemsExtra":42
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         assert_eq!(field.elems.snapshot(), ["old", "new"]);
         assert_eq!(field.elems_is_binary_literal.snapshot(), [false, true]);
     }
@@ -558,19 +568,13 @@ mod tests {
         );
         assert!(!field_type.is_binary_string());
         assert!(field_type.is_character_string());
-        assert_eq!(
-            field_type.collation(),
-            tidb_charset::Collation::Utf8Mb4Bin
-        );
+        assert_eq!(field_type.collation(), tidb_charset::Collation::Utf8Mb4Bin);
 
         let decoded = FieldType::from_json(br#"{"Tp":253,"Collate":"BINARY"}"#).unwrap();
         assert_eq!(decoded.collation_name(), "BINARY");
         assert!(!decoded.is_binary_string());
         assert!(decoded.need_restored_data());
-        assert_eq!(
-            decoded.collation(),
-            tidb_charset::Collation::Utf8Mb4Bin
-        );
+        assert_eq!(decoded.collation(), tidb_charset::Collation::Utf8Mb4Bin);
     }
 
     /// Go's `IsBinaryStr` reads the stored collation spelling, not the

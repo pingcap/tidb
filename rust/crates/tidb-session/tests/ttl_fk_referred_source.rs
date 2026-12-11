@@ -24,7 +24,10 @@ fn ttl_on_fk_referred_table_refused() {
 
     // ALTER adding the config to the referred parent: refused.
     assert_eq!(
-        error(&mut session, "alter table p ttl = created + interval 3 month"),
+        error(
+            &mut session,
+            "alter table p ttl = created + interval 3 month"
+        ),
         "Set TTL for a table referenced by foreign key is not allowed"
     );
 

@@ -27,47 +27,47 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod param_errors;
-pub mod expression_errors;
-pub mod explain;
-pub mod wrap_cast;
 mod arg_eval_type;
 mod binary_literal;
 mod build;
 pub mod builtin;
 pub mod builtin_arithmetic;
+pub mod builtin_cast;
 #[cfg(test)]
 mod builtin_cast_semantics;
+pub mod builtin_compare;
+pub mod builtin_control;
+mod chunk_executor;
+pub mod explain;
+pub mod expression_errors;
+pub mod param_errors;
 #[cfg(test)]
 mod test_identity;
-mod chunk_executor;
-pub mod builtin_compare;
-pub mod builtin_cast;
-pub mod builtin_control;
+pub mod wrap_cast;
 pub use builtin::UnfoldedBuildContext;
 pub use builtin_control::infer_type_4_control_funcs;
 mod builtin_encryption;
 pub mod builtin_ext;
 pub use builtin_ext::misc::{
-    set_decode_key_from_string, set_encode_index_key_from_row, set_encode_record_key_from_row, DecodeKeyFromStringFn,
-    EncodeKeyFromRowFn,
+    set_decode_key_from_string, set_encode_index_key_from_row, set_encode_record_key_from_row,
+    DecodeKeyFromStringFn, EncodeKeyFromRowFn,
 };
-pub mod builtin_json;
-mod builtin_masking;
-pub mod builtin_other;
-mod builtin_regexp;
-pub mod builtin_string;
-mod builtin_time;
-mod builtin_vec;
 mod builtin_fts;
 mod builtin_grouping;
 mod builtin_ilike;
-mod builtin_like;
 mod builtin_info;
+pub mod builtin_json;
+mod builtin_like;
+mod builtin_masking;
 mod builtin_math;
 mod builtin_miscellaneous;
 pub mod builtin_op;
+pub mod builtin_other;
+mod builtin_regexp;
 pub mod builtin_registry;
+pub mod builtin_string;
+mod builtin_time;
+mod builtin_vec;
 pub mod cast;
 pub use builtin_ext::json::binary_json_error;
 pub use cast::{convert_json_2_tp, err_invalid_json_for_func_index};
@@ -90,6 +90,7 @@ pub mod extension;
 pub use eval_error_sql::{EvalErrorSql, ToTerror};
 pub mod evaluator;
 pub mod expr_collation;
+pub mod expr_to_pb;
 pub mod expr_util;
 pub mod expression;
 mod field_name;
@@ -98,7 +99,6 @@ pub mod fts_helper;
 pub mod func;
 pub mod grouping;
 pub mod grouping_sets;
-pub mod expr_to_pb;
 pub mod infer_pushdown;
 mod like;
 mod math_fn;
@@ -109,10 +109,10 @@ pub use new_function::{
     new_function_try_fold, new_function_with_init, scalar_funcs_2_exprs, type_infer_for_null,
     ScalarFunctionCallBack,
 };
-mod ops;
-pub mod distsql_builtin;
-mod regexp;
 pub mod column_resolver;
+pub mod distsql_builtin;
+mod ops;
+mod regexp;
 pub mod result_type;
 mod row;
 pub mod scalar_function;
@@ -126,22 +126,25 @@ mod string_signature;
 mod time_fn;
 pub mod time_literal;
 
-pub use field_name::{find_field_name, find_field_name_idx_by_col_name, FieldNameIndex, NonUniqueFieldName};
+pub use field_name::{
+    find_field_name, find_field_name_idx_by_col_name, FieldNameIndex, NonUniqueFieldName,
+};
 
 pub use build::{BuildContext, BuiltStringLength, StringLengthFunction, StringLengthSignature};
 pub use coerce::{truthy_in, truthy_of};
-pub(crate) use tidb_exprctx::{BlockEncryptionMode, Columns, ErrorLevel, EvalError, JsonError, NoColumns, SequenceEvalError};
-#[cfg(test)]
-pub(crate) use tidb_exprctx::ZonedNoColumns;
 pub use grouping::{GroupingFunction, GroupingMetadata, GroupingMetadataError, GroupingMode};
 pub use like::{ilike_match, like_match_with_collation};
 pub use regexp::regexp_match_bin_collation;
 pub use row::{compare_datums, compare_datums_with_collation};
 pub(crate) use tidb_datatype::{Datum, Decimal};
+#[cfg(test)]
+pub(crate) use tidb_exprctx::ZonedNoColumns;
+pub(crate) use tidb_exprctx::{
+    BlockEncryptionMode, Columns, ErrorLevel, EvalError, JsonError, NoColumns, SequenceEvalError,
+};
 use tidb_mathutil::MysqlRng;
 
 use tidb_ast::Expr;
-
 
 use ops::{
     effective_div_precision_increment, eval_binary, eval_binary_with_div_precision, eval_unary,
@@ -484,7 +487,8 @@ pub fn fit_decimal_column(value: Datum, precision: u32, scale: u32) -> Option<Da
 
 /// Evaluates an expression, resolving column references via `cols`.
 pub fn eval_in(expr: &Expr, cols: &dyn Columns) -> Result<Datum, EvalError> {
-    let built = column_resolver::rewrite_expr_resolved(expr, &column_resolver::ContextResolver(cols))?;
+    let built =
+        column_resolver::rewrite_expr_resolved(expr, &column_resolver::ContextResolver(cols))?;
     eval_expression_once(&built, cols)
 }
 

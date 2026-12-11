@@ -16,8 +16,8 @@
 //! which takes a SHOW's literal LIKE pattern (or `DESCRIBE t col`'s column)
 //! off the plan and hands it to the executor as a name or wildcard filter.
 
-use tidb_datatype::CollationCollator;
 use tidb_ast::{Expr, ShowStmt, ShowStmtType};
+use tidb_datatype::CollationCollator;
 use tidb_hack::go_to_lower;
 use tidb_stringutil::{compile_pattern, is_exact_match};
 
@@ -153,7 +153,10 @@ mod tests {
             Expr::String("T\\_1".to_owned()),
         ))
         .unwrap();
-        assert_eq!((exact.field.as_str(), exact.field_pattern.as_str()), ("t_1", ""));
+        assert_eq!(
+            (exact.field.as_str(), exact.field_pattern.as_str()),
+            ("t_1", "")
+        );
         assert_eq!(exact.explain_info(), "table:[t_1]");
 
         let wildcard = ShowBaseExtractor::extract(&show_like(

@@ -54,17 +54,17 @@ use std::cmp::Ordering;
 
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone as _, Utc};
 use tidb_ast::CiString;
+use tidb_charset::Collation;
 use tidb_codec::{decode_cmp_uint_to_int, decode_one, BYTES_FLAG, INT_FLAG, UINT_FLAG};
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
-use tidb_charset::Collation;
-use tidb_exprstatic::ExprContext;
 use tidb_expr::column_resolver::ZonedNoResolver;
-use tidb_expr::simple_expr::{parse_simple_expr, BuildOptions};
 use tidb_expr::eval_expression_once;
+use tidb_expr::simple_expr::{parse_simple_expr, BuildOptions};
 use tidb_exprctx::ZonedNoColumns;
+use tidb_exprstatic::ExprContext;
+use tidb_kv::Key;
 use tidb_model::{ColumnInfo, GoShared, IndexInfo, PartitionDefinition, SchemaState, TableInfo};
 use tidb_tablecodec::table_key;
-use tidb_kv::Key;
 
 use super::{error, Result};
 
@@ -287,13 +287,16 @@ pub fn new_base_physical_table(
             }
 
             // Go retains the last matching definition when names repeat.
-            partition_def = partition_info.read().definitions.with_visible(|definitions| {
-                let index = tidb_model::partition::partition_name_rposition(
-                    definitions,
-                    partition.lowercase(),
-                )?;
-                Some(definitions[index].clone())
-            });
+            partition_def = partition_info
+                .read()
+                .definitions
+                .with_visible(|definitions| {
+                    let index = tidb_model::partition::partition_name_rposition(
+                        definitions,
+                        partition.lowercase(),
+                    )?;
+                    Some(definitions[index].clone())
+                });
 
             let Some(def) = partition_def.as_ref() else {
                 return Err(error(format!(
@@ -553,7 +556,10 @@ impl PhysicalTable {
 
         scan_ranges_from_raw_key_ranges(&key_ranges, |end_key| {
             if is_int {
-                return Ok((get_next_int_datum_from_common_handle(end_key, &record_prefix, unsigned), false));
+                return Ok((
+                    get_next_int_datum_from_common_handle(end_key, &record_prefix, unsigned),
+                    false,
+                ));
             }
             let mut d = get_next_bytes_handle_datum(end_key, &record_prefix);
             if let Some(decode) = decode {
@@ -652,13 +658,18 @@ impl TtlIndexScanPlan {
     /// Go `TableKey`: the table key of a scan result row.
     #[must_use]
     pub fn table_key(&self, row: &[Datum]) -> Vec<Datum> {
-        self.key_column_offsets.iter().map(|&offset| row[offset].clone()).collect()
+        self.key_column_offsets
+            .iter()
+            .map(|&offset| row[offset].clone())
+            .collect()
     }
 
     /// Go `containsFullTableKey`.
     fn contains_full_table_key(&self) -> bool {
         let index_columns = self.index.read().columns.len();
-        self.key_column_offsets.iter().all(|&offset| offset < index_columns)
+        self.key_column_offsets
+            .iter()
+            .all(|&offset| offset < index_columns)
     }
 }
 
@@ -696,7 +707,10 @@ impl PhysicalTable {
         let mut best: Option<TtlIndexScanPlan> = None;
         for idx in indices.into_iter().flatten() {
             if let Ok(plan) = self.build_ttl_index_scan_plan(&idx) {
-                if best.as_ref().is_none_or(|best| ttl_index_scan_plan_less(&plan, best)) {
+                if best
+                    .as_ref()
+                    .is_none_or(|best| ttl_index_scan_plan_less(&plan, best))
+                {
                     best = Some(plan);
                 }
             }
@@ -717,7 +731,10 @@ impl PhysicalTable {
         if index.primary && table.has_clustered_index() {
             // A clustered primary key is the table path itself, not a separate
             // index keyspace; it stays on the PK scan path.
-            return Err(error(format!("clustered primary index {} uses the table scan path", index.name.original())));
+            return Err(error(format!(
+                "clustered primary index {} uses the table scan path",
+                index.name.original()
+            )));
         }
         if index.state != SchemaState::PUBLIC
             || index.invisible
@@ -727,18 +744,31 @@ impl PhysicalTable {
             || !index.condition_expr_string.is_empty()
             || index.columns.is_empty()
         {
-            return Err(error(format!("index {} is not a supported TTL scan index", index.name.original())));
+            return Err(error(format!(
+                "index {} is not a supported TTL scan index",
+                index.name.original()
+            )));
         }
-        let index_cols = index.columns.handles().into_iter().flatten().collect::<Vec<_>>();
+        let index_cols = index
+            .columns
+            .handles()
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
         if index_cols[0].read().name.lowercase() != time_column.name.lowercase() {
-            return Err(error(format!("TTL column {} is not the first index column", time_column.name.original())));
+            return Err(error(format!(
+                "TTL column {} is not the first index column",
+                time_column.name.original()
+            )));
         }
 
         let table_columns = table.columns.handles();
         let mut index_columns = Vec::with_capacity(index_cols.len());
         for idx_col in &index_cols {
             let idx_col = idx_col.read();
-            let column = usize::try_from(idx_col.offset).ok().and_then(|offset| table_columns.get(offset).cloned());
+            let column = usize::try_from(idx_col.offset)
+                .ok()
+                .and_then(|offset| table_columns.get(offset).cloned());
             let (Some(Some(column)), UNSPECIFIED_LENGTH) = (column, idx_col.length) else {
                 // Prefix indexes are ordered by the stored prefix, while TTL
                 // cursor predicates compare full column values.
@@ -750,7 +780,10 @@ impl PhysicalTable {
             let column = column.read().clone();
             if column.hidden {
                 // Hidden columns cannot be referenced by the generated SQL.
-                return Err(error(format!("index column {} is not a visible table column", idx_col.name.original())));
+                return Err(error(format!(
+                    "index column {} is not a visible table column",
+                    idx_col.name.original()
+                )));
             }
             index_columns.push(column);
         }
@@ -771,7 +804,10 @@ impl PhysicalTable {
         let mut key_column_offsets: Vec<Option<usize>> = vec![None; self.key_columns.len()];
         let mut key_columns_in_index = 0;
         for (i, key_column) in self.key_columns.iter().enumerate() {
-            if let Some(j) = index_columns.iter().position(|column| column.id == key_column.id) {
+            if let Some(j) = index_columns
+                .iter()
+                .position(|column| column.id == key_column.id)
+            {
                 key_column_offsets[i] = Some(j);
                 key_columns_in_index += 1;
             }
@@ -825,7 +861,10 @@ impl PhysicalTable {
                 })
             })
             .collect();
-        let scan_column_types = scan_columns.iter().map(|column| column.field_type.clone()).collect();
+        let scan_column_types = scan_columns
+            .iter()
+            .map(|column| column.field_type.clone())
+            .collect();
         Ok(TtlIndexScanPlan {
             index: idx.clone(),
             scan_columns,
@@ -852,7 +891,9 @@ impl PhysicalTable {
         if self.common_handle_has_prefix_column() {
             return false;
         }
-        if self.table_info.read().common_handle_version != 0 || !tidb_datatype::new_collation_enabled() {
+        if self.table_info.read().common_handle_version != 0
+            || !tidb_datatype::new_collation_enabled()
+        {
             return true;
         }
         // v0 common handles with new collations store non-binary string
@@ -879,7 +920,9 @@ impl PhysicalTable {
             if idx_col.length == UNSPECIFIED_LENGTH {
                 continue;
             }
-            let Some(Some(column)) = usize::try_from(idx_col.offset).ok().and_then(|offset| columns.get(offset).cloned())
+            let Some(Some(column)) = usize::try_from(idx_col.offset)
+                .ok()
+                .and_then(|offset| columns.get(offset).cloned())
             else {
                 return true;
             };
@@ -919,7 +962,8 @@ impl PhysicalTable {
                 .map_err(|err| error(err.to_string()))
         };
         let index_prefix = table_key::encode_index_seek_key(self.id, idx.id, &[]);
-        let start_key = table_key::encode_index_seek_key(self.id, idx.id, &encode(Datum::MinNotNull)?);
+        let start_key =
+            table_key::encode_index_seek_key(self.id, idx.id, &encode(Datum::MinNotNull)?);
         let ft = &time_column.field_type;
         let expire = expire_time.with_timezone(loc).naive_local();
         let expire_datum = time_datum(expire, ft.code(), ft.decimal())?;
@@ -942,7 +986,11 @@ impl PhysicalTable {
 }
 
 /// `types.NewTime(types.FromGoTime(t), tp, fsp)` as a datum.
-fn time_datum(value: chrono::NaiveDateTime, code: tidb_datatype::FieldTypeCode, fsp: i64) -> Result<Datum> {
+fn time_datum(
+    value: chrono::NaiveDateTime,
+    code: tidb_datatype::FieldTypeCode,
+    fsp: i64,
+) -> Result<Datum> {
     use chrono::{Datelike, Timelike};
     let kind = match code {
         tidb_datatype::FieldTypeCode::Date => tidb_datatype::TimeType::Date,
@@ -982,17 +1030,31 @@ fn time_datum_at_or_before_index_boundary<Tz: chrono::TimeZone + 'static>(
     if !(0..=6).contains(&fsp) {
         return Err(error(format!("invalid temporal FSP: {fsp}")));
     }
-    if !matches!(code, FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp) {
-        return Err(error(format!("unsupported temporal type: {}", code.mysql_type())));
+    if !matches!(
+        code,
+        FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp
+    ) {
+        return Err(error(format!(
+            "unsupported temporal type: {}",
+            code.mysql_type()
+        )));
     }
     let utc = |y, mo, d, h, mi, s, micros: i64| {
-        Utc.with_ymd_and_hms(y, mo, d, h, mi, s).single().expect("a valid calendar instant").timestamp_micros() + micros
+        Utc.with_ymd_and_hms(y, mo, d, h, mi, s)
+            .single()
+            .expect("a valid calendar instant")
+            .timestamp_micros()
+            + micros
     };
     let mut step_micros: i64 = 1;
     for _ in fsp..6 {
         step_micros *= 10;
     }
-    let mut min_micros = Utc.with_ymd_and_hms(0, 1, 1, 0, 0, 0).single().expect("year zero").timestamp_micros();
+    let mut min_micros = Utc
+        .with_ymd_and_hms(0, 1, 1, 0, 0, 0)
+        .single()
+        .expect("year zero")
+        .timestamp_micros();
     let mut max_micros = utc(9999, 12, 31, 23, 59, 59, 1_000_000 - step_micros);
     if code == FieldTypeCode::Date {
         step_micros = 24 * 3600 * 1_000_000;
@@ -1002,7 +1064,9 @@ fn time_datum_at_or_before_index_boundary<Tz: chrono::TimeZone + 'static>(
         max_micros = utc(2038, 1, 19, 3, 14, 7, 1_000_000 - step_micros);
     }
     let make_datum = |micros: i64| -> Result<Datum> {
-        let value = DateTime::from_timestamp_micros(micros).expect("an in-range instant").naive_utc();
+        let value = DateTime::from_timestamp_micros(micros)
+            .expect("an in-range instant")
+            .naive_utc();
         time_datum(value, code, fsp)
     };
     let encode_datum = |datum: Datum| -> Result<Vec<u8>> {
@@ -1025,7 +1089,8 @@ fn time_datum_at_or_before_index_boundary<Tz: chrono::TimeZone + 'static>(
         FieldTypeCode::Timestamp => tidb_datatype::TimeType::Timestamp,
         _ => tidb_datatype::TimeType::DateTime,
     };
-    let zero = tidb_datatype::Time::new(tidb_datatype::CoreTime::default(), kind, fsp).map_err(|err| error(err.to_string()))?;
+    let zero = tidb_datatype::Time::new(tidb_datatype::CoreTime::default(), kind, fsp)
+        .map_err(|err| error(err.to_string()))?;
     if boundary <= encode_datum(Datum::Time(zero))?.as_slice() {
         return Ok((null_datum(), true));
     }
@@ -1049,7 +1114,8 @@ fn time_datum_at_or_before_index_boundary<Tz: chrono::TimeZone + 'static>(
     let mut result = make_datum(min_micros + best * step_micros)?;
     if code == FieldTypeCode::Timestamp {
         if let Datum::Time(time) = &mut result {
-            time.convert_time_zone(&Utc, loc).map_err(|err| error(err.to_string()))?;
+            time.convert_time_zone(&Utc, loc)
+                .map_err(|err| error(err.to_string()))?;
         }
     }
     Ok((result, false))
@@ -1085,7 +1151,10 @@ fn scan_ranges_from_raw_key_ranges(
             }
         }
 
-        scan_ranges.push(new_datum_range(cur_scan_start.clone(), cur_scan_end.clone()));
+        scan_ranges.push(new_datum_range(
+            cur_scan_start.clone(),
+            cur_scan_end.clone(),
+        ));
         if matches!(cur_scan_end, Datum::Null) {
             break;
         }

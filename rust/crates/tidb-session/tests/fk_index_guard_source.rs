@@ -6,7 +6,9 @@ use tidb_session::Session;
 
 fn setup(session: &mut Session) {
     session.run("create table p (a int primary key)").unwrap();
-    session.run("create table c (x int primary key, pa int)").unwrap();
+    session
+        .run("create table c (x int primary key, pa int)")
+        .unwrap();
     session.run("alter table c add index ik (pa)").unwrap();
     session
         .run("alter table c add foreign key (pa) references p(a)")

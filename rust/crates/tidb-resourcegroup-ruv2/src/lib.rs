@@ -141,7 +141,10 @@ pub fn default_weights() -> StmtWeights {
 /// current RU v2 model -- placeholders, not billing values.
 #[must_use]
 pub fn default_ddl_weights() -> DdlWeights {
-    DdlWeights { txn_kv_bytes: 1.0, ingest_kv_bytes: 1.0 }
+    DdlWeights {
+        txn_kv_bytes: 1.0,
+        ingest_kv_bytes: 1.0,
+    }
 }
 
 /// Go's `fmt.Errorf("%s must be finite and non-negative, got %v", ...)`.
@@ -158,7 +161,10 @@ impl DdlWeights {
     /// # Errors
     /// The first invalid weight, in Go's message.
     pub fn validate(&self) -> Result<(), String> {
-        for (name, value) in [("txn-kv-bytes", self.txn_kv_bytes), ("ingest-kv-bytes", self.ingest_kv_bytes)] {
+        for (name, value) in [
+            ("txn-kv-bytes", self.txn_kv_bytes),
+            ("ingest-kv-bytes", self.ingest_kv_bytes),
+        ] {
             if !valid_values(&[value]) {
                 return Err(invalid_weight(name, value));
             }
@@ -271,7 +277,9 @@ impl StmtWeights {
 
 /// Go `validValues`.
 fn valid_values(values: &[f64]) -> bool {
-    values.iter().all(|value| !(*value < 0.0 || value.is_nan() || value.is_infinite()))
+    values
+        .iter()
+        .all(|value| !(*value < 0.0 || value.is_nan() || value.is_infinite()))
 }
 
 /// Go `Calculate`: applies `weights` to `units`; `None` for invalid input or

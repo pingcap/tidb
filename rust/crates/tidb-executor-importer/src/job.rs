@@ -1,9 +1,9 @@
 //! Go `pkg/executor/importer/job.go`: IMPORT INTO jobs in
 //! `mysql.tidb_import_jobs`.
 
-use tidb_driver_error::sql_exec_driver_error;
 use crate::DriverError;
 use tidb_datatype::{Datum, Time};
+use tidb_driver_error::sql_exec_driver_error;
 use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::{ExecutionContext, SqlExecutor};
 
@@ -41,10 +41,18 @@ const BASE_QUERY_SQL: &str = "SELECT
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ImportParameters {
     /// Go `ColumnsAndVars`.
-    #[serde(rename = "columns-and-vars", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "columns-and-vars",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub columns_and_vars: String,
     /// Go `SetClause`.
-    #[serde(rename = "set-clause", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "set-clause",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub set_clause: String,
     /// Go `FileLocation`, redacted.
     #[serde(rename = "file-location", default)]
@@ -103,10 +111,18 @@ pub struct Summary {
     #[serde(rename = "row-count", default, skip_serializing_if = "is_zero")]
     pub imported_rows: i64,
     /// Go `ConflictRowCnt`.
-    #[serde(rename = "conflict-row-count", default, skip_serializing_if = "is_zero")]
+    #[serde(
+        rename = "conflict-row-count",
+        default,
+        skip_serializing_if = "is_zero"
+    )]
     pub conflict_row_cnt: u64,
     /// Go `TooManyConflicts`.
-    #[serde(rename = "too-many-conflicts", default, skip_serializing_if = "is_zero")]
+    #[serde(
+        rename = "too-many-conflicts",
+        default,
+        skip_serializing_if = "is_zero"
+    )]
     pub too_many_conflicts: bool,
 }
 
@@ -153,7 +169,8 @@ impl JobInfo {
         if self.source_file_size > 0 {
             return false;
         }
-        self.status == JOB_STATUS_PENDING || (self.status == JOB_STATUS_RUNNING && self.step == JOB_STEP_PREPARING)
+        self.status == JOB_STATUS_PENDING
+            || (self.status == JOB_STATUS_RUNNING && self.step == JOB_STEP_PREPARING)
     }
 }
 
@@ -194,7 +211,8 @@ fn json_error(e: &serde_json::Error) -> DriverError {
 
 /// Go `convert2JobInfo`.
 fn convert_2_job_info(row: &[Datum]) -> Result<JobInfo, DriverError> {
-    let parameters: ImportParameters = serde_json::from_str(&row_string(row, 9)).map_err(|e| json_error(&e))?;
+    let parameters: ImportParameters =
+        serde_json::from_str(&row_string(row, 9)).map_err(|e| json_error(&e))?;
     let summary_str = row_string(row, 13);
     let summary = if summary_str.is_empty() {
         None
@@ -239,7 +257,8 @@ pub fn get_job(
     let info = convert_2_job_info(&rows[0])?;
     if !has_super_priv && info.created_by != user {
         return Err(DriverError::from(
-            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&["SUPER".into()]),
+            tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
+                .gen_with_stack_by_args(&["SUPER".into()]),
         ));
     }
     Ok(info)
@@ -304,9 +323,14 @@ pub fn create_job(
     )?;
     let rows = exec(ctx, conn, "SELECT LAST_INSERT_ID();", &[])?;
     if rows.len() != 1 {
-        return Err(super::import::plain(format!("unexpected result length: {}", rows.len())));
+        return Err(super::import::plain(format!(
+            "unexpected result length: {}",
+            rows.len()
+        )));
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/importer/setLastImportJobID").is_some() {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/importer/setLastImportJobID")
+        .is_some()
+    {
         TEST_LAST_IMPORT_JOB_ID.store(row_int(&rows[0], 0), std::sync::atomic::Ordering::SeqCst);
     }
     Ok(row_int(&rows[0], 0))
@@ -314,30 +338,50 @@ pub fn create_job(
 
 /// Go `TestLastImportJobID`: the last created job's ID, recorded under the
 /// `setLastImportJobID` failpoint for tests.
-pub static TEST_LAST_IMPORT_JOB_ID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+pub static TEST_LAST_IMPORT_JOB_ID: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
 
 /// Go `StartJob`: a pending job starts running at `step`.
-pub fn start_job(ctx: &dyn ExecutionContext, conn: &dyn SqlExecutor, job_id: i64, step: &str) -> Result<(), DriverError> {
+pub fn start_job(
+    ctx: &dyn ExecutionContext,
+    conn: &dyn SqlExecutor,
+    job_id: i64,
+    step: &str,
+) -> Result<(), DriverError> {
     exec(
         ctx,
         conn,
         "UPDATE mysql.tidb_import_jobs
 		SET update_time = CURRENT_TIMESTAMP(6), start_time = CURRENT_TIMESTAMP(6), status = %?, step = %?
 		WHERE id = %? AND status = %?;",
-        &[SqlArg::String(JOB_STATUS_RUNNING.as_bytes()), SqlArg::String(step.as_bytes()), SqlArg::Signed(job_id), SqlArg::String(JOB_STATUS_PENDING.as_bytes())],
+        &[
+            SqlArg::String(JOB_STATUS_RUNNING.as_bytes()),
+            SqlArg::String(step.as_bytes()),
+            SqlArg::Signed(job_id),
+            SqlArg::String(JOB_STATUS_PENDING.as_bytes()),
+        ],
     )
     .map(|_| ())
 }
 
 /// Go `Job2Step`.
-pub fn job_2_step(ctx: &dyn ExecutionContext, conn: &dyn SqlExecutor, job_id: i64, step: &str) -> Result<(), DriverError> {
+pub fn job_2_step(
+    ctx: &dyn ExecutionContext,
+    conn: &dyn SqlExecutor,
+    job_id: i64,
+    step: &str,
+) -> Result<(), DriverError> {
     exec(
         ctx,
         conn,
         "UPDATE mysql.tidb_import_jobs
 			SET update_time = CURRENT_TIMESTAMP(6), step = %?
 			WHERE id = %? AND status = %?;",
-        &[SqlArg::String(step.as_bytes()), SqlArg::Signed(job_id), SqlArg::String(JOB_STATUS_RUNNING.as_bytes())],
+        &[
+            SqlArg::String(step.as_bytes()),
+            SqlArg::Signed(job_id),
+            SqlArg::String(JOB_STATUS_RUNNING.as_bytes()),
+        ],
     )
     .map(|_| ())
 }
@@ -356,9 +400,14 @@ pub fn update_job_prepared_info(
         conn,
         "SELECT parameters FROM mysql.tidb_import_jobs
 		WHERE id = %? AND status = %?;",
-        &[SqlArg::Signed(job_id), SqlArg::String(JOB_STATUS_RUNNING.as_bytes())],
+        &[
+            SqlArg::Signed(job_id),
+            SqlArg::String(JOB_STATUS_RUNNING.as_bytes()),
+        ],
     )?;
-    let Some(row) = rows.first() else { return Ok(()) };
+    let Some(row) = rows.first() else {
+        return Ok(());
+    };
     let text = row_string(row, 0);
     let mut parameters = if text.is_empty() {
         ImportParameters::default()
@@ -448,7 +497,10 @@ fn get_job_info_from_sql(
     sql: &str,
     args: &[SqlArg<'_>],
 ) -> Result<Vec<JobInfo>, DriverError> {
-    exec(ctx, conn, sql, args)?.iter().map(|row| convert_2_job_info(row)).collect()
+    exec(ctx, conn, sql, args)?
+        .iter()
+        .map(|row| convert_2_job_info(row))
+        .collect()
 }
 
 /// Go `GetJobsByGroupKey`: the jobs of a group, or of every group when
@@ -492,12 +544,20 @@ pub fn get_all_viewable_jobs(
 }
 
 /// Go `CancelJob`: a pending or running job is cancelled.
-pub fn cancel_job(ctx: &dyn ExecutionContext, conn: &dyn SqlExecutor, job_id: i64) -> Result<(), DriverError> {
+pub fn cancel_job(
+    ctx: &dyn ExecutionContext,
+    conn: &dyn SqlExecutor,
+    job_id: i64,
+) -> Result<(), DriverError> {
     cancel_job_in_state(ctx, conn, job_id, &[JOB_STATUS_PENDING, JOB_STATUS_RUNNING])
 }
 
 /// Go `CancelPendingJob`.
-pub fn cancel_pending_job(ctx: &dyn ExecutionContext, conn: &dyn SqlExecutor, job_id: i64) -> Result<(), DriverError> {
+pub fn cancel_pending_job(
+    ctx: &dyn ExecutionContext,
+    conn: &dyn SqlExecutor,
+    job_id: i64,
+) -> Result<(), DriverError> {
     cancel_job_in_state(ctx, conn, job_id, &[JOB_STATUS_PENDING])
 }
 
@@ -514,7 +574,10 @@ fn cancel_job_in_state(
 			SET update_time = CURRENT_TIMESTAMP(6), status = %?, error_message = 'cancelled by user'
 			WHERE id = %? AND status IN ({markers});"
     );
-    let mut args = vec![SqlArg::String(JOB_STATUS_CANCELLED.as_bytes()), SqlArg::Signed(job_id)];
+    let mut args = vec![
+        SqlArg::String(JOB_STATUS_CANCELLED.as_bytes()),
+        SqlArg::Signed(job_id),
+    ];
     args.extend(states.iter().map(|s| SqlArg::String(s.as_bytes())));
     exec(ctx, conn, &sql, &args).map(|_| ())
 }

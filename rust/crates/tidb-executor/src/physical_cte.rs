@@ -25,10 +25,10 @@ use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType};
 use tidb_expr::schema::Schema;
 
-use tidb_cteutil::CteStorage;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_driver_error::ExecError;
 use crate::StmtContext;
+use tidb_cteutil::CteStorage;
+use tidb_driver_error::ExecError;
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 
 pub(crate) type SharedCteStorage = Arc<Mutex<CteStorage>>;
 pub(crate) type SharedCteProducer = Arc<Mutex<CteProducer>>;
@@ -268,8 +268,10 @@ impl CteProducer {
         if !self.executor_opened {
             return Ok(());
         }
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mock_cte_exec_panic_avoid_deadlock")
-            .is_some_and(|val| val.bool())
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/executor/mock_cte_exec_panic_avoid_deadlock",
+        )
+        .is_some_and(|val| val.bool())
         {
             // Go mocks an oom panic, `ErrMemoryExceedForQuery` for error
             // identification in recovery work.
@@ -435,12 +437,10 @@ impl CteProducer {
             return Ok(());
         }
         if self.current_iteration > self.context.cte_max_recursion_depth() as usize {
-            return Err(ExecError::Mysql(
-                tidb_terror::MysqlError::from_terror(
-                    &tidb_exeerrors::ERR_CTE_MAX_RECURSION_DEPTH
-                        .gen_with_stack_by_args(&[(self.current_iteration as u64).into()]),
-                ),
-            ));
+            return Err(ExecError::Mysql(tidb_terror::MysqlError::from_terror(
+                &tidb_exeerrors::ERR_CTE_MAX_RECURSION_DEPTH
+                    .gen_with_stack_by_args(&[(self.current_iteration as u64).into()]),
+            )));
         }
         if self.limit_done(&self.result.lock().unwrap()) {
             return Ok(());
@@ -465,11 +465,17 @@ impl CteProducer {
                 continue;
             }
             iter_num += 1;
-            if let Some(max_iter) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertIterTableSpillToDisk") {
+            if let Some(max_iter) = tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/executor/assertIterTableSpillToDisk",
+            ) {
                 if iter_num > 0
                     && iter_num < max_iter.int() as u64
                     && self.iter_in.lock().unwrap().disk_bytes() == 0
-                    && self.iter_out.as_ref().map_or(0, |output| output.disk_bytes()) == 0
+                    && self
+                        .iter_out
+                        .as_ref()
+                        .map_or(0, |output| output.disk_bytes())
+                        == 0
                     && self.result.lock().unwrap().disk_bytes() == 0
                 {
                     panic!("assert row container spill disk failed");
@@ -488,12 +494,10 @@ impl CteProducer {
                 .unwrap()
                 .set_iter(self.current_iteration);
             if self.current_iteration > self.context.cte_max_recursion_depth() as usize {
-                return Err(ExecError::Mysql(
-                    tidb_terror::MysqlError::from_terror(
-                        &tidb_exeerrors::ERR_CTE_MAX_RECURSION_DEPTH
-                            .gen_with_stack_by_args(&[(self.current_iteration as u64).into()]),
-                    ),
-                ));
+                return Err(ExecError::Mysql(tidb_terror::MysqlError::from_terror(
+                    &tidb_exeerrors::ERR_CTE_MAX_RECURSION_DEPTH
+                        .gen_with_stack_by_args(&[(self.current_iteration as u64).into()]),
+                )));
             }
             let recursive = self
                 .recursive
@@ -774,7 +778,9 @@ mod tests {
             let mut reader = CteExec::new(meta.clone(), producer.clone(), false, 0, 0);
             reader.open().unwrap();
             let mut output = reader.new_chunk();
-            let first = tidb_driver_error::panic_recovery::recover_worker_panic(|| reader.next(&mut output));
+            let first = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
+                reader.next(&mut output)
+            });
             assert!(
                 matches!(first, Err(ExecError::Internal(ref message)) if message.contains("CTE input panic"))
             );

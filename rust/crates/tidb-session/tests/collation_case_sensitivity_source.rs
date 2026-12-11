@@ -26,7 +26,15 @@ fn default_bin_is_strict_and_ci_collation_relaxes() {
     session
         .run("create table t (s varchar(8)) charset utf8mb4 collate utf8mb4_bin")
         .unwrap();
-    session.run("insert into t values ('Apple'), ('apple')").unwrap();
-    assert_eq!(rows(&mut session, "select s from t where s like 'apple%'"), "'apple'");
-    assert_eq!(rows(&mut session, "select s from t where s = 'apple'"), "'apple'");
+    session
+        .run("insert into t values ('Apple'), ('apple')")
+        .unwrap();
+    assert_eq!(
+        rows(&mut session, "select s from t where s like 'apple%'"),
+        "'apple'"
+    );
+    assert_eq!(
+        rows(&mut session, "select s from t where s = 'apple'"),
+        "'apple'"
+    );
 }

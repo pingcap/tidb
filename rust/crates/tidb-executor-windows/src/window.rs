@@ -73,7 +73,9 @@ impl WindowMemoryTracker {
             return Ok(());
         };
         tracker.reset();
-        self.partial_result_mem_usage.iter().for_each(|usage| usage.store(0, Relaxed));
+        self.partial_result_mem_usage
+            .iter()
+            .for_each(|usage| usage.store(0, Relaxed));
         if let Some(stmt_tracker) = &self.stmt_tracker {
             tracker.attach_to(stmt_tracker);
         }
@@ -97,7 +99,11 @@ impl WindowMemoryTracker {
     }
 
     /// Go `consumePartialResultMemDelta`.
-    fn consume_partial_result_mem_delta(&self, idx: usize, mem_delta: i64) -> Result<(), ExecError> {
+    fn consume_partial_result_mem_delta(
+        &self,
+        idx: usize,
+        mem_delta: i64,
+    ) -> Result<(), ExecError> {
         self.partial_result_mem_usage[idx].fetch_add(mem_delta, Relaxed);
         self.consume(mem_delta)
     }
@@ -140,7 +146,12 @@ pub(crate) fn reset_partial_results_and_release_memory(
     partial_results: &mut [PartialResult],
 ) {
     for (i, window_func) in window_funcs.iter().enumerate() {
-        reset_partial_result_and_release_memory(t, i, window_func.as_ref(), &mut partial_results[i]);
+        reset_partial_result_and_release_memory(
+            t,
+            i,
+            window_func.as_ref(),
+            &mut partial_results[i],
+        );
     }
 }
 
@@ -155,7 +166,12 @@ fn index_row<'a>(rows: &[Row<'a>], u: u64) -> Result<Row<'a>, ExecError> {
         .ok()
         .and_then(|index| rows.get(index))
         .copied()
-        .ok_or_else(|| go_runtime_error(format!("index out of range [{u}] with length {}", rows.len())))
+        .ok_or_else(|| {
+            go_runtime_error(format!(
+                "index out of range [{u}] with length {}",
+                rows.len()
+            ))
+        })
 }
 
 /// Go `WindowExec`: the executor for window functions.
@@ -197,7 +213,8 @@ impl<C: Columns + 'static> WindowExec<C> {
                 self.executed = true;
                 return Ok(());
             }
-            self.group_checker.split_into_groups(&self.ctx, &self.child_result)?;
+            self.group_checker
+                .split_into_groups(&self.ctx, &self.child_result)?;
         }
         let (begin, mut end) = self.group_checker.get_next_group();
         let child_rows = self.child_result.num_rows();
@@ -230,8 +247,9 @@ impl<C: Columns + 'static> WindowExec<C> {
                 break;
             }
 
-            let is_first_group_same_as_prev =
-                self.group_checker.split_into_groups(&self.ctx, &self.child_result)?;
+            let is_first_group_same_as_prev = self
+                .group_checker
+                .split_into_groups(&self.ctx, &self.child_result)?;
 
             if is_first_group_same_as_prev {
                 let begin;
@@ -249,7 +267,8 @@ impl<C: Columns + 'static> WindowExec<C> {
         }
         // Go `appendGroupRows`: the group's row slice, released when the
         // group is consumed.
-        let group_rows_mem_usage = group_rows.capacity() as i64 * tidb_executor_aggfuncs::agg_func::DEF_ROW_SIZE;
+        let group_rows_mem_usage =
+            group_rows.capacity() as i64 * tidb_executor_aggfuncs::agg_func::DEF_ROW_SIZE;
         self.mem_tracker.consume(group_rows_mem_usage)?;
         let result = Self::consume_group_rows(
             &self.ctx,
@@ -305,25 +324,36 @@ impl<C: Columns + 'static> WindowExec<C> {
             return Ok(true);
         }
 
-        let mut result_chk = self.meta.new_chunk_with_capacity(self.meta.ret_field_types(), 0, num_rows);
-        copy_chk(&self.meta, self.num_window_funcs, &mut child_result, &mut result_chk)?;
+        let mut result_chk =
+            self.meta
+                .new_chunk_with_capacity(self.meta.ret_field_types(), 0, num_rows);
+        copy_chk(
+            &self.meta,
+            self.num_window_funcs,
+            &mut child_result,
+            &mut result_chk,
+        )?;
         // result_chk references the input columns in child_result. Charge
         // only the retained result chunk so shared column buffers are not
         // counted twice.
         let result_chk_mem_usage = result_chk.memory_usage();
-        let (old_result_chunks_cap, old_remaining_rows_cap) =
-            (self.result_chunks.capacity(), self.remaining_rows_in_chunk.capacity());
+        let (old_result_chunks_cap, old_remaining_rows_cap) = (
+            self.result_chunks.capacity(),
+            self.remaining_rows_in_chunk.capacity(),
+        );
         self.result_chunks.push_back(result_chk);
         self.remaining_rows_in_chunk.push_back(num_rows);
         self.mem_tracker.consume(result_chk_mem_usage)?;
         if self.result_chunks.capacity() != old_result_chunks_cap {
             let new_mem_usage = self.result_chunks.capacity() as i64 * CHUNK_POINTER_SIZE;
-            self.mem_tracker.consume(new_mem_usage - self.result_chunks_mem_usage)?;
+            self.mem_tracker
+                .consume(new_mem_usage - self.result_chunks_mem_usage)?;
             self.result_chunks_mem_usage = new_mem_usage;
         }
         if self.remaining_rows_in_chunk.capacity() != old_remaining_rows_cap {
             let new_mem_usage = self.remaining_rows_in_chunk.capacity() as i64 * INT_SIZE;
-            self.mem_tracker.consume(new_mem_usage - self.remaining_rows_mem_usage)?;
+            self.mem_tracker
+                .consume(new_mem_usage - self.remaining_rows_mem_usage)?;
             self.remaining_rows_mem_usage = new_mem_usage;
         }
 
@@ -343,7 +373,8 @@ pub(crate) fn copy_chk(
     for (i, col) in columns.iter().enumerate() {
         let index = usize::try_from(col.index)
             .map_err(|_| ExecError::internal("a window output column has no child index"))?;
-        dst.make_ref_to(i, src, index).map_err(ExecError::internal)?;
+        dst.make_ref_to(i, src, index)
+            .map_err(ExecError::internal)?;
     }
     Ok(())
 }
@@ -379,7 +410,9 @@ impl<C: Columns + Send + 'static> Executor for WindowExec<C> {
             if self.result_chunks.is_empty() {
                 self.result_chunks = VecDeque::new();
                 self.remaining_rows_in_chunk = VecDeque::new();
-                let _ = self.mem_tracker.consume(-self.result_chunks_mem_usage - self.remaining_rows_mem_usage);
+                let _ = self
+                    .mem_tracker
+                    .consume(-self.result_chunks_mem_usage - self.remaining_rows_mem_usage);
                 self.result_chunks_mem_usage = 0;
                 self.remaining_rows_mem_usage = 0;
             }
@@ -423,7 +456,11 @@ impl<C: Columns + Send + 'static> Executor for WindowExec<C> {
 pub(crate) trait WindowProcessor: Send {
     /// Go `consumeGroupRows`: updates the result for a window function using
     /// the input rows which belong to the same partition.
-    fn consume_group_rows(&mut self, ctx: &AggFuncUpdateContext, rows: &mut &[Row<'_>]) -> Result<(), ExecError>;
+    fn consume_group_rows(
+        &mut self,
+        ctx: &AggFuncUpdateContext,
+        rows: &mut &[Row<'_>],
+    ) -> Result<(), ExecError>;
     /// Go `appendResult2Chunk`: appends the final results to chunk. It is
     /// called when there are no more rows in current partition.
     fn append_result_2_chunk(
@@ -446,7 +483,11 @@ pub(crate) struct AggWindowProcessor {
 }
 
 impl WindowProcessor for AggWindowProcessor {
-    fn consume_group_rows(&mut self, ctx: &AggFuncUpdateContext, rows: &mut &[Row<'_>]) -> Result<(), ExecError> {
+    fn consume_group_rows(
+        &mut self,
+        ctx: &AggFuncUpdateContext,
+        rows: &mut &[Row<'_>],
+    ) -> Result<(), ExecError> {
         for (i, window_func) in self.window_funcs.iter().enumerate() {
             update_partial_result_and_track_memory(
                 &self.mem_tracker,
@@ -478,7 +519,11 @@ impl WindowProcessor for AggWindowProcessor {
     }
 
     fn reset_partial_result(&mut self) {
-        reset_partial_results_and_release_memory(&self.mem_tracker, &self.window_funcs, &mut self.partial_results);
+        reset_partial_results_and_release_memory(
+            &self.mem_tracker,
+            &self.window_funcs,
+            &mut self.partial_results,
+        );
     }
 }
 
@@ -534,7 +579,11 @@ impl RowFrameWindowProcessor {
 }
 
 impl WindowProcessor for RowFrameWindowProcessor {
-    fn consume_group_rows(&mut self, _ctx: &AggFuncUpdateContext, _rows: &mut &[Row<'_>]) -> Result<(), ExecError> {
+    fn consume_group_rows(
+        &mut self,
+        _ctx: &AggFuncUpdateContext,
+        _rows: &mut &[Row<'_>],
+    ) -> Result<(), ExecError> {
         Ok(())
     }
 
@@ -549,12 +598,21 @@ impl WindowProcessor for RowFrameWindowProcessor {
         let window_funcs = std::mem::take(&mut self.window_funcs);
         let mut partial_results = std::mem::take(&mut self.partial_results);
         let mem_tracker = Arc::clone(&self.mem_tracker);
-        let result = append_frame_results(&mem_tracker, &window_funcs, &mut partial_results, ctx, rows, chk, remained, |_| {
-            let start = self.get_start_offset(num_rows);
-            let end = self.get_end_offset(num_rows);
-            self.cur_row_idx += 1;
-            Ok((start, end))
-        });
+        let result = append_frame_results(
+            &mem_tracker,
+            &window_funcs,
+            &mut partial_results,
+            ctx,
+            rows,
+            chk,
+            remained,
+            |_| {
+                let start = self.get_start_offset(num_rows);
+                let end = self.get_end_offset(num_rows);
+                self.cur_row_idx += 1;
+                Ok((start, end))
+            },
+        );
         self.window_funcs = window_funcs;
         self.partial_results = partial_results;
         result
@@ -562,7 +620,11 @@ impl WindowProcessor for RowFrameWindowProcessor {
 
     fn reset_partial_result(&mut self) {
         self.cur_row_idx = 0;
-        reset_partial_results_and_release_memory(&self.mem_tracker, &self.window_funcs, &mut self.partial_results);
+        reset_partial_results_and_release_memory(
+            &self.mem_tracker,
+            &self.window_funcs,
+            &mut self.partial_results,
+        );
     }
 }
 
@@ -586,7 +648,11 @@ pub(crate) struct RangeFrameWindowProcessor {
 }
 
 impl RangeFrameWindowProcessor {
-    fn get_start_offset(&mut self, ctx: &AggFuncUpdateContext, rows: &[Row<'_>]) -> Result<u64, ExecError> {
+    fn get_start_offset(
+        &mut self,
+        ctx: &AggFuncUpdateContext,
+        rows: &[Row<'_>],
+    ) -> Result<u64, ExecError> {
         if self.start.unbounded {
             return Ok(0);
         }
@@ -624,7 +690,11 @@ impl RangeFrameWindowProcessor {
         Ok(self.last_start_offset)
     }
 
-    fn get_end_offset(&mut self, ctx: &AggFuncUpdateContext, rows: &[Row<'_>]) -> Result<u64, ExecError> {
+    fn get_end_offset(
+        &mut self,
+        ctx: &AggFuncUpdateContext,
+        rows: &[Row<'_>],
+    ) -> Result<u64, ExecError> {
         let num_rows = rows.len() as u64;
         if self.end.unbounded {
             return Ok(num_rows);
@@ -659,7 +729,11 @@ impl RangeFrameWindowProcessor {
 }
 
 impl WindowProcessor for RangeFrameWindowProcessor {
-    fn consume_group_rows(&mut self, _ctx: &AggFuncUpdateContext, _rows: &mut &[Row<'_>]) -> Result<(), ExecError> {
+    fn consume_group_rows(
+        &mut self,
+        _ctx: &AggFuncUpdateContext,
+        _rows: &mut &[Row<'_>],
+    ) -> Result<(), ExecError> {
         Ok(())
     }
 
@@ -673,12 +747,21 @@ impl WindowProcessor for RangeFrameWindowProcessor {
         let window_funcs = std::mem::take(&mut self.window_funcs);
         let mut partial_results = std::mem::take(&mut self.partial_results);
         let mem_tracker = Arc::clone(&self.mem_tracker);
-        let result = append_frame_results(&mem_tracker, &window_funcs, &mut partial_results, ctx, rows, chk, remained, |_| {
-            let start = self.get_start_offset(ctx, rows)?;
-            let end = self.get_end_offset(ctx, rows)?;
-            self.cur_row_idx += 1;
-            Ok((start, end))
-        });
+        let result = append_frame_results(
+            &mem_tracker,
+            &window_funcs,
+            &mut partial_results,
+            ctx,
+            rows,
+            chk,
+            remained,
+            |_| {
+                let start = self.get_start_offset(ctx, rows)?;
+                let end = self.get_end_offset(ctx, rows)?;
+                self.cur_row_idx += 1;
+                Ok((start, end))
+            },
+        );
         self.window_funcs = window_funcs;
         self.partial_results = partial_results;
         result
@@ -688,7 +771,11 @@ impl WindowProcessor for RangeFrameWindowProcessor {
         self.cur_row_idx = 0;
         self.last_start_offset = 0;
         self.last_end_offset = 0;
-        reset_partial_results_and_release_memory(&self.mem_tracker, &self.window_funcs, &mut self.partial_results);
+        reset_partial_results_and_release_memory(
+            &self.mem_tracker,
+            &self.window_funcs,
+            &mut self.partial_results,
+        );
     }
 }
 
@@ -715,8 +802,19 @@ fn append_frame_results(
         let shift_end = end.wrapping_sub(last_end);
         if start >= end {
             for (i, window_func) in window_funcs.iter().enumerate() {
-                if let Some(sliding) = window_func.as_sliding_window().filter(|_| initialized_sliding_window) {
-                    sliding.slide(ctx, &get_row, last_start, last_end, shift_start, shift_end, &mut partial_results[i])?;
+                if let Some(sliding) = window_func
+                    .as_sliding_window()
+                    .filter(|_| initialized_sliding_window)
+                {
+                    sliding.slide(
+                        ctx,
+                        &get_row,
+                        last_start,
+                        last_end,
+                        shift_start,
+                        shift_end,
+                        &mut partial_results[i],
+                    )?;
                 }
                 window_func.append_final_result_2_chunk(ctx, &mut partial_results[i], chk)?;
             }
@@ -728,7 +826,15 @@ fn append_frame_results(
             let sliding = window_func.as_sliding_window();
             match sliding.filter(|_| initialized_sliding_window) {
                 Some(sliding) => {
-                    sliding.slide(ctx, &get_row, last_start, last_end, shift_start, shift_end, &mut partial_results[i])?;
+                    sliding.slide(
+                        ctx,
+                        &get_row,
+                        last_start,
+                        last_end,
+                        shift_start,
+                        shift_end,
+                        &mut partial_results[i],
+                    )?;
                 }
                 None => {
                     // For MinMaxSlidingWindowAggFuncs, it needs the absolute
@@ -751,7 +857,12 @@ fn append_frame_results(
             }
             window_func.append_final_result_2_chunk(ctx, &mut partial_results[i], chk)?;
             if sliding.is_none() {
-                reset_partial_result_and_release_memory(mem_tracker, i, window_func.as_ref(), &mut partial_results[i]);
+                reset_partial_result_and_release_memory(
+                    mem_tracker,
+                    i,
+                    window_func.as_ref(),
+                    &mut partial_results[i],
+                );
             }
         }
         initialized_sliding_window = true;
@@ -760,7 +871,12 @@ fn append_frame_results(
     // Go f5cf8f63376: only the sliding functions still hold a partial result.
     for (i, window_func) in window_funcs.iter().enumerate() {
         if window_func.as_sliding_window().is_some() {
-            reset_partial_result_and_release_memory(mem_tracker, i, window_func.as_ref(), &mut partial_results[i]);
+            reset_partial_result_and_release_memory(
+                mem_tracker,
+                i,
+                window_func.as_ref(),
+                &mut partial_results[i],
+            );
         }
     }
     Ok(())

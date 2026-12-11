@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `stream/stream_metas.go`: the migrations of a log backup storage
 //! (`v1/migrations/BASE` and the `<sn>_<hash>.mgrt` layers) and appending
 //! one under the two-phase lock.
@@ -22,11 +21,15 @@ use std::sync::Arc;
 use prost::Message as _;
 use tidb_gocontext::Context;
 use tidb_goruntime::go_crc64::update_iso;
-use tidb_objstore::locking::{lock_with_retry, try_lock_remote_read, try_lock_remote_write, RemoteLock};
+use tidb_objstore::locking::{
+    lock_with_retry, try_lock_remote_read, try_lock_remote_write, RemoteLock,
+};
 use tidb_objstore::storeapi::{Storage, WalkOption};
 use tidb_proto::backup::{MetaEdit, Migration, MigrationVersion};
 
-use crate::errors::{self, Result, ERR_INVALID_META_FILE, ERR_MIGRATION_VERSION_NOT_SUPPORTED, ERR_UNKNOWN};
+use crate::errors::{
+    self, Result, ERR_INVALID_META_FILE, ERR_MIGRATION_VERSION_NOT_SUPPORTED, ERR_UNKNOWN,
+};
 use crate::operation::{self, LOCK_RESOURCE_MIGRATION_APPEND, LOCK_RESOURCE_MIGRATION_READ};
 
 /// Go `baseMigrationSN`.
@@ -71,9 +74,12 @@ pub fn get_ts_from_file(ctx: &Context, s: &dyn Storage, filename: &str) -> Resul
         return Ok(0);
     }
     let data = s.read_file(ctx, filename).map_err(objstore_err)?;
-    String::from_utf8_lossy(&data)
-        .parse()
-        .map_err(|_| errors::annotatef(&ERR_INVALID_META_FILE, "failed to parse the truncate safepoint"))
+    String::from_utf8_lossy(&data).parse().map_err(|_| {
+        errors::annotatef(
+            &ERR_INVALID_META_FILE,
+            "failed to parse the truncate safepoint",
+        )
+    })
 }
 
 /// Go `OrderedMigration`.
@@ -100,7 +106,9 @@ impl Migrations {
     /// Go `ListAll`: the BASE, then the layers.
     #[must_use]
     pub fn list_all(&self) -> Vec<&Migration> {
-        std::iter::once(&self.base).chain(self.layers.iter().map(|l| &l.content)).collect()
+        std::iter::once(&self.base)
+            .chain(self.layers.iter().map(|l| &l.content))
+            .collect()
     }
 }
 
@@ -116,7 +124,9 @@ fn mig_id_of(s: &str) -> Result<i64> {
         ));
     }
     s[..8].parse().map_err(|e: std::num::ParseIntError| {
-        errors::errorf(format!("migration name {s} is not a valid number, perhaps `migrations` dir corrupted: {e}"))
+        errors::errorf(format!(
+            "migration name {s} is not a valid number, perhaps `migrations` dir corrupted: {e}"
+        ))
     })
 }
 
@@ -167,7 +177,11 @@ pub struct MigrationExt {
 /// Go `MigrationExtension`.
 #[must_use]
 pub fn migration_extension(s: Arc<dyn Storage>) -> MigrationExt {
-    MigrationExt { s, prefix: MIGRATION_PREFIX.to_owned(), operation_context: operation::Context::default() }
+    MigrationExt {
+        s,
+        prefix: MIGRATION_PREFIX.to_owned(),
+        operation_context: operation::Context::default(),
+    }
 }
 
 impl MigrationExt {
@@ -185,17 +199,23 @@ impl MigrationExt {
     pub fn load(&self, ctx: &Context) -> Result<Migrations> {
         let mut names = Vec::new();
         self.s
-            .walk_dir(ctx, Some(&WalkOption { sub_dir: self.prefix.clone(), ..WalkOption::default() }), &mut |path, _| {
-                names.push(path.to_owned());
-                Ok(())
-            })
+            .walk_dir(
+                ctx,
+                Some(&WalkOption {
+                    sub_dir: self.prefix.clone(),
+                    ..WalkOption::default()
+                }),
+                &mut |path, _| {
+                    names.push(path.to_owned());
+                    Ok(())
+                },
+            )
             .map_err(objstore_err)?;
         let mut items = Vec::with_capacity(names.len());
         for name in names {
-            let b = self
-                .s
-                .read_file(ctx, &name)
-                .map_err(|e| errors::errorf(format!("during reading meta file {name} from storage: {e}")))?;
+            let b = self.s.read_file(ctx, &name).map_err(|e| {
+                errors::errorf(format!("during reading meta file {name} from storage: {e}"))
+            })?;
             let item = (|| {
                 let base = name.rsplit('/').next().unwrap_or(&name);
                 let seq_num = mig_id_of(base)?;
@@ -223,12 +243,21 @@ impl MigrationExt {
             items.push(item);
         }
         items.sort_by_key(|i| i.seq_num);
-        if items.first().is_some_and(|i| i.seq_num == BASE_MIGRATION_SN) {
+        if items
+            .first()
+            .is_some_and(|i| i.seq_num == BASE_MIGRATION_SN)
+        {
             let base = items.remove(0).content;
-            return Ok(Migrations { base, layers: items });
+            return Ok(Migrations {
+                base,
+                layers: items,
+            });
         }
         // No BASE: `migrate-to` never ran.
-        Ok(Migrations { base: new_migration(), layers: items })
+        Ok(Migrations {
+            base: new_migration(),
+            layers: items,
+        })
     }
 
     /// Go `lockForAppend`: a read lock on `v1/LOCK` (restores may still
@@ -238,20 +267,42 @@ impl MigrationExt {
             .operation_context
             .lock_meta(LOCK_RESOURCE_MIGRATION_READ, &format!("{hint} (read)"))
             .map_err(|e| errors::annotate(e, "failed to build migration read lock metadata"))?;
-        let read_lock = lock_with_retry(ctx, try_lock_remote_read, &self.s, LOCK_PREFIX, &read_input)
-            .map_err(|e| errors::annotate(objstore_err(e), "failed to acquire read lock for append operation"))?;
-        let append_input = match self.operation_context.lock_meta(LOCK_RESOURCE_MIGRATION_APPEND, &format!("{hint} (append)")) {
+        let read_lock =
+            lock_with_retry(ctx, try_lock_remote_read, &self.s, LOCK_PREFIX, &read_input).map_err(
+                |e| {
+                    errors::annotate(
+                        objstore_err(e),
+                        "failed to acquire read lock for append operation",
+                    )
+                },
+            )?;
+        let append_input = match self
+            .operation_context
+            .lock_meta(LOCK_RESOURCE_MIGRATION_APPEND, &format!("{hint} (append)"))
+        {
             Ok(input) => input,
             Err(e) => {
                 warn_unlock(read_lock.unlock_on_clean_up(ctx));
-                return Err(errors::annotate(e, "failed to build migration append lock metadata"));
+                return Err(errors::annotate(
+                    e,
+                    "failed to build migration append lock metadata",
+                ));
             }
         };
-        match lock_with_retry(ctx, try_lock_remote_write, &self.s, APPEND_LOCK_PREFIX, &append_input) {
+        match lock_with_retry(
+            ctx,
+            try_lock_remote_write,
+            &self.s,
+            APPEND_LOCK_PREFIX,
+            &append_input,
+        ) {
             Ok(append_lock) => Ok((read_lock, append_lock)),
             Err(e) => {
                 warn_unlock(read_lock.unlock_on_clean_up(ctx));
-                Err(errors::annotate(objstore_err(e), "failed to acquire append lock"))
+                Err(errors::annotate(
+                    objstore_err(e),
+                    "failed to acquire append lock",
+                ))
             }
         }
     }
@@ -268,7 +319,9 @@ impl MigrationExt {
             let migs = self.load(ctx)?;
             let new_sn = migs.layers.last().map_or(1, |l| l.seq_num + 1);
             let name = format!("{MIGRATION_PREFIX}/{}", name_of(mig, new_sn));
-            self.s.write_file(ctx, &name, &mig.encode_to_vec()).map_err(objstore_err)?;
+            self.s
+                .write_file(ctx, &name, &mig.encode_to_vec())
+                .map_err(objstore_err)?;
             Ok(new_sn)
         })();
         warn_unlock(append_lock.unlock_on_clean_up(ctx));
@@ -303,12 +356,18 @@ mod tests {
         let m = Migration {
             ingested_sst_paths: vec!["v1/ext_backups/backup-0000000000000001/extbackupmeta".into()],
             truncated_to: 42,
-            compactions: vec![LogFileCompaction { artifacts_hash: 0xdead_beef, ..Default::default() }],
+            compactions: vec![LogFileCompaction {
+                artifacts_hash: 0xdead_beef,
+                ..Default::default()
+            }],
             edit_meta: vec![MetaEdit {
                 delete_physical_files: vec!["a".into(), "b".into()],
                 delete_logical_files: vec![DeleteSpansOfFile {
                     path: "p".into(),
-                    spans: vec![Span { offset: 1, length: 2 }],
+                    spans: vec![Span {
+                        offset: 1,
+                        length: 2,
+                    }],
                     ..Default::default()
                 }],
                 destruct_self: true,
@@ -317,14 +376,21 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(name_of(&m, 3), "00000003_0A9F88361531AFB2.mgrt");
-        let m = Migration { ingested_sst_paths: vec!["x".into()], ..Default::default() };
+        let m = Migration {
+            ingested_sst_paths: vec!["x".into()],
+            ..Default::default()
+        };
         assert_eq!(name_of(&m, 1), "00000001_2310000000000000.mgrt");
     }
 
     fn test_ext() -> (MigrationExt, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let s: Arc<dyn Storage> = Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap());
-        (migration_extension(s).with_operation_context(operation::Context::new("test")), dir)
+        let s: Arc<dyn Storage> =
+            Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap());
+        (
+            migration_extension(s).with_operation_context(operation::Context::new("test")),
+            dir,
+        )
     }
 
     /// Appending numbers the layers after the last one, and the locks are
@@ -334,11 +400,15 @@ mod tests {
         let ctx = Context::background();
         let (ext, dir) = test_ext();
         let mut m = new_migration();
-        m.ingested_sst_paths.push("v1/ext_backups/a/extbackupmeta".into());
+        m.ingested_sst_paths
+            .push("v1/ext_backups/a/extbackupmeta".into());
         assert_eq!(ext.append_migration(&ctx, &m).unwrap(), 1);
         assert_eq!(ext.append_migration(&ctx, &m).unwrap(), 2);
         let migs = ext.load(&ctx).unwrap();
-        assert_eq!(migs.layers.iter().map(|l| l.seq_num).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(
+            migs.layers.iter().map(|l| l.seq_num).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
         assert_eq!(migs.layers[0].content, m);
         let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("v1"))
             .unwrap()
@@ -353,11 +423,22 @@ mod tests {
     #[test]
     fn test_append_migration_waits_for_write_lock() {
         let (ext, _dir) = test_ext();
-        let input = tidb_objstore::locking::LockMetaInput { hint: "truncating".into(), ..Default::default() };
-        let held = try_lock_remote_write(&Context::background(), &ext.s, LOCK_PREFIX, &input).unwrap();
-        let (ctx, cancel) = Context::with_timeout(&Context::background(), std::time::Duration::from_millis(300));
+        let input = tidb_objstore::locking::LockMetaInput {
+            hint: "truncating".into(),
+            ..Default::default()
+        };
+        let held =
+            try_lock_remote_write(&Context::background(), &ext.s, LOCK_PREFIX, &input).unwrap();
+        let (ctx, cancel) = Context::with_timeout(
+            &Context::background(),
+            std::time::Duration::from_millis(300),
+        );
         let err = ext.append_migration(&ctx, &new_migration()).unwrap_err();
-        assert!(err.to_string().contains("failed to acquire read lock for append operation"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("failed to acquire read lock for append operation"),
+            "{err}"
+        );
         cancel.cancel();
         held.unlock(&Context::background()).unwrap();
     }

@@ -25,12 +25,14 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use tidb_datatype::RuntimeCollator;
-use tidb_datatype::CollationCollator;
+use tidb_charset::Collation;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::column::RawCells;
-use tidb_datatype::{BinaryJSON, Datum, FieldTypeCode, MyDecimal, StringDatum, MYDECIMAL_STRUCT_SIZE};
-use tidb_charset::Collation;
+use tidb_datatype::CollationCollator;
+use tidb_datatype::RuntimeCollator;
+use tidb_datatype::{
+    BinaryJSON, Datum, FieldTypeCode, MyDecimal, StringDatum, MYDECIMAL_STRUCT_SIZE,
+};
 use tidb_expr::{collation_derive::collation_of_node, expression::Expression};
 use tidb_exprctx::Columns;
 use tidb_exprctx::EvalError;
@@ -438,7 +440,8 @@ fn resolve_fixed_column(expr: &Expression, chunk: &Chunk, same_group: &mut [bool
                 selection,
                 same_group,
                 |bytes| {
-                    MyDecimal::from_raw_bytes(bytes).expect("chunk decimal cell holds a valid MyDecimal")
+                    MyDecimal::from_raw_bytes(bytes)
+                        .expect("chunk decimal cell holds a valid MyDecimal")
                 },
                 |left, right| left.compare(right).is_eq(),
             );
@@ -585,7 +588,10 @@ fn resolve_json_column(expr: &Expression, chunk: &Chunk, same_group: &mut [bool]
     let value = |row| {
         (!view.is_null(row)).then(|| {
             let bytes = payload(row);
-            assert!(!bytes.is_empty(), "a JSON cell always carries its type code");
+            assert!(
+                !bytes.is_empty(),
+                "a JSON cell always carries its type code"
+            );
             bytes
         })
     };
@@ -731,12 +737,17 @@ fn append_boundary_key(
         };
     }
     output.clear();
-    match tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled())
-        .append_key_in_timezone(&ctx.time_zone(), output, values)
-    {
+    match tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled()).append_key_in_timezone(
+        &ctx.time_zone(),
+        output,
+        values,
+    ) {
         Ok(()) => Ok(()),
         Err(tidb_codec::CodecError::InvalidMysqlTimestamp(value)) => {
-            tidb_expr::expression_errors::handle_truncate(ctx, &format!("Incorrect time value: '{}'", value.core_time()))?;
+            tidb_expr::expression_errors::handle_truncate(
+                ctx,
+                &format!("Incorrect time value: '{}'", value.core_time()),
+            )?;
             // EncodeMySQLTime returns nil on conversion failure, discarding
             // even an already encoded prefix. ErrCtx may keep the statement.
             output.clear();
@@ -769,7 +780,7 @@ mod tests {
     use super::*;
     use tidb_datatype::{BinaryJSON, Decimal, FieldType, FieldTypeCode, MysqlEnum};
     use tidb_expr::column::Column;
-use tidb_exprctx::NoColumns;
+    use tidb_exprctx::NoColumns;
 
     fn column(index: usize, field_type: FieldType) -> Expression {
         let mut column = Column::new(index as i64 + 1, field_type);
@@ -827,8 +838,10 @@ use tidb_exprctx::NoColumns;
                 .with_enable_vectorized_expression(vectorized)
                 .with_truncate_level(tidb_exprctx::ErrorLevel::Warn);
             let field = FieldType::new(FieldTypeCode::LongLong);
-            let constant =
-                Expression::Constant(Constant::new(Datum::new_string_datum("12tail"), field.clone()));
+            let constant = Expression::Constant(Constant::new(
+                Datum::new_string_datum("12tail"),
+                field.clone(),
+            ));
             let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 4);
             for value in [1, 1, 2, 2] {
                 chunk.append_int64(0, value);
@@ -838,8 +851,11 @@ use tidb_exprctx::NoColumns;
             assert_eq!(ranges(&mut checker), [(0, 2), (2, 4)]);
             let warnings = ctx.take_warnings();
             assert_eq!(warnings.len(), if vectorized { 3 } else { 6 });
-            assert!(warnings.iter().map(tidb_context::SqlWarn::parts).all(|(_, code, message)| code == 1292
-                && message == "Truncated incorrect DOUBLE value: '12tail'"));
+            assert!(warnings
+                .iter()
+                .map(tidb_context::SqlWarn::parts)
+                .all(|(_, code, message)| code == 1292
+                    && message == "Truncated incorrect DOUBLE value: '12tail'"));
         }
     }
 
@@ -875,7 +891,8 @@ use tidb_exprctx::NoColumns;
                             column(1, field.clone()),
                             Expression::Constant(Constant::new(value(2), field.clone())),
                         ],
-                    ).unwrap();
+                    )
+                    .unwrap();
                     let result_type = match name {
                         "intdiv" => FieldType::new(FieldTypeCode::LongLong),
                         "div" if code == FieldTypeCode::LongLong => {
@@ -888,7 +905,8 @@ use tidb_exprctx::NoColumns;
                         name,
                         result_type,
                         vec![column(0, field.clone()), right],
-                    ).unwrap();
+                    )
+                    .unwrap();
                     let integer = FieldType::new(FieldTypeCode::LongLong);
                     let mut chunk =
                         Chunk::new_chunk_with_capacity(&[field.clone(), field, integer.clone()], 3);
@@ -1089,7 +1107,8 @@ use tidb_exprctx::NoColumns;
                             field.clone(),
                         )),
                     ],
-                ).unwrap();
+                )
+                .unwrap();
                 let ctx = tidb_sessionctx::StmtContext::default()
                     .with_enable_vectorized_expression(vectorized)
                     .with_truncate_level(tidb_exprctx::ErrorLevel::Warn);
@@ -1278,7 +1297,7 @@ use tidb_exprctx::NoColumns;
     #[test]
     fn constant_decimal_conversion_preserves_error_order() {
         use tidb_expr::constant::Constant;
-use tidb_exprctx::ErrorLevel;
+        use tidb_exprctx::ErrorLevel;
         let truncated = (1265, "Data truncated for column '%s' at row %d");
         let overflow = (1690, "%s value is out of range in '%s'");
         let cases = [
@@ -1321,7 +1340,8 @@ use tidb_exprctx::ErrorLevel;
                 "0604038100c8",
             ),
         ];
-        let mut chunk = Chunk::new_chunk_with_capacity(&[FieldType::new(FieldTypeCode::LongLong)], 2);
+        let mut chunk =
+            Chunk::new_chunk_with_capacity(&[FieldType::new(FieldTypeCode::LongLong)], 2);
         chunk.append_int64(0, 1);
         chunk.append_int64(0, 2);
         for level in [ErrorLevel::Error, ErrorLevel::Warn, ErrorLevel::Ignore] {
@@ -1482,7 +1502,8 @@ use tidb_exprctx::ErrorLevel;
                 None,
             ),
         ];
-        let mut chunk = Chunk::new_chunk_with_capacity(&[FieldType::new(FieldTypeCode::LongLong)], 2);
+        let mut chunk =
+            Chunk::new_chunk_with_capacity(&[FieldType::new(FieldTypeCode::LongLong)], 2);
         chunk.append_int64(0, 0);
         chunk.append_int64(0, 1);
         let mut mismatches = Vec::new();
@@ -1556,7 +1577,10 @@ use tidb_exprctx::ErrorLevel;
         // test process so concurrent executor tests cannot observe it.
         const CHILD: &str = "TIDB_GROUP_CHECKER_COLLATION_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            let name = std::thread::current().name().expect("named test thread").to_owned();
+            let name = std::thread::current()
+                .name()
+                .expect("named test thread")
+                .to_owned();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", &name, "--nocapture"])
                 .env(CHILD, "1")
@@ -1614,9 +1638,9 @@ use tidb_exprctx::ErrorLevel;
 
     #[test]
     fn timestamp_boundary_errors_follow_statement_policy() {
+        use tidb_datatype::SessionTimeZone;
         use tidb_datatype::{CoreTime, Time, TimeType};
         use tidb_exprctx::ErrorLevel;
-        use tidb_datatype::SessionTimeZone;
         struct Context {
             level: ErrorLevel,
             zone: SessionTimeZone,
@@ -2267,7 +2291,8 @@ use tidb_exprctx::ErrorLevel;
     fn cross_chunk_float_identity_uses_the_source_encoded_key() {
         let field = FieldType::new(FieldTypeCode::Double);
         let chunk = |values: &[f64]| {
-            let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), values.len());
+            let mut chunk =
+                Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), values.len());
             for value in values {
                 chunk.append_float64(0, *value);
             }
@@ -2383,7 +2408,14 @@ use tidb_exprctx::ErrorLevel;
     fn selected_json_rows_group_by_value_across_numeric_encodings() {
         let field = FieldType::new(FieldTypeCode::Json);
         let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 6);
-        for value in [Some("[2]"), None, Some("[1.0]"), Some("[1]"), None, Some("[3]")] {
+        for value in [
+            Some("[2]"),
+            None,
+            Some("[1.0]"),
+            Some("[1]"),
+            None,
+            Some("[3]"),
+        ] {
             match value {
                 Some(value) => chunk.append_json(0, &BinaryJSON::parse(value).unwrap()),
                 None => chunk.append_null(0),

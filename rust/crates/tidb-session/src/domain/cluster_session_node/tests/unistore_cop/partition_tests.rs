@@ -140,7 +140,8 @@ fn exchange_partition_event_updates_global_statistics_like_go() {
             .table_info_by_name("test", "stats_exchange_pt")
             .expect("partitioned table is published")
             .1
-            .read().clone_like_go();
+            .read()
+            .clone_like_go();
         let partition_id = partitioned
             .partition
             .as_ref()
@@ -156,7 +157,8 @@ fn exchange_partition_event_updates_global_statistics_like_go() {
             .table_info_by_name("test", "stats_exchange_nt")
             .expect("standalone table is published")
             .1
-            .read().clone_like_go();
+            .read()
+            .clone_like_go();
         (partitioned, partition_id, standalone)
     };
     let logical_id = partitioned.id;
@@ -451,9 +453,12 @@ fn truncate_hash_partition_statistics_match_go() {
         "INSERT INTO stats_truncate_hash VALUES (1,2),(2,2),(6,2),(11,2),(16,2)",
     );
     rows(&mut session, "ANALYZE TABLE stats_truncate_hash");
-    let (logical_id, partitions) =
-        partition_id_map(&stack.factory.catalog.get_latest(), "test", "stats_truncate_hash")
-            .expect("table is hash partitioned");
+    let (logical_id, partitions) = partition_id_map(
+        &stack.factory.catalog.get_latest(),
+        "test",
+        "stats_truncate_hash",
+    )
+    .expect("table is hash partitioned");
     let old_p0 = partitions
         .iter()
         .find(|(name, _)| name == "p0")
@@ -480,13 +485,17 @@ fn truncate_hash_partition_statistics_match_go() {
         )),
         [["4", "1"]]
     );
-    let new_p0 = partition_id_map(&stack.factory.catalog.get_latest(), "test", "stats_truncate_hash")
-        .expect("table remains hash partitioned")
-        .1
-        .into_iter()
-        .find(|(name, _)| name == "p0")
-        .expect("replacement p0 exists")
-        .1;
+    let new_p0 = partition_id_map(
+        &stack.factory.catalog.get_latest(),
+        "test",
+        "stats_truncate_hash",
+    )
+    .expect("table remains hash partitioned")
+    .1
+    .into_iter()
+    .find(|(name, _)| name == "p0")
+    .expect("replacement p0 exists")
+    .1;
     assert_ne!(new_p0, old_p0);
     let retired_version = displayed(rows(
         &mut session,
@@ -695,7 +704,8 @@ fn reorganize_partition_event_updates_statistics_like_go() {
         .table_info_by_name("test", "stats_reorganize_event")
         .expect("partitioned table is published")
         .1
-        .read().clone_like_go();
+        .read()
+        .clone_like_go();
     let logical_id = table.id;
     let dropped_id = table
         .partition
@@ -786,7 +796,8 @@ fn add_and_remove_partitioning_events_move_statistics_like_go() {
         .table_info_by_name("test", "stats_partitioning_event")
         .expect("table is published")
         .1
-        .read().clone_like_go();
+        .read()
+        .clone_like_go();
     let old_table_id = source.id;
     let global_table_id = 9_200_000_001_i64;
     let partition_ids = [9_200_000_002_i64, 9_200_000_003_i64];
@@ -795,7 +806,11 @@ fn add_and_remove_partitioning_events_move_statistics_like_go() {
     let added = partition_payload(&partition_ids);
     handle_stats_schema_change(
         &mut session,
-        &SchemaChangeEvent::new_add_partitioning_event(old_table_id, partitioned, added.clone_like_go()),
+        &SchemaChangeEvent::new_add_partitioning_event(
+            old_table_id,
+            partitioned,
+            added.clone_like_go(),
+        ),
     );
 
     assert_eq!(
@@ -1015,8 +1030,14 @@ fn global_stats_merge_reads_partitions_like_go() {
         .expect("session opens");
     rows(&mut session, "USE test");
     rows(&mut session, "SET SESSION tidb_analyze_version = 2");
-    rows(&mut session, "SET SESSION tidb_partition_prune_mode = 'dynamic'");
-    rows(&mut session, "SET SESSION tidb_enable_async_merge_global_stats = OFF");
+    rows(
+        &mut session,
+        "SET SESSION tidb_partition_prune_mode = 'dynamic'",
+    );
+    rows(
+        &mut session,
+        "SET SESSION tidb_enable_async_merge_global_stats = OFF",
+    );
     rows(
         &mut session,
         "CREATE TABLE gb (a int, b int, KEY(a)) PARTITION BY RANGE (a) (\
@@ -1040,7 +1061,11 @@ fn global_stats_merge_reads_partitions_like_go() {
     assert_eq!(displayed(rows(&mut session, global_meta)), [["8", "0"]]);
     assert_eq!(
         displayed(rows(&mut session, global_histograms)),
-        [["0", "1", "8", "0"], ["0", "2", "4", "0"], ["1", "1", "8", "0"]]
+        [
+            ["0", "1", "8", "0"],
+            ["0", "2", "4", "0"],
+            ["1", "1", "8", "0"]
+        ]
     );
 
     rows(&mut session, "INSERT INTO gb VALUES (4,5),(5,6),(1,7)");
@@ -1050,7 +1075,11 @@ fn global_stats_merge_reads_partitions_like_go() {
     assert_eq!(displayed(rows(&mut session, global_meta)), [["11", "0"]]);
     assert_eq!(
         displayed(rows(&mut session, global_histograms)),
-        [["0", "1", "10", "0"], ["0", "2", "7", "0"], ["1", "1", "10", "0"]]
+        [
+            ["0", "1", "10", "0"],
+            ["0", "2", "7", "0"],
+            ["1", "1", "10", "0"]
+        ]
     );
 }
 
@@ -1117,16 +1146,24 @@ fn global_statistics_skip_missing_partition_like_go() {
 fn dump_stats_to_json_follows_gos_partition_rules() {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut session = stack.factory.open_session(session_context(76)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(76))
+        .expect("session opens");
     rows(&mut session, "USE test");
     rows(&mut session, "CREATE TABLE plain_dump (a INT, INDEX ia(a))");
     rows(&mut session, "INSERT INTO plain_dump VALUES (1), (2), (3)");
-    rows(&mut session, "CREATE TABLE part_dump (a INT) PARTITION BY HASH(a) PARTITIONS 2");
+    rows(
+        &mut session,
+        "CREATE TABLE part_dump (a INT) PARTITION BY HASH(a) PARTITIONS 2",
+    );
     rows(&mut session, "INSERT INTO part_dump VALUES (1), (2), (3)");
     rows(&mut session, "ANALYZE TABLE plain_dump, part_dump");
     let info = |name: &str| {
         let catalog = stack.factory.catalog.get_latest();
-        let (_, table) = catalog.table_info_by_name("test", name).expect("table is published");
+        let (_, table) = catalog
+            .table_info_by_name("test", name)
+            .expect("table is published");
         let table = table.read().clone();
         table
     };
@@ -1135,8 +1172,20 @@ fn dump_stats_to_json_follows_gos_partition_rules() {
         .dump_stats_to_json("test", &info("plain_dump"), true)
         .expect("dump succeeds")
         .expect("analyzed table has statistics");
-    assert!(plain.columns.as_ref().is_some_and(|columns| columns.contains_key("a")), "{plain:?}");
-    assert!(plain.indices.as_ref().is_some_and(|indices| indices.contains_key("ia")), "{plain:?}");
+    assert!(
+        plain
+            .columns
+            .as_ref()
+            .is_some_and(|columns| columns.contains_key("a")),
+        "{plain:?}"
+    );
+    assert!(
+        plain
+            .indices
+            .as_ref()
+            .is_some_and(|indices| indices.contains_key("ia")),
+        "{plain:?}"
+    );
     let keys = |dump_partition_stats: bool| {
         let json = stack
             .factory
@@ -1144,12 +1193,18 @@ fn dump_stats_to_json_follows_gos_partition_rules() {
             .expect("dump succeeds")
             .expect("a partitioned table always answers its JSON table");
         assert_eq!(json.table_name, "part_dump");
-        json.partitions.unwrap_or_default().into_keys().collect::<Vec<_>>()
+        json.partitions
+            .unwrap_or_default()
+            .into_keys()
+            .collect::<Vec<_>>()
     };
     // `tidb_partition_prune_mode` is dynamic by default.
     assert_eq!(keys(false), ["global"]);
     assert_eq!(keys(true), ["global", "p0", "p1"]);
-    rows(&mut session, "SET GLOBAL tidb_partition_prune_mode = 'static'");
+    rows(
+        &mut session,
+        "SET GLOBAL tidb_partition_prune_mode = 'static'",
+    );
     assert_eq!(keys(false), ["global", "p0", "p1"]);
 }
 
@@ -3535,10 +3590,22 @@ fn multi_table_update_tracks_rows_by_partition_after_exchange() {
     }
     rows(&mut tk, "drop table if exists tp, tx");
     rows(&mut tk, "create table tp (a int, b int, c int, primary key (a) clustered) partition by range (a) (partition p0 values less than (10), partition p1 values less than (20))");
-    rows(&mut tk, "create table tx (a int, b int, c int, primary key (a) clustered)");
+    rows(
+        &mut tk,
+        "create table tx (a int, b int, c int, primary key (a) clustered)",
+    );
     rows(&mut tk, "insert into tp values (1, 1, 1)");
     rows(&mut tk, "insert into tx values (11, 11, 11)");
-    rows(&mut tk, "alter table tp exchange partition p1 with table tx");
-    update(&mut tk, "update tp t1, tp t2 set t1.b = 100, t2.c = 200 where t1.a = 1 and t2.a = 11");
-    assert_eq!(rows_of(&mut tk, "select * from tp order by a"), [["1", "100", "1"], ["11", "11", "200"]]);
+    rows(
+        &mut tk,
+        "alter table tp exchange partition p1 with table tx",
+    );
+    update(
+        &mut tk,
+        "update tp t1, tp t2 set t1.b = 100, t2.c = 200 where t1.a = 1 and t2.a = 11",
+    );
+    assert_eq!(
+        rows_of(&mut tk, "select * from tp order by a"),
+        [["1", "100", "1"], ["11", "11", "200"]]
+    );
 }

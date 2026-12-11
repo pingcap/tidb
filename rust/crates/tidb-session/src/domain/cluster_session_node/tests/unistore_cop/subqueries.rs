@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Subqueries through Go's planner: uncorrelated scalars evaluated and
 //! labelled, Go's statement-wide plan-column ids, decorrelation of correlated
 //! AVG / SUM / EXISTS into joins and grouped aggregates, the NOT EXISTS anti
@@ -24,7 +23,8 @@ use super::sql_kit::*;
 use super::*;
 
 fn bare(name: &str) -> String {
-    name.trim_start_matches(&[' ', '│', '├', '└', '─'][..]).to_owned()
+    name.trim_start_matches(&[' ', '│', '├', '└', '─'][..])
+        .to_owned()
 }
 
 /// A nested uncorrelated subquery scans its tables with their own
@@ -41,12 +41,25 @@ fn an_uncorrelated_join_subquery_with_a_filter_keeps_its_table_statistics() {
     ]);
     let inner = "SELECT SUM(ps_supplycost) * 0.0001 FROM partsupp, supplier WHERE ps_suppkey = s_suppkey AND s_nationkey = 3";
     let full_scan = |plan: &[Vec<String>], table: &str| {
-        plan.iter().find(|row| row[0].contains("TableFullScan") && row[3] == table).map(|row| row[1].clone()).unwrap_or_else(|| panic!("no full scan of {table}: {plan:#?}"))
+        plan.iter()
+            .find(|row| row[0].contains("TableFullScan") && row[3] == table)
+            .map(|row| row[1].clone())
+            .unwrap_or_else(|| panic!("no full scan of {table}: {plan:#?}"))
     };
     let standalone = explain_brief(&mut tk, inner);
-    let nested = explain_brief(&mut tk, &format!("SELECT ps_partkey FROM partsupp WHERE ps_supplycost > ({inner})"));
-    let at = nested.iter().position(|row| row[0].starts_with("ScalarSubQuery")).unwrap_or_else(|| panic!("{nested:#?}"));
-    assert_eq!(full_scan(&nested[at..], "table:partsupp"), full_scan(&standalone, "table:partsupp"), "{nested:#?}");
+    let nested = explain_brief(
+        &mut tk,
+        &format!("SELECT ps_partkey FROM partsupp WHERE ps_supplycost > ({inner})"),
+    );
+    let at = nested
+        .iter()
+        .position(|row| row[0].starts_with("ScalarSubQuery"))
+        .unwrap_or_else(|| panic!("{nested:#?}"));
+    assert_eq!(
+        full_scan(&nested[at..], "table:partsupp"),
+        full_scan(&standalone, "table:partsupp"),
+        "{nested:#?}"
+    );
 }
 
 /// TPC-H q22: Go's `InjectProjBelowAgg` evaluates the scalar group item
@@ -72,19 +85,41 @@ fn evaluated_scalar_predicate_is_pushed_below_a_sibling_anti_semi_join() {
            AND NOT EXISTS (SELECT 1 FROM orders WHERE o_custkey = c_custkey) \
          ) AS custsale GROUP BY cntrycode ORDER BY cntrycode",
     );
-    let anti = plan.iter().position(|row| row[0].contains("Join") && row[4].starts_with("anti semi join")).unwrap_or_else(|| panic!("{plan:#?}"));
-    let outer_agg = plan[..anti].iter().rposition(|row| row[0].contains("HashAgg")).unwrap_or_else(|| panic!("{plan:#?}"));
+    let anti = plan
+        .iter()
+        .position(|row| row[0].contains("Join") && row[4].starts_with("anti semi join"))
+        .unwrap_or_else(|| panic!("{plan:#?}"));
+    let outer_agg = plan[..anti]
+        .iter()
+        .rposition(|row| row[0].contains("HashAgg"))
+        .unwrap_or_else(|| panic!("{plan:#?}"));
     assert!(
-        plan[outer_agg + 1..anti].iter().any(|row| row[0].contains("Projection") && row[4].contains("test.customer.c_acctbal") && row[4].contains("substring(test.customer.c_phone")),
+        plan[outer_agg + 1..anti]
+            .iter()
+            .any(|row| row[0].contains("Projection")
+                && row[4].contains("test.customer.c_acctbal")
+                && row[4].contains("substring(test.customer.c_phone")),
         "{plan:#?}"
     );
-    let scalar = plan.iter().position(|row| row[0].contains("ScalarSubQuery")).unwrap_or_else(|| panic!("{plan:#?}"));
+    let scalar = plan
+        .iter()
+        .position(|row| row[0].contains("ScalarSubQuery"))
+        .unwrap_or_else(|| panic!("{plan:#?}"));
     assert_eq!(plan[scalar][4], "Output: ScalarQueryCol#14", "{plan:#?}");
-    let evaluated = |row: &Vec<String>| row[0].contains("Selection") && row[4].contains("ScalarQueryCol#") && row[4].contains("substring(test.customer.c_phone");
+    let evaluated = |row: &Vec<String>| {
+        row[0].contains("Selection")
+            && row[4].contains("ScalarQueryCol#")
+            && row[4].contains("substring(test.customer.c_phone")
+    };
     assert!(plan[anti + 1..scalar].iter().any(evaluated), "{plan:#?}");
     assert!(plan[..anti].iter().all(|row| !evaluated(row)), "{plan:#?}");
     assert!(
-        plan[scalar + 1..].iter().any(|row| row[0].contains("HashAgg") && row[2].contains("cop") && row[4].contains("funcs:count(test.customer.c_acctbal)") && row[4].contains("funcs:sum(test.customer.c_acctbal)")),
+        plan[scalar + 1..]
+            .iter()
+            .any(|row| row[0].contains("HashAgg")
+                && row[2].contains("cop")
+                && row[4].contains("funcs:count(test.customer.c_acctbal)")
+                && row[4].contains("funcs:sum(test.customer.c_acctbal)")),
         "{plan:#?}"
     );
 }
@@ -96,29 +131,68 @@ fn evaluated_scalar_predicate_is_pushed_below_a_sibling_anti_semi_join() {
 fn plain_explain_evaluates_and_labels_an_uncorrelated_scalar_subquery() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 772);
-    exec_all(&mut tk, &["CREATE TABLE balances (v DECIMAL(10,2))", "INSERT INTO balances VALUES (1.00), (3.00)"]);
-    let plan = explain_brief(&mut tk, "SELECT v FROM balances WHERE v > (SELECT AVG(v) FROM balances)");
-    assert!(plan.iter().any(|row| row[0].contains("ScalarSubQuery")), "{plan:#?}");
-    assert!(plan.iter().any(|row| row[0].contains("Selection") && row[4].contains("ScalarQueryCol#") && row[4].contains('(')), "{plan:#?}");
-    let grouped = explain_brief(&mut tk, "SELECT v, SUM(v) FROM balances GROUP BY v HAVING SUM(v) > (SELECT AVG(v) FROM balances)");
-    assert!(grouped.iter().any(|row| row[0].contains("Selection") && row[4].contains("ScalarQueryCol#") && row[4].contains("(2.000000)")), "{grouped:#?}");
-    exec_all(&mut tk, &[
-        "CREATE TABLE inventory (k INT, price DECIMAL(10,2), qty INT)",
-        "CREATE TABLE inventory_key (k INT)",
-        "INSERT INTO inventory VALUES (1, 2.00, 3), (2, 4.00, 5)",
-        "INSERT INTO inventory_key VALUES (1), (2)",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE balances (v DECIMAL(10,2))",
+            "INSERT INTO balances VALUES (1.00), (3.00)",
+        ],
+    );
+    let plan = explain_brief(
+        &mut tk,
+        "SELECT v FROM balances WHERE v > (SELECT AVG(v) FROM balances)",
+    );
+    assert!(
+        plan.iter().any(|row| row[0].contains("ScalarSubQuery")),
+        "{plan:#?}"
+    );
+    assert!(
+        plan.iter().any(|row| row[0].contains("Selection")
+            && row[4].contains("ScalarQueryCol#")
+            && row[4].contains('(')),
+        "{plan:#?}"
+    );
+    let grouped = explain_brief(
+        &mut tk,
+        "SELECT v, SUM(v) FROM balances GROUP BY v HAVING SUM(v) > (SELECT AVG(v) FROM balances)",
+    );
+    assert!(
+        grouped.iter().any(|row| row[0].contains("Selection")
+            && row[4].contains("ScalarQueryCol#")
+            && row[4].contains("(2.000000)")),
+        "{grouped:#?}"
+    );
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE inventory (k INT, price DECIMAL(10,2), qty INT)",
+            "CREATE TABLE inventory_key (k INT)",
+            "INSERT INTO inventory VALUES (1, 2.00, 3), (2, 4.00, 5)",
+            "INSERT INTO inventory_key VALUES (1), (2)",
+        ],
+    );
     let q11 = explain_brief(
         &mut tk,
         "SELECT inventory.k, SUM(inventory.price * inventory.qty) AS value FROM inventory, inventory_key WHERE inventory.k = inventory_key.k \
          GROUP BY inventory.k HAVING SUM(inventory.price * inventory.qty) > (SELECT SUM(price * qty) * 0.1 FROM inventory) ORDER BY value DESC",
     );
     let names = q11.iter().map(|row| bare(&row[0])).collect::<Vec<_>>();
-    assert_eq!(&names[..5], ["Projection", "Sort", "Selection", "HashAgg", "Projection"], "{q11:#?}");
+    assert_eq!(
+        &names[..5],
+        ["Projection", "Sort", "Selection", "HashAgg", "Projection"],
+        "{q11:#?}"
+    );
     assert!(q11[0][4].contains("Column#14->Column#27"), "{q11:#?}");
-    assert!(q11.iter().any(|row| row[0].contains("ScalarSubQuery") && row[4] == "Output: ScalarQueryCol#25"), "{q11:#?}");
+    assert!(
+        q11.iter()
+            .any(|row| row[0].contains("ScalarSubQuery") && row[4] == "Output: ScalarQueryCol#25"),
+        "{q11:#?}"
+    );
     assert_eq!(q11[3][4].matches("funcs:sum(").count(), 1, "{q11:#?}");
-    assert!(q11[4][4].contains("cast(test.inventory.qty, decimal(10,0) BINARY)"), "{q11:#?}");
+    assert!(
+        q11[4][4].contains("cast(test.inventory.qty, decimal(10,0) BINARY)"),
+        "{q11:#?}"
+    );
 }
 
 /// Views and correlated scalars consume Go's plan-column ids; q15 over a
@@ -130,28 +204,50 @@ fn plain_explain_evaluates_and_labels_an_uncorrelated_scalar_subquery() {
 fn explaining_a_correlated_scalar_type_reads_no_storage() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 773);
-    exec_all(&mut tk, &[
-        "CREATE TABLE outer_t (k BIGINT PRIMARY KEY CLUSTERED)",
-        "CREATE TABLE inner_t (k BIGINT NOT NULL, v DECIMAL(6,2))",
-        "CREATE TABLE inner_u (k BIGINT PRIMARY KEY)",
-    ]);
-    let outer = (1..=10_000).map(|k| format!("({k})")).collect::<Vec<_>>().join(",");
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE outer_t (k BIGINT PRIMARY KEY CLUSTERED)",
+            "CREATE TABLE inner_t (k BIGINT NOT NULL, v DECIMAL(6,2))",
+            "CREATE TABLE inner_u (k BIGINT PRIMARY KEY)",
+        ],
+    );
+    let outer = (1..=10_000)
+        .map(|k| format!("({k})"))
+        .collect::<Vec<_>>()
+        .join(",");
     rows(&mut tk, &format!("INSERT INTO outer_t VALUES {outer}"));
-    let inner = (1..=10_000).map(|i| format!("({}, {}.{:02})", i % 500 + 1, i / 100, i % 100)).collect::<Vec<_>>().join(",");
+    let inner = (1..=10_000)
+        .map(|i| format!("({}, {}.{:02})", i % 500 + 1, i / 100, i % 100))
+        .collect::<Vec<_>>()
+        .join(",");
     rows(&mut tk, &format!("INSERT INTO inner_t VALUES {inner}"));
     exec_all(&mut tk, &[
         "ANALYZE TABLE outer_t, inner_t",
         "CREATE VIEW inner_v AS SELECT v FROM inner_t",
         "CREATE VIEW revenue_v AS SELECT k AS supplier_no, SUM(v) AS total_revenue FROM inner_t GROUP BY k",
     ]);
-    explain_brief(&mut tk, "SELECT (SELECT SUM(v) FROM inner_t WHERE inner_t.k=outer_t.k) FROM outer_t");
+    explain_brief(
+        &mut tk,
+        "SELECT (SELECT SUM(v) FROM inner_t WHERE inner_t.k=outer_t.k) FROM outer_t",
+    );
     explain_brief(&mut tk, "SELECT * FROM inner_v");
     for (sql, expected) in [
-        ("SELECT k FROM outer_t WHERE k=(SELECT MAX(v) FROM inner_v)", "Output: ScalarQueryCol#8"),
-        ("SELECT k FROM outer_t WHERE k=(SELECT MAX(total_revenue) FROM revenue_v)", "Output: ScalarQueryCol#10"),
+        (
+            "SELECT k FROM outer_t WHERE k=(SELECT MAX(v) FROM inner_v)",
+            "Output: ScalarQueryCol#8",
+        ),
+        (
+            "SELECT k FROM outer_t WHERE k=(SELECT MAX(total_revenue) FROM revenue_v)",
+            "Output: ScalarQueryCol#10",
+        ),
     ] {
         let plan = explain_brief(&mut tk, sql);
-        assert!(plan.iter().any(|row| row[0].contains("ScalarSubQuery") && row[4] == expected), "{sql}: {plan:#?}");
+        assert!(
+            plan.iter()
+                .any(|row| row[0].contains("ScalarSubQuery") && row[4] == expected),
+            "{sql}: {plan:#?}"
+        );
     }
     let q15 = explain_brief(
         &mut tk,
@@ -159,26 +255,78 @@ fn explaining_a_correlated_scalar_type_reads_no_storage() {
     );
     let names = q15.iter().map(|row| bare(&row[0])).collect::<Vec<_>>();
     assert_eq!(names[0], "Sort", "{q15:#?}");
-    assert!(names[1].starts_with("Index") && names[1].ends_with("Join"), "{q15:#?}");
+    assert!(
+        names[1].starts_with("Index") && names[1].ends_with("Join"),
+        "{q15:#?}"
+    );
     assert_eq!(&names[2..4], ["Selection(Build)", "HashAgg"], "{q15:#?}");
     assert_eq!(q15[1][1], "400.00", "{q15:#?}");
     assert!(q15[2][4].contains("ScalarQueryCol#"), "{q15:#?}");
-    assert!(q15[1][4].contains("test.inner_t.k") && !q15[1][4].contains("test.revenue_v.supplier_no"), "{q15:#?}");
-    assert!(q15[2][4].contains("eq(Column#") && !q15[2][4].contains("test.revenue_v") && !q15[2][4].contains("not(isnull("), "{q15:#?}");
-    let scalar = names.iter().position(|name| name == "ScalarSubQuery").unwrap_or_else(|| panic!("{q15:#?}"));
+    assert!(
+        q15[1][4].contains("test.inner_t.k") && !q15[1][4].contains("test.revenue_v.supplier_no"),
+        "{q15:#?}"
+    );
+    assert!(
+        q15[2][4].contains("eq(Column#")
+            && !q15[2][4].contains("test.revenue_v")
+            && !q15[2][4].contains("not(isnull("),
+        "{q15:#?}"
+    );
+    let scalar = names
+        .iter()
+        .position(|name| name == "ScalarSubQuery")
+        .unwrap_or_else(|| panic!("{q15:#?}"));
     assert_eq!(q15[scalar][4], "Output: ScalarQueryCol#15", "{q15:#?}");
-    let dynamic = names[..scalar].iter().position(|name| name == "TableRangeScan").unwrap_or_else(|| panic!("{q15:#?}"));
+    let dynamic = names[..scalar]
+        .iter()
+        .position(|name| name == "TableRangeScan")
+        .unwrap_or_else(|| panic!("{q15:#?}"));
     assert!(q15[dynamic][4].contains("test.inner_t.k"), "{q15:#?}");
-    assert_eq!(&names[scalar..scalar + 6], ["ScalarSubQuery", "MaxOneRow", "StreamAgg", "TopN", "Selection", "HashAgg"], "{q15:#?}");
+    assert_eq!(
+        &names[scalar..scalar + 6],
+        [
+            "ScalarSubQuery",
+            "MaxOneRow",
+            "StreamAgg",
+            "TopN",
+            "Selection",
+            "HashAgg"
+        ],
+        "{q15:#?}"
+    );
     assert_eq!(q15[scalar + 4][1], "400.00", "{q15:#?}");
     assert!(q15[scalar + 4][4].contains("not(isnull("), "{q15:#?}");
     assert!(!q15[scalar + 5][4].contains("firstrow("), "{q15:#?}");
-    let non_unique = explain_brief(&mut tk, "SELECT k FROM outer_t WHERE k IN (SELECT k FROM inner_t)").iter().map(|row| bare(&row[0])).collect::<Vec<_>>();
-    assert!(non_unique.iter().any(|name| name.starts_with("IndexJoin")), "{non_unique:#?}");
-    assert!(non_unique.iter().any(|name| name.contains("HashAgg")), "{non_unique:#?}");
-    let unique = explain_brief(&mut tk, "SELECT k FROM outer_t WHERE k IN (SELECT k FROM inner_u)").iter().map(|row| bare(&row[0])).collect::<Vec<_>>();
-    assert!(unique.iter().any(|name| name.starts_with("MergeJoin")), "{unique:#?}");
-    assert!(unique.iter().all(|name| !name.contains("HashAgg")), "{unique:#?}");
+    let non_unique = explain_brief(
+        &mut tk,
+        "SELECT k FROM outer_t WHERE k IN (SELECT k FROM inner_t)",
+    )
+    .iter()
+    .map(|row| bare(&row[0]))
+    .collect::<Vec<_>>();
+    assert!(
+        non_unique.iter().any(|name| name.starts_with("IndexJoin")),
+        "{non_unique:#?}"
+    );
+    assert!(
+        non_unique.iter().any(|name| name.contains("HashAgg")),
+        "{non_unique:#?}"
+    );
+    let unique = explain_brief(
+        &mut tk,
+        "SELECT k FROM outer_t WHERE k IN (SELECT k FROM inner_u)",
+    )
+    .iter()
+    .map(|row| bare(&row[0]))
+    .collect::<Vec<_>>();
+    assert!(
+        unique.iter().any(|name| name.starts_with("MergeJoin")),
+        "{unique:#?}"
+    );
+    assert!(
+        unique.iter().all(|name| !name.contains("HashAgg")),
+        "{unique:#?}"
+    );
 }
 
 /// TPC-H q17: the correlated AVG becomes a grouped inner aggregation joined
@@ -196,9 +344,22 @@ fn correlated_avg_predicate_decorrelates_to_grouped_join() {
         "SELECT SUM(l_extendedprice) / 7.0 FROM lineitem, part WHERE p_partkey = l_partkey AND p_brand = 'Brand#44' \
          AND p_container = 'WRAP PKG' AND l_quantity < (SELECT 0.2 * AVG(l_quantity) FROM lineitem WHERE l_partkey = p_partkey)",
     );
-    assert!(plan.iter().any(|row| row[0].contains("HashAgg") && row[4].contains("group by:test.lineitem.l_partkey") && row[4].contains("avg(")), "{plan:#?}");
-    assert!(plan.iter().any(|row| row[0].contains("HashJoin") && row[4].contains("test.part.p_partkey") && row[4].contains("test.lineitem.l_partkey")), "{plan:#?}");
-    assert!(plan.iter().all(|row| !row[4].contains("SELECT 0.2*AVG")), "{plan:#?}");
+    assert!(
+        plan.iter().any(|row| row[0].contains("HashAgg")
+            && row[4].contains("group by:test.lineitem.l_partkey")
+            && row[4].contains("avg(")),
+        "{plan:#?}"
+    );
+    assert!(
+        plan.iter().any(|row| row[0].contains("HashJoin")
+            && row[4].contains("test.part.p_partkey")
+            && row[4].contains("test.lineitem.l_partkey")),
+        "{plan:#?}"
+    );
+    assert!(
+        plan.iter().all(|row| !row[4].contains("SELECT 0.2*AVG")),
+        "{plan:#?}"
+    );
 }
 
 /// TPC-H q20: the correlated SUM is pulled above a left outer join keyed by
@@ -219,41 +380,92 @@ fn correlated_sum_predicate_pulls_above_unique_outer_join() {
         "INSERT INTO supplier VALUES (1, 'Supplier#1', 'Address#1', 1)",
         "INSERT INTO nation VALUES (1, 'ALGERIA')",
     ]);
-    let parts = (1..=128).map(|key| format!("({key}, '{}')", if key == 1 { "green alpha".to_owned() } else { format!("red {key:03}") })).collect::<Vec<_>>().join(", ");
+    let parts = (1..=128)
+        .map(|key| {
+            format!(
+                "({key}, '{}')",
+                if key == 1 {
+                    "green alpha".to_owned()
+                } else {
+                    format!("red {key:03}")
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     rows(&mut tk, &format!("INSERT INTO part VALUES {parts}"));
-    let pulled = |row: &Vec<String>| row[0].contains("Join") && row[4].contains("left outer join") && row[4].contains("partsupp.ps_partkey") && row[4].contains("lineitem.l_partkey");
+    let pulled = |row: &Vec<String>| {
+        row[0].contains("Join")
+            && row[4].contains("left outer join")
+            && row[4].contains("partsupp.ps_partkey")
+            && row[4].contains("lineitem.l_partkey")
+    };
     let correlated = "SELECT ps_suppkey FROM partsupp WHERE ps_partkey IN (SELECT p_partkey FROM part WHERE p_name LIKE 'green%') \
          AND ps_availqty > (SELECT 0.5 * SUM(l_quantity) FROM lineitem WHERE l_partkey = ps_partkey AND l_suppkey = ps_suppkey \
          AND l_shipdate >= '1993-01-01' AND l_shipdate < DATE_ADD('1993-01-01', INTERVAL '1' YEAR))";
     let plan = explain_brief(&mut tk, correlated);
     assert!(plan.iter().any(pulled), "{plan:#?}");
-    assert!(plan.iter().any(|row| row[0].contains("HashAgg") && row[4].contains("group by:test.partsupp.ps_partkey") && row[4].contains("test.partsupp.ps_suppkey") && row[4].contains("sum(")), "{plan:#?}");
-    assert!(plan.iter().any(|row| row[0].contains("Selection") && row[4].contains("gt(") && row[4].contains("mul(0.5")), "{plan:#?}");
+    assert!(
+        plan.iter().any(|row| row[0].contains("HashAgg")
+            && row[4].contains("group by:test.partsupp.ps_partkey")
+            && row[4].contains("test.partsupp.ps_suppkey")
+            && row[4].contains("sum(")),
+        "{plan:#?}"
+    );
+    assert!(
+        plan.iter().any(|row| row[0].contains("Selection")
+            && row[4].contains("gt(")
+            && row[4].contains("mul(0.5")),
+        "{plan:#?}"
+    );
     let nested = explain_brief(&mut tk, &format!("SELECT s_name, s_address FROM supplier, nation WHERE s_nationkey = n_nationkey AND s_suppkey IN ({correlated}) AND n_name = 'ALGERIA' ORDER BY s_name"));
     assert!(nested.iter().any(pulled), "{nested:#?}");
     assert!(!nested[0][0].contains("Projection"), "{nested:#?}");
-    let membership = nested.iter().find(|row| row[0].contains("Join") && row[4].contains("supplier.s_suppkey")).unwrap_or_else(|| panic!("{nested:#?}"));
+    let membership = nested
+        .iter()
+        .find(|row| row[0].contains("Join") && row[4].contains("supplier.s_suppkey"))
+        .unwrap_or_else(|| panic!("{nested:#?}"));
     assert!(membership[4].contains("partsupp.ps_suppkey"), "{nested:#?}");
     assert_ne!(membership[1], "N/A", "{nested:#?}");
-    assert!(nested.iter().any(|row| row[0].contains("Join") && row[4].contains("equal:[eq(test.nation.n_nationkey, test.supplier.s_nationkey)]")), "{nested:#?}");
-    let selection = nested.iter().position(|row| row[0].contains("Selection") && row[4].contains("mul(0.5")).unwrap_or_else(|| panic!("{nested:#?}"));
+    assert!(
+        nested.iter().any(|row| row[0].contains("Join")
+            && row[4].contains("equal:[eq(test.nation.n_nationkey, test.supplier.s_nationkey)]")),
+        "{nested:#?}"
+    );
+    let selection = nested
+        .iter()
+        .position(|row| row[0].contains("Selection") && row[4].contains("mul(0.5"))
+        .unwrap_or_else(|| panic!("{nested:#?}"));
     let selection_rows = nested[selection][1].parse::<f64>().unwrap();
     let aggregate_rows = nested[selection + 1][1].parse::<f64>().unwrap();
-    assert!((selection_rows - aggregate_rows * 0.8).abs() < 0.02, "{nested:#?}");
-    assert!(nested[selection][4].contains("cast(test.partsupp.ps_availqty, decimal(20,0) BINARY)") && nested[selection][4].contains("mul(0.5, Column#"), "{nested:#?}");
-    assert!(nested.iter().all(|row| !row[4].contains("__decorrelated_")), "{nested:#?}");
+    assert!(
+        (selection_rows - aggregate_rows * 0.8).abs() < 0.02,
+        "{nested:#?}"
+    );
+    assert!(
+        nested[selection][4].contains("cast(test.partsupp.ps_availqty, decimal(20,0) BINARY)")
+            && nested[selection][4].contains("mul(0.5, Column#"),
+        "{nested:#?}"
+    );
+    assert!(
+        nested.iter().all(|row| !row[4].contains("__decorrelated_")),
+        "{nested:#?}"
+    );
 }
 
 #[test]
 fn correlated_subqueries() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 776);
-    exec_all(&mut tk, &[
-        "CREATE TABLE o (id BIGINT, v BIGINT)",
-        "CREATE TABLE i (id BIGINT, w BIGINT)",
-        "INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)",
-        "INSERT INTO i VALUES (1, 10), (2, 5), (2, 25), (4, 40)",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE o (id BIGINT, v BIGINT)",
+            "CREATE TABLE i (id BIGINT, w BIGINT)",
+            "INSERT INTO o VALUES (1, 10), (2, 20), (3, 30)",
+            "INSERT INTO i VALUES (1, 10), (2, 5), (2, 25), (4, 40)",
+        ],
+    );
     for (sql, want) in [
         ("SELECT id FROM o WHERE v = (SELECT MAX(w) FROM i WHERE i.id = o.id)", &["1"][..]),
         ("SELECT id FROM o WHERE v < (SELECT MAX(w) FROM i WHERE i.id = o.id)", &["2"][..]),
@@ -269,22 +481,41 @@ fn correlated_subqueries() {
     ] {
         assert_eq!(q(&mut tk, sql).into_iter().map(|row| row[0].clone()).collect::<Vec<_>>(), want, "{sql}");
     }
-    assert_eq!(error(&mut tk, "SELECT id FROM o WHERE v = (SELECT w FROM i WHERE i.id = o.id)").code, 1242);
+    assert_eq!(
+        error(
+            &mut tk,
+            "SELECT id FROM o WHERE v = (SELECT w FROM i WHERE i.id = o.id)"
+        )
+        .code,
+        1242
+    );
 }
 
 #[test]
 fn correlated_exists_apply_answers_once_per_outer_row() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 777);
-    exec_all(&mut tk, &[
-        "CREATE TABLE t (g BIGINT, v BIGINT)",
-        "CREATE TABLE s (k BIGINT, x BIGINT)",
-        "INSERT INTO t VALUES (1, 10), (1, 20), (2, 5), (3, 100), (NULL, 7)",
-        "INSERT INTO s VALUES (1, 1), (1, 2), (2, 3)",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE t (g BIGINT, v BIGINT)",
+            "CREATE TABLE s (k BIGINT, x BIGINT)",
+            "INSERT INTO t VALUES (1, 10), (1, 20), (2, 5), (3, 100), (NULL, 7)",
+            "INSERT INTO s VALUES (1, 1), (1, 2), (2, 3)",
+        ],
+    );
     assert_eq!(
-        q(&mut tk, "SELECT g, EXISTS(SELECT 1 FROM s WHERE s.k = t.g) FROM t ORDER BY g"),
-        [["NULL", "0"], ["1", "1"], ["1", "1"], ["2", "1"], ["3", "0"]]
+        q(
+            &mut tk,
+            "SELECT g, EXISTS(SELECT 1 FROM s WHERE s.k = t.g) FROM t ORDER BY g"
+        ),
+        [
+            ["NULL", "0"],
+            ["1", "1"],
+            ["1", "1"],
+            ["2", "1"],
+            ["3", "0"]
+        ]
     );
 }
 
@@ -293,12 +524,15 @@ fn correlated_exists_apply_answers_once_per_outer_row() {
 fn a_having_subquery_may_only_correlate_to_the_aggregations_output() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 778);
-    exec_all(&mut tk, &[
-        "CREATE TABLE ht (a INT, b INT)",
-        "CREATE TABLE hs (x INT, y INT)",
-        "INSERT INTO ht VALUES (1, 1), (2, 2)",
-        "INSERT INTO hs VALUES (1, 5)",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE ht (a INT, b INT)",
+            "CREATE TABLE hs (x INT, y INT)",
+            "INSERT INTO ht VALUES (1, 1), (2, 2)",
+            "INSERT INTO hs VALUES (1, 5)",
+        ],
+    );
     for sql in [
         "SELECT a FROM ht GROUP BY a HAVING (SELECT y FROM hs WHERE hs.x = ht.b) > 0",
         "SELECT a FROM ht GROUP BY a HAVING EXISTS (SELECT 1 FROM hs WHERE hs.x = ht.b)",
@@ -306,7 +540,11 @@ fn a_having_subquery_may_only_correlate_to_the_aggregations_output() {
         "SELECT max(b) FROM ht HAVING (SELECT y FROM hs WHERE hs.x = ht.b) > 0",
     ] {
         let refused = error(&mut tk, sql);
-        assert_eq!((refused.code, refused.message.as_str()), (1054, "Unknown column 'ht.b' in 'having clause'"), "{sql}");
+        assert_eq!(
+            (refused.code, refused.message.as_str()),
+            (1054, "Unknown column 'ht.b' in 'having clause'"),
+            "{sql}"
+        );
     }
     for sql in [
         "SELECT a FROM ht GROUP BY a HAVING (SELECT y FROM hs WHERE hs.x = ht.a) > 0",
@@ -321,8 +559,26 @@ fn a_having_subquery_may_only_correlate_to_the_aggregations_output() {
 fn an_aggregate_over_a_correlated_exists_decorrelates() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 779);
-    exec_all(&mut tk, &["CREATE TABLE w (g VARCHAR(5), v INT)", "INSERT INTO w VALUES ('a',1),('a',2),('b',3),('b',4),('c',NULL)"]);
-    assert_eq!(q(&mut tk, "SELECT count(*) FROM w a WHERE EXISTS (SELECT 1 FROM w b WHERE b.v = a.v)"), [["4"]]);
-    assert_eq!(q(&mut tk, "SELECT count(*) FROM w a WHERE NOT EXISTS (SELECT 1 FROM w b WHERE b.v = a.v)"), [["1"]]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE w (g VARCHAR(5), v INT)",
+            "INSERT INTO w VALUES ('a',1),('a',2),('b',3),('b',4),('c',NULL)",
+        ],
+    );
+    assert_eq!(
+        q(
+            &mut tk,
+            "SELECT count(*) FROM w a WHERE EXISTS (SELECT 1 FROM w b WHERE b.v = a.v)"
+        ),
+        [["4"]]
+    );
+    assert_eq!(
+        q(
+            &mut tk,
+            "SELECT count(*) FROM w a WHERE NOT EXISTS (SELECT 1 FROM w b WHERE b.v = a.v)"
+        ),
+        [["1"]]
+    );
     assert_eq!(q(&mut tk, "SELECT g, sum(v) FROM w a WHERE EXISTS (SELECT 1 FROM w b WHERE b.v = a.v) GROUP BY g ORDER BY g"), [["a", "3"], ["b", "7"]]);
 }

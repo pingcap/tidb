@@ -183,7 +183,10 @@ impl<'a> PBPlanBuilder<'a> {
             .ok_or_else(|| format!("Table which ID = {table_id} does not exist."))?;
         // "Currently only support cluster table." (Go `IsClusterTable`).
         if !tidb_infoschema::infoschema_meta::is_cluster_table_by_name(name) {
-            return Err(format!("table {} is not a cluster table", name.to_ascii_lowercase()));
+            return Err(format!(
+                "table {} is not a cluster table",
+                name.to_ascii_lowercase()
+            ));
         }
         let table_name = name;
         let table_columns = tidb_infoschema::infoschema_meta::table_schema(table_name)
@@ -281,7 +284,9 @@ impl<'a> PBPlanBuilder<'a> {
     /// Go `PBPlanBuilder.pbToSelection`.
     fn pb_to_selection(&self, e: &tipb::Executor) -> Result<PbPlanNode, String> {
         let selection = e.selection.as_ref().ok_or("missing selection")?;
-        Ok(PbPlanNode::Selection(self.pb_to_exprs(&selection.conditions)?))
+        Ok(PbPlanNode::Selection(
+            self.pb_to_exprs(&selection.conditions)?,
+        ))
     }
 
     /// Go `PBPlanBuilder.pbToTopN`.
@@ -472,7 +477,10 @@ mod tests {
     fn limit(count: u64) -> tipb::Executor {
         tipb::Executor {
             tp: Some(tipb::ExecType::TypeLimit as i32),
-            limit: Some(Box::new(tipb::Limit { limit: Some(count), ..Default::default() })),
+            limit: Some(Box::new(tipb::Limit {
+                limit: Some(count),
+                ..Default::default()
+            })),
             executor_id: Some(String::new()),
             ..Default::default()
         }
@@ -552,7 +560,8 @@ mod tests {
                 .map(|range| {
                     (
                         range.start_time.timestamp_nanos_opt().unwrap(),
-                        (range.end_time != max).then(|| range.end_time.timestamp_nanos_opt().unwrap()),
+                        (range.end_time != max)
+                            .then(|| range.end_time.timestamp_nanos_opt().unwrap()),
                     )
                 })
                 .collect(),
@@ -577,7 +586,13 @@ mod tests {
                 &[scan(&[2, 97], false)],
                 &[key_range("0419a5420000000001", "0419a5440000000000")],
             ),
-            (false, true, false, 0, vec![(1577836800000001000, Some(1577923200000000000))]),
+            (
+                false,
+                true,
+                false,
+                0,
+                vec![(1577836800000001000, Some(1577923200000000000))]
+            ),
         );
         // order by time desc limit 3
         assert_eq!(
@@ -591,7 +606,13 @@ mod tests {
                 &[scan(&[2, 97], true), limit(2)],
                 &[key_range("0419a5420000000000", "0419a5480000000001")],
             ),
-            (false, true, true, 2, vec![(1577836800000000000, Some(1578096000000001000))]),
+            (
+                false,
+                true,
+                true,
+                2,
+                vec![(1577836800000000000, Some(1578096000000001000))]
+            ),
         );
         // time in ('2020-01-01 10:00:00', '2020-01-03 10:00:00') or
         // time > '2021-01-01'

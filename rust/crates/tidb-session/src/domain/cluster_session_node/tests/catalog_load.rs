@@ -18,22 +18,21 @@
 //! stored DEFAULT, a hidden index column) -- and drives a session on that
 //! node.
 
-use tidb_stats_handle::catalog_statistics::CatalogStatistics;
 use super::super::*;
 use super::node_fixture::*;
-use tidb_domain_core::cluster_session::SkippedTable;
 use crate::StmtResult;
 use tidb_ast::CiString;
 use tidb_datatype::{Datum, FieldType};
-use tidb_stats_handle_storage::cluster_stats_load::{ClusterStatsItem, ClusterTableStats};
+use tidb_domain_core::cluster_session::SkippedTable;
 use tidb_model::column::{ColumnDefaultValue, ColumnInfo};
 use tidb_model::db::DBInfo;
 use tidb_model::index::{IndexColumn, IndexInfo};
 use tidb_model::table::ViewInfo;
 use tidb_model::{GoAny, GoShared, SchemaState, TableInfo};
+use tidb_stats_handle::catalog_statistics::CatalogStatistics;
+use tidb_stats_handle_storage::cluster_stats_load::{ClusterStatsItem, ClusterTableStats};
 
 use super::mock_seams::DeprecatedTables;
-
 
 /// A session on a node that publishes `catalog`, the tables its catalog
 /// left out, and the node.
@@ -61,7 +60,10 @@ fn one_database(tables: Vec<TableInfo>) -> SessionExtendedInfoSchema {
 /// Edits the tables of the fixture's first stored database, copying its
 /// `DBInfo` into its slot as the reload does (an image's `stored_schemas`
 /// is a list of the pointers it shares, not its slots).
-fn with_first_database_tables(catalog: &mut SessionExtendedInfoSchema, edit: impl FnOnce(&mut Vec<TableInfo>)) {
+fn with_first_database_tables(
+    catalog: &mut SessionExtendedInfoSchema,
+    edit: impl FnOnce(&mut Vec<TableInfo>),
+) {
     let id = catalog.stored_schemas()[0].read().id;
     assert!(catalog.edit_schema_by_id(id, |database| database.with_tables(edit)));
 }
@@ -238,7 +240,8 @@ fn loaded_column_ndv_reaches_grouped_cluster_plans() {
             &self,
             _physical_ids: &[i64],
             _need_col_length: bool,
-        ) -> Result<tidb_stats_handle_storage::table_size_stats::TableRowStatsSnapshot, String> {
+        ) -> Result<tidb_stats_handle_storage::table_size_stats::TableRowStatsSnapshot, String>
+        {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if self.fail.load(std::sync::atomic::Ordering::Acquire) {
                 return Err("stats read failed".to_owned());
@@ -328,7 +331,14 @@ fn loaded_column_ndv_reaches_grouped_cluster_plans() {
             .expect("loaded statistics reach the session's catalog");
         assert!(!statistics.hist_coll.pseudo);
         assert_eq!(
-            statistics.hist_coll.get_column(2).unwrap().read().unwrap().histogram.ndv,
+            statistics
+                .hist_coll
+                .get_column(2)
+                .unwrap()
+                .read()
+                .unwrap()
+                .histogram
+                .ndv,
             10
         );
     }
@@ -550,7 +560,9 @@ fn loaded_generated_columns_keep_virtual_and_stored_semantics() {
     stored_column.dependences.insert("id");
     let mut catalog = base_catalog();
     with_first_database_tables(&mut catalog, |tables| tables.truncate(1));
-    with_first_database_tables(&mut catalog, |tables| tables[0].columns = vec![column(1, 0, "id", true), virtual_column, stored_column].into());
+    with_first_database_tables(&mut catalog, |tables| {
+        tables[0].columns = vec![column(1, 0, "id", true), virtual_column, stored_column].into()
+    });
     let (mut session, skipped, node) = node_session(catalog);
     assert!(skipped.is_empty());
     // A stored generated value is decoded, not recomputed by the reader.
@@ -813,7 +825,9 @@ fn non_clustered_tables_share_the_hidden_rowid_allocator() {
 #[test]
 fn a_loaded_prefix_index_preserves_full_value_filtering() {
     let mut catalog = ci_catalog();
-    with_first_database_tables(&mut catalog, |tables| tables[0].indices = vec![index(1, "idx", "c", 1, 4)].into());
+    with_first_database_tables(&mut catalog, |tables| {
+        tables[0].indices = vec![index(1, "idx", "c", 1, 4)].into()
+    });
     let (mut session, skipped, _node) = node_session(catalog);
     assert!(skipped.is_empty());
     session

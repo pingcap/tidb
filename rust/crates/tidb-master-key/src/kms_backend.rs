@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::common::{METADATA_KEY_KMS_CIPHERTEXT_KEY, METADATA_KEY_KMS_VENDOR};
-use super::kms::{CryptographyType, EncryptedKey, Provider, PlainKey};
+use super::kms::{CryptographyType, EncryptedKey, PlainKey, Provider};
 use super::mem_backend::MemAesGcmBackend;
 use super::pb::EncryptedContent;
 use super::Backend;

@@ -83,7 +83,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     .iter_deref()
                     .find(|index| index.read().name.lowercase() == idx_name)
                 else {
-                    return Err(PlanError::internal(format!("secondary index {index_name} does not exist")));
+                    return Err(PlanError::internal(format!(
+                        "secondary index {index_name} does not exist"
+                    )));
                 };
                 if idx.read().state != SchemaState::PUBLIC {
                     return Err(PlanError::internal(format!(
@@ -120,7 +122,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let tbl_info = table_info.read().clone();
         let mut index_infos = Vec::with_capacity(tbl_info.indices.len());
         let mut index_look_up_readers = Vec::with_capacity(tbl_info.indices.len());
-        let mut check = (self.is_for_update_read || !self.index_lookup_push_down_session.repeatable_read)
+        let mut check = (self.is_for_update_read
+            || !self.index_lookup_push_down_session.repeatable_read)
             && self.ctx.connection_id().is_some_and(|id| id > 0);
         let mut latest_indexes: Option<BTreeMap<i64, GoShared<IndexInfo>>> = None;
         for idx in indices {
@@ -155,14 +158,22 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // For partition tables except global index.
             if tbl_info.get_partition_info().is_some() && !idx_info.global {
                 for def_id in table.partition_definition_ids() {
-                    let reader =
-                        self.build_physical_index_look_up_reader(db_name, table, &tbl_info, def_id, true, idx)?;
+                    let reader = self.build_physical_index_look_up_reader(
+                        db_name, table, &tbl_info, def_id, true, idx,
+                    )?;
                     index_look_up_readers.push(reader);
                 }
                 continue;
             }
             // For non-partition tables.
-            let reader = self.build_physical_index_look_up_reader(db_name, table, &tbl_info, tbl_info.id, false, idx)?;
+            let reader = self.build_physical_index_look_up_reader(
+                db_name,
+                table,
+                &tbl_info,
+                tbl_info.id,
+                false,
+                idx,
+            )?;
             index_look_up_readers.push(reader);
         }
         if index_look_up_readers.is_empty() {
@@ -187,18 +198,25 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // Go `tryGetPkExtraColumn`.
         let extra = (!tbl_info.is_common_handle && !tbl_info.pk_is_handle).then(|| {
             let info = tidb_model::ColumnInfo::new_extra_handle_col_info();
-            let mut column = Column::new(self.column_ids.alloc(), FieldType::new(FieldTypeCode::LongLong));
+            let mut column = Column::new(
+                self.column_ids.alloc(),
+                FieldType::new(FieldTypeCode::LongLong),
+            );
             column.id = tidb_model::column::EXTRA_HANDLE_ID;
             (GoShared::new(info), column)
         });
         // Go `tryGetPkHandleCol`.
         let pk_handle = if tbl_info.pk_is_handle {
-            tbl_info.columns.iter_deref().enumerate().find_map(|(i, c)| {
-                c.read()
-                    .field_type
-                    .has_flag(FieldTypeFlags::PRI_KEY)
-                    .then(|| (c.clone(), full_expr_cols.columns.get(i).cloned()))
-            })
+            tbl_info
+                .columns
+                .iter_deref()
+                .enumerate()
+                .find_map(|(i, c)| {
+                    c.read()
+                        .field_type
+                        .has_flag(FieldTypeFlags::PRI_KEY)
+                        .then(|| (c.clone(), full_expr_cols.columns.get(i).cloned()))
+                })
         } else {
             None
         };
@@ -206,14 +224,21 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let common = if tbl_info.is_common_handle {
             let pk = tidb_table::tables::scan_from_infos::find_primary_index(tbl_info)
                 .ok_or_else(|| PlanError::internal("a clustered table has a primary key"))?;
-            let (cols, _) =
-                tidb_planner_util::column::index_info_2_full_cols(&tbl_info.columns.iter_deref().collect::<Vec<_>>(), &full_expr_cols.columns, &pk.read());
+            let (cols, _) = tidb_planner_util::column::index_info_2_full_cols(
+                &tbl_info.columns.iter_deref().collect::<Vec<_>>(),
+                &full_expr_cols.columns,
+                &pk.read(),
+            );
             let common_cols: Vec<Column> = cols.into_iter().flatten().collect();
             let infos: Vec<GoShared<tidb_model::ColumnInfo>> = pk
                 .read()
                 .columns
                 .iter_deref()
-                .filter_map(|ic| tbl_info.columns.get(usize::try_from(ic.read().offset).ok()?))
+                .filter_map(|ic| {
+                    tbl_info
+                        .columns
+                        .get(usize::try_from(ic.read().offset).ok()?)
+                })
                 .collect();
             Some((infos, common_cols))
         } else {
@@ -224,7 +249,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let idx_col_infos: Vec<GoShared<tidb_model::ColumnInfo>> = idx_info
             .columns
             .iter_deref()
-            .filter_map(|ic| tbl_info.columns.get(usize::try_from(ic.read().offset).ok()?))
+            .filter_map(|ic| {
+                tbl_info
+                    .columns
+                    .get(usize::try_from(ic.read().offset).ok()?)
+            })
             .collect();
         // Go `getIndexColsSchema`.
         let idx_col_schema = Schema::new(
@@ -241,12 +270,20 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 })
                 .collect(),
         );
-        let (idx_cols, idx_col_lens) =
-            tidb_planner_util::column::index_info_2_prefix_cols(&idx_col_infos, &idx_col_schema.columns, &idx_info);
-        let pseudo_hist_coll = std::sync::Arc::new(tidb_stats::table::pseudo_hist_coll(physical_id, false));
+        let (idx_cols, idx_col_lens) = tidb_planner_util::column::index_info_2_prefix_cols(
+            &idx_col_infos,
+            &idx_col_schema.columns,
+            &idx_info,
+        );
+        let pseudo_hist_coll =
+            std::sync::Arc::new(tidb_stats::table::pseudo_hist_coll(physical_id, false));
         let offset = self.select_offset();
         let mut is = PhysicalIndexScan {
-            base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(self.plan_ids, "IndexScan", offset),
+            base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
+                self.plan_ids,
+                "IndexScan",
+                offset,
+            ),
             table: Some(GoShared::new(tbl_info.clone())),
             table_as_name: Some(tbl_info.name.original().to_owned()),
             db_name: db_name.to_owned(),
@@ -271,14 +308,23 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if let Some((infos, _)) = &common {
             is.columns.extend(infos.iter().cloned());
         }
-        let mut idx_expr_cols: Vec<Option<Column>> = is.idx_cols.iter().cloned().map(Some).collect();
-        idx_expr_cols.extend(common.iter().flat_map(|(_, cols)| cols.iter().cloned().map(Some)));
+        let mut idx_expr_cols: Vec<Option<Column>> =
+            is.idx_cols.iter().cloned().map(Some).collect();
+        idx_expr_cols.extend(
+            common
+                .iter()
+                .flat_map(|(_, cols)| cols.iter().cloned().map(Some)),
+        );
         let column_ids = self.column_ids;
         is.init_schema(&idx_expr_cols, true, &|| Ok(column_ids.alloc()))?;
 
         // It's double read case.
         let mut ts = PhysicalTableScan {
-            base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(self.plan_ids, "TableScan", offset),
+            base: tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
+                self.plan_ids,
+                "TableScan",
+                offset,
+            ),
             table: Some(GoShared::new(tbl_info.clone())),
             table_as_name: Some(tbl_info.name.original().to_owned()),
             db_name: db_name.to_owned(),
@@ -296,10 +342,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut plan = PhysicalPlan::TableScan(ts);
         tidb_planner_core_operator_physicalop::task::expand_virtual_column(&mut plan)?;
         let PhysicalPlan::TableScan(mut ts) = plan else {
-            return Err(PlanError::internal("virtual column expansion keeps the table scan"));
+            return Err(PlanError::internal(
+                "virtual column expansion keeps the table scan",
+            ));
         };
         let mut ts_columns = std::mem::take(&mut ts.columns);
-        let mut ts_schema = ts.base.base.schema().map(|schema| schema.columns.clone()).unwrap_or_default();
+        let mut ts_schema = ts
+            .base
+            .base
+            .schema()
+            .map(|schema| schema.columns.clone())
+            .unwrap_or_default();
         let mut handle_idx = Vec::new();
         if let Some((info, column)) = &extra {
             ts_columns.push(info.clone());
@@ -329,9 +382,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         ts.handle_idx = handle_idx;
         // Go `AddExtraPhysTblIDColumn` for a global index ("Not adding the
         // ExtraPhysTblID if already exists").
-        if idx_info.global && !ts.columns.iter().any(|c| c.read().id == tidb_model::column::EXTRA_PHYS_TBL_ID) {
-            ts.columns.push(GoShared::new(tidb_model::ColumnInfo::new_extra_phys_tbl_id_col_info()));
-            let mut column = Column::new(column_ids.alloc(), FieldType::new(FieldTypeCode::LongLong));
+        if idx_info.global
+            && !ts
+                .columns
+                .iter()
+                .any(|c| c.read().id == tidb_model::column::EXTRA_PHYS_TBL_ID)
+        {
+            ts.columns.push(GoShared::new(
+                tidb_model::ColumnInfo::new_extra_phys_tbl_id_col_info(),
+            ));
+            let mut column =
+                Column::new(column_ids.alloc(), FieldType::new(FieldTypeCode::LongLong));
             column.id = tidb_model::column::EXTRA_PHYS_TBL_ID;
             column.orig_name = "_tidb_tid".to_owned();
             ts_schema.push(column);
@@ -371,7 +432,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut names = Vec::new();
         for col in tbl_info.cols().iter_deref() {
             let col = col.read();
-            let name = self.table_field_name(db_name, &table_name, &table_name, col.name.original(), false, col.hidden);
+            let name = self.table_field_name(
+                db_name,
+                &table_name,
+                &table_name,
+                col.name.original(),
+                false,
+                col.hidden,
+            );
             let mut column = Column::new(self.column_ids.alloc(), col.field_type.clone());
             column.id = col.id;
             column.index = col.offset;
@@ -389,7 +457,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let Some(expression) = source_column.generated_expr().cloned() else {
                 continue;
             };
-            let Some(at) = schema.columns.iter().position(|c| c.id == source_column.read().id) else {
+            let Some(at) = schema
+                .columns
+                .iter()
+                .position(|c| c.id == source_column.read().id)
+            else {
                 continue;
             };
             let original = self.allow_build_cast_array.replace(true);

@@ -664,11 +664,12 @@ fn test_manager_etcd() {
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         // Go `GetAllDDLJobs` over the target's DDL session pool.
-        let jobs = tidb_ddl::ddl_history::with_pool_session(runtime.ddl_client.ddl_pool.as_ref(), |se| {
-            tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(se, "job_id >= 0 order by job_id")
-                .map_err(|error| error.to_string())
-        })
-        .unwrap();
+        let jobs =
+            tidb_ddl::ddl_history::with_pool_session(runtime.ddl_client.ddl_pool.as_ref(), |se| {
+                tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(se, "job_id >= 0 order by job_id")
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
         if let Some(job) = jobs.iter().find(|job| job.table_id == table.read().id) {
             assert!(matches!(
                 job.state,

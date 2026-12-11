@@ -150,12 +150,11 @@ pub fn join_key_estimate(
     group_ndv_skew_ratio: f64,
 ) -> JoinKeyEstimate {
     let ids: Vec<i64> = keys.iter().map(|col| col.unique_id).collect();
-    let (ndv, matched_len) =
-        crate::derive_stats::estimate_cols_ndv_with_matched_len_and_skew_ratio(
-            &ids,
-            profile,
-            group_ndv_skew_ratio,
-        );
+    let (ndv, matched_len) = crate::derive_stats::estimate_cols_ndv_with_matched_len_and_skew_ratio(
+        &ids,
+        profile,
+        group_ndv_skew_ratio,
+    );
     JoinKeyEstimate {
         ndv,
         matched_len,

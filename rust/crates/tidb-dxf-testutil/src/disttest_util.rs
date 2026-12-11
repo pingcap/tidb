@@ -29,7 +29,10 @@ use crate::TestContext;
 #[must_use]
 pub fn get_common_task_executor_ext(
     ctrl: &Arc<Controller>,
-    get_step_exec_fn: impl Fn(&Task) -> Result<Arc<dyn StepExecutor>, tidb_dxf_taskexecutor::Error> + Send + Sync + 'static,
+    get_step_exec_fn: impl Fn(&Task) -> Result<Arc<dyn StepExecutor>, tidb_dxf_taskexecutor::Error>
+        + Send
+        + Sync
+        + 'static,
 ) -> Arc<MockTaskExecutorExtension> {
     get_task_executor_ext(ctrl, get_step_exec_fn, |_| false)
 }
@@ -38,16 +41,27 @@ pub fn get_common_task_executor_ext(
 #[must_use]
 pub fn get_task_executor_ext(
     ctrl: &Arc<Controller>,
-    get_step_exec_fn: impl Fn(&Task) -> Result<Arc<dyn StepExecutor>, tidb_dxf_taskexecutor::Error> + Send + Sync + 'static,
+    get_step_exec_fn: impl Fn(&Task) -> Result<Arc<dyn StepExecutor>, tidb_dxf_taskexecutor::Error>
+        + Send
+        + Sync
+        + 'static,
     is_retryable_error_fn: impl Fn(&str) -> bool + Send + Sync + 'static,
 ) -> Arc<MockTaskExecutorExtension> {
     let executor_ext = MockTaskExecutorExtension::new(ctrl);
     executor_ext.ret_times("IsIdempotent|*", Times::Any, true);
     executor_ext.expect("GetStepExecutor", Times::Any, move |input| {
-        get_step_exec_fn(input.downcast_ref::<Task>().expect("GetStepExecutor gets the task"))
+        get_step_exec_fn(
+            input
+                .downcast_ref::<Task>()
+                .expect("GetStepExecutor gets the task"),
+        )
     });
     executor_ext.expect("IsRetryableError|*", Times::Any, move |input| {
-        is_retryable_error_fn(input.downcast_ref::<String>().expect("IsRetryableError gets the error"))
+        is_retryable_error_fn(
+            input
+                .downcast_ref::<String>()
+                .expect("IsRetryableError gets the error"),
+        )
     });
     executor_ext
 }
@@ -62,12 +76,18 @@ pub fn get_common_step_executor(
     let executor = MockStepExecutor::new(ctrl);
     executor.ret_times("Init", Times::Any, StepResult::Ok(()));
     executor.expect("RunSubtask|*", Times::Any, move |input| {
-        let (ctx, subtask) = input.downcast_ref::<(Context, Subtask)>().expect("RunSubtask gets (ctx, subtask)");
+        let (ctx, subtask) = input
+            .downcast_ref::<(Context, Subtask)>()
+            .expect("RunSubtask gets (ctx, subtask)");
         run_subtask_fn(ctx, subtask)
     });
     executor.ret_times("GetStep", Times::Any, step);
     executor.ret_times("Cleanup", Times::Any, StepResult::Ok(()));
-    executor.ret_times("RealtimeSummary", Times::Any, None::<Arc<tidb_dxf_execute::SubtaskSummary>>);
+    executor.ret_times(
+        "RealtimeSummary",
+        Times::Any,
+        None::<Arc<tidb_dxf_execute::SubtaskSummary>>,
+    );
     executor
 }
 
@@ -118,7 +138,10 @@ fn register_task_type(
         }),
     );
 
-    tidb_dxf_scheduler::register_cleaner_factory(task_type.clone(), Arc::new(move || Arc::clone(&cleaner)));
+    tidb_dxf_scheduler::register_cleaner_factory(
+        task_type.clone(),
+        Arc::new(move || Arc::clone(&cleaner)),
+    );
 
     register_executor(task_type, executor_ext);
     RegisteredTaskType
@@ -128,7 +151,9 @@ fn register_executor(task_type: TaskType, executor_ext: Arc<dyn tidb_dxf_taskexe
     tidb_dxf_taskexecutor::register_task_type(
         task_type,
         Arc::new(move |ctx, task, param| {
-            let s = Arc::new(tidb_dxf_taskexecutor::BaseTaskExecutor::new(ctx, task, param));
+            let s = Arc::new(tidb_dxf_taskexecutor::BaseTaskExecutor::new(
+                ctx, task, param,
+            ));
             s.set_extension(Arc::downgrade(&executor_ext));
             s
         }),
@@ -147,7 +172,10 @@ pub fn register_task_type_for_rollback(
 
 /// The executor extension whose step executors collect each subtask they
 /// run into `test_context`.
-fn step_executor_ext(ctrl: &Arc<Controller>, test_context: &Arc<TestContext>) -> Arc<MockTaskExecutorExtension> {
+fn step_executor_ext(
+    ctrl: &Arc<Controller>,
+    test_context: &Arc<TestContext>,
+) -> Arc<MockTaskExecutorExtension> {
     let (ctrl_for_step, test_context) = (Arc::clone(ctrl), Arc::clone(test_context));
     get_common_task_executor_ext(ctrl, move |task| {
         let test_context = Arc::clone(&test_context);
@@ -155,7 +183,10 @@ fn step_executor_ext(ctrl: &Arc<Controller>, test_context: &Arc<TestContext>) ->
             test_context.collect_subtask(subtask);
             Ok(())
         };
-        Ok(get_common_step_executor(&ctrl_for_step, task.base.step, subtask_run_fn) as Arc<dyn StepExecutor>)
+        Ok(
+            get_common_step_executor(&ctrl_for_step, task.base.step, subtask_run_fn)
+                as Arc<dyn StepExecutor>,
+        )
     })
 }
 
@@ -166,7 +197,10 @@ pub fn init_task_executor(
 ) {
     let ctrl_for_step = Arc::clone(ctrl);
     let executor_ext = get_common_task_executor_ext(ctrl, move |task| {
-        Ok(get_common_step_executor(&ctrl_for_step, task.base.step, run_subtask_fn.clone()) as Arc<dyn StepExecutor>)
+        Ok(
+            get_common_step_executor(&ctrl_for_step, task.base.step, run_subtask_fn.clone())
+                as Arc<dyn StepExecutor>,
+        )
     });
     register_executor(TASK_TYPE_EXAMPLE, executor_ext);
 }
@@ -175,15 +209,32 @@ pub fn init_task_executor(
 ///
 /// # Panics
 /// The task cannot be submitted or waited for.
-pub fn submit_and_wait_task(ctx: &Context, task_key: &str, target_scope: &str, concurrency: isize) -> TaskBase {
-    tidb_dxf_handle::submit_task(ctx, task_key, &TASK_TYPE_EXAMPLE, &crate::get_task_ks(), concurrency, target_scope, 0, &[]).unwrap();
+pub fn submit_and_wait_task(
+    ctx: &Context,
+    task_key: &str,
+    target_scope: &str,
+    concurrency: isize,
+) -> TaskBase {
+    tidb_dxf_handle::submit_task(
+        ctx,
+        task_key,
+        &TASK_TYPE_EXAMPLE,
+        &crate::get_task_ks(),
+        concurrency,
+        target_scope,
+        0,
+        &[],
+    )
+    .unwrap();
     wait_task_done_or_paused(ctx, task_key)
 }
 
 /// Go `WaitTaskDoneOrPaused`.
 #[must_use]
 pub fn wait_task_done_or_paused(ctx: &Context, task_key: &str) -> TaskBase {
-    wait_task_until(ctx, task_key, |task| task.is_done() || task.state == TASK_STATE_PAUSED)
+    wait_task_until(ctx, task_key, |task| {
+        task.is_done() || task.state == TASK_STATE_PAUSED
+    })
 }
 
 /// Go `WaitTaskDone`.
@@ -195,6 +246,8 @@ pub fn wait_task_done(ctx: &Context, task_key: &str) -> TaskBase {
 /// Go `waitTaskUntil`.
 fn wait_task_until(ctx: &Context, task_key: &str, f: impl Fn(&TaskBase) -> bool) -> TaskBase {
     let task_mgr = tidb_dxf_storage::get_dxf_svc_task_mgr().unwrap();
-    let got_task = task_mgr.get_task_base_by_key_with_history(&ctx, task_key).unwrap();
+    let got_task = task_mgr
+        .get_task_base_by_key_with_history(&ctx, task_key)
+        .unwrap();
     tidb_dxf_handle::wait_task(ctx, got_task.id, f).unwrap()
 }

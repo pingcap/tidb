@@ -47,11 +47,14 @@ fn standalone_transactional_merge() {
         tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
             move |job: &mut dyn std::any::Any| {
-                let Some(job) = job.downcast_ref::<tidb_model::Job>() else { return };
+                let Some(job) = job.downcast_ref::<tidb_model::Job>() else {
+                    return;
+                };
                 if job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX
                     && job.schema_state == tidb_model::SchemaState::WRITE_REORGANIZATION
                 {
-                    *reorg_type.lock().unwrap() = job.reorg_meta.as_ref().map(|meta| meta.read().reorg_type);
+                    *reorg_type.lock().unwrap() =
+                        job.reorg_meta.as_ref().map(|meta| meta.read().reorg_type);
                 }
             },
         )
@@ -60,22 +63,31 @@ fn standalone_transactional_merge() {
     let merge_dml: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
     let before_merge = {
         let (dml, merge_dml) = (Arc::clone(&dml), Arc::clone(&merge_dml));
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeBackfillMerge", move |_| {
-            let result = dml
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeBackfillMerge",
+            move |_| {
+                let result = dml
                 .lock()
                 .unwrap()
                 .exec("update standalone_idx set b = b + 20, enabled = 1 - enabled where id in (2, 4)")
                 .map(|_| ())
                 .map_err(|error| error.to_string());
-            *merge_dml.lock().unwrap() = Some(result);
-        })
+                *merge_dml.lock().unwrap() = Some(result);
+            },
+        )
     };
     tk.must_exec("create unique index idx_partial on standalone_idx(b) where enabled = 1");
     drop(before_merge);
-    assert_eq!(reorg_type.lock().unwrap().take(), Some(tidb_model::ReorgType::TXN_MERGE));
+    assert_eq!(
+        reorg_type.lock().unwrap().take(),
+        Some(tidb_model::ReorgType::TXN_MERGE)
+    );
     assert_eq!(merge_dml.lock().unwrap().take(), Some(Ok(())));
     tk.must_exec("create index idx_normal on standalone_idx(b)");
-    assert_eq!(*reorg_type.lock().unwrap(), Some(tidb_model::ReorgType::TXN_MERGE));
+    assert_eq!(
+        *reorg_type.lock().unwrap(),
+        Some(tidb_model::ReorgType::TXN_MERGE)
+    );
     tk.must_exec("create index idx_sparse on standalone_idx(b) where enabled = 2");
     // Index entries written are zero, but all four table rows were scanned.
     assert_eq!(tk.must_query("admin show ddl jobs 1").rows()[0][7], "4");
@@ -114,7 +126,10 @@ fn standalone_transactional_merge() {
         "ts <= '2025-07-28 00:00:00'",
         "'2025-07-28 00:00:00' = ts",
     ] {
-        tk.must_contain_err_msg(&format!("create unique index idx_ts on standalone_ts(k) where {condition}"), UNSUPPORTED);
+        tk.must_contain_err_msg(
+            &format!("create unique index idx_ts on standalone_ts(k) where {condition}"),
+            UNSUPPORTED,
+        );
     }
     tk.must_exec("create table standalone_ts_empty like standalone_ts");
     tk.must_contain_err_msg(
@@ -127,7 +142,10 @@ fn standalone_transactional_merge() {
     tk.must_exec("create unique index idx_null on standalone_ts(k) where ts is null");
     tk.must_exec("create index idx_ts_key on standalone_ts(ts) where k > 0");
     tk.must_exec("set time_zone = '+00:00'");
-    tk.must_get_err_code("insert into standalone_ts values (3, 10, '2025-07-28 00:00:00')", DUP_ENTRY);
+    tk.must_get_err_code(
+        "insert into standalone_ts values (3, 10, '2025-07-28 00:00:00')",
+        DUP_ENTRY,
+    );
     tk.must_get_err_code("insert into standalone_ts values (3, 10, null)", DUP_ENTRY);
     tk.must_exec("admin check table standalone_ts");
 }

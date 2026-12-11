@@ -15,7 +15,6 @@
 //! `ANALYZE TABLE`'s executor lives in `tidb_executor::analyze::exec`
 //! (Go `pkg/executor/analyze.go`); this is the session as it sees it.
 
-
 impl tidb_executor::analyze::exec::AnalyzeExec for crate::Session {
     fn broadcast(&mut self, sql: &str) -> Result<(), tidb_driver_error::DriverError> {
         // The inherent `Session::broadcast`.
@@ -48,7 +47,9 @@ impl tidb_executor::analyze::exec::AnalyzeExec for crate::Session {
         crate::Session::append_routed_note(self, code, message);
     }
 
-    fn catalog_ignoring_poison(&self) -> std::sync::MutexGuard<'_, tidb_infoschema::SessionExtendedInfoSchema> {
+    fn catalog_ignoring_poison(
+        &self,
+    ) -> std::sync::MutexGuard<'_, tidb_infoschema::SessionExtendedInfoSchema> {
         self.catalog
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

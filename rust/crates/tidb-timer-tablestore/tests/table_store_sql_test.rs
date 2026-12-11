@@ -27,19 +27,18 @@ use std::sync::{Arc, Mutex};
 use tidb_sqlexec::SqlExecutor;
 use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
 use tidb_timer::store::{and, not, or, Cond, OptionalVal, TimerCond, TimerUpdate};
-use tidb_timer_tablestore::sql::{
-    build_cond_criteria, build_delete_timer_sql, build_insert_timer_sql, build_select_timer_sql,
-    build_update_criteria, build_update_timer_sql, SqlArg, TimerExt,
-};
-use tidb_timer_tablestore::store::{
-    execute_sql, run_in_txn, Datum, Row, SessionContext, SysSession,
-    TableTimerStoreCore,
-};
 use tidb_timer::timer::{
     EventExtra, ManualRequest, SchedEventStatus, SchedPolicyType, TimerRecord, TimerSpec,
 };
 use tidb_timer::Result;
 use tidb_timer::TimerError;
+use tidb_timer_tablestore::sql::{
+    build_cond_criteria, build_delete_timer_sql, build_insert_timer_sql, build_select_timer_sql,
+    build_update_criteria, build_update_timer_sql, SqlArg, TimerExt,
+};
+use tidb_timer_tablestore::store::{
+    execute_sql, run_in_txn, Datum, Row, SessionContext, SysSession, TableTimerStoreCore,
+};
 use tidb_timeutil::TimeZone;
 
 /// Go `strings.Count(sql, "%?")`.
@@ -1023,9 +1022,8 @@ fn test_with_session() {
     let core = TableTimerStoreCore::new(pool.clone(), "db1", "t1");
 
     let reset_se = || {
-        let context: Arc<dyn SessionContext> = Arc::new(RoutedSessionContext {
-            exec: sctx.clone(),
-        });
+        let context: Arc<dyn SessionContext> =
+            Arc::new(RoutedSessionContext { exec: sctx.clone() });
         *pool.session.lock().unwrap() = Some(SysSession::new_for_test(context).unwrap());
     };
     reset_se();

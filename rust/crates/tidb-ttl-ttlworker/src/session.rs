@@ -39,27 +39,34 @@ pub trait SessionPool: Send + Sync {
 }
 
 /// A `syssession.Pool` of [`SysSessionContext`]s.
-pub struct SysSessionPool<C: SysSessionContext + ?Sized + 'static>(pub Arc<dyn tidb_syssession::Pool<C>>);
+pub struct SysSessionPool<C: SysSessionContext + ?Sized + 'static>(
+    pub Arc<dyn tidb_syssession::Pool<C>>,
+);
 
 impl<C: SysSessionContext + ?Sized + 'static> SessionPool for SysSessionPool<C> {
     fn with_session(&self, f: &mut dyn FnMut(&Session) -> Result<()>) -> Result<()> {
         let mut outcome: Result<()> = Ok(());
         let pooled = self.0.with_session(&mut |s: &tidb_syssession::Session<C>| {
             let proxy = s.clone();
-            let result = s.with_session_context(|sctx: &C| -> std::result::Result<Result<()>, tidb_syssession::SysSessionError> {
-                let se = TtlSession::new(SctxRef(sctx.ttl_session_context()), Box::new(move || proxy.avoid_reuse()));
-                let se: &Session = &se;
-                let restore = match prepare_session(se) {
-                    Ok(restore) => restore,
-                    Err(err) => return Ok(Err(err)),
-                };
-                let result = f(se);
-                // Go `defer terror.Call(restore)`.
-                if let Err(err) = restore(se) {
-                    terror_log(&err);
-                }
-                Ok(result)
-            });
+            let result = s.with_session_context(
+                |sctx: &C| -> std::result::Result<Result<()>, tidb_syssession::SysSessionError> {
+                    let se = TtlSession::new(
+                        SctxRef(sctx.ttl_session_context()),
+                        Box::new(move || proxy.avoid_reuse()),
+                    );
+                    let se: &Session = &se;
+                    let restore = match prepare_session(se) {
+                        Ok(restore) => restore,
+                        Err(err) => return Ok(Err(err)),
+                    };
+                    let result = f(se);
+                    // Go `defer terror.Call(restore)`.
+                    if let Err(err) = restore(se) {
+                        terror_log(&err);
+                    }
+                    Ok(result)
+                },
+            );
             match result {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(err)) => {
@@ -78,17 +85,29 @@ impl<C: SysSessionContext + ?Sized + 'static> SessionPool for SysSessionPool<C> 
 }
 
 /// Go `withSession`.
-pub fn with_session(pool: &dyn SessionPool, f: &mut dyn FnMut(&Session) -> Result<()>) -> Result<()> {
+pub fn with_session(
+    pool: &dyn SessionPool,
+    f: &mut dyn FnMut(&Session) -> Result<()>,
+) -> Result<()> {
     pool.with_session(f)
 }
 
-fn exec(ctx: &tidb_gocontext::Context, se: &Session, sql: &str, args: &[Datum]) -> Result<Vec<Row>> {
-    se.execute_sql(ctx, sql, args).map_err(|err| err.to_string())
+fn exec(
+    ctx: &tidb_gocontext::Context,
+    se: &Session,
+    sql: &str,
+    args: &[Datum],
+) -> Result<Vec<Row>> {
+    se.execute_sql(ctx, sql, args)
+        .map_err(|err| err.to_string())
 }
 
 /// Go `terror.Log(err)`.
 fn terror_log(err: &str) {
-    bg_logger().warn("encountered error", &[Field::new("error", Value::Str(err.to_owned()))]);
+    bg_logger().warn(
+        "encountered error",
+        &[Field::new("error", Value::Str(err.to_owned()))],
+    );
 }
 
 type Restore = Box<dyn FnOnce(&Session) -> Result<()>>;
@@ -120,21 +139,39 @@ impl PreparedSession {
             };
             bg_logger().warn(
                 "fail to restore TTL session variable",
-                &[Field::new("variable", Value::Str(name.to_owned())), Field::new("error", Value::Str(err.clone()))],
+                &[
+                    Field::new("variable", Value::Str(name.to_owned())),
+                    Field::new("error", Value::Str(err.clone())),
+                ],
             );
-            restore_err = Some(multierr_append(restore_err.take(), format!("restore {name}: {err}")));
+            restore_err = Some(multierr_append(
+                restore_err.take(),
+                format!("restore {name}: {err}"),
+            ));
         };
         if self.restore_retry_limit {
-            restore_var("tidb_retry_limit", &format!("set tidb_retry_limit={}", self.original_retry_limit), &[]);
+            restore_var(
+                "tidb_retry_limit",
+                &format!("set tidb_retry_limit={}", self.original_retry_limit),
+                &[],
+            );
         }
         if self.restore_enable_1pc && !self.original_enable_1pc {
             restore_var("tidb_enable_1pc", "set tidb_enable_1pc=OFF", &[]);
         }
         if self.restore_enable_async_commit && !self.original_enable_async_commit {
-            restore_var("tidb_enable_async_commit", "set tidb_enable_async_commit=OFF", &[]);
+            restore_var(
+                "tidb_enable_async_commit",
+                "set tidb_enable_async_commit=OFF",
+                &[],
+            );
         }
         if self.restore_time_zone {
-            restore_var("time_zone", "set @@time_zone=%?", &[str_arg(&self.original_time_zone)]);
+            restore_var(
+                "time_zone",
+                "set @@time_zone=%?",
+                &[str_arg(&self.original_time_zone)],
+            );
         }
         if self.restore_isolation_read_engines {
             restore_var(
@@ -230,12 +267,20 @@ pub fn prepare_session(se: &Session) -> Result<Restore> {
             Err(err) => return prepared.cleanup_on_error(se, err),
         };
         if rows.is_empty() || rows[0].is_empty() {
-            return prepared.cleanup_on_error(se, "failed to get tidb_isolation_read_engines variable".to_owned());
+            return prepared.cleanup_on_error(
+                se,
+                "failed to get tidb_isolation_read_engines variable".to_owned(),
+            );
         }
         prepared.original_isolation_read_engines = rows[0].get_string(0);
 
         prepared.restore_isolation_read_engines = true;
-        if let Err(err) = exec(&background, se, "set tidb_isolation_read_engines='tikv,tiflash,tidb'", &[]) {
+        if let Err(err) = exec(
+            &background,
+            se,
+            "set tidb_isolation_read_engines='tikv,tiflash,tidb'",
+            &[],
+        ) {
             return prepared.cleanup_on_error(se, err);
         }
     }
@@ -252,7 +297,11 @@ pub struct TableSession<'a> {
 }
 
 /// Go `newTableSession`.
-pub fn new_table_session<'a>(se: &'a Session, tbl: &'a PhysicalTable, expire: &GoTime) -> TableSession<'a> {
+pub fn new_table_session<'a>(
+    se: &'a Session,
+    tbl: &'a PhysicalTable,
+    expire: &GoTime,
+) -> TableSession<'a> {
     TableSession {
         session: se,
         tbl,
@@ -275,7 +324,8 @@ pub fn new_scan_session<'a>(
     let orig_internal_sql_scan_user_table = se.get_session_vars().internal_sql_scan_user_table();
     se.get_session_vars().set_internal_sql_scan_user_table(true);
     let restore = move |se: &Session| -> Result<()> {
-        se.get_session_vars().set_internal_sql_scan_user_table(orig_internal_sql_scan_user_table);
+        se.get_session_vars()
+            .set_internal_sql_scan_user_table(orig_internal_sql_scan_user_table);
         let mut err = exec(
             &tidb_gocontext::Context::background(),
             se,
@@ -287,7 +337,12 @@ pub fn new_scan_session<'a>(
             terror_log(err);
             se.avoid_reuse();
         }
-        if let Err(tmp_err) = exec(&tidb_gocontext::Context::background(), se, "set @@tidb_enable_paging=%?", &[Datum::new_int(i64::from(orig_paging))]) {
+        if let Err(tmp_err) = exec(
+            &tidb_gocontext::Context::background(),
+            se,
+            "set @@tidb_enable_paging=%?",
+            &[Datum::new_int(i64::from(orig_paging))],
+        ) {
             err = Some(match err {
                 Some(err) => format!("{err}; {tmp_err}"),
                 None => tmp_err,
@@ -346,7 +401,11 @@ impl TableSession<'_> {
     ) -> (Vec<Row>, bool, Option<String>) {
         tracer.enter_phase(PHASE_OTHER);
         if !tidb_vardef::ENABLE_TTL_JOB.load(std::sync::atomic::Ordering::SeqCst) {
-            return (Vec::new(), false, Some("global TTL job is disabled".to_owned()));
+            return (
+                Vec::new(),
+                false,
+                Some("global TTL job is disabled".to_owned()),
+            );
         }
 
         let mut result = Vec::new();
@@ -360,7 +419,9 @@ impl TableSession<'_> {
                 tracer.enter_phase(PHASE_CHECK_TTL);
                 // We must check the configuration after ExecuteSQL because of MDL and the meta the current transaction used
                 // can only be determined after executed one query.
-                if let Err(validate_err) = validate_ttl_work(ctx, self.session, self.tbl, &self.expire) {
+                if let Err(validate_err) =
+                    validate_ttl_work(ctx, self.session, self.tbl, &self.expire)
+                {
                     should_retry = false;
                     tracer.enter_phase(&restore_phase);
                     return Err(SessionError(format!(
@@ -384,7 +445,12 @@ impl TableSession<'_> {
 }
 
 /// Go `tbl.EvalExpireTime(ctx, se, now)` over a Go `time.Time`.
-pub fn eval_expire_time(ctx: &tidb_gocontext::Context, tbl: &PhysicalTable, se: &Session, now: &GoTime) -> Result<GoTime> {
+pub fn eval_expire_time(
+    ctx: &tidb_gocontext::Context,
+    tbl: &PhysicalTable,
+    se: &Session,
+    now: &GoTime,
+) -> Result<GoTime> {
     let expire = tbl
         .eval_expire_time(ctx, se, &now.instant())
         .map_err(|err| err.to_string())?;
@@ -393,7 +459,12 @@ pub fn eval_expire_time(ctx: &tidb_gocontext::Context, tbl: &PhysicalTable, se: 
 
 /// Go `validateTTLWork`: whether the table's TTL meta still allows the work
 /// that `tbl` and `expire` describe.
-pub fn validate_ttl_work(ctx: &tidb_gocontext::Context, s: &Session, tbl: &PhysicalTable, expire: &GoTime) -> Result<()> {
+pub fn validate_ttl_work(
+    ctx: &tidb_gocontext::Context,
+    s: &Session,
+    tbl: &PhysicalTable,
+    expire: &GoTime,
+) -> Result<()> {
     let new_tbl_info = s
         .session_info_schema()
         .0
@@ -415,8 +486,14 @@ pub fn validate_ttl_work(ctx: &tidb_gocontext::Context, s: &Session, tbl: &Physi
     }
 
     if !tbl.partition.lowercase().is_empty() {
-        let new_name = new_ttl_tbl.partition_def.as_ref().map(|def| def.name.lowercase().to_owned());
-        let old_name = tbl.partition_def.as_ref().map(|def| def.name.lowercase().to_owned());
+        let new_name = new_ttl_tbl
+            .partition_def
+            .as_ref()
+            .map(|def| def.name.lowercase().to_owned());
+        let old_name = tbl
+            .partition_def
+            .as_ref()
+            .map(|def| def.name.lowercase().to_owned());
         if new_name != old_name {
             return Err("partition name changed".to_owned());
         }
@@ -425,7 +502,11 @@ pub fn validate_ttl_work(ctx: &tidb_gocontext::Context, s: &Session, tbl: &Physi
     let ttl_info = |tbl_info: &tidb_model::GoShared<tidb_model::TableInfo>| {
         tbl_info.read().ttl_info.as_ref().map(|ttl| {
             let ttl = ttl.read();
-            (ttl.enable, ttl.interval_expr_str.clone(), ttl.interval_time_unit)
+            (
+                ttl.enable,
+                ttl.interval_expr_str.clone(),
+                ttl.interval_time_unit,
+            )
         })
     };
     let (new_enable, new_expr, new_unit) = ttl_info(&new_ttl_tbl.table_info).unwrap_or_default();
@@ -439,7 +520,10 @@ pub fn validate_ttl_work(ctx: &tidb_gocontext::Context, s: &Session, tbl: &Physi
         return Err("key column count changed".to_owned());
     }
     for (col, new_col) in tbl.key_columns.iter().zip(&new_ttl_tbl.key_columns) {
-        if col.id != new_col.id || col.name.lowercase() != new_col.name.lowercase() || !col.field_type.equal(&new_col.field_type) {
+        if col.id != new_col.id
+            || col.name.lowercase() != new_col.name.lowercase()
+            || !col.field_type.equal(&new_col.field_type)
+        {
             return Err("key column changed".to_owned());
         }
     }
@@ -543,7 +627,9 @@ mod tests {
                     let value = lower
                         .strip_prefix("set tidb_retry_limit=")
                         .ok_or_else(|| format!("unexpected SQL: {sql}"))?;
-                    state.retry_limit = value.parse().map_err(|err: std::num::ParseIntError| err.to_string())?;
+                    state.retry_limit = value
+                        .parse()
+                        .map_err(|err: std::num::ParseIntError| err.to_string())?;
                 }
             }
             Ok(Vec::new())
@@ -572,7 +658,9 @@ mod tests {
         }
         fn isolation_read_engines_are_all(&self) -> bool {
             let engines = self.engines();
-            ["tidb", "tikv", "tiflash"].iter().all(|engine| engines.split(',').any(|e| e.trim() == *engine))
+            ["tidb", "tikv", "tiflash"]
+                .iter()
+                .all(|engine| engines.split(',').any(|e| e.trim() == *engine))
         }
         fn distsql_scan_concurrency(&self) -> i64 {
             15
@@ -609,7 +697,12 @@ mod tests {
         fn get_sql_executor(&self) -> &dyn tidb_sqlexec::SqlExecutor {
             unimplemented!()
         }
-        fn execute_sql(&self, _ctx: &tidb_gocontext::Context, sql: &str, args: &[Datum]) -> tidb_ttl::session::Result<Vec<Row>> {
+        fn execute_sql(
+            &self,
+            _ctx: &tidb_gocontext::Context,
+            sql: &str,
+            args: &[Datum],
+        ) -> tidb_ttl::session::Result<Vec<Row>> {
             let mut state = self.state();
             let rows = Self::apply(&mut state, sql, args).map_err(tidb_ttl::session::SessionError);
             state.executed.push(sql.to_owned());
@@ -618,7 +711,9 @@ mod tests {
             }
             state.seen += 1;
             if state.seen == state.fail_at {
-                return Err(tidb_ttl::session::SessionError("injected session error".to_owned()));
+                return Err(tidb_ttl::session::SessionError(
+                    "injected session error".to_owned(),
+                ));
             }
             rows
         }
@@ -631,7 +726,10 @@ mod tests {
         ) -> tidb_ttl::session::Result<()> {
             unimplemented!()
         }
-        fn global_time_zone(&self, _ctx: &tidb_gocontext::Context) -> tidb_ttl::session::Result<TimeZone> {
+        fn global_time_zone(
+            &self,
+            _ctx: &tidb_gocontext::Context,
+        ) -> tidb_ttl::session::Result<TimeZone> {
             unimplemented!()
         }
         fn kill_stmt(&self) {}
@@ -696,7 +794,9 @@ mod tests {
         ] {
             let se = MockSession::new_prepare("Asia/Shanghai");
             se.fail_after(fail_sql, 1);
-            let err = prepare_session(&se).err().unwrap_or_else(|| panic!("{fail_sql}: setup succeeded"));
+            let err = prepare_session(&se)
+                .err()
+                .unwrap_or_else(|| panic!("{fail_sql}: setup succeeded"));
             assert!(err.contains("injected session error"), "{fail_sql}: {err}");
             assert!(se.state().avoided, "{fail_sql}");
             // The failing statement is applied before its injected error.
@@ -725,7 +825,10 @@ mod tests {
             // Restoration never returns early: all five restore statements run.
             let executed = se.state().executed.clone();
             for sql in restore_sqls {
-                assert!(executed.iter().any(|executed| executed == sql), "{fail_sql}: {sql} not run");
+                assert!(
+                    executed.iter().any(|executed| executed == sql),
+                    "{fail_sql}: {sql} not run"
+                );
             }
             assert_restored(&se, fail_sql);
         }
@@ -746,10 +849,15 @@ mod tests {
             assert_eq!(se.state().internal_sql_scan_user_table, original);
         }
 
-        for fail_sql in ["set @@tidb_distsql_scan_concurrency=1", "set @@tidb_enable_paging=OFF"] {
+        for fail_sql in [
+            "set @@tidb_distsql_scan_concurrency=1",
+            "set @@tidb_enable_paging=OFF",
+        ] {
             let se = MockSession::default();
             se.fail_after(fail_sql, 1);
-            let err = new_scan_session(&ctx, &se, &tbl, &expire).err().unwrap_or_else(|| panic!("{fail_sql}"));
+            let err = new_scan_session(&ctx, &se, &tbl, &expire)
+                .err()
+                .unwrap_or_else(|| panic!("{fail_sql}"));
             assert!(err.contains("injected session error"), "{fail_sql}: {err}");
             assert!(se.state().avoided, "{fail_sql}");
         }
@@ -760,6 +868,10 @@ mod tests {
         let (_, restore) = new_scan_session(&ctx, &se, &tbl, &expire).unwrap();
         assert!(restore(&se).unwrap_err().contains("injected session error"));
         assert!(se.state().avoided);
-        assert!(se.state().executed.iter().any(|sql| sql == "set @@tidb_enable_paging=%?"));
+        assert!(se
+            .state()
+            .executed
+            .iter()
+            .any(|sql| sql == "set @@tidb_enable_paging=%?"));
     }
 }

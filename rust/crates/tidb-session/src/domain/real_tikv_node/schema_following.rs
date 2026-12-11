@@ -57,10 +57,12 @@ pub fn spawn_privilege_watch(
             json_string(&String::from_utf8_lossy(&event.value))
         );
         // Go `decodePrivilegeEvent`, skipping this server's own events.
-        waker.nudge(tidb_domain_core::cluster_privileges::decode_privilege_event(
-            [event.value.as_slice()],
-            server_id(),
-        ));
+        waker.nudge(
+            tidb_domain_core::cluster_privileges::decode_privilege_event(
+                [event.value.as_slice()],
+                server_id(),
+            ),
+        );
     }) {
         Ok(watcher) => Some(watcher),
         Err(error) => {
@@ -82,8 +84,7 @@ pub fn spawn_sysvar_watch(
     let waker = reloader?.waker();
     match etcd?.watch_key(SYSVAR_UPDATE_KEY, 0, move |_event| {
         // Go `LoadSysVarCacheLoop`, woken by the watch.
-        tidb_logutil::bg_logger()
-            .debug("Rebuilding sysvar cache from etcd watch event.", &[]);
+        tidb_logutil::bg_logger().debug("Rebuilding sysvar cache from etcd watch event.", &[]);
         waker.nudge();
     }) {
         Ok(watcher) => Some(watcher),
@@ -110,11 +111,18 @@ fn json_string(value: &str) -> String {
 /// Every table's `(table_id, column_types)` a loaded catalog holds -- exactly
 /// the argument [`load_stats_snapshot_and_loader`] needs to boot-load
 /// statistics for every table this node serves.
-fn stats_targets(catalog: &SessionExtendedInfoSchema) -> Result<Vec<tidb_stats_handle_syncload::real_tikv_stats::StatsTarget>, String> {
+fn stats_targets(
+    catalog: &SessionExtendedInfoSchema,
+) -> Result<Vec<tidb_stats_handle_syncload::real_tikv_stats::StatsTarget>, String> {
     let mut targets = Vec::new();
     for database in catalog.stored_schemas() {
-        for table in catalog.schema_table_infos(database.read().name.original()).map_err(|e| e.to_string())? {
-            targets.extend(tidb_stats_handle_syncload::real_tikv_stats::StatsTarget::for_table(&table.read()));
+        for table in catalog
+            .schema_table_infos(database.read().name.original())
+            .map_err(|e| e.to_string())?
+        {
+            targets.extend(
+                tidb_stats_handle_syncload::real_tikv_stats::StatsTarget::for_table(&table.read()),
+            );
         }
     }
     Ok(targets)
@@ -124,7 +132,9 @@ fn stats_targets(catalog: &SessionExtendedInfoSchema) -> Result<Vec<tidb_stats_h
 /// schema follower. Go's statistics handle does the equivalent on every
 /// cache update: a DDL must not leave a newly added table, or a changed column
 /// type, outside later `mysql.stats_*` reads.
-pub(crate) fn current_stats_targets(catalog: &InfoCache) -> Result<Vec<tidb_stats_handle_syncload::real_tikv_stats::StatsTarget>, String> {
+pub(crate) fn current_stats_targets(
+    catalog: &InfoCache,
+) -> Result<Vec<tidb_stats_handle_syncload::real_tikv_stats::StatsTarget>, String> {
     let current = catalog.get_latest();
     stats_targets(&current)
 }
@@ -132,10 +142,13 @@ pub(crate) fn current_stats_targets(catalog: &InfoCache) -> Result<Vec<tidb_stat
 /// Go starts `loadStatsWorker` for a zero lease using its three-second
 /// fallback, but returns from `UpdateTableStatsLoop` before starting
 /// `asyncLoadHistogram`. Only a positive lease owns that second ticker.
-fn async_stats_load_interval(stats_lease: tidb_domain_core::node_config::StatsLease) -> Option<Duration> {
+fn async_stats_load_interval(
+    stats_lease: tidb_domain_core::node_config::StatsLease,
+) -> Option<Duration> {
     match stats_lease {
         tidb_domain_core::node_config::StatsLease::Positive(interval) => Some(interval),
-        tidb_domain_core::node_config::StatsLease::Disabled | tidb_domain_core::node_config::StatsLease::Zero => None,
+        tidb_domain_core::node_config::StatsLease::Disabled
+        | tidb_domain_core::node_config::StatsLease::Zero => None,
     }
 }
 
@@ -184,41 +197,44 @@ pub fn spawn_node_stats(
     let skip_initial = performance.skip_init_stats;
     // Go `startStatsLoading`: the SQL integration-test runner keeps only the
     // initial load (`initStats`), no periodic refresh.
-    let skip_periodic_refresh = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/skipPeriodicStatsRefresh")
-        .is_some_and(|value| value.as_bool() == Some(true));
-    let (async_loader, async_init) = if let Some(async_interval) =
-        async_stats_load_interval(stats_lease)
-    {
-        let async_shared = Arc::clone(&shared);
-        let async_catalog = Arc::clone(&catalog);
-        let async_pool = Arc::clone(&session_pool);
-        let (loader, init) = AsyncStatsLoader::spawn_waiting_for_init(
-            async_interval,
-            Box::new(move || {
-                let targets = match current_stats_targets(&async_catalog) {
-                    Ok(targets) => targets,
-                    Err(error) => {
-                        tidb_stats_handle_logutil::stats_err_verbose_sample_logger().warn("Load histograms failed", &[crate::domain::zap_error(error)]);
-                        return;
+    let skip_periodic_refresh =
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/skipPeriodicStatsRefresh")
+            .is_some_and(|value| value.as_bool() == Some(true));
+    let (async_loader, async_init) =
+        if let Some(async_interval) = async_stats_load_interval(stats_lease) {
+            let async_shared = Arc::clone(&shared);
+            let async_catalog = Arc::clone(&catalog);
+            let async_pool = Arc::clone(&session_pool);
+            let (loader, init) = AsyncStatsLoader::spawn_waiting_for_init(
+                async_interval,
+                Box::new(move || {
+                    let targets = match current_stats_targets(&async_catalog) {
+                        Ok(targets) => targets,
+                        Err(error) => {
+                            tidb_stats_handle_logutil::stats_err_verbose_sample_logger()
+                                .warn("Load histograms failed", &[crate::domain::zap_error(error)]);
+                            return;
+                        }
+                    };
+                    if let Err(error) =
+                        tidb_stats_handle_syncload::real_tikv_stats::load_needed_histograms(
+                            &tidb_domain_core::sys_session::StatsPool {
+                                session_pool: Some(&async_pool),
+                            },
+                            &targets,
+                            &async_shared,
+                        )
+                    {
+                        // Go `Domain.asyncLoadHistogram`.
+                        tidb_stats_handle_logutil::stats_err_verbose_sample_logger()
+                            .warn("Load histograms failed", &[crate::domain::zap_error(error)]);
                     }
-                };
-                if let Err(error) = tidb_stats_handle_syncload::real_tikv_stats::load_needed_histograms(
-                    &tidb_domain_core::sys_session::StatsPool {
-                        session_pool: Some(&async_pool),
-                    },
-                    &targets,
-                    &async_shared,
-                ) {
-                    // Go `Domain.asyncLoadHistogram`.
-                    tidb_stats_handle_logutil::stats_err_verbose_sample_logger()
-                        .warn("Load histograms failed", &[crate::domain::zap_error(error)]);
-                }
-            }),
-        )?;
-        (loader, Some(init))
-    } else {
-        (AsyncStatsLoader::disabled(), None)
-    };
+                }),
+            )?;
+            (loader, Some(init))
+        } else {
+            (AsyncStatsLoader::disabled(), None)
+        };
     let update_catalog = Arc::clone(&catalog);
     let update_pool = Arc::clone(&session_pool);
     let reloader = StatsReloader::spawn_with_initial_pass_notify(
@@ -279,7 +295,10 @@ pub fn spawn_node_stats(
                     }
                 };
                 if skip_periodic_refresh {
-                    stats_logger.info("periodic stats refresh disabled for SQL integration tests", &[]);
+                    stats_logger.info(
+                        "periodic stats refresh disabled for SQL integration tests",
+                        &[],
+                    );
                 }
                 return result;
             }
@@ -406,7 +425,8 @@ mod tests {
     fn statistics_reload_targets_follow_the_current_catalog() {
         let shared = InfoCache::new(catalog(11, 101));
         assert_eq!(
-            current_stats_targets(&shared).unwrap()
+            current_stats_targets(&shared)
+                .unwrap()
                 .into_iter()
                 .map(|target| {
                     (
@@ -423,7 +443,8 @@ mod tests {
         // 11 with its old type map forever.
         shared.upsert(catalog(22, 202));
         assert_eq!(
-            current_stats_targets(&shared).unwrap()
+            current_stats_targets(&shared)
+                .unwrap()
                 .into_iter()
                 .map(|target| {
                     (

@@ -21,15 +21,15 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Sender, TrySendError, bounded};
-use tidb_pd_client::{EtcdClient, EtcdWatcher};
+use crossbeam_channel::{bounded, Sender, TrySendError};
 use tidb_logutil::bg_logger;
+use tidb_pd_client::{EtcdClient, EtcdWatcher};
 
+use crate::json::{parse, write_json_string, JsonValue};
 use tidb_timer::store::{
     Context, TimerWatchEventNotifier, WatchTimerChan, WatchTimerEvent, WatchTimerEventType,
     WatchTimerResponse,
 };
-use crate::json::{parse, write_json_string, JsonValue};
 use tidb_timer::uuid::new_uuid_hex;
 
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(20);

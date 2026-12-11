@@ -35,9 +35,9 @@ use std::sync::OnceLock;
 use tidb_config::config_tree::config::get_global_keyspace_name;
 use tidb_config_deploymode as deploymode;
 use tidb_config_kerneltype as kerneltype;
+use tidb_log::{Field, Value};
 use tidb_mysql::errors::FormatArg;
 use tidb_terror::TerrorError;
-use tidb_log::{Field, Value};
 
 /// Go `System`: the SYSTEM keyspace name.
 pub const SYSTEM: &str = "SYSTEM";
@@ -241,8 +241,7 @@ impl UsernamePolicy {
         if user_prefix.is_empty() {
             return String::new();
         }
-        strip_username_prefix(username, user_prefix)
-            .map_or_else(String::new, ToOwned::to_owned)
+        strip_username_prefix(username, user_prefix).map_or_else(String::new, ToOwned::to_owned)
     }
 }
 
@@ -252,13 +251,18 @@ mod tests {
 
     #[test]
     fn username_format_counts_exactly_one_ascii_dot() {
-        let policy = UsernamePolicy::Prefix { user_prefix: "ks".into() };
+        let policy = UsernamePolicy::Prefix {
+            user_prefix: "ks".into(),
+        };
         for size in [0, 1, 254, 255, 256, 257, 512] {
             let plain = "a".repeat(size);
             assert!(!policy.validate_username_format(&plain));
             assert!(policy.validate_username_format(&format!("{plain}.")));
             assert!(!policy.validate_username_format(&format!(".{plain}.")));
-            assert_eq!(policy.validate_username_format(&".".repeat(size)), size == 1);
+            assert_eq!(
+                policy.validate_username_format(&".".repeat(size)),
+                size == 1
+            );
         }
         assert!(!policy.validate_username_format("ks．名"));
         assert!(policy.validate_username_format("ks.名"));
@@ -348,7 +352,10 @@ mod tests {
             "[ddl:1468]User name must start with `ks.` (use `ks.user` instead)"
         );
 
-        assert_eq!(policy.get_username_variants("user"), vec!["ks.user".to_owned()]);
+        assert_eq!(
+            policy.get_username_variants("user"),
+            vec!["ks.user".to_owned()]
+        );
         assert!(policy.get_username_variants("ks.user").is_empty());
         assert_eq!(
             policy.get_username_variants("other.user"),

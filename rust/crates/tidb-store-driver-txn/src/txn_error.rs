@@ -23,15 +23,18 @@ use std::fmt;
 
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone};
 use tidb_kv::cluster_storage::DuplicateKeyHint;
+use tidb_kv::{CommonHandle, Handle, IntHandle};
 use tidb_model::{GoShared, TableInfo};
 use tidb_tablecodec::table_key::{decode_key_head, KeyHead, RecordHandle};
-use tidb_tablecodec::{decode_handle_to_datum_map, decode_table_row_to_map, render_index_values_from_columns, INDEX_ID_MASK};
-use tidb_kv::{CommonHandle, Handle, IntHandle};
+use tidb_tablecodec::{
+    decode_handle_to_datum_map, decode_table_row_to_map, render_index_values_from_columns,
+    INDEX_ID_MASK,
+};
 
-use tidb_tablecodec::table_key::{decode_index_key, decode_meta_key, decode_record_key, hex};
 use tidb_kv::driver::transaction_error::{RedactArg, Redaction, WriteConflict, WriteConflictArgs};
 use tidb_kv::TXN_RETRYABLE_MARK;
 use tidb_store_driver_error::driver_error::ConvertedDriverError;
+use tidb_tablecodec::table_key::{decode_index_key, decode_meta_key, decode_record_key, hex};
 
 /// Retryable transaction failure exposed by the TiDB KV driver boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -58,7 +61,11 @@ impl TransactionError {
             "Write conflict, {} {TXN_RETRYABLE_MARK}",
             write_conflict_detail(&conflict, redaction)
         ));
-        Self::WriteConflict { conflict, redaction, error }
+        Self::WriteConflict {
+            conflict,
+            redaction,
+            error,
+        }
     }
 }
 
@@ -175,7 +182,10 @@ pub fn write_conflict_detail(conflict: &WriteConflict, redaction: Redaction) -> 
 
 /// Go `newWriteConflictError(conflict)`'s arguments under `redaction`.
 #[must_use]
-pub fn new_write_conflict_args(conflict: &WriteConflict, redaction: Redaction) -> WriteConflictArgs {
+pub fn new_write_conflict_args(
+    conflict: &WriteConflict,
+    redaction: Redaction,
+) -> WriteConflictArgs {
     let (key_table_id, key_rest) = pretty_write_conflict_key(&conflict.key);
     let (primary_table_id, primary_rest) = pretty_write_conflict_key(&conflict.primary);
     let key_rest = format!("{key_rest}, originalKey={}, primary=", hex(&conflict.key));
@@ -198,9 +208,14 @@ pub fn new_write_conflict_args(conflict: &WriteConflict, redaction: Redaction) -
 /// Go `newWriteConflictError`'s fields of TiKV's `WriteConflict`, its
 /// reason by name.
 #[must_use]
-pub fn write_conflict_from_proto(conflict: &tikv_client::proto::kvrpcpb::WriteConflict) -> WriteConflict {
+pub fn write_conflict_from_proto(
+    conflict: &tikv_client::proto::kvrpcpb::WriteConflict,
+) -> WriteConflict {
     let reason = tikv_client::proto::kvrpcpb::write_conflict::Reason::try_from(conflict.reason)
-        .map_or_else(|_| conflict.reason.to_string(), |reason| reason.as_str_name().to_owned());
+        .map_or_else(
+            |_| conflict.reason.to_string(),
+            |reason| reason.as_str_name().to_owned(),
+        );
     WriteConflict {
         start_ts: conflict.start_ts,
         conflict_ts: conflict.conflict_ts,
@@ -213,7 +228,9 @@ pub fn write_conflict_from_proto(conflict: &tikv_client::proto::kvrpcpb::WriteCo
 
 /// Go `extractKeyErr`, keys redacted as the process's redaction mode says.
 #[must_use]
-pub fn extract_key_err(error: Box<dyn std::error::Error + Send + Sync>) -> Box<dyn std::error::Error + Send + Sync> {
+pub fn extract_key_err(
+    error: Box<dyn std::error::Error + Send + Sync>,
+) -> Box<dyn std::error::Error + Send + Sync> {
     extract_key_err_with_redaction(error, Redaction::current())
 }
 
@@ -230,7 +247,9 @@ pub fn extract_key_err_with_redaction(
         e.downcast_ref::<tikv_client::error::SharedLockLostError>()
             .map(|lost| &lost.shared_lock_lost)
             .or_else(|| match e.downcast_ref::<tikv_client::Error>() {
-                Some(tikv_client::Error::KeyError(key_error)) => key_error.shared_lock_lost.as_ref(),
+                Some(tikv_client::Error::KeyError(key_error)) => {
+                    key_error.shared_lock_lost.as_ref()
+                }
                 _ => None,
             })
     });
@@ -255,22 +274,29 @@ pub fn extract_key_err_with_redaction(
     if let Some(upgrade) = tikv_client::error::chain(source)
         .find_map(|e| e.downcast_ref::<tikv_client::error::LockUpgradeConflictError>())
     {
-        return Box::new(tikv_client::Error::Deadlock(tikv_client::error::DeadlockError {
-            deadlock: tikv_client::proto::kvrpcpb::Deadlock {
-                lock_ts: upgrade.conflict.owner_start_ts,
-                lock_key: upgrade.conflict.key.clone(),
-                ..Default::default()
+        return Box::new(tikv_client::Error::Deadlock(
+            tikv_client::error::DeadlockError {
+                deadlock: tikv_client::proto::kvrpcpb::Deadlock {
+                    lock_ts: upgrade.conflict.owner_start_ts,
+                    lock_key: upgrade.conflict.key.clone(),
+                    ..Default::default()
+                },
+                is_retryable: false,
             },
-            is_retryable: false,
-        }));
+        ));
     }
     if let Some(retryable) = tikv_client::error::chain(source)
         .find_map(|e| e.downcast_ref::<tikv_client::error::RetryableError>())
     {
         let not_found_detail = pretty_lock_not_found_key(&retryable.message);
-        return Box::new(tidb_kv::ERR_TXN_RETRYABLE.gen_with_stack_by_args(&[
-            format!("{} {not_found_detail}", retryable.message).as_str().into(),
-        ]));
+        return Box::new(
+            tidb_kv::ERR_TXN_RETRYABLE.gen_with_stack_by_args(&[format!(
+                "{} {not_found_detail}",
+                retryable.message
+            )
+            .as_str()
+            .into()]),
+        );
     }
     match tidb_store_driver_error::driver_error::to_tidb_err(source) {
         ConvertedDriverError::Terror(converted) => Box::new(converted),
@@ -280,14 +306,21 @@ pub fn extract_key_err_with_redaction(
 
 /// Go `genKeyExistsError`: the fallback when the key's columns cannot be
 /// extracted for `kv.GenKeyExistsErr`. Returns `ErrKeyExists`'s arguments.
-fn gen_key_exists_error(name: &str, value: String, error: Option<&dyn fmt::Display>) -> DuplicateKeyHint {
+fn gen_key_exists_error(
+    name: &str,
+    value: String,
+    error: Option<&dyn fmt::Display>,
+) -> DuplicateKeyHint {
     if let Some(error) = error {
         tidb_logutil::bg_logger().info(
             "extractKeyExistsErr meets error",
             &[tidb_logutil::zap_error(error)],
         );
     }
-    DuplicateKeyHint { value, key: name.to_owned() }
+    DuplicateKeyHint {
+        value,
+        key: name.to_owned(),
+    }
 }
 
 /// Go `kv.GenKeyExistsErr`'s arguments: the key columns joined by `-`.
@@ -310,7 +343,9 @@ pub fn extract_key_exists_err(
     let (table_id, index_id) = match decode_key_head(key) {
         Ok(KeyHead::Record { table_id }) => (table_id, None),
         Ok(KeyHead::Index { table_id, index_id }) => (table_id, Some(index_id & INDEX_ID_MASK)),
-        Err(error) => return gen_key_exists_error("UNKNOWN", hex(key), Some(&format!("{error:?}"))),
+        Err(error) => {
+            return gen_key_exists_error("UNKNOWN", hex(key), Some(&format!("{error:?}")))
+        }
     };
     let Some(tbl_info) = table_info(table_id) else {
         return gen_key_exists_error("UNKNOWN", hex(key), Some(&"cannot find table info"));
@@ -325,7 +360,11 @@ pub fn extract_key_exists_err(
 /// Go `ExtractKeyExistsErrFromHandle`: `ErrKeyExists`'s arguments for a
 /// record key.
 #[must_use]
-pub fn extract_key_exists_err_from_handle(key: &[u8], value: &[u8], tbl_info: &TableInfo) -> DuplicateKeyHint {
+pub fn extract_key_exists_err_from_handle(
+    key: &[u8],
+    value: &[u8],
+    tbl_info: &TableInfo,
+) -> DuplicateKeyHint {
     let name = format!("{}.PRIMARY", tbl_info.name.original());
     let handle = match decode_record_key(key) {
         Ok((_, RecordHandle::Int(handle))) => Handle::Int(IntHandle::new(handle)),
@@ -333,7 +372,9 @@ pub fn extract_key_exists_err_from_handle(key: &[u8], value: &[u8], tbl_info: &T
             Ok(handle) => Handle::Common(handle),
             Err(error) => return gen_key_exists_error(&name, hex(key), Some(&error)),
         },
-        Ok((_, other)) => return gen_key_exists_error(&name, hex(key), Some(&format!("{other:?}"))),
+        Ok((_, other)) => {
+            return gen_key_exists_error(&name, hex(key), Some(&format!("{other:?}")))
+        }
         Err(error) => return gen_key_exists_error(&name, hex(key), Some(&format!("{error:?}"))),
     };
 
@@ -367,29 +408,49 @@ pub fn extract_key_exists_err_from_handle(key: &[u8], value: &[u8], tbl_info: &T
     let handle_col_ids: Vec<i64> = idx_info
         .columns
         .iter_deref()
-        .map(|col| tbl_info.columns.get(col.read().offset as usize).expect("index column offset").read().id)
+        .map(|col| {
+            tbl_info
+                .columns
+                .get(col.read().offset as usize)
+                .expect("index column offset")
+                .read()
+                .id
+        })
         .collect();
 
     let local = SessionTimeZone::Local;
     let mut row = match decode_table_row_to_map(value, &cols, Some(&local)) {
         Ok(row) => row,
-        Err(error) => return gen_key_exists_error(&name, handle.to_string(), Some(&format!("{error:?}"))),
+        Err(error) => {
+            return gen_key_exists_error(&name, handle.to_string(), Some(&format!("{error:?}")))
+        }
     };
-    if let Err(error) = decode_handle_to_datum_map(Some(&handle), &handle_col_ids, &cols, Some(&local), &mut row) {
+    if let Err(error) = decode_handle_to_datum_map(
+        Some(&handle),
+        &handle_col_ids,
+        &cols,
+        Some(&local),
+        &mut row,
+    ) {
         return gen_key_exists_error(&name, handle.to_string(), Some(&format!("{error:?}")));
     }
 
     let mut value_str = Vec::with_capacity(row.len());
     for col in idx_info.columns.iter_deref() {
         let col = col.read();
-        let column = tbl_info.columns.get(col.offset as usize).expect("index column offset");
+        let column = tbl_info
+            .columns
+            .get(col.offset as usize)
+            .expect("index column offset");
         let column = column.read();
         let Some(d) = row.get(&column.id) else {
             return gen_key_exists_error(&name, hex(key), Some(&"missing handle column"));
         };
         let mut str = match d.sql_bytes() {
             Ok(str) => str,
-            Err(error) => return gen_key_exists_error(&name, hex(key), Some(&format!("{error:?}"))),
+            Err(error) => {
+                return gen_key_exists_error(&name, hex(key), Some(&format!("{error:?}")))
+            }
         };
         if col.length > 0 && str.len() > col.length as usize {
             str.truncate(col.length as usize);
@@ -435,7 +496,11 @@ pub fn extract_key_exists_err_from_index(
         key,
         value,
     ) {
-        Ok(values) => gen_key_exists_error(&name, String::from_utf8_lossy(&values.join(&b'-')).into_owned(), None),
+        Ok(values) => gen_key_exists_error(
+            &name,
+            String::from_utf8_lossy(&values.join(&b'-')).into_owned(),
+            None,
+        ),
         Err(error) => gen_key_exists_error(&name, hex(key), Some(&format!("{error:?}"))),
     }
 }
@@ -450,7 +515,10 @@ fn build_rowcodec_col_info_for_index_columns(
         .iter_deref()
         .map(|idx_col| {
             let idx_col = idx_col.read();
-            let col = tbl_info.columns.get(idx_col.offset as usize).expect("index column offset");
+            let col = tbl_info
+                .columns
+                .get(idx_col.offset as usize)
+                .expect("index column offset");
             let col = col.read();
             let ft = tidb_model::get_idx_changing_field_type(&idx_col, &col).clone();
             tidb_rowcodec::ColumnInfo {

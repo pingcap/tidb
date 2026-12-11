@@ -67,13 +67,26 @@ impl MViewExecutionSessionVars {
     #[must_use]
     pub fn capture(get: impl Fn(&str) -> Option<String>) -> Self {
         let int = |name: &str, default: i64| {
-            get(name).map_or(default, |value| crate::varsutil::tidb_opt_int64(&value, default))
+            get(name).map_or(default, |value| {
+                crate::varsutil::tidb_opt_int64(&value, default)
+            })
         };
-        let on = |name: &str, default: bool| get(name).map_or(default, |value| tidb_vardef::option_values::tidb_opt_on(&value));
+        let on = |name: &str, default: bool| {
+            get(name).map_or(default, |value| {
+                tidb_vardef::option_values::tidb_opt_on(&value)
+            })
+        };
         Self {
-            maintain_mem_quota: int(tidb_vars::TIDB_MVIEW_MAINTAIN_MEM_QUOTA, defaults::DEF_TIDB_MVIEW_MAINTAIN_MEM_QUOTA),
-            isolation_read_engines: get(tidb_vars::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES).unwrap_or_default(),
-            tiflash_max_threads: int(tidb_vars::TIDB_MAX_TIFLASH_THREADS, defaults::DEF_TIFLASH_MAX_THREADS),
+            maintain_mem_quota: int(
+                tidb_vars::TIDB_MVIEW_MAINTAIN_MEM_QUOTA,
+                defaults::DEF_TIDB_MVIEW_MAINTAIN_MEM_QUOTA,
+            ),
+            isolation_read_engines: get(tidb_vars::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES)
+                .unwrap_or_default(),
+            tiflash_max_threads: int(
+                tidb_vars::TIDB_MAX_TIFLASH_THREADS,
+                defaults::DEF_TIFLASH_MAX_THREADS,
+            ),
             tiflash_max_bytes_before_ext_join: int(
                 tidb_vars::TIDB_MAX_BYTES_BEFORE_TIFLASH_EXTERNAL_JOIN,
                 defaults::DEF_TIFLASH_MAX_BYTES_BEFORE_EXTERNAL_JOIN,
@@ -102,7 +115,10 @@ impl MViewExecutionSessionVars {
                 defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE,
             ))
             .unwrap_or_default(),
-            import_threads: int(tidb_vars::TIDB_MVIEW_MAINTAIN_IMPORT_THREADS, defaults::DEF_TIDB_MVIEW_MAINTAIN_IMPORT_THREADS),
+            import_threads: int(
+                tidb_vars::TIDB_MVIEW_MAINTAIN_IMPORT_THREADS,
+                defaults::DEF_TIDB_MVIEW_MAINTAIN_IMPORT_THREADS,
+            ),
             import_disk_quota: get(tidb_vars::TIDB_MVIEW_MAINTAIN_IMPORT_DISK_QUOTA)
                 .unwrap_or_else(|| defaults::DEF_TIDB_MVIEW_MAINTAIN_IMPORT_DISK_QUOTA.to_owned()),
             track_aggregate_memory_usage: on(
@@ -124,7 +140,9 @@ impl MViewExecutionSessionVars {
     pub fn capture_applied(get: impl Fn(&str) -> Option<String>) -> Self {
         Self::capture(|name| match name {
             tidb_vars::TIDB_MVIEW_MAINTAIN_MEM_QUOTA => get(tidb_vars::TIDB_MEM_QUOTA_QUERY),
-            tidb_vars::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES => get(tidb_vars::TIDB_ISOLATION_READ_ENGINES),
+            tidb_vars::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES => {
+                get(tidb_vars::TIDB_ISOLATION_READ_ENGINES)
+            }
             other => get(other),
         })
     }
@@ -140,13 +158,19 @@ impl MViewExecutionSessionVars {
         maintain_isolation_read_engines_var_name: &'static str,
     ) -> Vec<MViewExecutionSessionVarAssignment> {
         let on_off = |value: bool| if value { "ON" } else { "OFF" }.to_owned();
-        let assignment = |name: &'static str, value: String, failure_message: &'static str| MViewExecutionSessionVarAssignment {
-            name,
-            value,
-            failure_message,
+        let assignment = |name: &'static str, value: String, failure_message: &'static str| {
+            MViewExecutionSessionVarAssignment {
+                name,
+                value,
+                failure_message,
+            }
         };
         vec![
-            assignment(maintain_mem_quota_var_name, self.maintain_mem_quota.to_string(), "mv execution: failed to apply maintain mem quota"),
+            assignment(
+                maintain_mem_quota_var_name,
+                self.maintain_mem_quota.to_string(),
+                "mv execution: failed to apply maintain mem quota",
+            ),
             assignment(
                 maintain_isolation_read_engines_var_name,
                 self.isolation_read_engines.clone(),
@@ -179,7 +203,12 @@ impl MViewExecutionSessionVars {
             ),
             assignment(
                 tidb_vars::TIFLASH_QUERY_SPILL_RATIO,
-                tidb_goruntime::go_strconv::format_float(self.tiflash_query_spill_ratio, b'f', -1, 64),
+                tidb_goruntime::go_strconv::format_float(
+                    self.tiflash_query_spill_ratio,
+                    b'f',
+                    -1,
+                    64,
+                ),
                 "mv execution: failed to apply tiflash_query_spill_ratio",
             ),
             assignment(
@@ -219,10 +248,13 @@ impl MViewExecutionSessionVars {
     /// the job's `SessionVars` that carry these settings.
     #[must_use]
     pub fn job_system_vars(&self) -> Vec<(&'static str, String)> {
-        self.assignments(tidb_vars::TIDB_MVIEW_MAINTAIN_MEM_QUOTA, tidb_vars::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES)
-            .into_iter()
-            .map(|assignment| (assignment.name, assignment.value))
-            .collect()
+        self.assignments(
+            tidb_vars::TIDB_MVIEW_MAINTAIN_MEM_QUOTA,
+            tidb_vars::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES,
+        )
+        .into_iter()
+        .map(|assignment| (assignment.name, assignment.value))
+        .collect()
     }
 }
 
@@ -242,7 +274,9 @@ pub fn capture_m_view_execution_session_vars(vars: &SessionVars) -> MViewExecuti
 
 /// Go master `CaptureAppliedMViewExecutionSessionVars`.
 #[must_use]
-pub fn capture_applied_m_view_execution_session_vars(vars: &SessionVars) -> MViewExecutionSessionVars {
+pub fn capture_applied_m_view_execution_session_vars(
+    vars: &SessionVars,
+) -> MViewExecutionSessionVars {
     MViewExecutionSessionVars::capture_applied(|name| vars.get_system(name).ok())
 }
 
@@ -295,25 +329,35 @@ pub fn apply_m_view_execution_session_vars_with_config(
     target: &MViewExecutionSessionVars,
     cfg: MViewExecutionSessionVarsApplyConfig,
 ) -> Result<MViewExecutionSessionVarsRestore, VarError> {
-    let capture_applied = cfg.capture_applied_vars.unwrap_or(capture_m_view_execution_session_vars);
+    let capture_applied = cfg
+        .capture_applied_vars
+        .unwrap_or(capture_m_view_execution_session_vars);
     let maintain_mem_quota_var_name = if cfg.maintain_mem_quota_var_name.is_empty() {
         tidb_vars::TIDB_MVIEW_MAINTAIN_MEM_QUOTA
     } else {
         cfg.maintain_mem_quota_var_name
     };
-    let maintain_isolation_read_engines_var_name = if cfg.maintain_isolation_read_engines_var_name.is_empty() {
-        tidb_vars::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES
-    } else {
-        cfg.maintain_isolation_read_engines_var_name
-    };
+    let maintain_isolation_read_engines_var_name =
+        if cfg.maintain_isolation_read_engines_var_name.is_empty() {
+            tidb_vars::TIDB_MVIEW_MAINTAIN_ISOLATION_READ_ENGINES
+        } else {
+            cfg.maintain_isolation_read_engines_var_name
+        };
 
     // "Always call SetSystemVar to synchronize the session-variable cache
     // used by EncodeStates, even when the fields already match."
     let origin = capture_applied(vars);
-    for assignment in target.assignments(maintain_mem_quota_var_name, maintain_isolation_read_engines_var_name) {
-        let mut error = cfg.inject_apply_error.and_then(|inject| inject(assignment.name));
+    for assignment in target.assignments(
+        maintain_mem_quota_var_name,
+        maintain_isolation_read_engines_var_name,
+    ) {
+        let mut error = cfg
+            .inject_apply_error
+            .and_then(|inject| inject(assignment.name));
         if error.is_none() {
-            error = vars.set_system_var(assignment.name, assignment.value.clone()).err();
+            error = vars
+                .set_system_var(assignment.name, assignment.value.clone())
+                .err();
         }
         let Some(error) = error else { continue };
         if !cfg.best_effort {
@@ -352,8 +396,14 @@ fn restore_m_view_execution_session_vars(
     maintain_isolation_read_engines_var_name: &'static str,
     on_restore_error: Option<fn(&str, &str, &str, &VarError)>,
 ) {
-    let origin_assignments = origin.assignments(maintain_mem_quota_var_name, maintain_isolation_read_engines_var_name);
-    let current_assignments = current.assignments(maintain_mem_quota_var_name, maintain_isolation_read_engines_var_name);
+    let origin_assignments = origin.assignments(
+        maintain_mem_quota_var_name,
+        maintain_isolation_read_engines_var_name,
+    );
+    let current_assignments = current.assignments(
+        maintain_mem_quota_var_name,
+        maintain_isolation_read_engines_var_name,
+    );
     for (assignment, current) in origin_assignments.iter().zip(&current_assignments) {
         if let Err(error) = vars.set_system_var(assignment.name, assignment.value.clone()) {
             if let Some(on_restore_error) = on_restore_error {

@@ -20,7 +20,10 @@ use tidb_ast::AlterTableAction;
 use tidb_sqlescape::SqlArg;
 
 /// Go `isValidMaterializedViewLogBaseTable`.
-pub(crate) fn is_valid_materialized_view_log_base_table(schema_lower_name: &str, table: &TableInfo) -> bool {
+pub(crate) fn is_valid_materialized_view_log_base_table(
+    schema_lower_name: &str,
+    table: &TableInfo,
+) -> bool {
     if tidb_metadef::is_mem_or_sys_db(schema_lower_name)
         || table.is_view()
         || table.is_sequence()
@@ -31,7 +34,13 @@ pub(crate) fn is_valid_materialized_view_log_base_table(schema_lower_name: &str,
         return false;
     }
     match &table.materialized_view {
-        Some(mview) => table.state == SchemaState::PUBLIC && tidb_model::table::MaterializedViewInfo::get_init_build_state(Some(&mview.read())).is_ready(),
+        Some(mview) => {
+            table.state == SchemaState::PUBLIC
+                && tidb_model::table::MaterializedViewInfo::get_init_build_state(Some(
+                    &mview.read(),
+                ))
+                .is_ready()
+        }
         None => true,
     }
 }
@@ -39,12 +48,15 @@ pub(crate) fn is_valid_materialized_view_log_base_table(schema_lower_name: &str,
 /// Go `errUnsupportedMaterializedViewOnPartitionTable`.
 pub(crate) fn err_unsupported_materialized_view_on_partition_table(op: &str) -> DdlPlanError {
     DdlPlanError::from(
-        tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[format!("{op} on partition table").into()]),
+        tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
+            .gen_with_stack_by_args(&[format!("{op} on partition table").into()]),
     )
 }
 
 fn unsupported(message: String) -> tidb_terror::MysqlError {
-    tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[message.into()]))
+    tidb_terror::MysqlError::from_terror(
+        &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[message.into()]),
+    )
 }
 
 /// Go master `checkProtectedMaterializedViewShadowConstraint` for a statement
@@ -66,7 +78,9 @@ pub(crate) fn check_protected_materialized_view_shadow_constraint(
             "DROP TABLE on materialized view shadow table younger than 7 days or with an invalid creation timestamp".to_owned(),
         ));
     }
-    Err(unsupported(format!("{op} on materialized view shadow table")))
+    Err(unsupported(format!(
+        "{op} on materialized view shadow table"
+    )))
 }
 
 /// Go master `mviewShadowTableRetention`.
@@ -74,7 +88,10 @@ const MVIEW_SHADOW_TABLE_RETENTION: chrono::Duration = chrono::Duration::days(7)
 
 /// Go master `isMaterializedViewShadowTableExpired`: "Generated shadow names
 /// are __mv_shadow_<mviewID>_<UnixNano>."
-fn is_materialized_view_shadow_table_expired(name: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+fn is_materialized_view_shadow_table_expired(
+    name: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
     let Some(suffix) = name.strip_prefix(tidb_mviewutil::SHADOW_TABLE_PREFIX) else {
         return false;
     };
@@ -84,7 +101,9 @@ fn is_materialized_view_shadow_table_expired(name: &str, now: chrono::DateTime<c
     let Some(cutoff) = (now - MVIEW_SHADOW_TABLE_RETENTION).timestamp_nanos_opt() else {
         return false;
     };
-    timestamp.parse::<i64>().is_ok_and(|created| created > 0 && created <= cutoff)
+    timestamp
+        .parse::<i64>()
+        .is_ok_and(|created| created > 0 && created <= cutoff)
 }
 
 /// Go master `checkMaterializedViewGroupKeyIndexConstraints`: "Additional
@@ -99,13 +118,19 @@ pub(crate) fn check_materialized_view_group_key_index_constraints(
         return Ok(());
     }
     let lower = tidb_hack::go_to_lower(index_name);
-    let name = if let Some(index) = table.indices.iter_deref().find(|index| index.read().name.lowercase() == lower) {
+    let name = if let Some(index) = table
+        .indices
+        .iter_deref()
+        .find(|index| index.read().name.lowercase() == lower)
+    {
         let index = index.read();
         if !index.unique && !index.primary {
             return Ok(());
         }
         index.name.original().to_owned()
-    } else if table.pk_is_handle && lower == tidb_hack::go_to_lower(tidb_mysql::consts::PrimaryKeyName) {
+    } else if table.pk_is_handle
+        && lower == tidb_hack::go_to_lower(tidb_mysql::consts::PrimaryKeyName)
+    {
         tidb_mysql::consts::PrimaryKeyName.to_owned()
     } else {
         return Ok(());
@@ -119,7 +144,10 @@ pub(crate) fn check_materialized_view_group_key_index_constraints(
 /// Go master `checkTableMaterializedViewConstraints`: DROP / TRUNCATE /
 /// RENAME TABLE refuse a log, a materialized view, a shadow table, and a base
 /// table with dependents.
-pub(crate) fn check_table_materialized_view_constraints(table: &TableInfo, op: &str) -> Result<(), tidb_terror::MysqlError> {
+pub(crate) fn check_table_materialized_view_constraints(
+    table: &TableInfo,
+    op: &str,
+) -> Result<(), tidb_terror::MysqlError> {
     if table.materialized_view_log.is_some() {
         return Err(unsupported(format!("{op} on materialized view log table")));
     }
@@ -130,10 +158,14 @@ pub(crate) fn check_table_materialized_view_constraints(table: &TableInfo, op: &
     if let Some(base) = &table.materialized_view_base {
         let base = base.read();
         if !base.mview_ids.is_empty() {
-            return Err(unsupported(format!("{op} on base table with materialized view dependencies")));
+            return Err(unsupported(format!(
+                "{op} on base table with materialized view dependencies"
+            )));
         }
         if base.mlog_id != 0 {
-            return Err(unsupported(format!("{op} on base table with materialized view log")));
+            return Err(unsupported(format!(
+                "{op} on base table with materialized view log"
+            )));
         }
     }
     Ok(())
@@ -177,14 +209,20 @@ pub(crate) fn materialized_view_log_involving_schema_info(
         table: mlog.name.lowercase().to_owned().into(),
         ..tidb_model::InvolvingSchemaInfo::default()
     }];
-    involving.extend(materialized_view_log_base_involving_schema_info(catalog, schema_name, mlog));
+    involving.extend(materialized_view_log_base_involving_schema_info(
+        catalog,
+        schema_name,
+        mlog,
+    ));
     involving
 }
 
-
 /// Go master `isColumnCommentOnlyChange`: `reflect.DeepEqual` of the two
 /// columns once the comments agree, compared through their stored form.
-fn is_column_comment_only_change(old: &tidb_model::ColumnInfo, new: &tidb_model::ColumnInfo) -> bool {
+fn is_column_comment_only_change(
+    old: &tidb_model::ColumnInfo,
+    new: &tidb_model::ColumnInfo,
+) -> bool {
     let mut new = new.clone_like_go();
     new.comment = old.comment.clone();
     serde_json::to_value(old).ok() == serde_json::to_value(&new).ok()
@@ -244,21 +282,35 @@ pub(crate) fn validate_materialized_view_nesting_depth<E>(
         let mut depth = 1;
         for base_table_id in base_table_ids {
             let base_table = get_table(base_table_id)?;
-            let base_depth = source_depth(&base_table, remaining_depth - 1, depths, get_table, depth_exceeded)?;
+            let base_depth = source_depth(
+                &base_table,
+                remaining_depth - 1,
+                depths,
+                get_table,
+                depth_exceeded,
+            )?;
             depth = depth.max(base_depth + 1);
         }
         depths.insert(table.id, depth);
         Ok(depth)
     }
-    source_depth(source, MAX_MATERIALIZED_VIEW_NESTING_DEPTH - 1, &mut std::collections::HashMap::new(), get_table, depth_exceeded)
-        .map(|_| ())
+    source_depth(
+        source,
+        MAX_MATERIALIZED_VIEW_NESTING_DEPTH - 1,
+        &mut std::collections::HashMap::new(),
+        get_table,
+        depth_exceeded,
+    )
+    .map(|_| ())
 }
 
 /// Go master's nesting-depth error.
 pub(crate) fn materialized_view_nesting_depth_exceeded() -> tidb_terror::MysqlError {
-    tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(format!(
+    tidb_terror::MysqlError::from_terror(
+        &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(format!(
         "materialized view nesting depth exceeds maximum of {MAX_MATERIALIZED_VIEW_NESTING_DEPTH}"
-    )))
+    )),
+    )
 }
 
 /// Go master `validateMaterializedViewSourceState`: "Public physical tables
@@ -274,28 +326,36 @@ pub(crate) fn validate_materialized_view_source_state(
         || source.materialized_view_shadow.is_some()
         || source.materialized_view_log.is_some()
     {
-        return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
-            schema_name.to_owned().into(),
-            source.name.original().to_owned().into(),
-            "BASE TABLE".into(),
-        ])));
+        return Err(tidb_terror::MysqlError::from_terror(
+            &tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
+                schema_name.to_owned().into(),
+                source.name.original().to_owned().into(),
+                "BASE TABLE".into(),
+            ]),
+        ));
     }
     if source.state != SchemaState::PUBLIC {
-        return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack(format!(
-            "source object {} is not in public, but {}",
-            source.name.original(),
-            source.state
-        ))));
+        return Err(tidb_terror::MysqlError::from_terror(
+            &tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack(format!(
+                "source object {} is not in public, but {}",
+                source.name.original(),
+                source.state
+            )),
+        ));
     }
     if source.get_partition_info().is_some() {
-        return Err(unsupported("CREATE MATERIALIZED VIEW on partition table".to_owned()));
+        return Err(unsupported(
+            "CREATE MATERIALIZED VIEW on partition table".to_owned(),
+        ));
     }
     if let Some(info) = &source.materialized_view {
-        let state = tidb_model::table::MaterializedViewInfo::get_init_build_state(Some(&info.read()));
+        let state =
+            tidb_model::table::MaterializedViewInfo::get_init_build_state(Some(&info.read()));
         if !state.is_ready() {
-            return Err(invalid_ddl_job(
-                state.access_error_message(&format!("{schema_name}.{}", source.name.original())),
-            ));
+            return Err(invalid_ddl_job(state.access_error_message(&format!(
+                "{schema_name}.{}",
+                source.name.original()
+            ))));
         }
     }
     Ok(())
@@ -307,14 +367,22 @@ pub(crate) fn validate_materialized_view_source_mlog(
     source: &TableInfo,
     mlog: &TableInfo,
 ) -> Result<(), tidb_terror::MysqlError> {
-    let mlog_id = source.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+    let mlog_id = source
+        .materialized_view_base
+        .as_ref()
+        .map_or(0, |base| base.read().mlog_id);
     if mlog_id == 0 {
         return Err(tidb_terror::MysqlError::unknown(format!(
             "materialized view log does not exist for source object {schema_name}.{}",
             source.name.original()
         )));
     }
-    if mlog.id != mlog_id || mlog.materialized_view_log.as_ref().is_none_or(|log| log.read().base_table_id != source.id) {
+    if mlog.id != mlog_id
+        || mlog
+            .materialized_view_log
+            .as_ref()
+            .is_none_or(|log| log.read().base_table_id != source.id)
+    {
         return Err(tidb_terror::MysqlError::unknown(format!(
             "table {} is not a materialized view log for source object {schema_name}.{}",
             mlog.name.original(),
@@ -322,17 +390,21 @@ pub(crate) fn validate_materialized_view_source_mlog(
         )));
     }
     if mlog.state != SchemaState::PUBLIC {
-        return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack(format!(
-            "materialized view log {} is not in public, but {}",
-            mlog.name.original(),
-            mlog.state
-        ))));
+        return Err(tidb_terror::MysqlError::from_terror(
+            &tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack(format!(
+                "materialized view log {} is not in public, but {}",
+                mlog.name.original(),
+                mlog.state
+            )),
+        ));
     }
     Ok(())
 }
 
 fn invalid_ddl_job(message: impl Into<String>) -> tidb_terror::MysqlError {
-    tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[message.into().into()]))
+    tidb_terror::MysqlError::from_terror(
+        &tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[message.into().into()]),
+    )
 }
 
 /// Go master `validateMaterializedViewLogInfoForModifyColumn`.
@@ -340,8 +412,14 @@ fn validate_materialized_view_log_info_for_modify_column(
     base: &TableInfo,
     mlog: &TableInfo,
 ) -> Result<(), tidb_terror::MysqlError> {
-    if mlog.materialized_view_log.as_ref().is_none_or(|log| log.read().base_table_id != base.id) {
-        return Err(invalid_ddl_job("modify column: invalid materialized view log metadata"));
+    if mlog
+        .materialized_view_log
+        .as_ref()
+        .is_none_or(|log| log.read().base_table_id != base.id)
+    {
+        return Err(invalid_ddl_job(
+            "modify column: invalid materialized view log metadata",
+        ));
     }
     Ok(())
 }
@@ -352,10 +430,12 @@ fn tracked_materialized_view_log_column_for_modify_column(
     mlog: &TableInfo,
     column: &str,
 ) -> Result<Option<GoShared<tidb_model::ColumnInfo>>, tidb_terror::MysqlError> {
-    let tracked = mlog
-        .materialized_view_log
-        .as_ref()
-        .is_some_and(|log| log.read().columns.iter().any(|tracked| tracked.lowercase() == column));
+    let tracked = mlog.materialized_view_log.as_ref().is_some_and(|log| {
+        log.read()
+            .columns
+            .iter()
+            .any(|tracked| tracked.lowercase() == column)
+    });
     if !tracked {
         return Ok(None);
     }
@@ -374,7 +454,11 @@ fn validate_materialized_view_log_column_type_for_modify_column(
     let field_type = field_type_for_mv_related_column(mlog_column, new);
     let mut mlog_new_column = mlog_column.clone();
     mlog_new_column.field_type = field_type.clone();
-    if !tidb_ddl_build::modify_column_change::is_meta_only_change(mlog, mlog_column, &mlog_new_column) {
+    if !tidb_ddl_build::modify_column_change::is_meta_only_change(
+        mlog,
+        mlog_column,
+        &mlog_new_column,
+    ) {
         return Err(unsupported(format!(
             "{op} on base table with materialized view log only supports no-reorg compatible type changes"
         )));
@@ -400,7 +484,11 @@ pub(crate) fn build_materialized_view_related_table_info_for_modify_column(
     }
     // "Keep one pending TableInfo per table so all column changes are
     // persisted together."
-    let mut related = RelatedTables { load, infos: Vec::new(), indexes: std::collections::HashMap::new() };
+    let mut related = RelatedTables {
+        load,
+        infos: Vec::new(),
+        indexes: std::collections::HashMap::new(),
+    };
     visit_materialized_view_related_tables(&mut related, op, base, old, new)?;
     Ok(related.infos)
 }
@@ -414,7 +502,11 @@ struct RelatedTables<'a> {
 
 impl RelatedTables<'_> {
     /// Go `loadTable`: a changed table's pending info, else a fresh copy.
-    fn load(&mut self, table_id: i64, description: &str) -> Result<(i64, TableInfo), tidb_terror::MysqlError> {
+    fn load(
+        &mut self,
+        table_id: i64,
+        description: &str,
+    ) -> Result<(i64, TableInfo), tidb_terror::MysqlError> {
         if let Some(&index) = self.indexes.get(&table_id) {
             return Ok(self.infos[index].clone());
         }
@@ -447,19 +539,28 @@ fn visit_materialized_view_related_tables(
     };
     let (mlog_id, mview_ids) = {
         let base_info = base_info.read();
-        (base_info.mlog_id, base_info.mview_ids.iter().copied().collect::<Vec<i64>>())
+        (
+            base_info.mlog_id,
+            base_info.mview_ids.iter().copied().collect::<Vec<i64>>(),
+        )
     };
     if mlog_id != 0 {
         let (schema_id, mlog) = related.load(mlog_id, "materialized view log")?;
         validate_materialized_view_log_info_for_modify_column(base, &mlog)?;
-        if let Some(mlog_column) = tracked_materialized_view_log_column_for_modify_column(&mlog, old.name.lowercase())? {
+        if let Some(mlog_column) =
+            tracked_materialized_view_log_column_for_modify_column(&mlog, old.name.lowercase())?
+        {
             if tidb_ddl_build::modify_column_change::is_null_to_not_null_change(old, new) {
                 return Err(unsupported(format!(
                     "{op} on base table with materialized view log does not support changing tracked columns from NULL to NOT NULL"
                 )));
             }
-            let field_type =
-                validate_materialized_view_log_column_type_for_modify_column(op, &mlog, &mlog_column.read(), new)?;
+            let field_type = validate_materialized_view_log_column_type_for_modify_column(
+                op,
+                &mlog,
+                &mlog_column.read(),
+                new,
+            )?;
             if mlog_column.read().field_type != field_type {
                 mlog_column.write().field_type = field_type;
                 related.add_changed((schema_id, mlog));
@@ -471,7 +572,9 @@ fn visit_materialized_view_related_tables(
         let usage = validate_dependent_materialized_view_modify_column(op, base, &mview, old, new)?;
         for offset in usage.direct_output_offsets {
             let Some(slot) = mview.columns.get(offset) else {
-                return Err(invalid_ddl_job("modify column: materialized view output schema mismatch"));
+                return Err(invalid_ddl_job(
+                    "modify column: materialized view output schema mismatch",
+                ));
             };
             let mview_old = slot.read().clone();
             let mut mview_new = mview_old.clone();
@@ -505,12 +608,20 @@ fn validate_dependent_materialized_view_modify_column(
     old: &tidb_model::ColumnInfo,
     new: &tidb_model::ColumnInfo,
 ) -> Result<MvColumnUsage, tidb_terror::MysqlError> {
-    let Some(info) = mview.materialized_view.as_ref().map(|info| info.read().clone()).filter(|info| !info.sql_content.is_empty())
+    let Some(info) = mview
+        .materialized_view
+        .as_ref()
+        .map(|info| info.read().clone())
+        .filter(|info| !info.sql_content.is_empty())
     else {
-        return Err(invalid_ddl_job("modify column: invalid materialized view metadata"));
+        return Err(invalid_ddl_job(
+            "modify column: invalid materialized view metadata",
+        ));
     };
     if info.base_table_ids.len() != 1 || info.base_table_ids.iter().next() != Some(&base.id) {
-        return Err(invalid_ddl_job("modify column: dependent materialized view base table mismatch"));
+        return Err(invalid_ddl_job(
+            "modify column: dependent materialized view base table mismatch",
+        ));
     }
     let select = parse_select_from_sql(&info.sql_content)?;
     let usage = analyze_mv_column_usage(&select, old.name.lowercase());
@@ -529,9 +640,12 @@ fn validate_dependent_materialized_view_modify_column(
         return Ok(usage);
     }
     if mview.columns.len() != select.fields.fields().len() {
-        return Err(invalid_ddl_job("modify column: materialized view output schema mismatch"));
+        return Err(invalid_ddl_job(
+            "modify column: materialized view output schema mismatch",
+        ));
     }
-    let not_null = |column: &tidb_model::ColumnInfo| column.field_type.has_flag(FieldTypeFlags::NOT_NULL);
+    let not_null =
+        |column: &tidb_model::ColumnInfo| column.field_type.has_flag(FieldTypeFlags::NOT_NULL);
     if usage.is_group_key
         && (old.field_type.charset() != new.field_type.charset()
             || old.field_type.collation_name() != new.field_type.collation_name()
@@ -542,10 +656,16 @@ fn validate_dependent_materialized_view_modify_column(
         )));
     }
     for &offset in &usage.direct_output_offsets {
-        let mview_old = mview.columns.get(offset).expect("checked the output count").read().clone();
+        let mview_old = mview
+            .columns
+            .get(offset)
+            .expect("checked the output count")
+            .read()
+            .clone();
         let mut mview_new = mview_old.clone();
         mview_new.field_type = field_type_for_mv_related_column(&mview_old, new);
-        if !tidb_ddl_build::modify_column_change::is_meta_only_change(mview, &mview_old, &mview_new) {
+        if !tidb_ddl_build::modify_column_change::is_meta_only_change(mview, &mview_old, &mview_new)
+        {
             return Err(unsupported(format!(
                 "{op} on base table with materialized view dependencies only supports no-reorg compatible type changes for direct output columns"
             )));
@@ -557,16 +677,23 @@ fn validate_dependent_materialized_view_modify_column(
 /// Go master `ddl.parseSelectFromSQL`: `parser.New().ParseSQL(sql)`, one
 /// SELECT.
 fn parse_select_from_sql(sql: &str) -> Result<tidb_ast::SelectStmt, tidb_terror::MysqlError> {
-    let statements = tidb_parser::parse_multi(sql).map_err(|error| tidb_terror::MysqlError::unknown(error.compatibility_message(sql)))?;
+    let statements = tidb_parser::parse_multi(sql)
+        .map_err(|error| tidb_terror::MysqlError::unknown(error.compatibility_message(sql)))?;
     let [statement] = statements.as_slice() else {
-        return Err(invalid_ddl_job("modify column: invalid materialized view select sql"));
+        return Err(invalid_ddl_job(
+            "modify column: invalid materialized view select sql",
+        ));
     };
     match statement {
         tidb_ast::Stmt::Query(query) => match &**query {
             tidb_ast::QueryStmt::Select(select) => Ok((**select).clone()),
-            _ => Err(invalid_ddl_job("modify column: materialized view definition is not a SELECT statement")),
+            _ => Err(invalid_ddl_job(
+                "modify column: materialized view definition is not a SELECT statement",
+            )),
         },
-        _ => Err(invalid_ddl_job("modify column: materialized view definition is not a SELECT statement")),
+        _ => Err(invalid_ddl_job(
+            "modify column: materialized view definition is not a SELECT statement",
+        )),
     }
 }
 
@@ -582,7 +709,8 @@ fn column_ref_name(expr: &tidb_ast::Expr) -> Option<String> {
 fn analyze_mv_column_usage(select: &tidb_ast::SelectStmt, column: &str) -> MvColumnUsage {
     let mut usage = MvColumnUsage::default();
     let mut direct_output = std::collections::HashSet::new();
-    let mut alias_to_offset: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut alias_to_offset: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for (i, field) in select.fields.fields().iter().enumerate() {
         let expr = match field {
             tidb_ast::SelectField::Wildcard(_) => {
@@ -606,15 +734,27 @@ fn analyze_mv_column_usage(select: &tidb_ast::SelectStmt, column: &str) -> MvCol
             return usage;
         }
     }
-    if select.where_clause.as_ref().is_some_and(|expr| expr_contains_column_ref(expr, column)) {
+    if select
+        .where_clause
+        .as_ref()
+        .is_some_and(|expr| expr_contains_column_ref(expr, column))
+    {
         usage.unsupported_reason = "WHERE clause";
         return usage;
     }
-    if select.having.as_ref().is_some_and(|expr| expr_contains_column_ref(expr, column)) {
+    if select
+        .having
+        .as_ref()
+        .is_some_and(|expr| expr_contains_column_ref(expr, column))
+    {
         usage.unsupported_reason = "HAVING clause";
         return usage;
     }
-    if select.order_by.iter().any(|item| expr_contains_column_ref(&item.expr, column)) {
+    if select
+        .order_by
+        .iter()
+        .any(|item| expr_contains_column_ref(&item.expr, column))
+    {
         usage.unsupported_reason = "ORDER BY clause";
         return usage;
     }
@@ -634,7 +774,10 @@ fn analyze_mv_column_usage(select: &tidb_ast::SelectStmt, column: &str) -> MvCol
         }
         if let tidb_ast::Expr::Column(path) = &item.expr {
             if let [name] = path.as_slice() {
-                if alias_to_offset.get(&name.go_to_lower()).is_some_and(|offset| direct_output.contains(offset)) {
+                if alias_to_offset
+                    .get(&name.go_to_lower())
+                    .is_some_and(|offset| direct_output.contains(offset))
+                {
                     usage.is_group_key = true;
                     continue;
                 }
@@ -659,7 +802,12 @@ fn expr_contains_column_ref(expr: &tidb_ast::Expr, column: &str) -> bool {
             if self.found {
                 return true;
             }
-            if node.downcast_ref::<tidb_ast::Expr>().and_then(column_ref_name).as_deref() == Some(self.column) {
+            if node
+                .downcast_ref::<tidb_ast::Expr>()
+                .and_then(column_ref_name)
+                .as_deref()
+                == Some(self.column)
+            {
                 self.found = true;
                 return true;
             }
@@ -669,7 +817,10 @@ fn expr_contains_column_ref(expr: &tidb_ast::Expr, column: &str) -> bool {
             !self.found
         }
     }
-    let mut finder = Finder { column, found: false };
+    let mut finder = Finder {
+        column,
+        found: false,
+    };
     tidb_ast::Visitable::accept(&mut expr.clone(), &mut finder);
     finder.found
 }
@@ -680,14 +831,16 @@ pub(crate) fn load_related_table_from_catalog(
     catalog: &SessionExtendedInfoSchema,
 ) -> impl FnMut(i64, &str) -> Result<(i64, TableInfo), tidb_terror::MysqlError> + '_ {
     move |table_id, description| {
-        let info = catalog
-            .table_info_by_id(table_id)
-            .ok_or_else(|| invalid_ddl_job(format!("modify column: {description} table not found")))?;
+        let info = catalog.table_info_by_id(table_id).ok_or_else(|| {
+            invalid_ddl_job(format!("modify column: {description} table not found"))
+        })?;
         let schema_id = catalog
             .schema_name_by_table_id(table_id)
             .and_then(|schema| catalog.schema_by_name(&schema))
             .map(|schema| schema.read().id)
-            .ok_or_else(|| invalid_ddl_job(format!("modify column: {description} schema not found")))?;
+            .ok_or_else(|| {
+                invalid_ddl_job(format!("modify column: {description} schema not found"))
+            })?;
         let info = info.read().clone_like_go();
         Ok((schema_id, info))
     }
@@ -715,12 +868,14 @@ pub(crate) fn validate_materialized_view_base_modify_column(
     }
     let mut tracked = false;
     if has_mlog {
-        let mlog = catalog
-            .table_info_by_id(mlog_id)
-            .ok_or_else(|| invalid_ddl_job("modify column: materialized view log table not found"))?;
+        let mlog = catalog.table_info_by_id(mlog_id).ok_or_else(|| {
+            invalid_ddl_job("modify column: materialized view log table not found")
+        })?;
         let mlog = mlog.read();
         validate_materialized_view_log_info_for_modify_column(base, &mlog)?;
-        tracked = tracked_materialized_view_log_column_for_modify_column(&mlog, old.name.lowercase())?.is_some();
+        tracked =
+            tracked_materialized_view_log_column_for_modify_column(&mlog, old.name.lowercase())?
+                .is_some();
     }
     if old.name.lowercase() != new.name.lowercase() {
         if has_dependent_mv || tracked {
@@ -774,10 +929,16 @@ pub(crate) fn involving_schema_info_for_materialized_view_base_modify_column(
         return Vec::new();
     }
     let mut involving: Vec<tidb_model::InvolvingSchemaInfo> = Vec::new();
-    fn add(involving: &mut Vec<tidb_model::InvolvingSchemaInfo>, database: &str, table: &str) -> bool {
+    fn add(
+        involving: &mut Vec<tidb_model::InvolvingSchemaInfo>,
+        database: &str,
+        table: &str,
+    ) -> bool {
         if database.is_empty()
             || table.is_empty()
-            || involving.iter().any(|info| info.database == database && info.table == table)
+            || involving
+                .iter()
+                .any(|info| info.database == database && info.table == table)
         {
             return false;
         }
@@ -802,16 +963,27 @@ pub(crate) fn involving_schema_info_for_materialized_view_base_modify_column(
         };
         let (mlog_id, mview_ids) = {
             let base_info = base_info.read();
-            (base_info.mlog_id, base_info.mview_ids.iter().copied().collect::<Vec<i64>>())
+            (
+                base_info.mlog_id,
+                base_info.mview_ids.iter().copied().collect::<Vec<i64>>(),
+            )
         };
-        let schema_of = |id: i64| catalog.schema_name_by_table_id(id).map(|schema| schema.go_to_lower());
+        let schema_of = |id: i64| {
+            catalog
+                .schema_name_by_table_id(id)
+                .map(|schema| schema.go_to_lower())
+        };
         if mlog_id != 0 {
-            if let (Some(mlog), Some(schema)) = (catalog.table_info_by_id(mlog_id), schema_of(mlog_id)) {
+            if let (Some(mlog), Some(schema)) =
+                (catalog.table_info_by_id(mlog_id), schema_of(mlog_id))
+            {
                 add(involving, &schema, mlog.read().name.lowercase());
             }
         }
         for mview_id in mview_ids {
-            if let (Some(mview), Some(schema)) = (catalog.table_info_by_id(mview_id), schema_of(mview_id)) {
+            if let (Some(mview), Some(schema)) =
+                (catalog.table_info_by_id(mview_id), schema_of(mview_id))
+            {
                 let mview = mview.read().clone_like_go();
                 add_dependencies(catalog, involving, &schema, &mview);
             }
@@ -831,7 +1003,9 @@ pub(crate) fn check_base_table_materialized_view_dependency_constraints(
     };
     let base = base.read();
     if !base.mview_ids.is_empty() {
-        return Err(unsupported(format!("{op} with materialized view dependencies")));
+        return Err(unsupported(format!(
+            "{op} with materialized view dependencies"
+        )));
     }
     if base.mlog_id != 0 {
         return Err(unsupported(format!("{op} with materialized view log")));
@@ -860,15 +1034,24 @@ pub(crate) fn check_exchange_partition_materialized_view_constraints(
     role: &str,
 ) -> Result<(), tidb_terror::MysqlError> {
     if table.materialized_view_log.is_some() {
-        return Err(unsupported(format!("EXCHANGE PARTITION on {role} with materialized view log")));
+        return Err(unsupported(format!(
+            "EXCHANGE PARTITION on {role} with materialized view log"
+        )));
     }
     if table.materialized_view.is_some() {
-        return Err(unsupported(format!("EXCHANGE PARTITION on {role} materialized view table")));
+        return Err(unsupported(format!(
+            "EXCHANGE PARTITION on {role} materialized view table"
+        )));
     }
     if table.materialized_view_shadow.is_some() {
-        return Err(unsupported(format!("EXCHANGE PARTITION on {role} materialized view shadow table")));
+        return Err(unsupported(format!(
+            "EXCHANGE PARTITION on {role} materialized view shadow table"
+        )));
     }
-    check_base_table_materialized_view_dependency_constraints(table, &format!("EXCHANGE PARTITION on {role}"))
+    check_base_table_materialized_view_dependency_constraints(
+        table,
+        &format!("EXCHANGE PARTITION on {role}"),
+    )
 }
 
 /// Go master `isAlterTiFlashReplica`.
@@ -878,7 +1061,12 @@ fn is_alter_tiflash_replica(actions: &[AlterTableAction]) -> bool {
 
 /// Go master `isAlterTableOnlyExchangePartition`.
 fn is_alter_table_only_exchange_partition(actions: &[AlterTableAction]) -> bool {
-    matches!(actions, [AlterTableAction::Partition(tidb_ast::AlterPartitionAction::Exchange { .. })])
+    matches!(
+        actions,
+        [AlterTableAction::Partition(
+            tidb_ast::AlterPartitionAction::Exchange { .. }
+        )]
+    )
 }
 
 /// Go master `isAlterTableOnlyAddColumnsAtEnd` over resolved specs
@@ -886,7 +1074,13 @@ fn is_alter_table_only_exchange_partition(actions: &[AlterTableAction]) -> bool 
 fn is_alter_table_only_add_columns_at_end(actions: &[AlterTableAction]) -> bool {
     !actions.is_empty()
         && actions.iter().all(|action| {
-            matches!(action, AlterTableAction::AddColumn { position: tidb_ast::ColumnPosition::Default, .. })
+            matches!(
+                action,
+                AlterTableAction::AddColumn {
+                    position: tidb_ast::ColumnPosition::Default,
+                    ..
+                }
+            )
         })
 }
 
@@ -908,11 +1102,15 @@ fn is_alter_table_only_index_operations(actions: &[AlterTableAction]) -> bool {
 }
 
 /// Go master `hasAlterTableAddUniqueIndexOperation`.
-fn has_alter_table_add_unique_index_operation(actions: &[AlterTableAction]) -> Option<&'static str> {
+fn has_alter_table_add_unique_index_operation(
+    actions: &[AlterTableAction],
+) -> Option<&'static str> {
     use tidb_ast::IndexConstraintKind as Kind;
     actions.iter().find_map(|action| match action {
         AlterTableAction::AddIndexConstraint(constraint) => match constraint.kind {
-            Kind::Unique | Kind::UniqueKey | Kind::UniqueIndex => Some("ALTER TABLE ADD UNIQUE INDEX"),
+            Kind::Unique | Kind::UniqueKey | Kind::UniqueIndex => {
+                Some("ALTER TABLE ADD UNIQUE INDEX")
+            }
             Kind::PrimaryKey => Some("ALTER TABLE ADD PRIMARY KEY"),
             _ => None,
         },
@@ -925,16 +1123,22 @@ fn check_alter_table_only_non_renaming_modify_or_change_columns(
     actions: &[AlterTableAction],
     op: &str,
 ) -> Result<(), tidb_terror::MysqlError> {
-    let no_reorg_only =
-        || unsupported(format!("{op} on base table with materialized view dependencies only supports no-reorg compatible type changes"));
+    let no_reorg_only = || {
+        unsupported(format!("{op} on base table with materialized view dependencies only supports no-reorg compatible type changes"))
+    };
     if actions.is_empty() {
         return Err(no_reorg_only());
     }
     for action in actions {
         match action {
             AlterTableAction::ModifyColumn { .. } => {}
-            AlterTableAction::ChangeColumn { old_name, column, .. } => {
-                let old = old_name.last().map(|name| name.go_to_lower()).unwrap_or_default();
+            AlterTableAction::ChangeColumn {
+                old_name, column, ..
+            } => {
+                let old = old_name
+                    .last()
+                    .map(|name| name.go_to_lower())
+                    .unwrap_or_default();
                 if old != column.name.go_to_lower() {
                     return Err(unsupported(
                         "CHANGE COLUMN on base table with materialized view dependencies does not support renaming".to_owned(),
@@ -952,10 +1156,14 @@ fn check_alter_table_only_non_renaming_modify_or_change_columns(
 fn collect_alter_table_spec_affected_columns(action: &AlterTableAction) -> Vec<String> {
     match action {
         AlterTableAction::DropColumn { name, .. } => vec![name.go_to_lower()],
-        AlterTableAction::RenameColumn(rename) => vec![rename.from.go_to_lower(), rename.to.go_to_lower()],
-        AlterTableAction::AlterColumnDefault(alter) => {
-            alter.name.last().map(|name| vec![name.go_to_lower()]).unwrap_or_default()
+        AlterTableAction::RenameColumn(rename) => {
+            vec![rename.from.go_to_lower(), rename.to.go_to_lower()]
         }
+        AlterTableAction::AlterColumnDefault(alter) => alter
+            .name
+            .last()
+            .map(|name| vec![name.go_to_lower()])
+            .unwrap_or_default(),
         _ => Vec::new(),
     }
 }
@@ -967,24 +1175,45 @@ fn check_alter_table_base_table_mlog_column_constraints(
     actions: &[AlterTableAction],
     op: &str,
 ) -> Result<(), tidb_terror::MysqlError> {
-    let mlog_id = table.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+    let mlog_id = table
+        .materialized_view_base
+        .as_ref()
+        .map_or(0, |base| base.read().mlog_id);
     if mlog_id == 0 {
         return Ok(());
     }
     let mlog = catalog.table_info_by_id(mlog_id);
-    let Some(log) = mlog.as_ref().and_then(|mlog| mlog.read().materialized_view_log.clone()) else {
-        return Err(unsupported(format!("{op} on base table with invalid materialized view log metadata")));
+    let Some(log) = mlog
+        .as_ref()
+        .and_then(|mlog| mlog.read().materialized_view_log.clone())
+    else {
+        return Err(unsupported(format!(
+            "{op} on base table with invalid materialized view log metadata"
+        )));
     };
-    let tracked: Vec<String> = log.read().columns.iter().map(|column| column.lowercase().to_owned()).collect();
+    let tracked: Vec<String> = log
+        .read()
+        .columns
+        .iter()
+        .map(|column| column.lowercase().to_owned())
+        .collect();
     for action in actions {
         // Go `NeedToOverwriteColCharset`: CONVERT TO CHARACTER SET.
         if matches!(action, AlterTableAction::ConvertCharacterSet { .. }) && !tracked.is_empty() {
-            return Err(unsupported(format!("{op} on base table columns referenced by materialized view log")));
+            return Err(unsupported(format!(
+                "{op} on base table columns referenced by materialized view log"
+            )));
         }
-        if matches!(action, AlterTableAction::ModifyColumn { .. } | AlterTableAction::ChangeColumn { .. }) {
+        if matches!(
+            action,
+            AlterTableAction::ModifyColumn { .. } | AlterTableAction::ChangeColumn { .. }
+        ) {
             continue;
         }
-        if let Some(column) = collect_alter_table_spec_affected_columns(action).into_iter().find(|column| tracked.contains(column)) {
+        if let Some(column) = collect_alter_table_spec_affected_columns(action)
+            .into_iter()
+            .find(|column| tracked.contains(column))
+        {
             return Err(unsupported(format!(
                 "{op} on base table column {column} referenced by materialized view log"
             )));
@@ -1020,7 +1249,11 @@ pub(crate) fn check_alter_table_materialized_view_constraints(
         return Err(unsupported(format!("{op} on materialized view table")));
     }
     check_protected_materialized_view_shadow_constraint(table, op)?;
-    if table.materialized_view_base.as_ref().is_some_and(|base| !base.read().mview_ids.is_empty()) {
+    if table
+        .materialized_view_base
+        .as_ref()
+        .is_some_and(|base| !base.read().mview_ids.is_empty())
+    {
         if is_alter_tiflash_replica(actions)
             || is_alter_table_only_index_operations(actions)
             || is_alter_table_only_add_columns_at_end(actions)
@@ -1059,12 +1292,19 @@ pub(crate) fn check_drop_materialized_view_log_has_no_dependent_mvs(
         active.job.schema_name,
         base.name.original()
     );
-    Err(cancel_ddl_job(active, DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(message))))
+    Err(cancel_ddl_job(
+        active,
+        DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(message)),
+    ))
 }
 
 /// Go `getTableInfo` over the job's mutator: the table, or Go's
 /// database / table not-exists error.
-pub(super) fn get_table_info(txn: &mut JobTxn<'_>, table_id: i64, schema_id: i64) -> Result<TableInfo, DdlPlanError> {
+pub(super) fn get_table_info(
+    txn: &mut JobTxn<'_>,
+    table_id: i64,
+    schema_id: i64,
+) -> Result<TableInfo, DdlPlanError> {
     let meta = txn.meta();
     match meta.table(schema_id, table_id) {
         Ok(Some(table)) => Ok(table),
@@ -1103,10 +1343,16 @@ fn is_not_exists(error: &DdlPlanError) -> bool {
 }
 
 /// Go `updateTable(t, schemaID, tblInfo, true)`.
-fn update_table(txn: &mut JobTxn<'_>, schema_id: i64, table: &mut TableInfo, start_ts: u64) -> Result<(), DdlPlanError> {
+fn update_table(
+    txn: &mut JobTxn<'_>,
+    schema_id: i64,
+    table: &mut TableInfo,
+    start_ts: u64,
+) -> Result<(), DdlPlanError> {
     table.update_ts = start_ts;
     let meta = txn.meta();
-    meta.update_table(schema_id, table).map_err(|error| job_meta_error(&meta, error))
+    meta.update_table(schema_id, table)
+        .map_err(|error| job_meta_error(&meta, error))
 }
 
 /// Go `SetSchemaDiffForMultiInfos`: each extra table not already in the diff
@@ -1115,8 +1361,14 @@ pub(crate) fn set_schema_diff_for_multi_infos(diff: &mut SchemaDiff, infos: &[(i
     if infos.is_empty() {
         return;
     }
-    let mut affected: Vec<AffectedOption> = diff.affected_options.iter_deref().map(|a| a.read().clone()).collect();
-    let mut seen: Vec<i64> = std::iter::once(diff.table_id).chain(affected.iter().map(|a| a.table_id)).collect();
+    let mut affected: Vec<AffectedOption> = diff
+        .affected_options
+        .iter_deref()
+        .map(|a| a.read().clone())
+        .collect();
+    let mut seen: Vec<i64> = std::iter::once(diff.table_id)
+        .chain(affected.iter().map(|a| a.table_id))
+        .collect();
     for &(schema_id, table_id) in infos {
         if seen.contains(&table_id) {
             continue;
@@ -1134,7 +1386,11 @@ pub(crate) fn set_schema_diff_for_multi_infos(diff: &mut SchemaDiff, infos: &[(i
 }
 
 /// Go `buildCreateMaterializedViewLogPurgeInfoUpsertSQL`.
-fn create_materialized_view_log_purge_info_upsert_sql(mlog_id: i64, next: Option<i64>, should_update: bool) -> String {
+fn create_materialized_view_log_purge_info_upsert_sql(
+    mlog_id: i64,
+    next: Option<i64>,
+    should_update: bool,
+) -> String {
     let next = next.map_or_else(|| "NULL".to_owned(), |next| next.to_string());
     if should_update {
         format!(
@@ -1155,48 +1411,69 @@ fn convert_purge_info_table_not_exists(error: tidb_terror::MysqlError) -> DdlPla
     DdlPlanError::from_mysql_error(error)
 }
 
-fn execute_job_sql(txn: &JobTxn<'_>, sql: &str, label: &str) -> Result<(), tidb_terror::MysqlError> {
+fn execute_job_sql(
+    txn: &JobTxn<'_>,
+    sql: &str,
+    label: &str,
+) -> Result<(), tidb_terror::MysqlError> {
     txn.execute(sql, label, &[]).map(|_| ())
 }
 
 /// Go `upsertCreateMaterializedViewLogPurgeInfo`: the log's purge schedule
 /// row, its next purge derived from the stored START WITH / NEXT.
-fn upsert_create_materialized_view_log_purge_info(txn: &JobTxn<'_>, mlog: &TableInfo) -> Result<(), DdlPlanError> {
+fn upsert_create_materialized_view_log_purge_info(
+    txn: &JobTxn<'_>,
+    mlog: &TableInfo,
+) -> Result<(), DdlPlanError> {
     let Some(info) = &mlog.materialized_view_log else {
-        return Err(DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[
-            "create materialized view log: invalid materialized view log metadata".into(),
-        ])));
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[
+                "create materialized view log: invalid materialized view log metadata".into(),
+            ]),
+        ));
     };
     let info = info.read().clone();
-    let (next, should_update) = tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
-        &info.purge_start_with,
-        &info.purge_next,
-        info.purge_schedule_sql_mode,
-        chrono::Utc::now(),
-    )
-    .map_err(DdlPlanError::from_mysql_error)?;
+    let (next, should_update) =
+        tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
+            &info.purge_start_with,
+            &info.purge_next,
+            info.purge_schedule_sql_mode,
+            chrono::Utc::now(),
+        )
+        .map_err(DdlPlanError::from_mysql_error)?;
     let sql = create_materialized_view_log_purge_info_upsert_sql(mlog.id, next, should_update);
     let mut result = execute_job_sql(txn, &sql, "mlog-purge-info-upsert");
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockInsertMLogPurgeTableNotExists").is_some_and(|value| value.bool()) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockInsertMLogPurgeTableNotExists")
+        .is_some_and(|value| value.bool())
+    {
         result = Err(system_table_not_exists("tidb_mlog_purge_info"));
     }
     result.map_err(convert_purge_info_table_not_exists)
 }
 
 /// Go `deleteMaterializedViewLogPurgeInfos`: a missing table deletes nothing.
-pub(crate) fn delete_materialized_view_log_purge_info(txn: &JobTxn<'_>, mlog_id: i64) -> Result<(), DdlPlanError> {
+pub(crate) fn delete_materialized_view_log_purge_info(
+    txn: &JobTxn<'_>,
+    mlog_id: i64,
+) -> Result<(), DdlPlanError> {
     let sql = format!("DELETE FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID IN ({mlog_id})");
     let mut result = execute_job_sql(txn, &sql, "mlog-purge-info-delete");
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockDeleteMaterializedViewLogPurgeInfoTableNotExists")
-        .is_some_and(|value| value.bool())
+    if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/ddl/mockDeleteMaterializedViewLogPurgeInfoTableNotExists",
+    )
+    .is_some_and(|value| value.bool())
     {
         result = Err(system_table_not_exists("tidb_mlog_purge_info"));
     }
-    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockDeleteMaterializedViewLogPurgeInfoErr") {
+    if let Some(value) = tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/ddl/mockDeleteMaterializedViewLogPurgeInfoErr",
+    ) {
         result = Err(tidb_terror::MysqlError::unknown(value.string()));
     }
     match result {
-        Err(error) if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) => Ok(()),
+        Err(error) if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) => {
+            Ok(())
+        }
         other => other.map_err(DdlPlanError::from_mysql_error),
     }
 }
@@ -1223,7 +1500,11 @@ pub(super) fn on_create_materialized_view_log(
         return Err(invalid_args(active));
     };
     let mut mlog = table_handle.read().clone();
-    let Some(log_info) = mlog.materialized_view_log.as_ref().map(|info| info.read().clone()) else {
+    let Some(log_info) = mlog
+        .materialized_view_log
+        .as_ref()
+        .map(|info| info.read().clone())
+    else {
         return Err(invalid_args(active));
     };
     if active.job.is_rollingback() {
@@ -1269,19 +1550,26 @@ pub(super) fn on_create_materialized_view_log(
             ))),
         ));
     }
-    if base.materialized_view_base.as_ref().is_some_and(|info| info.read().mlog_id != 0) {
+    if base
+        .materialized_view_base
+        .as_ref()
+        .is_some_and(|info| info.read().mlog_id != 0)
+    {
         return Err(cancel_ddl_job(
             active,
-            DdlPlanError::from(tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS.gen_with_stack_by_args(&[
-                format!("{}.{}", schema_name, mlog.name.original()).into(),
-            ])),
+            DdlPlanError::from(
+                tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS.gen_with_stack_by_args(&[
+                    format!("{}.{}", schema_name, mlog.name.original()).into(),
+                ]),
+            ),
         ));
     }
     if base.materialized_view.is_some() {
         // Go: the DDL session holds the view's refresh advisory lock for the
         // rest of the job's delivery, so no refresh writes the view without
         // the new log; the scheduler releases it after the delivery.
-        let lock_name = tidb_mviewutil::refresh_advisory_lock_name(schema_id, log_info.base_table_id);
+        let lock_name =
+            tidb_mviewutil::refresh_advisory_lock_name(schema_id, log_info.base_table_id);
         match worker.get_advisory_lock(&lock_name, 1) {
             Ok(()) => {}
             Err(tidb_sessionctx::advisory_lock_state::AdvisoryLockError::Timeout) => {
@@ -1325,7 +1613,9 @@ pub(super) fn on_create_materialized_view_log(
         start_ts,
         &mut placement_bundles,
     )?;
-    let base_info = base.materialized_view_base.get_or_insert_with(Default::default);
+    let base_info = base
+        .materialized_view_base
+        .get_or_insert_with(Default::default);
     base_info.write().mlog_id = mlog.id;
     update_table(txn, schema_id, &mut base, start_ts)?;
     if let Err(error) = upsert_create_materialized_view_log_purge_info(txn, &mlog) {
@@ -1344,7 +1634,11 @@ pub(super) fn on_create_materialized_view_log(
     let (schema_version, diff) = update_schema_version(&txn.meta(), active, diff)?;
     *table_handle.write() = mlog.clone_like_go();
     let mut mutations = Vec::new();
-    append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::create_table(mlog.clone_like_go()))])?;
+    append_schema_change_mutations(
+        txn,
+        active.job.id,
+        &[(-1, SchemaChangeEvent::create_table(mlog.clone_like_go()))],
+    )?;
     active.job.finish_multiple_table_job(
         JobState::DONE,
         SchemaState::PUBLIC,
@@ -1356,7 +1650,12 @@ pub(super) fn on_create_materialized_view_log(
     write.diff = diff;
     write.created_id = Some(mlog.id);
     write.placement_bundles = placement_bundles;
-    Ok(PersistedDdlActionStep { write, update_raw_args: true, run_error: None, reorg: None })
+    Ok(PersistedDdlActionStep {
+        write,
+        update_raw_args: true,
+        run_error: None,
+        reorg: None,
+    })
 }
 
 /// Go master `(*worker).onCreateMaterializedViewShadow`: the protected
@@ -1371,7 +1670,10 @@ pub(super) fn on_create_materialized_view_shadow(
     let invalid = |active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob, message: &str| {
         cancel_ddl_job(
             active,
-            DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[message.to_owned().into()])),
+            DdlPlanError::from(
+                tidb_dbterror::ERR_INVALID_DDL_JOB
+                    .gen_with_stack_by_args(&[message.to_owned().into()]),
+            ),
         )
     };
     let args = tidb_model::get_create_table_args(&mut active.job)
@@ -1384,11 +1686,21 @@ pub(super) fn on_create_materialized_view_shadow(
         None => (None, false),
     };
     let Some(table_handle) = table_handle else {
-        return Err(invalid(active, "create materialized view shadow table: invalid shadow metadata"));
+        return Err(invalid(
+            active,
+            "create materialized view shadow table: invalid shadow metadata",
+        ));
     };
     let mut shadow = table_handle.read().clone();
-    let Some(source_mview_id) = shadow.materialized_view_shadow.as_ref().map(|info| info.read().source_mview_id) else {
-        return Err(invalid(active, "create materialized view shadow table: invalid shadow metadata"));
+    let Some(source_mview_id) = shadow
+        .materialized_view_shadow
+        .as_ref()
+        .map(|info| info.read().source_mview_id)
+    else {
+        return Err(invalid(
+            active,
+            "create materialized view shadow table: invalid shadow metadata",
+        ));
     };
     if shadow.materialized_view.is_some()
         || shadow.materialized_view_log.is_some()
@@ -1398,7 +1710,10 @@ pub(super) fn on_create_materialized_view_shadow(
         return Err(invalid(active, "create materialized view shadow table: shadow table must be a protected physical table"));
     }
     if source_mview_id == 0 {
-        return Err(invalid(active, "create materialized view shadow table: invalid source materialized view id"));
+        return Err(invalid(
+            active,
+            "create materialized view shadow table: invalid source materialized view id",
+        ));
     }
     let schema_id = active.job.schema_id;
     let source = match get_table_info(txn, source_mview_id, schema_id) {
@@ -1420,10 +1735,12 @@ pub(super) fn on_create_materialized_view_shadow(
         let state = source.state;
         return Err(cancel_ddl_job(
             active,
-            DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
-                FormatArg::from("table"),
-                FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
-            ])),
+            DdlPlanError::from(
+                tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&[
+                    FormatArg::from("table"),
+                    FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState"),
+                ]),
+            ),
         ));
     }
     // Go master 53dfbb9d6d `checkTableModeIsNormal(sourceMViewInfo)`.
@@ -1454,7 +1771,12 @@ pub(super) fn on_create_materialized_view_shadow(
     let (schema_version, diff) = update_schema_version(
         &txn.meta(),
         active,
-        SchemaDiff { action_type: active.job.type_, schema_id, table_id: shadow.id, ..SchemaDiff::default() },
+        SchemaDiff {
+            action_type: active.job.type_,
+            schema_id,
+            table_id: shadow.id,
+            ..SchemaDiff::default()
+        },
     )?;
     *table_handle.write() = shadow.clone_like_go();
     active.job.finish_table_job(
@@ -1468,7 +1790,12 @@ pub(super) fn on_create_materialized_view_shadow(
     write.diff = diff;
     write.created_id = Some(shadow.id);
     write.placement_bundles = placement_bundles;
-    Ok(PersistedDdlActionStep { write, update_raw_args: true, run_error: None, reorg: None })
+    Ok(PersistedDdlActionStep {
+        write,
+        update_raw_args: true,
+        run_error: None,
+        reorg: None,
+    })
 }
 
 /// Go `(*worker).rollbackCreateMaterializedViewLog`.
@@ -1492,8 +1819,11 @@ fn rollback_create_materialized_view_log(
     }
     if actual.is_some() {
         let meta = txn.meta();
-        meta.drop_table_or_view(schema_id, table_id).map_err(|error| job_meta_error(&meta, error))?;
-        meta.auto_ids(schema_id, table_id).delete().map_err(|error| job_meta_error(&meta, error))?;
+        meta.drop_table_or_view(schema_id, table_id)
+            .map_err(|error| job_meta_error(&meta, error))?;
+        meta.auto_ids(schema_id, table_id)
+            .delete()
+            .map_err(|error| job_meta_error(&meta, error))?;
     }
     delete_materialized_view_log_purge_info(txn, table_id)?;
     // Go: the rollback diff needs RollbackDone (`SetSchemaDiffForCreateTable`
@@ -1508,7 +1838,10 @@ fn rollback_create_materialized_view_log(
         table_id: 0,
         ..SchemaDiff::default()
     };
-    let infos: Vec<(i64, i64)> = extra.iter().map(|(schema, table)| (*schema, table.id)).collect();
+    let infos: Vec<(i64, i64)> = extra
+        .iter()
+        .map(|(schema, table)| (*schema, table.id))
+        .collect();
     set_schema_diff_for_multi_infos(&mut diff, &infos);
     let (schema_version, diff) = match update_schema_version(&txn.meta(), active, diff) {
         Ok(updated) => updated,
@@ -1521,7 +1854,12 @@ fn rollback_create_materialized_view_log(
     let mut write = job_only_write(active.job.id, Vec::new());
     write.schema_version = schema_version;
     write.diff = diff;
-    Ok(PersistedDdlActionStep { write, update_raw_args: true, run_error: None, reorg: None })
+    Ok(PersistedDdlActionStep {
+        write,
+        update_raw_args: true,
+        run_error: None,
+        reorg: None,
+    })
 }
 
 /// Go master `onAlterMaterializedViewLogPurge`: the log's purge method and
@@ -1549,7 +1887,10 @@ pub(super) fn on_alter_materialized_view_log_purge(
     };
     if is_revertible_sub_job(&active.job) {
         active.job.mark_non_revertible();
-        return Ok(super::add_index::action_step(job_only_write(active.job.id, Vec::new())));
+        return Ok(super::add_index::action_step(job_only_write(
+            active.job.id,
+            Vec::new(),
+        )));
     }
     let old_table = table.clone_like_go();
     {
@@ -1562,14 +1903,25 @@ pub(super) fn on_alter_materialized_view_log_purge(
         }
     }
     let schema_id = active.job.schema_id;
-    let mut write = super::add_index::update_version_and_table_info(txn, active, schema_id, &table, true, start_ts)?;
+    let mut write = super::add_index::update_version_and_table_info(
+        txn, active, schema_id, &table, true, start_ts,
+    )?;
     let schema_version = write.schema_version;
     let mut mutations = Vec::new();
-    append_schema_change_mutations(txn, active.job.id, &[(
+    append_schema_change_mutations(
+        txn,
+        active.job.id,
+        &[(
             -1,
             SchemaChangeEvent::alter_materialized_view_log_purge(table.clone_like_go(), old_table),
-        )])?;
-    active.job.finish_table_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(GoShared::new(table)));
+        )],
+    )?;
+    active.job.finish_table_job(
+        JobState::DONE,
+        SchemaState::PUBLIC,
+        schema_version,
+        Some(GoShared::new(table)),
+    );
     write.mutations.extend(mutations);
     Ok(super::add_index::action_step(write))
 }
@@ -1601,8 +1953,12 @@ pub(crate) fn build_create_materialized_view_import_sql(
         ],
     )
     .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
-    let options = tidb_ddl_build::materialized_view::build_mview_import_into_options(thread_cnt, disk_quota)?;
-    Ok(format!("{prefix}({sql_content}) WITH {}", options.join(", ")))
+    let options =
+        tidb_ddl_build::materialized_view::build_mview_import_into_options(thread_cnt, disk_quota)?;
+    Ok(format!(
+        "{prefix}({sql_content}) WITH {}",
+        options.join(", ")
+    ))
 }
 
 /// Go master `buildCreateMaterializedViewInsertSQL`.
@@ -1677,7 +2033,9 @@ fn read_create_materialized_view_build_result(
     };
     // Go `mviewBuildResult{ReadTS uint64 `json:"mview_build_read_tso"`}`.
     let result: serde_json::Value = serde_json::from_slice(row[0].go_bytes()).map_err(|error| {
-        invalid_ddl_job(&format!("create materialized view: decode persisted build result: {error}"))
+        invalid_ddl_job(&format!(
+            "create materialized view: decode persisted build result: {error}"
+        ))
     })?;
     let read_ts = match result.get("mview_build_read_tso") {
         None | Some(serde_json::Value::Null) => 0,
@@ -1688,7 +2046,9 @@ fn read_create_materialized_view_build_result(
         })?,
     };
     if read_ts == 0 {
-        return Err(invalid_ddl_job("create materialized view: invalid persisted build read tso"));
+        return Err(invalid_ddl_job(
+            "create materialized view: invalid persisted build read tso",
+        ));
     }
     Ok(read_ts)
 }
@@ -1712,7 +2072,9 @@ pub(crate) fn load_create_materialized_view_build_result(
     let pool = sess_pool
         .sess_pool()
         .ok_or_else(|| tidb_terror::MysqlError::unknown("the DDL session pool has no sessions"))?;
-    let se = pool.get().map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
+    let se = pool
+        .get()
+        .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
     let result = read_create_materialized_view_build_result(
         &tidb_ddl_session::DdlSession::new(std::sync::Arc::clone(&se)),
         job_id,
@@ -1733,19 +2095,27 @@ pub(crate) fn finish_create_materialized_view_build(
     is_reorg_runnable: &dyn Fn() -> Result<(), tidb_terror::MysqlError>,
 ) -> Result<(), tidb_terror::MysqlError> {
     if read_ts == 0 {
-        return Err(invalid_ddl_job("create materialized view: invalid build read tso"));
+        return Err(invalid_ddl_job(
+            "create materialized view: invalid build read tso",
+        ));
     }
     let (job_id, table_id) = (build.job_id, build.mview.id);
     let result = format!(r#"{{"mview_build_read_tso":{read_ts}}}"#);
     let pool = sess_pool
         .sess_pool()
         .ok_or_else(|| tidb_terror::MysqlError::unknown("the DDL session pool has no sessions"))?;
-    let se_ctx = pool.get().map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
+    let se_ctx = pool
+        .get()
+        .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
     let se = tidb_ddl_session::DdlSession::new(std::sync::Arc::clone(&se_ctx));
     let outcome = (|| {
         let mut retry_times = tidb_dxf_scheduler::retry_sql_times();
         let mut backoffer = tidb_dxf_scheduler::new_retry_backoffer();
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/fastCreateMaterializedViewBuildResultRetry").is_some() {
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/ddl/fastCreateMaterializedViewBuildResultRetry",
+        )
+        .is_some()
+        {
             retry_times = 2;
             let interval = std::time::Duration::from_millis(10).as_nanos() as i64;
             backoffer = tidb_backoff::new_exponential(interval, 2.0, interval);
@@ -1757,28 +2127,35 @@ pub(crate) fn finish_create_materialized_view_build(
         let ctx = tidb_gocontext::Context::background();
         let background = tidb_sqlexec::BackgroundContext;
         loop {
-            let attempt = tidb_dxf_handle::run_with_retry(&ctx, retry_times, &mut backoffer, &logger, |_| {
-                if let Err(error) = is_reorg_runnable() {
-                    return (false, Err(error));
-                }
-                let result = (|| -> Result<(), tidb_terror::MysqlError> {
-                    se.begin_pessimistic(&background).map_err(sql_exec_error)?;
-                    let mut txn_finished = false;
-                    let result = (|| {
-                        // Serialize with terminal job removal, so an old
-                        // worker cannot recreate a checkpoint after the
-                        // job's cleanup has completed.
-                        let rows = tidb_ddl_build::session_pool::execute(
+            let attempt = tidb_dxf_handle::run_with_retry(
+                &ctx,
+                retry_times,
+                &mut backoffer,
+                &logger,
+                |_| {
+                    if let Err(error) = is_reorg_runnable() {
+                        return (false, Err(error));
+                    }
+                    let result = (|| -> Result<(), tidb_terror::MysqlError> {
+                        se.begin_pessimistic(&background).map_err(sql_exec_error)?;
+                        let mut txn_finished = false;
+                        let result = (|| {
+                            // Serialize with terminal job removal, so an old
+                            // worker cannot recreate a checkpoint after the
+                            // job's cleanup has completed.
+                            let rows = tidb_ddl_build::session_pool::execute(
                             &se,
                             "SELECT job_id FROM mysql.tidb_ddl_job WHERE job_id = %? FOR UPDATE",
                             "lock-mview-build-job",
                             &[SqlArg::Signed(job_id)],
                         )?;
-                        if rows.is_empty() {
-                            return Err(tidb_terror::MysqlError::from_terror(&tidb_dbterror::ERR_CANCELLED_DDL_JOB));
-                        }
-                        // Keep a previously committed result immutable.
-                        tidb_ddl_build::session_pool::execute(
+                            if rows.is_empty() {
+                                return Err(tidb_terror::MysqlError::from_terror(
+                                    &tidb_dbterror::ERR_CANCELLED_DDL_JOB,
+                                ));
+                            }
+                            // Keep a previously committed result immutable.
+                            tidb_ddl_build::session_pool::execute(
                             &se,
                             "INSERT INTO mysql.tidb_ddl_reorg (job_id, ele_id, ele_type, physical_id, reorg_meta) VALUES (%?, %?, %?, %?, %?) ON DUPLICATE KEY UPDATE reorg_meta = reorg_meta",
                             "save-mview-build-result",
@@ -1790,53 +2167,58 @@ pub(crate) fn finish_create_materialized_view_build(
                                 SqlArg::from(result.as_str()),
                             ],
                         )?;
-                        let persisted = read_create_materialized_view_build_result(&se, job_id, table_id)?;
-                        if persisted != read_ts {
-                            return Err(invalid_ddl_job(
+                            let persisted =
+                                read_create_materialized_view_build_result(&se, job_id, table_id)?;
+                            if persisted != read_ts {
+                                return Err(invalid_ddl_job(
                                 "create materialized view: conflicting persisted build read tso",
                             ));
-                        }
-                        let mut call = (job_id, read_ts, None::<tidb_terror::MysqlError>);
-                        tidb_failpoint::inject_call(
+                            }
+                            let mut call = (job_id, read_ts, None::<tidb_terror::MysqlError>);
+                            tidb_failpoint::inject_call(
                             "github.com/pingcap/tidb/pkg/ddl/beforeCreateMaterializedViewBuildResultCommit",
                             &mut call,
                         );
-                        if let Some(error) = call.2 {
-                            return Err(error);
-                        }
-                        let committed = se.commit(&background).map_err(sql_exec_error);
-                        // CommitTxn ends the session transaction even on an
-                        // uncertain result.
-                        txn_finished = true;
-                        let mut call = (job_id, read_ts, committed.err());
-                        tidb_failpoint::inject_call(
+                            if let Some(error) = call.2 {
+                                return Err(error);
+                            }
+                            let committed = se.commit(&background).map_err(sql_exec_error);
+                            // CommitTxn ends the session transaction even on an
+                            // uncertain result.
+                            txn_finished = true;
+                            let mut call = (job_id, read_ts, committed.err());
+                            tidb_failpoint::inject_call(
                             "github.com/pingcap/tidb/pkg/ddl/afterCreateMaterializedViewBuildResultCommit",
                             &mut call,
                         );
-                        // Later aborted attempts must not erase an unresolved
-                        // commit.
-                        if call.2.as_ref().is_some_and(|error| {
-                            error.identity == Some(tidb_terror::ERR_RESULT_UNDETERMINED.identity())
-                        }) {
-                            commit_undetermined = true;
+                            // Later aborted attempts must not erase an unresolved
+                            // commit.
+                            if call.2.as_ref().is_some_and(|error| {
+                                error.identity
+                                    == Some(tidb_terror::ERR_RESULT_UNDETERMINED.identity())
+                            }) {
+                                commit_undetermined = true;
+                            }
+                            call.2.map_or(Ok(()), Err)
+                        })();
+                        if !txn_finished {
+                            se.rollback();
                         }
-                        call.2.map_or(Ok(()), Err)
+                        result
                     })();
-                    if !txn_finished {
-                        se.rollback();
-                    }
-                    result
-                })();
-                let retryable = result
-                    .as_ref()
-                    .err()
-                    .is_some_and(|error| crate::index::is_retryable_error(error, true));
-                (retryable, result)
-            });
+                    let retryable = result
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| crate::index::is_retryable_error(error, true));
+                    (retryable, result)
+                },
+            );
             let error = match attempt {
                 Ok(()) => return Ok(()),
                 Err(tidb_dxf_handle::RetryError::Func(error)) => error,
-                Err(tidb_dxf_handle::RetryError::Context(error)) => tidb_terror::MysqlError::unknown(error.to_string()),
+                Err(tidb_dxf_handle::RetryError::Context(error)) => {
+                    tidb_terror::MysqlError::unknown(error.to_string())
+                }
             };
             is_reorg_runnable()?;
             if !crate::index::is_retryable_error(&error, true) {
@@ -1845,19 +2227,21 @@ pub(crate) fn finish_create_materialized_view_build(
             // A failed commit response can hide a durable result. Keep the
             // completed import and its original TSO until saving or a fresh
             // read confirms success.
-            let persisted = match load_create_materialized_view_build_result(sess_pool, job_id, table_id) {
-                Ok(persisted) => persisted,
-                Err(load_error) => {
-                    if !crate::index::is_retryable_error(&load_error, true) {
-                        return Err(load_error);
+            let persisted =
+                match load_create_materialized_view_build_result(sess_pool, job_id, table_id) {
+                    Ok(persisted) => persisted,
+                    Err(load_error) => {
+                        if !crate::index::is_retryable_error(&load_error, true) {
+                            return Err(load_error);
+                        }
+                        continue;
                     }
-                    continue;
-                }
-            };
+                };
             if persisted == 0 {
                 if !commit_undetermined {
                     // Go `w.loadGlobalVars(vardef.TiDBDDLErrorCountLimit)`.
-                    let limit = crate::real_tikv_ddl::refresh_ddl_error_count_limit(sess_pool, job_id);
+                    let limit =
+                        crate::real_tikv_ddl::refresh_ddl_error_count_limit(sess_pool, job_id);
                     if !crate::real_tikv_ddl::is_retryable_job_error(
                         &DdlPlanError::from_mysql_error(error.clone()),
                         retry_error_count,
@@ -1875,7 +2259,9 @@ pub(crate) fn finish_create_materialized_view_build(
                 continue;
             }
             if persisted != read_ts {
-                return Err(invalid_ddl_job("create materialized view: conflicting persisted build read tso"));
+                return Err(invalid_ddl_job(
+                    "create materialized view: conflicting persisted build read tso",
+                ));
             }
             return Ok(());
         }
@@ -1909,8 +2295,11 @@ fn ddl_session_sql<C: tidb_ddl_session::SessionContext + ?Sized>(
 /// Go master `maybeMockMViewExecutionSessionVarApplyError`: the injected
 /// failure to set `var_name`.
 pub fn maybe_mock_mview_execution_session_var_apply_error(var_name: &str) -> Option<String> {
-    let value = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockMViewExecutionSessionVarApplyError")?;
-    (value.as_string().as_deref() == Some(var_name)).then(|| format!("mock mv execution session var apply error: {var_name}"))
+    let value = tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/ddl/mockMViewExecutionSessionVarApplyError",
+    )?;
+    (value.as_string().as_deref() == Some(var_name))
+        .then(|| format!("mock mv execution session var apply error: {var_name}"))
 }
 
 /// Go master `ApplyMViewExecutionSessionVars`.
@@ -1921,7 +2310,8 @@ pub fn maybe_mock_mview_execution_session_var_apply_error(var_name: &str) -> Opt
 pub fn apply_m_view_execution_session_vars(
     vars: &mut tidb_variable::SessionVars,
     target: &tidb_variable::mview_execution::MViewExecutionSessionVars,
-) -> Result<tidb_variable::mview_execution::MViewExecutionSessionVarsRestore, tidb_terror::MysqlError> {
+) -> Result<tidb_variable::mview_execution::MViewExecutionSessionVarsRestore, tidb_terror::MysqlError>
+{
     apply_m_view_execution_session_vars_inner(vars, target, false)
 }
 
@@ -1934,7 +2324,8 @@ pub fn apply_m_view_execution_session_vars(
 pub fn apply_m_view_execution_session_vars_best_effort(
     vars: &mut tidb_variable::SessionVars,
     target: &tidb_variable::mview_execution::MViewExecutionSessionVars,
-) -> Result<tidb_variable::mview_execution::MViewExecutionSessionVarsRestore, tidb_terror::MysqlError> {
+) -> Result<tidb_variable::mview_execution::MViewExecutionSessionVarsRestore, tidb_terror::MysqlError>
+{
     apply_m_view_execution_session_vars_inner(vars, target, true)
 }
 
@@ -1943,18 +2334,21 @@ fn apply_m_view_execution_session_vars_inner(
     vars: &mut tidb_variable::SessionVars,
     target: &tidb_variable::mview_execution::MViewExecutionSessionVars,
     best_effort: bool,
-) -> Result<tidb_variable::mview_execution::MViewExecutionSessionVarsRestore, tidb_terror::MysqlError> {
+) -> Result<tidb_variable::mview_execution::MViewExecutionSessionVarsRestore, tidb_terror::MysqlError>
+{
     use tidb_variable::mview_execution as mv;
     mv::apply_m_view_execution_session_vars_with_config(
         vars,
         target,
         mv::MViewExecutionSessionVarsApplyConfig {
             maintain_mem_quota_var_name: tidb_vardef::tidb_vars::TIDB_MEM_QUOTA_QUERY,
-            maintain_isolation_read_engines_var_name: tidb_vardef::tidb_vars::TIDB_ISOLATION_READ_ENGINES,
+            maintain_isolation_read_engines_var_name:
+                tidb_vardef::tidb_vars::TIDB_ISOLATION_READ_ENGINES,
             capture_applied_vars: Some(mv::capture_applied_m_view_execution_session_vars),
             best_effort,
             inject_apply_error: Some(|name| {
-                maybe_mock_mview_execution_session_var_apply_error(name).map(tidb_terror::MysqlError::unknown)
+                maybe_mock_mview_execution_session_var_apply_error(name)
+                    .map(tidb_terror::MysqlError::unknown)
             }),
             on_apply_error: Some(|name, value, error| {
                 tidb_ddl_logutil::ddl_logger().warn(
@@ -1997,10 +2391,15 @@ impl MViewSessionRestore {
         vars.current_db = self.original_db;
         vars.resource_group = self.original_resource_group;
         let enable = if self.orig_enable_mview { "ON" } else { "OFF" };
-        if let Err(error) = vars.set_system_var(tidb_vardef::tidb_vars::TIDB_MVIEW_ENABLE, enable.to_owned()) {
+        if let Err(error) =
+            vars.set_system_var(tidb_vardef::tidb_vars::TIDB_MVIEW_ENABLE, enable.to_owned())
+        {
             tidb_ddl_logutil::ddl_logger().warn(
                 "materialized view: failed to restore materialized view enablement",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                &[tidb_log::Field::new(
+                    "error",
+                    tidb_log::Value::Str(error.to_string()),
+                )],
             );
         }
         for (name, value) in self.original_vars {
@@ -2038,7 +2437,10 @@ pub fn init_m_view_session(
     mview_info
         .definition_time_zone
         .get_location()
-        .map_err(|error| tidb_terror::MysqlError::unknown(error).annotate("materialized view: invalid definition timezone"))?;
+        .map_err(|error| {
+            tidb_terror::MysqlError::unknown(error)
+                .annotate("materialized view: invalid definition timezone")
+        })?;
     let mut restore = MViewSessionRestore {
         original_db: vars.current_db.clone(),
         original_resource_group: vars.resource_group.clone(),
@@ -2047,11 +2449,19 @@ pub fn init_m_view_session(
         original_vars: Vec::with_capacity(3),
     };
     vars.set_system_var(tidb_vardef::tidb_vars::TIDB_MVIEW_ENABLE, "on".to_owned())
-        .map_err(|error| error.annotate("materialized view: failed to enable materialized view support"))?;
+        .map_err(|error| {
+            error.annotate("materialized view: failed to enable materialized view support")
+        })?;
     for (name, value) in [
         ("sql_mode", format_sql_mode(mview_info.definition_sql_mode)),
-        ("time_zone", definition_time_zone_value(&mview_info.definition_time_zone)),
-        ("div_precision_increment", mview_info.definition_div_precision_increment.to_string()),
+        (
+            "time_zone",
+            definition_time_zone_value(&mview_info.definition_time_zone),
+        ),
+        (
+            "div_precision_increment",
+            mview_info.definition_div_precision_increment.to_string(),
+        ),
     ] {
         match vars.set_system_var_with_old_state_as_ret(name, value) {
             Ok(old) => restore.original_vars.push((name, old)),
@@ -2081,8 +2491,14 @@ pub fn m_view_execution_session_vars_from_job(
 ) -> Result<tidb_variable::mview_execution::MViewExecutionSessionVars, tidb_terror::MysqlError> {
     use tidb_vardef::tidb_vars;
     use tidb_variable::varsutil::tidb_opt_int64;
-    let mut target = tidb_variable::mview_execution::capture_applied_m_view_execution_session_vars(default_vars);
-    let get = |name: &str| job_vars.iter().find(|(var, _)| var == name).map(|(_, value)| value.as_str());
+    let mut target =
+        tidb_variable::mview_execution::capture_applied_m_view_execution_session_vars(default_vars);
+    let get = |name: &str| {
+        job_vars
+            .iter()
+            .find(|(var, _)| var == name)
+            .map(|(_, value)| value.as_str())
+    };
     if let Some(val) = get(tidb_vars::TIDB_MVIEW_MAINTAIN_MEM_QUOTA) {
         target.maintain_mem_quota = tidb_opt_int64(val, target.maintain_mem_quota);
     }
@@ -2093,16 +2509,20 @@ pub fn m_view_execution_session_vars_from_job(
         target.tiflash_max_threads = tidb_opt_int64(val, target.tiflash_max_threads);
     }
     if let Some(val) = get(tidb_vars::TIDB_MAX_BYTES_BEFORE_TIFLASH_EXTERNAL_JOIN) {
-        target.tiflash_max_bytes_before_ext_join = tidb_opt_int64(val, target.tiflash_max_bytes_before_ext_join);
+        target.tiflash_max_bytes_before_ext_join =
+            tidb_opt_int64(val, target.tiflash_max_bytes_before_ext_join);
     }
     if let Some(val) = get(tidb_vars::TIDB_MAX_BYTES_BEFORE_TIFLASH_EXTERNAL_GROUP_BY) {
-        target.tiflash_max_bytes_before_ext_agg = tidb_opt_int64(val, target.tiflash_max_bytes_before_ext_agg);
+        target.tiflash_max_bytes_before_ext_agg =
+            tidb_opt_int64(val, target.tiflash_max_bytes_before_ext_agg);
     }
     if let Some(val) = get(tidb_vars::TIDB_MAX_BYTES_BEFORE_TIFLASH_EXTERNAL_SORT) {
-        target.tiflash_max_bytes_before_ext_sort = tidb_opt_int64(val, target.tiflash_max_bytes_before_ext_sort);
+        target.tiflash_max_bytes_before_ext_sort =
+            tidb_opt_int64(val, target.tiflash_max_bytes_before_ext_sort);
     }
     if let Some(val) = get(tidb_vars::TIFLASH_MEM_QUOTA_QUERY_PER_NODE) {
-        target.tiflash_mem_quota_query_per_node = tidb_opt_int64(val, target.tiflash_mem_quota_query_per_node);
+        target.tiflash_mem_quota_query_per_node =
+            tidb_opt_int64(val, target.tiflash_mem_quota_query_per_node);
     }
     if let Some(val) = get(tidb_vars::TIFLASH_QUERY_SPILL_RATIO) {
         target.tiflash_query_spill_ratio = val.parse::<f64>().map_err(|error| {
@@ -2165,7 +2585,9 @@ pub fn init_create_materialized_view_build_session(
         .mview
         .materialized_view
         .as_ref()
-        .ok_or_else(|| invalid_ddl_job("create materialized view: invalid materialized view metadata"))?
+        .ok_or_else(|| {
+            invalid_ddl_job("create materialized view: invalid materialized view metadata")
+        })?
         .read()
         .clone();
     let target = m_view_execution_session_vars_from_job(&build.job_session_vars, vars)?;
@@ -2177,11 +2599,19 @@ pub fn init_create_materialized_view_build_session(
             return Err(error);
         }
     };
-    let applied = tidb_variable::mview_execution::capture_applied_m_view_execution_session_vars(vars);
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildMaintainMemQuotaApplied", &mut applied.maintain_mem_quota.clone());
+    let applied =
+        tidb_variable::mview_execution::capture_applied_m_view_execution_session_vars(vars);
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildMaintainMemQuotaApplied",
+        &mut applied.maintain_mem_quota.clone(),
+    );
     tidb_failpoint::inject_call(
         "github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildTiFlashSessionVarsApplied",
-        &mut (applied.tiflash_max_threads, applied.fine_grained_stream_count, applied.fine_grained_batch_size),
+        &mut (
+            applied.tiflash_max_threads,
+            applied.fine_grained_stream_count,
+            applied.fine_grained_batch_size,
+        ),
     );
     tidb_failpoint::inject_call(
         "github.com/pingcap/tidb/pkg/ddl/createMaterializedViewBuildTiFlashSpillSessionVarsApplied",
@@ -2209,7 +2639,11 @@ pub fn definition_time_zone_value(zone: &tidb_model::TimeZoneLocation) -> String
     // `String()` is the name, `UTC` for the empty one), else
     // `time.FixedZone(Name, Offset)`; then `timeutil.ZoneName`.
     if zone.offset == 0 {
-        return if name.is_empty() { "UTC".to_owned() } else { name };
+        return if name.is_empty() {
+            "UTC".to_owned()
+        } else {
+            name
+        };
     }
     tidb_timeutil::zone_name(&tidb_timeutil::TimeZone::Fixed {
         name,
@@ -2230,13 +2664,20 @@ pub fn build_create_materialized_view_data(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     build: &MViewBuild,
 ) -> Result<u64, tidb_terror::MysqlError> {
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/pauseCreateMaterializedViewBuild", |_| {});
-    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewBuildErr") {
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/ddl/pauseCreateMaterializedViewBuild",
+        |_| {},
+    );
+    if let Some(value) =
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewBuildErr")
+    {
         // Go returns `context.Canceled` for "context-canceled".
         if value.as_string().as_deref() == Some("context-canceled") {
             return Err(tidb_terror::MysqlError::unknown("context canceled"));
         }
-        return Err(tidb_terror::MysqlError::unknown("mock create materialized view build error"));
+        return Err(tidb_terror::MysqlError::unknown(
+            "mock create materialized view build error",
+        ));
     }
     build
         .mview
@@ -2247,15 +2688,23 @@ pub fn build_create_materialized_view_data(
     let pool = sess_pool
         .sess_pool()
         .ok_or_else(|| tidb_terror::MysqlError::unknown("the DDL session pool has no sessions"))?;
-    let session = pool.get().map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
+    let session = pool
+        .get()
+        .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
     let result = (|| {
         // Go master `initCreateMaterializedViewBuildSession(sessCtx, job,
         // mviewTableInfo, schemaName)`.
         let mut init = None;
         if !session.with_session_vars(&mut |vars| {
-            init = Some(init_create_materialized_view_build_session(vars, build, &build.schema_name));
+            init = Some(init_create_materialized_view_build_session(
+                vars,
+                build,
+                &build.schema_name,
+            ));
         }) {
-            return Err(tidb_terror::MysqlError::unknown("the DDL session has no session variables"));
+            return Err(tidb_terror::MysqlError::unknown(
+                "the DDL session has no session variables",
+            ));
         }
         let restore = init.expect("the session ran the initialization")?;
         let built = (|| {
@@ -2264,13 +2713,20 @@ pub fn build_create_materialized_view_data(
             // build session's import options), any other by REPLACE INTO
             // (`buildCreateMaterializedViewInsertSQL`).
             let store_name = sess_pool.store_name();
-            let method = if store_name == "TiKV" { "import-into" } else { "insert-into" };
+            let method = if store_name == "TiKV" {
+                "import-into"
+            } else {
+                "insert-into"
+            };
             tidb_ddl_logutil::ddl_logger().info(
                 "create materialized view: choose init build method",
                 &[
                     tidb_log::Field::new("jobID", tidb_log::Value::I64(build.job_id)),
                     tidb_log::Field::new("schema", tidb_log::Value::Str(build.schema_name.clone())),
-                    tidb_log::Field::new("mview", tidb_log::Value::Str(build.mview.name.original().to_owned())),
+                    tidb_log::Field::new(
+                        "mview",
+                        tidb_log::Value::Str(build.mview.name.original().to_owned()),
+                    ),
                     tidb_log::Field::new("storeName", tidb_log::Value::Str(store_name.to_owned())),
                     tidb_log::Field::new("method", tidb_log::Value::Str(method.to_owned())),
                 ],
@@ -2282,7 +2738,11 @@ pub fn build_create_materialized_view_data(
                     &[],
                 )?;
                 let option = |index: usize| {
-                    options.first().and_then(|row| row.get(index)).map(datum_as_text).unwrap_or_default()
+                    options
+                        .first()
+                        .and_then(|row| row.get(index))
+                        .map(datum_as_text)
+                        .unwrap_or_default()
                 };
                 build_create_materialized_view_import_sql(
                     &build.schema_name,
@@ -2303,10 +2763,16 @@ pub fn build_create_materialized_view_data(
             let read_ts = match rows.first().and_then(|row| row.first()) {
                 Some(tidb_datatype::Datum::UInt(ts)) => *ts,
                 Some(tidb_datatype::Datum::Int(ts)) => u64::try_from(*ts).unwrap_or_default(),
-                _ => return Err(invalid_ddl_job("create materialized view: cannot fetch build read tso")),
+                _ => {
+                    return Err(invalid_ddl_job(
+                        "create materialized view: cannot fetch build read tso",
+                    ))
+                }
             };
             if read_ts == 0 {
-                return Err(invalid_ddl_job("create materialized view: invalid build read tso"));
+                return Err(invalid_ddl_job(
+                    "create materialized view: invalid build read tso",
+                ));
             }
             Ok(read_ts)
         })();
@@ -2328,7 +2794,9 @@ fn datum_as_text(datum: &tidb_datatype::Datum) -> String {
         tidb_datatype::Datum::UInt(value) => value.to_string(),
         tidb_datatype::Datum::String(value) => String::from_utf8_lossy(value.bytes()).into_owned(),
         tidb_datatype::Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
-        tidb_datatype::Datum::Real(value) => tidb_goruntime::go_strconv::format_float(*value, b'f', -1, 64),
+        tidb_datatype::Datum::Real(value) => {
+            tidb_goruntime::go_strconv::format_float(*value, b'f', -1, 64)
+        }
         _ => String::new(),
     }
 }
@@ -2341,13 +2809,17 @@ fn on_create_materialized_view_base_check(
     schema_name: &str,
 ) -> Result<TableInfo, DdlPlanError> {
     let base = get_table_info(txn, base_id, schema_id)?;
-    validate_materialized_view_source_state(schema_name, &base).map_err(DdlPlanError::from_mysql_error)?;
+    validate_materialized_view_source_state(schema_name, &base)
+        .map_err(DdlPlanError::from_mysql_error)?;
     validate_materialized_view_nesting_depth(
         &base,
         &mut |table_id| get_table_info(txn, table_id, schema_id),
         &|| DdlPlanError::from_mysql_error(materialized_view_nesting_depth_exceeded()),
     )?;
-    let mlog_id = base.materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id);
+    let mlog_id = base
+        .materialized_view_base
+        .as_ref()
+        .map_or(0, |info| info.read().mlog_id);
     if mlog_id == 0 {
         return Err(DdlPlanError::from_mysql_error(invalid_ddl_job(
             "create materialized view: base table has no materialized view log",
@@ -2355,12 +2827,14 @@ fn on_create_materialized_view_base_check(
     }
     let mlog = get_table_info(txn, mlog_id, schema_id)?;
     if let Err(error) = validate_materialized_view_source_mlog(schema_name, &base, &mlog) {
-        return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack(format!(
-                "create materialized view: invalid materialized view log metadata: {}",
-                error.message
-            )),
-        )));
+        return Err(DdlPlanError::from_mysql_error(
+            tidb_terror::MysqlError::from_terror(
+                &tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack(format!(
+                    "create materialized view: invalid materialized view log metadata: {}",
+                    error.message
+                )),
+            ),
+        ));
     }
     Ok(base)
 }
@@ -2407,15 +2881,21 @@ fn update_materialized_view_base_info_on_create(
     let mut processed: Vec<i64> = Vec::new();
     for &base_id in &base_ids {
         if base_id == 0 {
-            return Err(cancel_job(job, DdlPlanError::plain_refusal("materialized view base table id is invalid")));
+            return Err(cancel_job(
+                job,
+                DdlPlanError::plain_refusal("materialized view base table id is invalid"),
+            ));
         }
         if processed.contains(&base_id) {
             continue;
         }
         processed.push(base_id);
-        let mut base = get_table_info(txn, base_id, schema_id).map_err(|error| cancel_job(&mut *job, error))?;
+        let mut base = get_table_info(txn, base_id, schema_id)
+            .map_err(|error| cancel_job(&mut *job, error))?;
         {
-            let info = base.materialized_view_base.get_or_insert_with(Default::default);
+            let info = base
+                .materialized_view_base
+                .get_or_insert_with(Default::default);
             let mut info = info.write();
             if !info.mview_ids.iter().any(|&id| id == created.id) {
                 let mut ids: Vec<i64> = info.mview_ids.iter().copied().collect();
@@ -2423,23 +2903,30 @@ fn update_materialized_view_base_info_on_create(
                 info.mview_ids = ids.into();
             }
         }
-        update_table(txn, schema_id, &mut base, start_ts).map_err(|error| cancel_job(&mut *job, error))?;
+        update_table(txn, schema_id, &mut base, start_ts)
+            .map_err(|error| cancel_job(&mut *job, error))?;
         extra.push((schema_id, base));
     }
     let mut processed_mlogs: Vec<i64> = Vec::new();
     for &mlog_id in mlog_ids {
         if mlog_id == 0 {
-            return Err(cancel_job(job, DdlPlanError::plain_refusal("materialized view log id is invalid")));
+            return Err(cancel_job(
+                job,
+                DdlPlanError::plain_refusal("materialized view log id is invalid"),
+            ));
         }
         if processed_mlogs.contains(&mlog_id) {
             continue;
         }
         processed_mlogs.push(mlog_id);
-        let mut mlog = get_table_info(txn, mlog_id, schema_id).map_err(|error| cancel_job(&mut *job, error))?;
+        let mut mlog = get_table_info(txn, mlog_id, schema_id)
+            .map_err(|error| cancel_job(&mut *job, error))?;
         let Some(log) = mlog.materialized_view_log.clone() else {
             return Err(cancel_job(
                 job,
-                DdlPlanError::from_mysql_error(invalid_ddl_job("create materialized view: invalid materialized view log")),
+                DdlPlanError::from_mysql_error(invalid_ddl_job(
+                    "create materialized view: invalid materialized view log",
+                )),
             ));
         };
         if !base_ids.contains(&log.read().base_table_id) {
@@ -2450,13 +2937,19 @@ fn update_materialized_view_base_info_on_create(
                 )),
             ));
         }
-        if log.read().dependent_mview_ids.iter().any(|&id| id == created.id) {
+        if log
+            .read()
+            .dependent_mview_ids
+            .iter()
+            .any(|&id| id == created.id)
+        {
             continue;
         }
         let mut ids: Vec<i64> = log.read().dependent_mview_ids.iter().copied().collect();
         ids.push(created.id);
         log.write().dependent_mview_ids = ids.into();
-        update_table(txn, schema_id, &mut mlog, start_ts).map_err(|error| cancel_job(&mut *job, error))?;
+        update_table(txn, schema_id, &mut mlog, start_ts)
+            .map_err(|error| cancel_job(&mut *job, error))?;
         extra.push((schema_id, mlog));
     }
     Ok(extra)
@@ -2480,7 +2973,12 @@ pub(crate) fn update_materialized_view_base_info_on_drop(
         };
         let empty = {
             let mut info = info.write();
-            let new_ids: Vec<i64> = info.mview_ids.iter().copied().filter(|&id| id != job.table_id).collect();
+            let new_ids: Vec<i64> = info
+                .mview_ids
+                .iter()
+                .copied()
+                .filter(|&id| id != job.table_id)
+                .collect();
             info.mview_ids = new_ids.into();
             info.mlog_id == 0 && info.mview_ids.is_empty()
         };
@@ -2527,11 +3025,16 @@ pub(crate) fn update_materialized_view_base_info_on_drop(
         }
         processed.push(base_id);
         let meta = txn.meta();
-        let base = meta.table(job.schema_id, base_id).map_err(|error| job_meta_error(&meta, error))?;
+        let base = meta
+            .table(job.schema_id, base_id)
+            .map_err(|error| job_meta_error(&meta, error))?;
         let Some(mut base) = base else {
             continue;
         };
-        let mlog_id = match (&dropping_table.materialized_view, &base.materialized_view_base) {
+        let mlog_id = match (
+            &dropping_table.materialized_view,
+            &base.materialized_view_base,
+        ) {
             (Some(_), Some(info)) => info.read().mlog_id,
             _ => 0,
         };
@@ -2541,8 +3044,13 @@ pub(crate) fn update_materialized_view_base_info_on_drop(
             continue;
         }
         let meta = txn.meta();
-        let mlog = meta.table(job.schema_id, mlog_id).map_err(|error| job_meta_error(&meta, error))?;
-        let Some(log) = mlog.as_ref().and_then(|mlog| mlog.materialized_view_log.clone()) else {
+        let mlog = meta
+            .table(job.schema_id, mlog_id)
+            .map_err(|error| job_meta_error(&meta, error))?;
+        let Some(log) = mlog
+            .as_ref()
+            .and_then(|mlog| mlog.materialized_view_log.clone())
+        else {
             // "The executor rejects this corrupted metadata before submitting
             // the job. Do not leave an already-started DROP job retrying in
             // delete-only state."
@@ -2565,10 +3073,21 @@ pub(crate) fn update_materialized_view_base_info_on_drop(
             );
             continue;
         }
-        if !log.read().dependent_mview_ids.iter().any(|&id| id == job.table_id) {
+        if !log
+            .read()
+            .dependent_mview_ids
+            .iter()
+            .any(|&id| id == job.table_id)
+        {
             continue;
         }
-        let kept: Vec<i64> = log.read().dependent_mview_ids.iter().copied().filter(|&id| id != job.table_id).collect();
+        let kept: Vec<i64> = log
+            .read()
+            .dependent_mview_ids
+            .iter()
+            .copied()
+            .filter(|&id| id != job.table_id)
+            .collect();
         log.write().dependent_mview_ids = kept.into();
         extra_infos.push((job.schema_id, mlog.expect("the log was read")));
     }
@@ -2616,11 +3135,15 @@ fn prewrite_create_materialized_view_refresh_info(
         .sess_pool
         .sess_pool()
         .ok_or_else(|| DdlPlanError::Encode("the DDL session pool has no sessions".to_owned()))?;
-    let session_ctx = pool.get().map_err(|error| DdlPlanError::Encode(error.to_string()))?;
+    let session_ctx = pool
+        .get()
+        .map_err(|error| DdlPlanError::Encode(error.to_string()))?;
     let context = tidb_sqlexec::BackgroundContext;
     let session = tidb_ddl_session::Session::new(std::sync::Arc::clone(&session_ctx));
     let result = (|| {
-        session.begin(&context).map_err(|error| DdlPlanError::Encode(error.to_string()))?;
+        session
+            .begin(&context)
+            .map_err(|error| DdlPlanError::Encode(error.to_string()))?;
         let mut committed = false;
         let done = (|| {
             ddl_session_sql(
@@ -2635,14 +3158,20 @@ fn prewrite_create_materialized_view_refresh_info(
                 .map(|txn| txn.start_ts())
                 .filter(|&ts| ts != 0)
                 .ok_or_else(|| {
-                    DdlPlanError::from_mysql_error(invalid_ddl_job("create materialized view: invalid init refresh tso"))
+                    DdlPlanError::from_mysql_error(invalid_ddl_job(
+                        "create materialized view: invalid init refresh tso",
+                    ))
                 })?;
             refresh_info_upsert_result(ddl_session_sql(
                 &*session_ctx,
-                &create_materialized_view_refresh_info_upsert_sql(mview_id, start_ts, None, None, false),
+                &create_materialized_view_refresh_info_upsert_sql(
+                    mview_id, start_ts, None, None, false,
+                ),
                 &[],
             ))?;
-            session.commit(&context).map_err(|error| DdlPlanError::Encode(error.to_string()))?;
+            session
+                .commit(&context)
+                .map_err(|error| DdlPlanError::Encode(error.to_string()))?;
             committed = true;
             Ok(())
         })();
@@ -2657,26 +3186,46 @@ fn prewrite_create_materialized_view_refresh_info(
 
 /// Go master `mviewutil.InsertRefreshSourceIDs` on the step's session: the
 /// view's whole input log set.
-fn insert_mview_refresh_source_info(txn: &JobTxn<'_>, mview_id: i64, mlog_ids: &[i64]) -> Result<(), DdlPlanError> {
-    tidb_mviewutil::refresh_source::insert_refresh_source_ids(&mut job_sql_exec(txn), mview_id, mlog_ids)
-        .map_err(DdlPlanError::from_mysql_error)
+fn insert_mview_refresh_source_info(
+    txn: &JobTxn<'_>,
+    mview_id: i64,
+    mlog_ids: &[i64],
+) -> Result<(), DdlPlanError> {
+    tidb_mviewutil::refresh_source::insert_refresh_source_ids(
+        &mut job_sql_exec(txn),
+        mview_id,
+        mlog_ids,
+    )
+    .map_err(DdlPlanError::from_mysql_error)
 }
 
 /// The step session as Go's `w.sess.GetSQLExecutor()` for `mviewutil`.
 fn job_sql_exec<'t, 's>(
     txn: &'t JobTxn<'s>,
-) -> impl FnMut(&str, &[tidb_sqlescape::SqlArg<'_>]) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> + use<'t, 's> {
+) -> impl FnMut(
+    &str,
+    &[tidb_sqlescape::SqlArg<'_>],
+) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError>
+       + use<'t, 's> {
     move |sql, args| {
         let se = txn.sess()?;
-        tidb_sqlexec::exec_sql(&tidb_sqlexec::BackgroundContext, se.session().get_sql_executor(), sql, args)
-            .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
+        tidb_sqlexec::exec_sql(
+            &tidb_sqlexec::BackgroundContext,
+            se.session().get_sql_executor(),
+            sql,
+            args,
+        )
+        .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
     }
 }
 
 /// Go master `deleteCreateMaterializedViewRefreshInfos` (with
 /// `deleteMViewRefreshSourceInfos` first): a missing info table deletes
 /// nothing.
-pub(crate) fn delete_create_materialized_view_refresh_info(txn: &JobTxn<'_>, mview_id: i64) -> Result<(), DdlPlanError> {
+pub(crate) fn delete_create_materialized_view_refresh_info(
+    txn: &JobTxn<'_>,
+    mview_id: i64,
+) -> Result<(), DdlPlanError> {
     tidb_mviewutil::refresh_source::delete_refresh_source_info(&mut job_sql_exec(txn), &[mview_id])
         .map_err(DdlPlanError::from_mysql_error)?;
     let mut result = execute_job_sql(
@@ -2684,17 +3233,23 @@ pub(crate) fn delete_create_materialized_view_refresh_info(txn: &JobTxn<'_>, mvi
         &format!("DELETE FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID IN ({mview_id})"),
         "mview-refresh-info-delete",
     )
-        .map(|_| ());
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockDeleteCreateMaterializedViewRefreshInfoTableNotExists")
-        .is_some_and(|value| value.bool())
+    .map(|_| ());
+    if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/ddl/mockDeleteCreateMaterializedViewRefreshInfoTableNotExists",
+    )
+    .is_some_and(|value| value.bool())
     {
         result = Err(system_table_not_exists("tidb_mview_refresh_info"));
     }
-    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockDeleteCreateMaterializedViewRefreshInfoErr") {
+    if let Some(value) = tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/ddl/mockDeleteCreateMaterializedViewRefreshInfoErr",
+    ) {
         result = Err(tidb_terror::MysqlError::unknown(value.string()));
     }
     match result {
-        Err(error) if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) => Ok(()),
+        Err(error) if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) => {
+            Ok(())
+        }
         other => other.map_err(DdlPlanError::from_mysql_error),
     }
 }
@@ -2710,9 +3265,14 @@ fn system_table_not_exists(table: &str) -> tidb_terror::MysqlError {
 
 /// Go master `deleteCreateMaterializedViewRefreshAlerts`: a missing alert
 /// table deletes nothing; the callers log any other error.
-pub(crate) fn delete_create_materialized_view_refresh_alert(txn: &JobTxn<'_>, mview_id: i64) -> Result<(), tidb_terror::MysqlError> {
+pub(crate) fn delete_create_materialized_view_refresh_alert(
+    txn: &JobTxn<'_>,
+    mview_id: i64,
+) -> Result<(), tidb_terror::MysqlError> {
     let mut result = Ok(());
-    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockDeleteCreateMaterializedViewRefreshAlertErr") {
+    if let Some(value) = tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/ddl/mockDeleteCreateMaterializedViewRefreshAlertErr",
+    ) {
         result = Err(tidb_terror::MysqlError::unknown(value.string()));
     }
     if result.is_ok() {
@@ -2721,10 +3281,12 @@ pub(crate) fn delete_create_materialized_view_refresh_alert(txn: &JobTxn<'_>, mv
             &format!("DELETE FROM mysql.tidb_mview_refresh_alert WHERE MVIEW_ID IN ({mview_id})"),
             "mview-refresh-alert-delete",
         )
-            .map(|_| ());
+        .map(|_| ());
     }
     match result {
-        Err(error) if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) => Ok(()),
+        Err(error) if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) => {
+            Ok(())
+        }
         other => other,
     }
 }
@@ -2732,10 +3294,14 @@ pub(crate) fn delete_create_materialized_view_refresh_alert(txn: &JobTxn<'_>, mv
 /// Go master `execCreateMaterializedViewRefreshInfoUpsert`'s
 /// `mockUpsertCreateMaterializedViewRefreshInfoTableNotExists`, then
 /// `convertCreateMaterializedViewRefreshInfoTableNotExistsErr`.
-fn refresh_info_upsert_result<T>(result: Result<T, tidb_terror::MysqlError>) -> Result<(), DdlPlanError> {
+fn refresh_info_upsert_result<T>(
+    result: Result<T, tidb_terror::MysqlError>,
+) -> Result<(), DdlPlanError> {
     let mut result = result.map(|_| ());
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockUpsertCreateMaterializedViewRefreshInfoTableNotExists")
-        .is_some_and(|value| value.bool())
+    if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/ddl/mockUpsertCreateMaterializedViewRefreshInfoTableNotExists",
+    )
+    .is_some_and(|value| value.bool())
     {
         result = Err(system_table_not_exists("tidb_mview_refresh_info"));
     }
@@ -2753,20 +3319,30 @@ fn upsert_create_materialized_view_refresh_info(
         .materialized_view
         .as_ref()
         .ok_or_else(|| {
-            DdlPlanError::from_mysql_error(invalid_ddl_job("create materialized view: invalid materialized view metadata"))
+            DdlPlanError::from_mysql_error(invalid_ddl_job(
+                "create materialized view: invalid materialized view metadata",
+            ))
         })?
         .read()
         .clone();
-    let (next, should_update) = tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
-        &info.refresh_start_with,
-        &info.refresh_next,
-        info.refresh_schedule_sql_mode,
-        chrono::Utc::now(),
-    )
-    .map_err(DdlPlanError::from_mysql_error)?;
+    let (next, should_update) =
+        tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
+            &info.refresh_start_with,
+            &info.refresh_next,
+            info.refresh_schedule_sql_mode,
+            chrono::Utc::now(),
+        )
+        .map_err(DdlPlanError::from_mysql_error)?;
     let last_success = chrono::Utc::now().timestamp();
-    let sql = create_materialized_view_refresh_info_upsert_sql(mview.id, read_ts, Some(last_success), next, should_update);
-    let mut result = refresh_info_upsert_result(execute_job_sql(txn, &sql, "mview-refresh-info-upsert"));
+    let sql = create_materialized_view_refresh_info_upsert_sql(
+        mview.id,
+        read_ts,
+        Some(last_success),
+        next,
+        should_update,
+    );
+    let mut result =
+        refresh_info_upsert_result(execute_job_sql(txn, &sql, "mview-refresh-info-upsert"));
     let mut call = result.as_ref().err().cloned();
     tidb_failpoint::inject_call(
         "github.com/pingcap/tidb/pkg/ddl/afterCreateMaterializedViewRefreshInfoWrite",
@@ -2787,33 +3363,56 @@ pub(super) fn on_create_materialized_view(
     reorg_outcome: Option<&super::add_index::ReorgOutcome>,
     sessions: &DdlStepWorker,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let invalid_args = |active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob, message: &str| {
-        cancel_ddl_job(active, DdlPlanError::from_mysql_error(invalid_ddl_job(message)))
+    let invalid_args = |active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+                        message: &str| {
+        cancel_ddl_job(
+            active,
+            DdlPlanError::from_mysql_error(invalid_ddl_job(message)),
+        )
     };
     let args = tidb_model::get_create_materialized_view_args(&mut active.job)
         .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?;
     let Some(args) = args else {
-        return Err(invalid_args(active, "create materialized view: invalid job args"));
+        return Err(invalid_args(
+            active,
+            "create materialized view: invalid job args",
+        ));
     };
     let (table_handle, mlog_ids) = {
         let args = args.read();
         (args.table_info.clone(), args.mlog_table_ids.clone())
     };
     let Some(table_handle) = table_handle else {
-        return Err(invalid_args(active, "create materialized view: invalid job args"));
+        return Err(invalid_args(
+            active,
+            "create materialized view: invalid job args",
+        ));
     };
     let mut mview = table_handle.read().clone_like_go();
     let base_ids: Vec<i64> = match &mview.materialized_view {
-        Some(info) if !info.read().base_table_ids.is_empty() => info.read().base_table_ids.iter().copied().collect(),
-        _ => return Err(invalid_args(active, "create materialized view: invalid job args")),
+        Some(info) if !info.read().base_table_ids.is_empty() => {
+            info.read().base_table_ids.iter().copied().collect()
+        }
+        _ => {
+            return Err(invalid_args(
+                active,
+                "create materialized view: invalid job args",
+            ))
+        }
     };
     let mut seen: Vec<i64> = Vec::new();
     for &id in &base_ids {
         if id == 0 {
-            return Err(invalid_args(active, "create materialized view: invalid base table id"));
+            return Err(invalid_args(
+                active,
+                "create materialized view: invalid base table id",
+            ));
         }
         if seen.contains(&id) {
-            return Err(invalid_args(active, "create materialized view: duplicate base table id"));
+            return Err(invalid_args(
+                active,
+                "create materialized view: duplicate base table id",
+            ));
         }
         seen.push(id);
     }
@@ -2825,7 +3424,9 @@ pub(super) fn on_create_materialized_view(
     match active.job.schema_state {
         SchemaState::NONE => {
             for &id in &base_ids {
-                if let Err(error) = on_create_materialized_view_base_check(txn, schema_id, id, &schema_name) {
+                if let Err(error) =
+                    on_create_materialized_view_base_check(txn, schema_id, id, &schema_name)
+                {
                     if is_create_materialized_view_base_check_cancelled_err(&error) {
                         active.job.state = JobState::CANCELLED;
                     }
@@ -2855,19 +3456,32 @@ pub(super) fn on_create_materialized_view(
                 &mut placement_bundles,
             )?;
             active.job.table_id = mview.id;
-            let extra = update_materialized_view_base_info_on_create(txn, &mut active.job, &mview, &mlog_ids, start_ts)?;
+            let extra = update_materialized_view_base_info_on_create(
+                txn,
+                &mut active.job,
+                &mview,
+                &mlog_ids,
+                start_ts,
+            )?;
             let mut diff = SchemaDiff {
                 action_type: active.job.type_,
                 schema_id,
                 table_id: mview.id,
                 ..SchemaDiff::default()
             };
-            let infos: Vec<(i64, i64)> = extra.iter().map(|(schema, table)| (*schema, table.id)).collect();
+            let infos: Vec<(i64, i64)> = extra
+                .iter()
+                .map(|(schema, table)| (*schema, table.id))
+                .collect();
             set_schema_diff_for_multi_infos(&mut diff, &infos);
             let (schema_version, diff) = update_schema_version(&txn.meta(), active, diff)?;
             *table_handle.write() = mview.clone_like_go();
             let mut mutations = Vec::new();
-            append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::create_table(mview.clone_like_go()))])?;
+            append_schema_change_mutations(
+                txn,
+                active.job.id,
+                &[(-1, SchemaChangeEvent::create_table(mview.clone_like_go()))],
+            )?;
             if let Err(error) = prewrite_create_materialized_view_refresh_info(sessions, mview.id) {
                 active.job.state = JobState::ROLLINGBACK;
                 return Err(error);
@@ -2879,7 +3493,12 @@ pub(super) fn on_create_materialized_view(
             write.diff = diff;
             write.created_id = Some(mview.id);
             write.placement_bundles = placement_bundles;
-            Ok(PersistedDdlActionStep { write, update_raw_args: true, run_error: None, reorg: None })
+            Ok(PersistedDdlActionStep {
+                write,
+                update_raw_args: true,
+                run_error: None,
+                reorg: None,
+            })
         }
         SchemaState::WRITE_REORGANIZATION => {
             // Go master (5c04db44fbc): a build whose result was persisted is
@@ -2897,89 +3516,108 @@ pub(super) fn on_create_materialized_view(
                 Some(outcome) => Some(outcome),
                 None if build_read_ts != 0 => None,
                 None => {
-                // Go: rows left by a build that did not finish fail the retry.
-                let check_args = [
-                    tidb_sqlescape::SqlArg::String(schema_name.as_bytes()),
-                    tidb_sqlescape::SqlArg::String(mview.name.original().as_bytes()),
-                ];
-                // Go master `mview_worker.go`: in materialized view maintenance.
-                match txn.execute_in_mview_maintenance(
-                    "SELECT 1 FROM %n.%n LIMIT 1",
-                    "create-materialized-view-check-build-rows",
-                    &check_args,
-                ) {
-                    Ok(rows) if !rows.is_empty() => {
-                        active.job.state = JobState::ROLLINGBACK;
-                        return Err(DdlPlanError::from_mysql_error(invalid_ddl_job(
-                            "create materialized view: detected residual build rows on retry",
-                        )));
+                    // Go: rows left by a build that did not finish fail the retry.
+                    let check_args = [
+                        tidb_sqlescape::SqlArg::String(schema_name.as_bytes()),
+                        tidb_sqlescape::SqlArg::String(mview.name.original().as_bytes()),
+                    ];
+                    // Go master `mview_worker.go`: in materialized view maintenance.
+                    match txn.execute_in_mview_maintenance(
+                        "SELECT 1 FROM %n.%n LIMIT 1",
+                        "create-materialized-view-check-build-rows",
+                        &check_args,
+                    ) {
+                        Ok(rows) if !rows.is_empty() => {
+                            active.job.state = JobState::ROLLINGBACK;
+                            return Err(DdlPlanError::from_mysql_error(invalid_ddl_job(
+                                "create materialized view: detected residual build rows on retry",
+                            )));
+                        }
+                        Err(error) => {
+                            active.job.state = JobState::ROLLINGBACK;
+                            return Err(DdlPlanError::from_mysql_error(error));
+                        }
+                        _ => {}
                     }
-                    Err(error) => {
-                        active.job.state = JobState::ROLLINGBACK;
-                        return Err(DdlPlanError::from_mysql_error(error));
-                    }
-                    _ => {}
-                }
-                let build = MViewBuild {
-                    job_id: active.job.id,
-                    schema_name: schema_name.clone(),
-                    mview: Box::new(mview.clone_like_go()),
-                    job_session_vars: active
-                        .job
-                        .session_vars
-                        .as_ref()
-                        .map(|vars| vars.read().iter().map(|(name, value)| (name.clone(), value.to_string())).collect())
-                        .unwrap_or_default(),
-                    resource_group: active
-                        .job
-                        .reorg_meta
-                        .as_ref()
-                        .map(|meta| meta.read().resource_group_name.to_string())
-                        .unwrap_or_default(),
-                    error_count: active.job.error_count,
-                };
-                return Ok(PersistedDdlActionStep {
-                    write: job_only_write(active.job.id, Vec::new()),
-                    update_raw_args: false,
-                    run_error: None,
-                    reorg: Some(super::add_index::AddIndexReorg {
+                    let build = MViewBuild {
                         job_id: active.job.id,
-                        query: active.job.query.clone(),
-                        stage: super::add_index::ReorgStageRequest::BuildMaterializedView(Box::new(build)),
-                        table: Box::new(mview.clone_like_go()),
-                        index_ids: Vec::new(),
-                        merging: false,
-                        physical_ids: Vec::new(),
-                        batch_size: 1,
-                        concurrency: 1,
-                        session_vars: tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&active.job),
-                        row_count: active.job.row_count,
-                        column: None,
-                        sub_job: super::add_index::reorg_sub_job(&active.job),
-                        clean_up_global_index: false,
-                        partition_phase: None,
-                        schema_id,
-                    }),
-                });
+                        schema_name: schema_name.clone(),
+                        mview: Box::new(mview.clone_like_go()),
+                        job_session_vars: active
+                            .job
+                            .session_vars
+                            .as_ref()
+                            .map(|vars| {
+                                vars.read()
+                                    .iter()
+                                    .map(|(name, value)| (name.clone(), value.to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        resource_group: active
+                            .job
+                            .reorg_meta
+                            .as_ref()
+                            .map(|meta| meta.read().resource_group_name.to_string())
+                            .unwrap_or_default(),
+                        error_count: active.job.error_count,
+                    };
+                    return Ok(PersistedDdlActionStep {
+                        write: job_only_write(active.job.id, Vec::new()),
+                        update_raw_args: false,
+                        run_error: None,
+                        reorg: Some(super::add_index::AddIndexReorg {
+                            job_id: active.job.id,
+                            query: active.job.query.clone(),
+                            stage: super::add_index::ReorgStageRequest::BuildMaterializedView(
+                                Box::new(build),
+                            ),
+                            table: Box::new(mview.clone_like_go()),
+                            index_ids: Vec::new(),
+                            merging: false,
+                            physical_ids: Vec::new(),
+                            batch_size: 1,
+                            concurrency: 1,
+                            session_vars: tidb_ddl_build::session_pool::ReorgSessionVars::of_job(
+                                &active.job,
+                            ),
+                            row_count: active.job.row_count,
+                            column: None,
+                            sub_job: super::add_index::reorg_sub_job(&active.job),
+                            clean_up_global_index: false,
+                            partition_phase: None,
+                            schema_id,
+                        }),
+                    });
                 }
             };
             let read_ts = match outcome.map(|outcome| &outcome.result) {
                 None => build_read_ts,
                 Some(super::add_index::ReorgResult::Built(read_ts)) => *read_ts,
-                Some(super::add_index::ReorgResult::Failed { code, message, identity, .. }) => {
+                Some(super::add_index::ReorgResult::Failed {
+                    code,
+                    message,
+                    identity,
+                    ..
+                }) => {
                     active.job.state = JobState::ROLLINGBACK;
                     return Err(DdlPlanError::from_mysql_error(
-                        tidb_terror::MysqlError::sql_error(*code, message.clone()).with_identity_opt(*identity),
+                        tidb_terror::MysqlError::sql_error(*code, message.clone())
+                            .with_identity_opt(*identity),
                     ));
                 }
                 _ => {
                     active.job.state = JobState::ROLLINGBACK;
-                    return Err(DdlPlanError::Encode("create materialized view: unexpected build outcome".to_owned()));
+                    return Err(DdlPlanError::Encode(
+                        "create materialized view: unexpected build outcome".to_owned(),
+                    ));
                 }
             };
             active.job.snapshot_version = read_ts;
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewPostBuildRetryableErr")
-                .is_some_and(|value| value.bool())
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewPostBuildRetryableErr",
+            )
+            .is_some_and(|value| value.bool())
             {
                 return Err(wait_reorg_timeout());
             }
@@ -2992,24 +3630,41 @@ pub(super) fn on_create_materialized_view(
             let mut finished = Vec::new();
             let mut source_mlogs = Vec::new();
             for &id in &base_ids {
-                let base = match on_create_materialized_view_base_check(txn, schema_id, id, &schema_name) {
+                let base = match on_create_materialized_view_base_check(
+                    txn,
+                    schema_id,
+                    id,
+                    &schema_name,
+                ) {
                     Ok(base) => base,
                     Err(error) => {
                         active.job.state = JobState::ROLLINGBACK;
                         return Err(error);
                     }
                 };
-                source_mlogs.push(base.materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id));
+                source_mlogs.push(
+                    base.materialized_view_base
+                        .as_ref()
+                        .map_or(0, |info| info.read().mlog_id),
+                );
                 finished.push(base);
             }
             if let Err(error) = upsert_create_materialized_view_refresh_info(txn, &mview, read_ts) {
-                if !crate::real_tikv_ddl::is_retryable_job_error(&error, active.job.error_count, tidb_vardef::ddl_error_count_limit()) {
+                if !crate::real_tikv_ddl::is_retryable_job_error(
+                    &error,
+                    active.job.error_count,
+                    tidb_vardef::ddl_error_count_limit(),
+                ) {
                     active.job.state = JobState::ROLLINGBACK;
                 }
                 return Err(error);
             }
             if let Err(error) = insert_mview_refresh_source_info(txn, mview.id, &source_mlogs) {
-                if !crate::real_tikv_ddl::is_retryable_job_error(&error, active.job.error_count, tidb_vardef::ddl_error_count_limit()) {
+                if !crate::real_tikv_ddl::is_retryable_job_error(
+                    &error,
+                    active.job.error_count,
+                    tidb_vardef::ddl_error_count_limit(),
+                ) {
                     active.job.state = JobState::ROLLINGBACK;
                 }
                 return Err(error);
@@ -3029,7 +3684,11 @@ pub(super) fn on_create_materialized_view(
                 info.write().init_build_state = tidb_model::table::MViewInitBuildState::READY;
             }
             if let Err(error) = update_table(txn, schema_id, &mut mview, start_ts) {
-                if !crate::real_tikv_ddl::is_retryable_job_error(&error, active.job.error_count, tidb_vardef::ddl_error_count_limit()) {
+                if !crate::real_tikv_ddl::is_retryable_job_error(
+                    &error,
+                    active.job.error_count,
+                    tidb_vardef::ddl_error_count_limit(),
+                ) {
                     active.job.state = JobState::ROLLINGBACK;
                 }
                 return Err(error);
@@ -3043,7 +3702,11 @@ pub(super) fn on_create_materialized_view(
             let (schema_version, diff) = match update_schema_version(&txn.meta(), active, diff) {
                 Ok(updated) => updated,
                 Err(error) => {
-                    if !crate::real_tikv_ddl::is_retryable_job_error(&error, active.job.error_count, tidb_vardef::ddl_error_count_limit()) {
+                    if !crate::real_tikv_ddl::is_retryable_job_error(
+                        &error,
+                        active.job.error_count,
+                        tidb_vardef::ddl_error_count_limit(),
+                    ) {
                         active.job.state = JobState::ROLLINGBACK;
                     }
                     return Err(error);
@@ -3059,10 +3722,17 @@ pub(super) fn on_create_materialized_view(
             let mut write = job_only_write(active.job.id, Vec::new());
             write.schema_version = schema_version;
             write.diff = diff;
-            Ok(PersistedDdlActionStep { write, update_raw_args: true, run_error: None, reorg: None })
+            Ok(PersistedDdlActionStep {
+                write,
+                update_raw_args: true,
+                run_error: None,
+                reorg: None,
+            })
         }
         state => Err(DdlPlanError::from(
-            tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack(format!("invalid create materialized view schema state {state}")),
+            tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack(format!(
+                "invalid create materialized view schema state {state}"
+            )),
         )),
     }
 }
@@ -3073,7 +3743,10 @@ pub(super) fn rollingback_create_materialized_view(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     if let Err(error) = tidb_model::get_create_materialized_view_args(&mut active.job) {
-        return Err(cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())));
+        return Err(cancel_ddl_job(
+            active,
+            DdlPlanError::Encode(error.to_string()),
+        ));
     }
     match active.job.schema_state {
         SchemaState::NONE => Err(super::cancelled_ddl_job(active)),
@@ -3083,12 +3756,16 @@ pub(super) fn rollingback_create_materialized_view(
                 write: job_only_write(active.job.id, Vec::new()),
                 update_raw_args: true,
                 run_error: Some(DdlPlanError::from(
-                    tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+                    tidb_dbterror::ERR_CANCELLED_DDL_JOB
+                        .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
                 )),
                 reorg: None,
             })
         }
-        _ => Err(DdlPlanError::from(tidb_dbterror::ERR_CANNOT_CANCEL_DDL_JOB.gen_with_stack_by_args(&[active.job.id.into()]))),
+        _ => Err(DdlPlanError::from(
+            tidb_dbterror::ERR_CANNOT_CANCEL_DDL_JOB
+                .gen_with_stack_by_args(&[active.job.id.into()]),
+        )),
     }
 }
 
@@ -3104,7 +3781,10 @@ pub(crate) fn check_base_table_dependent_mview_min_max_index_constraints_in_owne
     op: &str,
 ) -> Result<(), DdlPlanError> {
     if active.job.multi_schema_info.is_some()
-        || base.materialized_view_base.as_ref().is_none_or(|info| info.read().mview_ids.is_empty())
+        || base
+            .materialized_view_base
+            .as_ref()
+            .is_none_or(|info| info.read().mview_ids.is_empty())
     {
         return Ok(());
     }
@@ -3172,16 +3852,25 @@ fn rollback_create_materialized_view(
     }
     if actual.is_some() {
         let meta = txn.meta();
-        meta.drop_table_or_view(schema_id, table_id).map_err(|error| job_meta_error(&meta, error))?;
-        meta.auto_ids(schema_id, table_id).delete().map_err(|error| job_meta_error(&meta, error))?;
+        meta.drop_table_or_view(schema_id, table_id)
+            .map_err(|error| job_meta_error(&meta, error))?;
+        meta.auto_ids(schema_id, table_id)
+            .delete()
+            .map_err(|error| job_meta_error(&meta, error))?;
     }
     delete_create_materialized_view_refresh_info(txn, table_id)?;
     if let Err(error) = delete_create_materialized_view_refresh_alert(txn, table_id) {
         tidb_ddl_logutil::ddl_logger().warn(
             "create materialized view rollback: failed to delete refresh alert",
             &[
-                tidb_log::Field::new("schemaName", tidb_log::Value::Str(active.job.schema_name.to_string())),
-                tidb_log::Field::new("tableName", tidb_log::Value::Str(mview.name.original().to_owned())),
+                tidb_log::Field::new(
+                    "schemaName",
+                    tidb_log::Value::Str(active.job.schema_name.to_string()),
+                ),
+                tidb_log::Field::new(
+                    "tableName",
+                    tidb_log::Value::Str(mview.name.original().to_owned()),
+                ),
                 tidb_log::Field::new("mviewID", tidb_log::Value::I64(table_id)),
                 tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
             ],
@@ -3197,7 +3886,10 @@ fn rollback_create_materialized_view(
         table_id: 0,
         ..SchemaDiff::default()
     };
-    let infos: Vec<(i64, i64)> = extra.iter().map(|(schema, table)| (*schema, table.id)).collect();
+    let infos: Vec<(i64, i64)> = extra
+        .iter()
+        .map(|(schema, table)| (*schema, table.id))
+        .collect();
     set_schema_diff_for_multi_infos(&mut diff, &infos);
     let (schema_version, diff) = match update_schema_version(&txn.meta(), active, diff) {
         Ok(updated) => updated,
@@ -3207,14 +3899,21 @@ fn rollback_create_materialized_view(
             return Err(error);
         }
     };
-    active.job.fill_args(Some(GoShared::new(tidb_model::CreateMaterializedViewArgs {
-        table_info: Some(GoShared::new(mview.clone_like_go())),
-        mlog_table_ids: mlog_ids.to_vec(),
-    })));
+    active.job.fill_args(Some(GoShared::new(
+        tidb_model::CreateMaterializedViewArgs {
+            table_info: Some(GoShared::new(mview.clone_like_go())),
+            mlog_table_ids: mlog_ids.to_vec(),
+        },
+    )));
     let mut write = job_only_write(active.job.id, Vec::new());
     write.schema_version = schema_version;
     write.diff = diff;
-    Ok(PersistedDdlActionStep { write, update_raw_args: true, run_error: None, reorg: None })
+    Ok(PersistedDdlActionStep {
+        write,
+        update_raw_args: true,
+        run_error: None,
+        reorg: None,
+    })
 }
 
 /// Go master `onAlterMaterializedViewRefresh` / `onAlterMaterializedViewAttributes`:
@@ -3239,17 +3938,31 @@ fn on_alter_materialized_view(
     };
     if is_revertible_sub_job(&active.job) {
         active.job.mark_non_revertible();
-        return Ok(super::add_index::action_step(job_only_write(active.job.id, Vec::new())));
+        return Ok(super::add_index::action_step(job_only_write(
+            active.job.id,
+            Vec::new(),
+        )));
     }
     let old_table = table.clone_like_go();
     apply(&mut info.write());
     table.materialized_view = Some(info);
     let schema_id = active.job.schema_id;
-    let mut write = super::add_index::update_version_and_table_info(txn, active, schema_id, &table, true, start_ts)?;
+    let mut write = super::add_index::update_version_and_table_info(
+        txn, active, schema_id, &table, true, start_ts,
+    )?;
     let schema_version = write.schema_version;
     let mut mutations = Vec::new();
-    append_schema_change_mutations(txn, active.job.id, &[(-1, event(table.clone_like_go(), old_table))])?;
-    active.job.finish_table_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(GoShared::new(table)));
+    append_schema_change_mutations(
+        txn,
+        active.job.id,
+        &[(-1, event(table.clone_like_go(), old_table))],
+    )?;
+    active.job.finish_table_job(
+        JobState::DONE,
+        SchemaState::PUBLIC,
+        schema_version,
+        Some(GoShared::new(table)),
+    );
     write.mutations.extend(mutations);
     Ok(super::add_index::action_step(write))
 }
@@ -3350,10 +4063,9 @@ fn migrate_mview_refresh_info_for_out_of_place_cutover(
 ) -> Result<(), DdlPlanError> {
     use tidb_sqlescape::SqlArg;
     let invalid = |message: &str| {
-        DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[format!(
-            "refresh materialized view complete OUT OF PLACE cutover: {message}"
-        )
-        .into()]))
+        DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[
+            format!("refresh materialized view complete OUT OF PLACE cutover: {message}").into(),
+        ]))
     };
     let rows = job_sql_rows(
         txn,
@@ -3363,10 +4075,14 @@ fn migrate_mview_refresh_info_for_out_of_place_cutover(
     )
     .map_err(convert_cutover_refresh_info_table_not_exists)?;
     if rows.is_empty() {
-        return Err(invalid("refresh info row missing in mysql.tidb_mview_refresh_info"));
+        return Err(invalid(
+            "refresh info row missing in mysql.tidb_mview_refresh_info",
+        ));
     }
     if rows.len() != 1 {
-        return Err(invalid("inconsistent refresh info row in mysql.tidb_mview_refresh_info"));
+        return Err(invalid(
+            "inconsistent refresh info row in mysql.tidb_mview_refresh_info",
+        ));
     }
     let read_tso = &rows[0][1];
     let stale = if args.expected_last_success_read_tso_null {
@@ -3380,13 +4096,15 @@ fn migrate_mview_refresh_info_for_out_of_place_cutover(
         value != Some(args.expected_last_success_read_tso)
     };
     if stale {
-        return Err(invalid("stale LAST_SUCCESS_READ_TSO detected before cutover"));
+        return Err(invalid(
+            "stale LAST_SUCCESS_READ_TSO detected before cutover",
+        ));
     }
     let mut sql = "UPDATE mysql.tidb_mview_refresh_info SET MVIEW_ID = %?, LAST_SUCCESS_READ_TSO = %?, LAST_SUCCESS_REFRESH_END_UNIX_SECONDS = %?".to_owned();
     let mut build_read_tso = args.build_read_tso;
-    if let Some(value) =
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockMViewRefreshOutOfPlacePersistReadTSO")
-    {
+    if let Some(value) = tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/ddl/mockMViewRefreshOutOfPlacePersistReadTSO",
+    ) {
         if let Ok(ts) = value.string().parse::<u64>() {
             build_read_tso = ts;
         }
@@ -3398,11 +4116,21 @@ fn migrate_mview_refresh_info_for_out_of_place_cutover(
     ];
     if args.should_update_next_refresh_unix_seconds {
         sql.push_str(", NEXT_REFRESH_UNIX_SECONDS = %?");
-        params.push(args.next_refresh_unix_seconds.map_or(SqlArg::Null, SqlArg::Signed));
+        params.push(
+            args.next_refresh_unix_seconds
+                .map_or(SqlArg::Null, SqlArg::Signed),
+        );
     }
     sql.push_str(" WHERE MVIEW_ID = %?");
     params.push(SqlArg::Signed(args.old_mview_id));
-    job_sql_rows(txn, &sql, "mview-refresh-cutover-migrate-refresh-info", &params).map(|_| ()).map_err(convert_cutover_refresh_info_table_not_exists)
+    job_sql_rows(
+        txn,
+        &sql,
+        "mview-refresh-cutover-migrate-refresh-info",
+        &params,
+    )
+    .map(|_| ())
+    .map_err(convert_cutover_refresh_info_table_not_exists)
 }
 
 /// Go master `migrateMViewRefreshSourceInfo`: the view's registered input
@@ -3423,10 +4151,9 @@ fn migrate_mview_refresh_source_info(
             .map_err(DdlPlanError::from_mysql_error)
     };
     let invalid = |message: &str| {
-        DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[format!(
-            "refresh materialized view complete OUT OF PLACE cutover: {message}"
-        )
-        .into()]))
+        DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[
+            format!("refresh materialized view complete OUT OF PLACE cutover: {message}").into(),
+        ]))
     };
     let mlog_ids = read(old_mview_id)?;
     if mlog_ids.is_empty() {
@@ -3446,10 +4173,17 @@ fn migrate_mview_refresh_source_info(
         .map(|_| ())
         .map_err(DdlPlanError::from_mysql_error);
     }
-    tidb_mviewutil::refresh_source::delete_refresh_source_info(&mut job_sql_exec(txn), &[old_mview_id])
-        .map_err(DdlPlanError::from_mysql_error)?;
-    tidb_mviewutil::refresh_source::insert_refresh_source_ids(&mut job_sql_exec(txn), new_mview_id, &build_log_ids)
-        .map_err(DdlPlanError::from_mysql_error)
+    tidb_mviewutil::refresh_source::delete_refresh_source_info(
+        &mut job_sql_exec(txn),
+        &[old_mview_id],
+    )
+    .map_err(DdlPlanError::from_mysql_error)?;
+    tidb_mviewutil::refresh_source::insert_refresh_source_ids(
+        &mut job_sql_exec(txn),
+        new_mview_id,
+        &build_log_ids,
+    )
+    .map_err(DdlPlanError::from_mysql_error)
 }
 
 /// Go master `(*worker).onRefreshMaterializedViewCompleteOutOfPlaceCutover`:
@@ -3462,12 +4196,22 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
     start_ts: u64,
     worker: &DdlStepWorker,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    let args = tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(&mut active.job)
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
-        .ok_or_else(|| cancel_ddl_job(active, DdlPlanError::Encode("cutover job has nil args".to_owned())))?;
+    let args = tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(
+        &mut active.job,
+    )
+    .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
+    .ok_or_else(|| {
+        cancel_ddl_job(
+            active,
+            DdlPlanError::Encode("cutover job has nil args".to_owned()),
+        )
+    })?;
     let args = args.read().clone();
     let invalid = |active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob, message: String| {
-        cancel_ddl_job(active, DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack(message)))
+        cancel_ddl_job(
+            active,
+            DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack(message)),
+        )
     };
     if args.old_mview_id != active.job.table_id {
         return Err(invalid(active, "refresh materialized view complete OUT OF PLACE cutover: mismatched old materialized view id".into()));
@@ -3479,7 +4223,11 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
         ));
     }
     if args.build_read_tso == 0 {
-        return Err(invalid(active, "refresh materialized view complete OUT OF PLACE cutover: invalid build read tso".into()));
+        return Err(invalid(
+            active,
+            "refresh materialized view complete OUT OF PLACE cutover: invalid build read tso"
+                .into(),
+        ));
     }
     let schema_id = active.job.schema_id;
     // Go `GetTableInfoAndCancelFaultJob`.
@@ -3490,9 +4238,16 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
     };
     if old.state != SchemaState::PUBLIC {
         let message = format!("table {} is not in public, but {}", old.name, old.state);
-        return Err(cancel_ddl_job(active, DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack(message))));
+        return Err(cancel_ddl_job(
+            active,
+            DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack(message)),
+        ));
     }
-    let Some(old_mview) = old.materialized_view.as_ref().map(|info| info.read().clone()) else {
+    let Some(old_mview) = old
+        .materialized_view
+        .as_ref()
+        .map(|info| info.read().clone())
+    else {
         return Err(cancel_ddl_job(
             active,
             DdlPlanError::from(tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
@@ -3512,7 +4267,10 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
             "refresh materialized view complete OUT OF PLACE cutover: materialized view must reference exactly one base table in Stage-1, got {}",
             base_ids.len()
         );
-        return Err(cancel_ddl_job(active, DdlPlanError::from(tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack(message))));
+        return Err(cancel_ddl_job(
+            active,
+            DdlPlanError::from(tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack(message)),
+        ));
     }
     if let Some(expected) = args.expected_old_mview_revision {
         if old.revision != expected {
@@ -3540,7 +4298,11 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
             "refresh materialized view complete OUT OF PLACE cutover: shadow table is not a protected physical table".into(),
         ));
     }
-    let Some(source_mview_id) = shadow.materialized_view_shadow.as_ref().map(|info| info.read().source_mview_id) else {
+    let Some(source_mview_id) = shadow
+        .materialized_view_shadow
+        .as_ref()
+        .map(|info| info.read().source_mview_id)
+    else {
         return Err(invalid(active, "refresh materialized view complete OUT OF PLACE cutover: shadow table is missing shadow metadata".into()));
     };
     if source_mview_id != args.old_mview_id {
@@ -3559,7 +4321,9 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
         // "Drain old purges before taking the shared schema-version mutex.
         // The advisory lock also excludes new purges until this job
         // finishes."
-        if let Err(error) = acquire_mlog_purge_advisory_lock_for_cutover(worker, active, args.old_mlog_id) {
+        if let Err(error) =
+            acquire_mlog_purge_advisory_lock_for_cutover(worker, active, args.old_mlog_id)
+        {
             if error.equal(&tidb_exeerrors::ERR_MV_ADVISORY_LOCK_CONFLICT) {
                 // "Retrying this job would reset the total purge-lock wait
                 // budget."
@@ -3579,14 +4343,25 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
     let mut infos: Vec<TableInfo> = Vec::new();
     for &id in &base_ids {
         let mut base = cutover_table(txn, active, id)?;
-        if let Err(error) = rewrite_materialized_view_base_for_out_of_place_cutover(&mut base, args.old_mview_id, args.shadow_table_id) {
+        if let Err(error) = rewrite_materialized_view_base_for_out_of_place_cutover(
+            &mut base,
+            args.old_mview_id,
+            args.shadow_table_id,
+        ) {
             return Err(cancel_ddl_job(active, error));
         }
-        let log_id = base.materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id);
+        let log_id = base
+            .materialized_view_base
+            .as_ref()
+            .map_or(0, |info| info.read().mlog_id);
         infos.push(base);
         if log_id != 0 {
             let mut mlog = cutover_table(txn, active, log_id)?;
-            let Some(log_info) = mlog.materialized_view_log.clone().filter(|info| info.read().base_table_id == id) else {
+            let Some(log_info) = mlog
+                .materialized_view_log
+                .clone()
+                .filter(|info| info.read().base_table_id == id)
+            else {
                 return Err(cancel_ddl_job(
                     active,
                     DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[
@@ -3594,8 +4369,14 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
                     ])),
                 ));
             };
-            let dependents: Vec<i64> = log_info.read().dependent_mview_ids.iter().copied().collect();
-            let (ids, replaced) = replace_materialized_view_id(&dependents, args.old_mview_id, args.shadow_table_id);
+            let dependents: Vec<i64> = log_info
+                .read()
+                .dependent_mview_ids
+                .iter()
+                .copied()
+                .collect();
+            let (ids, replaced) =
+                replace_materialized_view_id(&dependents, args.old_mview_id, args.shadow_table_id);
             if replaced {
                 let mut info = log_info.read().clone();
                 info.dependent_mview_ids = ids.into();
@@ -3607,7 +4388,11 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
 
     let mut old_mlog: Option<TableInfo> = None;
     let mut new_mlog: Option<TableInfo> = None;
-    if let Some(base) = old.materialized_view_base.as_ref().map(|info| info.read().clone()) {
+    if let Some(base) = old
+        .materialized_view_base
+        .as_ref()
+        .map(|info| info.read().clone())
+    {
         if base.mlog_id != args.old_mlog_id {
             return Err(cancel_ddl_job(
                 active,
@@ -3641,7 +4426,10 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
             if let Some(info) = &child.materialized_view {
                 let mut info = info.read().clone();
                 let ids: Vec<i64> = info.base_table_ids.iter().copied().collect();
-                info.base_table_ids = replace_materialized_view_id(&ids, args.old_mview_id, args.shadow_table_id).0.into();
+                info.base_table_ids =
+                    replace_materialized_view_id(&ids, args.old_mview_id, args.shadow_table_id)
+                        .0
+                        .into();
                 child.materialized_view = Some(GoShared::new(info));
             }
             infos.push(child);
@@ -3695,9 +4483,13 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
         // new key range."
         if replacement.placement_policy_ref.is_some() {
             let policies = load_policies(txn).map_err(|error| cancel_ddl_job(active, error))?;
-            placement_bundles = tidb_placement::new_full_table_bundles(&policies, replacement).map_err(|error| {
-                cancel_ddl_job(active, DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string())))
-            })?;
+            placement_bundles = tidb_placement::new_full_table_bundles(&policies, replacement)
+                .map_err(|error| {
+                    cancel_ddl_job(
+                        active,
+                        DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string())),
+                    )
+                })?;
         }
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockMViewRefreshOutOfPlaceCutoverAfterMigrateRefreshInfoError").is_some() {
@@ -3705,7 +4497,11 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
             "mock refresh materialized view complete OUT OF PLACE cutover error after migrating refresh info",
         ));
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockMViewRefreshOutOfPlaceCutoverBeforeCommitError").is_some() {
+    if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/ddl/mockMViewRefreshOutOfPlaceCutoverBeforeCommitError",
+    )
+    .is_some()
+    {
         // Go rolls the step's session back and cancels the job with this
         // error (here the step's `mustRollbackTxnOnError` discards it).
         active.job.state = JobState::CANCELLED;
@@ -3740,8 +4536,14 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
         }
         update_table(txn, schema_id, table, start_ts)?;
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockMViewRefreshOutOfPlaceCutoverAfterMetadataError").is_some() {
-        return Err(DdlPlanError::plain_refusal("mock materialized view cutover error after metadata changes"));
+    if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/ddl/mockMViewRefreshOutOfPlaceCutoverAfterMetadataError",
+    )
+    .is_some()
+    {
+        return Err(DdlPlanError::plain_refusal(
+            "mock materialized view cutover error after metadata changes",
+        ));
     }
     // Go `SetSchemaDiffForMViewRefreshOutOfPlaceCutover`, then
     // `SetSchemaDiffForMultiInfos`.
@@ -3765,7 +4567,10 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
     set_schema_diff_for_multi_infos(&mut diff, &info_ids);
     let (schema_version, diff) = update_schema_version(&txn.meta(), active, diff)?;
     let mut mutations = Vec::new();
-    append_schema_change_mutations(txn, active.job.id, &[(
+    append_schema_change_mutations(
+        txn,
+        active.job.id,
+        &[(
             -1,
             SchemaChangeEvent::mview_refresh_out_of_place_cutover(
                 new_mview.clone_like_go(),
@@ -3773,17 +4578,28 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
                 new_mlog.as_ref().map(TableInfo::clone_like_go),
                 old_mlog.as_ref().map(TableInfo::clone_like_go),
             ),
-        )])?;
+        )],
+    )?;
     // Go master 5b1bb528c61: recorded for the post-commit affinity cleanup.
     let mut args = args;
     args.old_mview_has_affinity = old.affinity.is_some();
     active.job.fill_args(Some(GoShared::new(args)));
-    active.job.finish_table_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(GoShared::new(new_mview.clone_like_go())));
+    active.job.finish_table_job(
+        JobState::DONE,
+        SchemaState::PUBLIC,
+        schema_version,
+        Some(GoShared::new(new_mview.clone_like_go())),
+    );
     let mut write = job_only_write(active.job.id, mutations);
     write.schema_version = schema_version;
     write.diff = diff;
     write.placement_bundles = placement_bundles;
-    Ok(PersistedDdlActionStep { write, update_raw_args: true, run_error: None, reorg: None })
+    Ok(PersistedDdlActionStep {
+        write,
+        update_raw_args: true,
+        run_error: None,
+        reorg: None,
+    })
 }
 
 /// Go master `rewriteMaterializedViewBaseForOutOfPlaceCutover`: the source
@@ -3794,9 +4610,15 @@ fn rewrite_materialized_view_base_for_out_of_place_cutover(
     shadow_table_id: i64,
 ) -> Result<(), DdlPlanError> {
     let invalid = |message: &str| {
-        DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[message.to_owned().into()]))
+        DdlPlanError::from(
+            tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[message.to_owned().into()]),
+        )
     };
-    let Some(info) = base.materialized_view_base.as_ref().map(|info| info.read().clone()) else {
+    let Some(info) = base
+        .materialized_view_base
+        .as_ref()
+        .map(|info| info.read().clone())
+    else {
         return Err(invalid("refresh materialized view complete OUT OF PLACE cutover: base table materialized view metadata missing"));
     };
     let ids: Vec<i64> = info.mview_ids.iter().copied().collect();
@@ -3822,7 +4644,9 @@ fn acquire_mlog_purge_advisory_lock_for_cutover(
     mlog_id: i64,
 ) -> Result<(), DdlPlanError> {
     let mut timeout = MVIEW_CUTOVER_PURGE_LOCK_TIMEOUT;
-    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockMViewOutOfPlacePurgeAdvisoryLockTimeout") {
+    if let Some(value) = tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/ddl/mockMViewOutOfPlacePurgeAdvisoryLockTimeout",
+    ) {
         timeout = std::time::Duration::from_millis(u64::try_from(value.int()).unwrap_or(0));
     }
     let deadline = std::time::Instant::now() + timeout;
@@ -3833,7 +4657,10 @@ fn acquire_mlog_purge_advisory_lock_for_cutover(
         )
         .into()]))
     };
-    let request = worker.sess_pool.get().map_err(DdlPlanError::from_mysql_error)?;
+    let request = worker
+        .sess_pool
+        .get()
+        .map_err(DdlPlanError::from_mysql_error)?;
     let kctx = tikv_client::util::with_internal_source_type(
         &tikv_client::trace::TraceContext::new(),
         tidb_kv::INTERNAL_TXN_DDL,
@@ -3847,7 +4674,9 @@ fn acquire_mlog_purge_advisory_lock_for_cutover(
             .get_restricted_sql_executor()
             .exec_restricted_sql(
                 &kctx,
-                &[std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session)],
+                &[std::sync::Arc::new(
+                    tidb_sqlexec::exec_option_use_cur_session,
+                )],
                 "UPDATE mysql.tidb_mlog_purge_hist
 SET CANCEL_REQUEST_TIME = NOW(6),
 	CANCEL_REQUESTED_BY = 'materialized view cutover'
@@ -3891,8 +4720,12 @@ pub(super) fn cleanup_mview_out_of_place_cutover_after_commit(
     session: &crate::job_txn::StepSession,
     start_ts: u64,
 ) {
-    let warn = |message: &str, fields: Vec<tidb_log::Field>| tidb_ddl_logutil::ddl_logger().warn(message, &fields);
-    let args = match tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(&mut job.clone()) {
+    let warn = |message: &str, fields: Vec<tidb_log::Field>| {
+        tidb_ddl_logutil::ddl_logger().warn(message, &fields)
+    };
+    let args = match tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(
+        &mut job.clone(),
+    ) {
         Ok(Some(args)) => args.read().clone(),
         Ok(None) => return,
         Err(error) => {
@@ -3928,7 +4761,10 @@ pub(super) fn cleanup_mview_out_of_place_cutover_after_commit(
         if id == 0 {
             continue;
         }
-        tidb_domain_infosync::tiflash_manager::delete_tiflash_table_sync_progress(&TableInfo { id, ..TableInfo::default() });
+        tidb_domain_infosync::tiflash_manager::delete_tiflash_table_sync_progress(&TableInfo {
+            id,
+            ..TableInfo::default()
+        });
     }
 }
 
@@ -3939,7 +4775,9 @@ mod shadow_expiration_tests {
     fn test_materialized_view_shadow_table_expiration() {
         let now = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
         let cutoff = now - chrono::Duration::days(7);
-        let name = |created: chrono::DateTime<chrono::Utc>| format!("__mv_shadow_1_{}", created.timestamp_nanos_opt().unwrap());
+        let name = |created: chrono::DateTime<chrono::Utc>| {
+            format!("__mv_shadow_1_{}", created.timestamp_nanos_opt().unwrap())
+        };
         let nanosecond = chrono::Duration::nanoseconds(1);
         for (table, expired) in [
             (name(cutoff - nanosecond), true),
@@ -3954,7 +4792,11 @@ mod shadow_expiration_tests {
             (name(cutoff) + "_suffix", false),
             (name(cutoff).trim_start_matches("__").to_owned(), false),
         ] {
-            assert_eq!(super::is_materialized_view_shadow_table_expired(&table, now), expired, "{table}");
+            assert_eq!(
+                super::is_materialized_view_shadow_table_expired(&table, now),
+                expired,
+                "{table}"
+            );
         }
     }
 }
@@ -3964,19 +4806,32 @@ mod build_sql_tests {
     /// Go master `TestBuildCreateMaterializedViewImportSQL` (`ddl_test.go`).
     #[test]
     fn test_build_create_materialized_view_import_sql() {
-        let mut mview = super::TableInfo { name: tidb_ast::CiString::new("mv"), ..Default::default() };
-        mview.materialized_view = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewInfo {
-            sql_content: "select a, count(1) from t group by a".to_owned(),
+        let mut mview = super::TableInfo {
+            name: tidb_ast::CiString::new("mv"),
             ..Default::default()
-        }));
+        };
+        mview.materialized_view = Some(tidb_model::GoShared::new(
+            tidb_model::table::MaterializedViewInfo {
+                sql_content: "select a, count(1) from t group by a".to_owned(),
+                ..Default::default()
+            },
+        ));
         let sql = super::build_create_materialized_view_import_sql("test", &mview, 0, "").unwrap();
         assert!(sql.contains("IMPORT INTO `test`.`mv` FROM ("), "{sql}");
         assert!(sql.contains("WITH disable_precheck"), "{sql}");
         assert!(!sql.to_uppercase().contains("AS OF TIMESTAMP"), "{sql}");
-        let sql = super::build_create_materialized_view_import_sql("test", &mview, 0, "100gib").unwrap();
-        assert!(sql.contains("WITH disable_precheck, disk_quota='100gib'"), "{sql}");
-        let sql = super::build_create_materialized_view_import_sql("test", &mview, 12, "64gib").unwrap();
-        assert!(sql.contains("WITH disable_precheck, thread=12, disk_quota='64gib'"), "{sql}");
+        let sql =
+            super::build_create_materialized_view_import_sql("test", &mview, 0, "100gib").unwrap();
+        assert!(
+            sql.contains("WITH disable_precheck, disk_quota='100gib'"),
+            "{sql}"
+        );
+        let sql =
+            super::build_create_materialized_view_import_sql("test", &mview, 12, "64gib").unwrap();
+        assert!(
+            sql.contains("WITH disable_precheck, thread=12, disk_quota='64gib'"),
+            "{sql}"
+        );
     }
 }
 
@@ -4018,7 +4873,10 @@ mod mview_worker_tests {
     fn test_field_type_for_mv_related_column_clears_base_only_flags() {
         let mut old_related_ft = FieldType::new(FieldTypeCode::Long);
         old_related_ft.add_flags(FieldTypeFlags::UNIQUE_KEY);
-        let old_related = tidb_model::ColumnInfo { field_type: old_related_ft, ..Default::default() };
+        let old_related = tidb_model::ColumnInfo {
+            field_type: old_related_ft,
+            ..Default::default()
+        };
         let mut base_new_ft = FieldType::new(FieldTypeCode::LongLong);
         base_new_ft.add_flags(
             FieldTypeFlags::NOT_NULL
@@ -4028,7 +4886,10 @@ mod mview_worker_tests {
                 | FieldTypeFlags::GENERATED_COLUMN
                 | FieldTypeFlags::PRI_KEY,
         );
-        let base_new = tidb_model::ColumnInfo { field_type: base_new_ft, ..Default::default() };
+        let base_new = tidb_model::ColumnInfo {
+            field_type: base_new_ft,
+            ..Default::default()
+        };
         let new_field_type = super::field_type_for_mv_related_column(&old_related, &base_new);
         assert!(new_field_type.has_flag(FieldTypeFlags::NOT_NULL));
         assert!(new_field_type.has_flag(FieldTypeFlags::UNIQUE_KEY));
@@ -4045,32 +4906,61 @@ mod mview_worker_tests {
 
     /// Go master `TestInitCreateMaterializedViewBuildSessionAppliesDefinitionDivPrecisionIncrement`.
     #[test]
-    fn test_init_create_materialized_view_build_session_applies_definition_div_precision_increment() {
+    fn test_init_create_materialized_view_build_session_applies_definition_div_precision_increment()
+    {
         use tidb_vardef::tidb_vars;
         let mut sess_vars = tidb_variable::SessionVars::new();
-        sess_vars.set_system_var("div_precision_increment", "2".to_owned()).unwrap();
+        sess_vars
+            .set_system_var("div_precision_increment", "2".to_owned())
+            .unwrap();
         sess_vars.current_db = "before".to_owned();
         let mview = tidb_model::TableInfo {
-            materialized_view: Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewInfo {
-                definition_div_precision_increment: 9,
-                definition_sql_mode: i64::try_from(tidb_mysql::consts::ModePadCharToFullLength.0).unwrap(),
-                definition_time_zone: tidb_model::TimeZoneLocation::new("UTC", 0),
-                ..Default::default()
-            })),
+            materialized_view: Some(tidb_model::GoShared::new(
+                tidb_model::table::MaterializedViewInfo {
+                    definition_div_precision_increment: 9,
+                    definition_sql_mode: i64::try_from(
+                        tidb_mysql::consts::ModePadCharToFullLength.0,
+                    )
+                    .unwrap(),
+                    definition_time_zone: tidb_model::TimeZoneLocation::new("UTC", 0),
+                    ..Default::default()
+                },
+            )),
             ..Default::default()
         };
         // The submitter has loaded the global variables that track and spill
         // the memory of aggregations, while the internal session has not.
         let mut submitter = tidb_variable::SessionVars::new();
-        submitter.set_system_var(tidb_vars::TIDB_TRACK_AGGREGATE_MEMORY_USAGE, "ON".to_owned()).unwrap();
-        submitter.set_system_var(tidb_vars::TIDB_ENABLE_PARALLEL_HASHAGG_SPILL, "ON".to_owned()).unwrap();
-        let job_session_vars = tidb_variable::mview_execution::capture_m_view_execution_session_vars(&submitter)
-            .job_system_vars()
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value))
-            .collect();
-        sess_vars.set_system_var(tidb_vars::TIDB_TRACK_AGGREGATE_MEMORY_USAGE, "OFF".to_owned()).unwrap();
-        sess_vars.set_system_var(tidb_vars::TIDB_ENABLE_PARALLEL_HASHAGG_SPILL, "OFF".to_owned()).unwrap();
+        submitter
+            .set_system_var(
+                tidb_vars::TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
+                "ON".to_owned(),
+            )
+            .unwrap();
+        submitter
+            .set_system_var(
+                tidb_vars::TIDB_ENABLE_PARALLEL_HASHAGG_SPILL,
+                "ON".to_owned(),
+            )
+            .unwrap();
+        let job_session_vars =
+            tidb_variable::mview_execution::capture_m_view_execution_session_vars(&submitter)
+                .job_system_vars()
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value))
+                .collect();
+        sess_vars
+            .set_system_var(
+                tidb_vars::TIDB_TRACK_AGGREGATE_MEMORY_USAGE,
+                "OFF".to_owned(),
+            )
+            .unwrap();
+        sess_vars
+            .set_system_var(
+                tidb_vars::TIDB_ENABLE_PARALLEL_HASHAGG_SPILL,
+                "OFF".to_owned(),
+            )
+            .unwrap();
         let build = super::MViewBuild {
             job_id: 1,
             schema_name: "test".to_owned(),
@@ -4080,29 +4970,66 @@ mod mview_worker_tests {
             error_count: 0,
         };
         let names = ["div_precision_increment", "sql_mode", "time_zone"];
-        let before: Vec<String> = names.iter().map(|name| sess_vars.get_system(name).unwrap()).collect();
+        let before: Vec<String> = names
+            .iter()
+            .map(|name| sess_vars.get_system(name).unwrap())
+            .collect();
         let sql_mode = sess_vars.sql_mode();
         let original_in_mview_maintenance = sess_vars.in_mview_maintenance;
         let original_resource_group = sess_vars.resource_group.clone();
 
-        let restore = super::init_create_materialized_view_build_session(&mut sess_vars, &build, "test").unwrap();
+        let restore =
+            super::init_create_materialized_view_build_session(&mut sess_vars, &build, "test")
+                .unwrap();
         assert!(sess_vars.in_mview_maintenance);
         assert_eq!("test", sess_vars.current_db);
-        assert_eq!("9", sess_vars.get_system("div_precision_increment").unwrap());
-        assert_eq!("PAD_CHAR_TO_FULL_LENGTH", sess_vars.get_system("sql_mode").unwrap());
+        assert_eq!(
+            "9",
+            sess_vars.get_system("div_precision_increment").unwrap()
+        );
+        assert_eq!(
+            "PAD_CHAR_TO_FULL_LENGTH",
+            sess_vars.get_system("sql_mode").unwrap()
+        );
         assert_eq!("UTC", sess_vars.get_system("time_zone").unwrap());
         assert_eq!("rg1", sess_vars.resource_group);
-        assert_eq!("ON", sess_vars.get_system(tidb_vars::TIDB_TRACK_AGGREGATE_MEMORY_USAGE).unwrap());
-        assert_eq!("ON", sess_vars.get_system(tidb_vars::TIDB_ENABLE_PARALLEL_HASHAGG_SPILL).unwrap());
+        assert_eq!(
+            "ON",
+            sess_vars
+                .get_system(tidb_vars::TIDB_TRACK_AGGREGATE_MEMORY_USAGE)
+                .unwrap()
+        );
+        assert_eq!(
+            "ON",
+            sess_vars
+                .get_system(tidb_vars::TIDB_ENABLE_PARALLEL_HASHAGG_SPILL)
+                .unwrap()
+        );
 
         restore.restore(&mut sess_vars);
-        assert_eq!(original_in_mview_maintenance, sess_vars.in_mview_maintenance);
-        assert_eq!("2", sess_vars.get_system("div_precision_increment").unwrap());
+        assert_eq!(
+            original_in_mview_maintenance,
+            sess_vars.in_mview_maintenance
+        );
+        assert_eq!(
+            "2",
+            sess_vars.get_system("div_precision_increment").unwrap()
+        );
         assert_eq!("before", sess_vars.current_db);
         assert_eq!(sql_mode, sess_vars.sql_mode());
         assert_eq!(original_resource_group, sess_vars.resource_group);
-        assert_eq!("OFF", sess_vars.get_system(tidb_vars::TIDB_TRACK_AGGREGATE_MEMORY_USAGE).unwrap());
-        assert_eq!("OFF", sess_vars.get_system(tidb_vars::TIDB_ENABLE_PARALLEL_HASHAGG_SPILL).unwrap());
+        assert_eq!(
+            "OFF",
+            sess_vars
+                .get_system(tidb_vars::TIDB_TRACK_AGGREGATE_MEMORY_USAGE)
+                .unwrap()
+        );
+        assert_eq!(
+            "OFF",
+            sess_vars
+                .get_system(tidb_vars::TIDB_ENABLE_PARALLEL_HASHAGG_SPILL)
+                .unwrap()
+        );
         // Restore the original cached values independently of the session fields.
         for (name, value) in names.iter().zip(&before) {
             assert_eq!(value, &sess_vars.get_system(name).unwrap(), "{name}");
@@ -4111,42 +5038,65 @@ mod mview_worker_tests {
         // The cached value is synchronized even when it already differs from
         // the definition's.
         let mut sess_vars = tidb_variable::SessionVars::new();
-        sess_vars.set_system_var("div_precision_increment", "4".to_owned()).unwrap();
-        let restore = super::init_create_materialized_view_build_session(&mut sess_vars, &build, "test").unwrap();
-        assert_eq!("9", sess_vars.get_system("div_precision_increment").unwrap());
+        sess_vars
+            .set_system_var("div_precision_increment", "4".to_owned())
+            .unwrap();
+        let restore =
+            super::init_create_materialized_view_build_session(&mut sess_vars, &build, "test")
+                .unwrap();
+        assert_eq!(
+            "9",
+            sess_vars.get_system("div_precision_increment").unwrap()
+        );
         restore.restore(&mut sess_vars);
     }
 
     #[test]
     fn test_init_m_view_session() {
         let mut sess_vars = tidb_variable::SessionVars::new();
-        let original = [("sql_mode", ""), ("time_zone", "+00:00"), ("div_precision_increment", "2")];
+        let original = [
+            ("sql_mode", ""),
+            ("time_zone", "+00:00"),
+            ("div_precision_increment", "2"),
+        ];
         for (name, value) in original {
             sess_vars.set_system_var(name, value.to_owned()).unwrap();
         }
         sess_vars.current_db = "before".to_owned();
         sess_vars.resource_group = "before_group".to_owned();
         let info = tidb_model::table::MaterializedViewInfo {
-            definition_sql_mode: i64::try_from(tidb_mysql::consts::ModeNoBackslashEscapes.0).unwrap(),
+            definition_sql_mode: i64::try_from(tidb_mysql::consts::ModeNoBackslashEscapes.0)
+                .unwrap(),
             definition_div_precision_increment: 9,
             definition_time_zone: tidb_model::TimeZoneLocation::new("Asia/Shanghai", 0),
             ..Default::default()
         };
-        let restore = super::init_m_view_session(&mut sess_vars, &info, "mv_db", "mv_group").unwrap();
+        let restore =
+            super::init_m_view_session(&mut sess_vars, &info, "mv_db", "mv_group").unwrap();
         assert!(sess_vars.enable_mview());
         assert_eq!("mv_db", sess_vars.current_db);
         assert_eq!("mv_group", sess_vars.resource_group);
-        assert_eq!("9", sess_vars.get_system("div_precision_increment").unwrap());
+        assert_eq!(
+            "9",
+            sess_vars.get_system("div_precision_increment").unwrap()
+        );
         assert!(sess_vars.sql_mode().has_no_backslash_escapes_mode());
         let mut worker_vars = tidb_variable::SessionVars::new();
-        for (name, expected) in [("sql_mode", "NO_BACKSLASH_ESCAPES"), ("time_zone", "Asia/Shanghai"), ("div_precision_increment", "9")] {
+        for (name, expected) in [
+            ("sql_mode", "NO_BACKSLASH_ESCAPES"),
+            ("time_zone", "Asia/Shanghai"),
+            ("div_precision_increment", "9"),
+        ] {
             let (value, keep) = sess_vars.get_session_states_system_var(name).unwrap();
             assert!(keep, "{name}");
             assert_eq!(expected, value, "{name}");
             worker_vars.set_system_var(name, value).unwrap();
         }
         assert_eq!(sess_vars.sql_mode(), worker_vars.sql_mode());
-        assert_eq!(sess_vars.session_time_zone(), worker_vars.session_time_zone());
+        assert_eq!(
+            sess_vars.session_time_zone(),
+            worker_vars.session_time_zone()
+        );
         assert_eq!(
             sess_vars.get_system("div_precision_increment").unwrap(),
             worker_vars.get_system("div_precision_increment").unwrap()
@@ -4155,7 +5105,10 @@ mod mview_worker_tests {
         assert!(!sess_vars.enable_mview());
         assert_eq!("before", sess_vars.current_db);
         assert_eq!("before_group", sess_vars.resource_group);
-        assert_eq!("2", sess_vars.get_system("div_precision_increment").unwrap());
+        assert_eq!(
+            "2",
+            sess_vars.get_system("div_precision_increment").unwrap()
+        );
         assert!(!sess_vars.sql_mode().has_no_backslash_escapes_mode());
         for (name, expected) in original {
             let (value, keep) = sess_vars.get_session_states_system_var(name).unwrap();
@@ -4166,9 +5119,20 @@ mod mview_worker_tests {
 
     #[test]
     fn test_format_sql_mode() {
-        for s in ["", tidb_mysql::consts::DefaultSQLMode, "ANSI", "TRADITIONAL", "PAD_CHAR_TO_FULL_LENGTH,NO_BACKSLASH_ESCAPES"] {
-            let mode = tidb_mysql::consts::get_sql_mode(&tidb_mysql::consts::format_sql_mode_str(s)).unwrap();
-            let got = tidb_mysql::consts::get_sql_mode(&super::format_sql_mode(i64::try_from(mode.0).unwrap())).unwrap();
+        for s in [
+            "",
+            tidb_mysql::consts::DefaultSQLMode,
+            "ANSI",
+            "TRADITIONAL",
+            "PAD_CHAR_TO_FULL_LENGTH,NO_BACKSLASH_ESCAPES",
+        ] {
+            let mode =
+                tidb_mysql::consts::get_sql_mode(&tidb_mysql::consts::format_sql_mode_str(s))
+                    .unwrap();
+            let got = tidb_mysql::consts::get_sql_mode(&super::format_sql_mode(
+                i64::try_from(mode.0).unwrap(),
+            ))
+            .unwrap();
             assert_eq!(mode, got, "{s}");
         }
     }
@@ -4176,14 +5140,21 @@ mod mview_worker_tests {
     struct EmptySnapshot;
 
     impl tidb_infoschema::cluster_catalog::MetaSnapshot for EmptySnapshot {
-        fn get(&mut self, _: &[u8]) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+        fn get(
+            &mut self,
+            _: &[u8],
+        ) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError>
+        {
             Ok(None)
         }
 
         fn scan_prefix(
             &mut self,
             _: &[u8],
-        ) -> Result<tidb_infoschema::cluster_catalog::MetaPairs, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+        ) -> Result<
+            tidb_infoschema::cluster_catalog::MetaPairs,
+            tidb_infoschema::cluster_catalog::ClusterCatalogError,
+        > {
             Ok(Vec::new())
         }
     }
@@ -4191,17 +5162,29 @@ mod mview_worker_tests {
     /// Go `mockstore.NewMockStore()` + `kv.RunInNewTxn` + `meta.NewMutator`.
     fn run_in_new_txn(f: impl FnOnce(&mut super::JobTxn<'_>)) {
         let mut store = EmptySnapshot;
-        let mut txn = super::JobTxn::new(&mut store, 1, crate::job_txn::unused_step_session(crate::StartMode::Normal));
+        let mut txn = super::JobTxn::new(
+            &mut store,
+            1,
+            crate::job_txn::unused_step_session(crate::StartMode::Normal),
+        );
         f(&mut txn);
     }
 
     fn create_test_database(txn: &mut super::JobTxn<'_>) {
-        let db = tidb_model::db::DBInfo { id: 1, name: tidb_ast::CiString::new("test"), ..Default::default() };
+        let db = tidb_model::db::DBInfo {
+            id: 1,
+            name: tidb_ast::CiString::new("test"),
+            ..Default::default()
+        };
         txn.meta().create_database(&db).unwrap();
     }
 
     fn table(id: i64, name: &str) -> super::TableInfo {
-        super::TableInfo { id, name: tidb_ast::CiString::new(name), ..Default::default() }
+        super::TableInfo {
+            id,
+            name: tidb_ast::CiString::new(name),
+            ..Default::default()
+        }
     }
 
     fn new_job(schema_id: i64, table_id: i64, state: super::JobState) -> super::Job {
@@ -4214,10 +5197,12 @@ mod mview_worker_tests {
 
     fn mview_of(id: i64, base_table_ids: Vec<i64>) -> super::TableInfo {
         let mut mview = table(id, "");
-        mview.materialized_view = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewInfo {
-            base_table_ids: base_table_ids.into(),
-            ..Default::default()
-        }));
+        mview.materialized_view = Some(tidb_model::GoShared::new(
+            tidb_model::table::MaterializedViewInfo {
+                base_table_ids: base_table_ids.into(),
+                ..Default::default()
+            },
+        ));
         mview
     }
 
@@ -4227,8 +5212,18 @@ mod mview_worker_tests {
             create_test_database(txn);
             let mut job = new_job(1, 0, super::JobState::RUNNING);
             let created_table = mview_of(2, vec![3]);
-            let err = super::update_materialized_view_base_info_on_create(txn, &mut job, &created_table, &[], 0).unwrap_err();
-            assert!(err.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS), "{err:?}");
+            let err = super::update_materialized_view_base_info_on_create(
+                txn,
+                &mut job,
+                &created_table,
+                &[],
+                0,
+            )
+            .unwrap_err();
+            assert!(
+                err.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS),
+                "{err:?}"
+            );
             assert_eq!(job.state, super::JobState::CANCELLED);
         });
     }
@@ -4237,9 +5232,16 @@ mod mview_worker_tests {
     fn test_get_table_info_and_cancel_non_exist_job() {
         run_in_new_txn(|txn| {
             create_test_database(txn);
-            for (name, table_id, schema_id) in [("missing table", 2, 1), ("missing database", 2, 2)] {
+            for (name, table_id, schema_id) in [("missing table", 2, 1), ("missing database", 2, 2)]
+            {
                 let mut job = new_job(0, 0, super::JobState::RUNNING);
-                assert!(super::get_table_info_and_cancel_non_exist_job(txn, &mut job, table_id, schema_id).is_err(), "{name}");
+                assert!(
+                    super::get_table_info_and_cancel_non_exist_job(
+                        txn, &mut job, table_id, schema_id
+                    )
+                    .is_err(),
+                    "{name}"
+                );
                 assert_eq!(job.state, super::JobState::CANCELLED, "{name}");
             }
         });
@@ -4250,8 +5252,12 @@ mod mview_worker_tests {
         run_in_new_txn(|txn| {
             let job = new_job(1, 0, super::JobState::NONE);
             let dropping_table = mview_of(2, vec![3]);
-            let err = super::update_materialized_view_base_info_on_drop(txn, &job, &dropping_table).unwrap_err();
-            assert!(err.equal(&tidb_meta::meta_errors::ERR_DB_NOT_EXISTS), "{err:?}");
+            let err = super::update_materialized_view_base_info_on_drop(txn, &job, &dropping_table)
+                .unwrap_err();
+            assert!(
+                err.equal(&tidb_meta::meta_errors::ERR_DB_NOT_EXISTS),
+                "{err:?}"
+            );
         });
     }
 
@@ -4260,7 +5266,9 @@ mod mview_worker_tests {
         run_in_new_txn(|txn| {
             let dropping_table = mview_of(2, Vec::new());
             let job = new_job(0, dropping_table.id, super::JobState::NONE);
-            let extra_infos = super::update_materialized_view_base_info_on_drop(txn, &job, &dropping_table).unwrap();
+            let extra_infos =
+                super::update_materialized_view_base_info_on_drop(txn, &job, &dropping_table)
+                    .unwrap();
             assert!(extra_infos.is_empty());
         });
     }
@@ -4268,16 +5276,23 @@ mod mview_worker_tests {
     #[test]
     fn test_update_materialized_view_base_info_on_drop_m_log_dependency() {
         use tidb_model::table::{MaterializedViewBaseInfo, MaterializedViewLogInfo};
-        let run_case = |dependent: bool, base_exists: bool, mlog_exists: bool, wrong_base_table_id: bool| {
+        let run_case = |dependent: bool,
+                        base_exists: bool,
+                        mlog_exists: bool,
+                        wrong_base_table_id: bool| {
             run_in_new_txn(|txn| {
                 create_test_database(txn);
                 let mut base = table(1, "base");
-                base.materialized_view_base = Some(tidb_model::GoShared::new(MaterializedViewBaseInfo {
-                    mlog_id: 2,
-                    mview_ids: vec![3].into(),
+                base.materialized_view_base =
+                    Some(tidb_model::GoShared::new(MaterializedViewBaseInfo {
+                        mlog_id: 2,
+                        mview_ids: vec![3].into(),
+                        ..Default::default()
+                    }));
+                let mut log = MaterializedViewLogInfo {
+                    base_table_id: 1,
                     ..Default::default()
-                }));
-                let mut log = MaterializedViewLogInfo { base_table_id: 1, ..Default::default() };
+                };
                 if dependent {
                     log.dependent_mview_ids = vec![3].into();
                 }
@@ -4294,7 +5309,9 @@ mod mview_worker_tests {
                 }
                 let dropping_table = mview_of(3, vec![1]);
                 let job = new_job(1, dropping_table.id, super::JobState::NONE);
-                let extra_infos = super::update_materialized_view_base_info_on_drop(txn, &job, &dropping_table).unwrap();
+                let extra_infos =
+                    super::update_materialized_view_base_info_on_drop(txn, &job, &dropping_table)
+                        .unwrap();
                 if !base_exists {
                     assert!(extra_infos.is_empty());
                     return;
@@ -4305,11 +5322,25 @@ mod mview_worker_tests {
                 }
                 if !mlog_exists || wrong_base_table_id {
                     assert_eq!(extra_infos.len(), 1);
-                    assert!(extra_infos[0].1.materialized_view_base.as_ref().unwrap().read().mview_ids.is_empty());
+                    assert!(extra_infos[0]
+                        .1
+                        .materialized_view_base
+                        .as_ref()
+                        .unwrap()
+                        .read()
+                        .mview_ids
+                        .is_empty());
                     return;
                 }
                 assert_eq!(extra_infos.len(), 2);
-                assert!(extra_infos[1].1.materialized_view_log.as_ref().unwrap().read().dependent_mview_ids.is_empty());
+                assert!(extra_infos[1]
+                    .1
+                    .materialized_view_log
+                    .as_ref()
+                    .unwrap()
+                    .read()
+                    .dependent_mview_ids
+                    .is_empty());
             });
         };
         // "dependent mlog is updated"

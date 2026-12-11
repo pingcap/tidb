@@ -10,7 +10,9 @@ use crate::support::execute as try_sql;
 
 fn setup(session: &mut Session) {
     session.run("create table p (id int primary key)").unwrap();
-    session.run("create table c (id int primary key, pid int)").unwrap();
+    session
+        .run("create table c (id int primary key, pid int)")
+        .unwrap();
     session.run("insert into p values (1), (2)").unwrap();
     session.run("insert into c values (1, 1), (2, 99)").unwrap();
 }
@@ -21,15 +23,24 @@ fn add_fk_validates_existing_rows() {
     setup(&mut session);
 
     // The violating existing row (pid=99) refuses the ALTER...
-    let error = try_sql(&mut session, "alter table c add foreign key (pid) references p(id)");
+    let error = try_sql(
+        &mut session,
+        "alter table c add foreign key (pid) references p(id)",
+    );
     assert!(error.contains("a foreign key constraint fails"), "{error}");
     // ...and the data is untouched.
-    assert_eq!(rows(&mut session, "select id, pid from c order by id"), "i:1|i:1;i:2|i:99");
+    assert_eq!(
+        rows(&mut session, "select id, pid from c order by id"),
+        "i:1|i:1;i:2|i:99"
+    );
 
     // Remove the offender; the ALTER now succeeds.
     session.run("delete from c where id = 2").unwrap();
     assert_eq!(
-        try_sql(&mut session, "alter table c add foreign key (pid) references p(id)"),
+        try_sql(
+            &mut session,
+            "alter table c add foreign key (pid) references p(id)"
+        ),
         "affected 0"
     );
 

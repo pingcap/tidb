@@ -102,7 +102,8 @@ fn serialize_keys_reads_shared_and_response_backed_columns() {
             for &physical in &used {
                 assert_eq!(nulls[physical], indices.contains(&0));
             }
-            let mut saved = Chunk::new_chunk_with_capacity(&[FieldType::new(FieldTypeCode::Blob)], 3);
+            let mut saved =
+                Chunk::new_chunk_with_capacity(&[FieldType::new(FieldTypeCode::Blob)], 3);
             for key in keys.iter() {
                 saved.append_bytes(0, key);
             }
@@ -156,7 +157,9 @@ fn serialize_json_keys_preserves_nulls_and_rejects_malformed_cells() {
         assert_eq!(&keys[1], expected.as_slice());
         assert!(matches!(
             serializer.serialize(&chunk, &[2], None, &mut nulls, &mut keys),
-            Err(crate::CodecError::InvalidEncoding("invalid native join key cell"))
+            Err(crate::CodecError::InvalidEncoding(
+                "invalid native join key cell"
+            ))
         ));
     }
 }

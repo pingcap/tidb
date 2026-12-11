@@ -124,14 +124,10 @@ pub(super) fn create_table(
     // Go: `checkTableNotExists`, then `checkConstraintNamesNotExists`, then
     // `checkTableForeignKeyValidInOwner` and `allocateFKIndexID`.
     info.state = SchemaState::NONE;
-    if database
-        .read().deprecated_tables
-        .iter_deref()
-        .any(|table| {
-            let table = table.read();
-            table.name.lowercase() == info.name.lowercase() || table.id == info.id
-        })
-    {
+    if database.read().deprecated_tables.iter_deref().any(|table| {
+        let table = table.read();
+        table.name.lowercase() == info.name.lowercase() || table.id == info.id
+    }) {
         // Go `checkTableNotExists(..., tbInfo.Name.L)`: the name alone.
         return Err(cancel_ddl_job(
             active,
@@ -169,14 +165,18 @@ pub(super) fn create_table(
         if let Some(partition) = info.get_partition_info() {
             let (definitions, adding) = {
                 let partition = partition.read();
-                (partition.definitions.snapshot(), partition.adding_definitions.snapshot())
+                (
+                    partition.definitions.snapshot(),
+                    partition.adding_definitions.snapshot(),
+                )
             };
             configure_tiflash_pd_for_partitions(false, &definitions, count, &labels, info.id)
                 .map_err(|error| cancel_ddl_job(active, error))?;
             configure_tiflash_pd_for_partitions(true, &adding, count, &labels, info.id)
                 .map_err(|error| cancel_ddl_job(active, error))?;
         } else {
-            configure_tiflash_pd_for_table(info.id, count, &labels).map_err(|error| cancel_ddl_job(active, error))?;
+            configure_tiflash_pd_for_table(info.id, count, &labels)
+                .map_err(|error| cancel_ddl_job(active, error))?;
         }
     }
     info.state = SchemaState::PUBLIC;
@@ -190,7 +190,9 @@ pub(super) fn on_create_table(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     start_ts: u64,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockExceedErrorLimit").is_some_and(|val| val.bool()) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockExceedErrorLimit")
+        .is_some_and(|val| val.bool())
+    {
         return Err(DdlPlanError::plain_refusal("mock do job error"));
     }
     let args = tidb_model::get_create_table_args(&mut active.job)
@@ -211,20 +213,19 @@ pub(super) fn on_create_table(
         )
     };
     let mut info = table_handle.read().clone();
-    let database = job_schema_with_tables(txn, active.job.schema_id)?
-        .ok_or_else(|| {
-            cancel_ddl_job(
-                active,
-                DdlPlanError::from(
-                    tidb_dbterror::CLASS_SCHEMA
-                        .new_std(tidb_errno::errcode::ErrBadDB)
-                        .generate(format!(
-                            "Unknown database '(Schema ID {})'",
-                            active.job.schema_id
-                        )),
-                ),
-            )
-        })?;
+    let database = job_schema_with_tables(txn, active.job.schema_id)?.ok_or_else(|| {
+        cancel_ddl_job(
+            active,
+            DdlPlanError::from(
+                tidb_dbterror::CLASS_SCHEMA
+                    .new_std(tidb_errno::errcode::ErrBadDB)
+                    .generate(format!(
+                        "Unknown database '(Schema ID {})'",
+                        active.job.schema_id
+                    )),
+            ),
+        )
+    })?;
     let database_id = database.read().id;
     let schema = database.read().name.original().to_owned();
     let has_foreign_keys = !info.foreign_keys.is_empty();
@@ -289,7 +290,11 @@ pub(super) fn on_create_table(
     *table_handle.write() = info.clone_like_go();
     if finished {
         if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
-            append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::create_table(info.clone_like_go()))])?;
+            append_schema_change_mutations(
+                txn,
+                active.job.id,
+                &[(-1, SchemaChangeEvent::create_table(info.clone_like_go()))],
+            )?;
         }
         active.job.finish_table_job(
             JobState::DONE,

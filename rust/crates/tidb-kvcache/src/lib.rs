@@ -426,7 +426,11 @@ impl<K: CacheKey, V> SimpleLruCache<K, V> {
             let sample = self.wide_key_sample(&hash);
             let mut entry = self
                 .wide_key_samples
-                .entry(sample, |bucket| bucket.sample == sample, |bucket| bucket.sample)
+                .entry(
+                    sample,
+                    |bucket| bucket.sample == sample,
+                    |bucket| bucket.sample,
+                )
                 .or_insert(WideKeyBucket {
                     sample,
                     count: 0,
@@ -538,9 +542,10 @@ impl<K: CacheKey, V> SimpleLruCache<K, V> {
             let node = self.nodes[index]
                 .as_ref()
                 .expect("linked LRU index must contain a node");
-            (callback.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner))(
-                &node.key,
-                &node.value,
+            (callback
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner))(
+                &node.key, &node.value
             );
         }
         let _ = self.remove_index(index);

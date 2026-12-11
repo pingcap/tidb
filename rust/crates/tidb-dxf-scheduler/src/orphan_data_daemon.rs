@@ -26,10 +26,17 @@ struct OrphanDataActiveProducerChecker {
     task_mgr: Option<Arc<dyn TaskManager>>,
 }
 
-impl tidb_ingestor_globalsort_orphandata::ActiveProducerChecker for OrphanDataActiveProducerChecker {
+impl tidb_ingestor_globalsort_orphandata::ActiveProducerChecker
+    for OrphanDataActiveProducerChecker
+{
     fn has_active_producers(&self, ctx: &Context) -> Result<bool, String> {
-        let task_mgr = self.task_mgr.as_ref().ok_or_else(|| "no task manager".to_owned())?;
-        let summary = task_mgr.get_active_task_counts_by_keyspace(ctx).map_err(|err| err.to_string())?;
+        let task_mgr = self
+            .task_mgr
+            .as_ref()
+            .ok_or_else(|| "no task manager".to_owned())?;
+        let summary = task_mgr
+            .get_active_task_counts_by_keyspace(ctx)
+            .map_err(|err| err.to_string())?;
         Ok(summary.total > 0)
     }
 }
@@ -41,17 +48,25 @@ pub(crate) struct OrphanDataDaemon {
 
 impl Daemon for OrphanDataDaemon {
     fn run(&mut self, ctx: &Context) {
-        let cleaner = tidb_ingestor_globalsort_orphandata::Cleaner::new(tidb_ingestor_globalsort_orphandata::Config {
-            active_producer_checker: Some(Arc::new(OrphanDataActiveProducerChecker {
-                task_mgr: self.param.task_manager.clone(),
-            })),
-            get_storage_uri: Some(Box::new(|| tidb_dxf_handle::get_cloud_storage_uri(tidb_dxf_handle::cluster_id()))),
-            logger: Some(self.param.logger.clone()),
-            retained_prefixes: vec![tidb_dxf_importinto_conflictpath::STORAGE_PREFIX.to_owned()],
-        });
+        let cleaner = tidb_ingestor_globalsort_orphandata::Cleaner::new(
+            tidb_ingestor_globalsort_orphandata::Config {
+                active_producer_checker: Some(Arc::new(OrphanDataActiveProducerChecker {
+                    task_mgr: self.param.task_manager.clone(),
+                })),
+                get_storage_uri: Some(Box::new(|| {
+                    tidb_dxf_handle::get_cloud_storage_uri(tidb_dxf_handle::cluster_id())
+                })),
+                logger: Some(self.param.logger.clone()),
+                retained_prefixes: vec![tidb_dxf_importinto_conflictpath::STORAGE_PREFIX.to_owned()],
+            },
+        );
         // Stop publishing this owner's last measurement when ownership ends.
         let _reset = ResetOnDrop(&cleaner);
-        run_periodic(ctx, crate::scheduler_manager::read(&crate::DEFAULT_CLEAN_UP_INTERVAL), |ctx| cleaner.trigger(ctx));
+        run_periodic(
+            ctx,
+            crate::scheduler_manager::read(&crate::DEFAULT_CLEAN_UP_INTERVAL),
+            |ctx| cleaner.trigger(ctx),
+        );
     }
 }
 

@@ -10,7 +10,9 @@ use crate::support::integer_rows_with_sql as rows;
 fn non_recursive_cte_filters_its_source() {
     let mut session = Session::new();
     session.run("create table t (a int, b int)").unwrap();
-    session.run("insert into t values (1, 10), (2, 20), (3, 30)").unwrap();
+    session
+        .run("insert into t values (1, 10), (2, 20), (3, 30)")
+        .unwrap();
     assert_eq!(
         rows(
             &mut session,

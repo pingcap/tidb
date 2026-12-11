@@ -16,9 +16,9 @@
 use prost::Message;
 use std::{pin::Pin, sync::Arc};
 use tidb_datatype::SessionTimeZone;
-use tidb_proto::{coprocessor, tikvpb, tipb};
-use tidb_session::{Session};
 use tidb_privilege::PrivilegeRegistry;
+use tidb_proto::{coprocessor, tikvpb, tipb};
+use tidb_session::Session;
 use tidb_sessmgr::ProcessRegistry;
 
 type ReplyStream<T> = Pin<Box<dyn futures::Stream<Item = Result<T, tonic::Status>> + Send>>;
@@ -242,7 +242,9 @@ impl tikvpb::tikv_server::Tikv for PeerService {
         &self,
         request: tonic::Request<coprocessor::Request>,
     ) -> Result<tonic::Response<coprocessor::Response>, tonic::Status> {
-        Ok(tonic::Response::new(self.handle_blocking(request.into_inner()).await?))
+        Ok(tonic::Response::new(
+            self.handle_blocking(request.into_inner()).await?,
+        ))
     }
 
     async fn coprocessor_stream(
@@ -282,7 +284,8 @@ impl tikvpb::tikv_server::Tikv for PeerService {
         request: tonic::Request<tidb_proto::mpp::ReportTaskStatusRequest>,
     ) -> Result<tonic::Response<tidb_proto::mpp::ReportTaskStatusResponse>, tonic::Status> {
         Ok(tonic::Response::new(
-            tidb_executor::mppcoordmanager::INSTANCE_MPP_COORDINATOR_MANAGER.report_status(request.get_ref()),
+            tidb_executor::mppcoordmanager::INSTANCE_MPP_COORDINATOR_MANAGER
+                .report_status(request.get_ref()),
         ))
     }
 
@@ -378,7 +381,10 @@ mod tests {
                         .unwrap();
                 });
         });
-        (receive.recv().unwrap(), ServedPeer(Some(stop), Some(worker)))
+        (
+            receive.recv().unwrap(),
+            ServedPeer(Some(stop), Some(worker)),
+        )
     }
 
     /// Go `clustertablestest`'s `setUpRPCService`: `session`'s node serves
@@ -443,7 +449,9 @@ mod tests {
             executors: vec![tipb::Executor {
                 tp: Some(tipb::ExecType::TypeTableScan as i32),
                 tbl_scan: Some(tipb::TableScan {
-                    table_id: tidb_infoschema::infoschema_meta::memory_table_id("CLUSTER_PROCESSLIST"),
+                    table_id: tidb_infoschema::infoschema_meta::memory_table_id(
+                        "CLUSTER_PROCESSLIST",
+                    ),
                     columns: vec![
                         tipb::ColumnInfo {
                             column_id: Some(3),
@@ -497,9 +505,7 @@ mod tests {
 
     // Go infoschema_reader.go uses SQLDigestTextRetriever for all three readers.
     fn digest_reader_persistent_case(table: &str, history: bool, lazy: bool) {
-        use tidb_deadlockhistory::{
-            DeadlockRecord, WaitChainItem, GLOBAL_DEADLOCK_HISTORY,
-        };
+        use tidb_deadlockhistory::{DeadlockRecord, WaitChainItem, GLOBAL_DEADLOCK_HISTORY};
         use tidb_stmtsummary::v2::stmtsummary::{
             global_stmt_summary, set_global_stmt_summary, StmtSummary,
         };
@@ -798,7 +804,8 @@ mod tests {
             assert!(response.other_error.is_empty(), "{}", response.other_error);
             let response = tipb::SelectResponse::decode(response.data.as_ref()).unwrap();
             assert!(response.error.is_none());
-            let schema = tidb_infoschema::infoschema_meta::table_schema("CLUSTER_PROCESSLIST").unwrap();
+            let schema =
+                tidb_infoschema::infoschema_meta::table_schema("CLUSTER_PROCESSLIST").unwrap();
             let fields = vec![schema[1].1.clone(), schema[1].1.clone()];
             let expected = if encoding == tipb::EncodeType::TypeDefault {
                 tidb_codec::encode_value(&[Datum::UInt(11), Datum::UInt(11)]).unwrap()
@@ -867,7 +874,8 @@ mod tests {
         use std::collections::HashMap;
         use std::sync::atomic::AtomicBool;
         use std::sync::Mutex;
-        const LOCAL: &str = "select distinct digest, digest_text from information_schema.statements_summary";
+        const LOCAL: &str =
+            "select distinct digest, digest_text from information_schema.statements_summary";
         const GLOBAL: &str =
             "select distinct digest, digest_text from information_schema.cluster_statements_summary";
         const LOCAL_HISTORY: &str =
@@ -889,7 +897,10 @@ mod tests {
                 self.queries.lock().unwrap().clone()
             }
             fn global_queries(&self) -> usize {
-                self.queries().iter().filter(|(sql, _)| sql.starts_with(GLOBAL)).count()
+                self.queries()
+                    .iter()
+                    .filter(|(sql, _)| sql.starts_with(GLOBAL))
+                    .count()
             }
         }
         impl tidb_sqlexec::RestrictedSqlExecutor for DigestSql {
@@ -907,7 +918,8 @@ mod tests {
                 _context: &dyn tidb_sqlexec::ExecutionContext,
                 _statement: &tidb_ast::Stmt,
                 _options: &[tidb_sqlexec::OptionFuncAlias],
-            ) -> tidb_sqlexec::Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
+            ) -> tidb_sqlexec::Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>)>
+            {
                 Err("no statement".into())
             }
 
@@ -917,7 +929,8 @@ mod tests {
                 _options: &[tidb_sqlexec::OptionFuncAlias],
                 sql: &str,
                 arguments: &[tidb_sqlescape::SqlArg<'_>],
-            ) -> tidb_sqlexec::Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
+            ) -> tidb_sqlexec::Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>)>
+            {
                 let in_values: Vec<String> = arguments
                     .iter()
                     .map(|argument| match argument {
@@ -927,7 +940,10 @@ mod tests {
                         other => panic!("digest argument {other:?}"),
                     })
                     .collect();
-                self.queries.lock().unwrap().push((sql.to_owned(), in_values.clone()));
+                self.queries
+                    .lock()
+                    .unwrap()
+                    .push((sql.to_owned(), in_values.clone()));
                 let global = sql.starts_with(GLOBAL);
                 if global && self.fail.load(Ordering::SeqCst) {
                     return Err("digest peer failure".into());
@@ -1032,15 +1048,19 @@ mod tests {
         assert_eq!(queries[0].1, ["c1c2", "d1d2", "e1e2"]);
         assert_eq!(queries[1].0, format!("{GLOBAL} where digest in (%?,%?)"));
         assert_eq!(queries[1].1, ["d1d2", "e1e2"]);
-        assert_eq!(queries[2].0, format!("{LOCAL_HISTORY} where digest in (%?)"));
+        assert_eq!(
+            queries[2].0,
+            format!("{LOCAL_HISTORY} where digest in (%?)")
+        );
         assert_eq!(queries[2].1, ["e1e2"]);
-        assert_eq!(queries[3].0, format!("{GLOBAL_HISTORY} where digest in (%?)"));
+        assert_eq!(
+            queries[3].0,
+            format!("{GLOBAL_HISTORY} where digest in (%?)")
+        );
         assert_eq!(queries[3].1, ["e1e2"]);
         // A peer's text-only scan retrieves globally on the receiving node.
         {
-            use tidb_deadlockhistory::{
-                DeadlockRecord, WaitChainItem, GLOBAL_DEADLOCK_HISTORY,
-            };
+            use tidb_deadlockhistory::{DeadlockRecord, WaitChainItem, GLOBAL_DEADLOCK_HISTORY};
             struct ClearHistory;
             impl Drop for ClearHistory {
                 fn drop(&mut self) {
@@ -1135,7 +1155,11 @@ mod tests {
         ] {
             session.run(statement).unwrap();
         }
-        assert_eq!(sql.queries().len(), before, "unused text must not be retrieved");
+        assert_eq!(
+            sql.queries().len(),
+            before,
+            "unused text must not be retrieved"
+        );
         for statement in [
             "SELECT SQL_DIGEST FROM information_schema.DATA_LOCK_WAITS WHERE SQL_DIGEST_TEXT IS NOT NULL",
             "SELECT SQL_DIGEST FROM information_schema.DATA_LOCK_WAITS ORDER BY SQL_DIGEST_TEXT",
@@ -1164,9 +1188,10 @@ mod tests {
             assert_eq!(rows.len(), size);
             let queries = sql.queries();
             assert_eq!(queries.len(), before + 4);
-            for (query, expected) in queries[before..]
-                .iter()
-                .zip([LOCAL, GLOBAL, LOCAL_HISTORY, GLOBAL_HISTORY])
+            for (query, expected) in
+                queries[before..]
+                    .iter()
+                    .zip([LOCAL, GLOBAL, LOCAL_HISTORY, GLOBAL_HISTORY])
             {
                 assert_eq!(table(&query.0), expected);
                 assert_eq!(query.1.len(), if size <= 512 { size } else { 0 });
@@ -1268,7 +1293,10 @@ mod tests {
         assert_eq!(text(&rows[0], 7), "207 Bytes");
         for row in &rows[1..] {
             assert_eq!(text(row, 3), "cop[tidb]");
-            assert_eq!((text(row, 2), text(row, 5)), ("0".to_owned(), String::new()));
+            assert_eq!(
+                (text(row, 2), text(row, 5)),
+                ("0".to_owned(), String::new())
+            );
         }
     }
 
@@ -1292,7 +1320,11 @@ mod tests {
             fn get_owner_id(&self, _: &tidb_owner::Context) -> Result<String, String> {
                 Ok("owner-node".into())
             }
-            fn set_owner_op_value(&self, _: &tidb_owner::Context, _: tidb_owner::OpType) -> Result<(), String> {
+            fn set_owner_op_value(
+                &self,
+                _: &tidb_owner::Context,
+                _: tidb_owner::OpType,
+            ) -> Result<(), String> {
                 Ok(())
             }
             fn campaign_owner(&self, _: &[i64]) -> Result<(), String> {
@@ -1318,7 +1350,10 @@ mod tests {
                 request: tonic::Request<coprocessor::Request>,
             ) -> Result<tonic::Response<coprocessor::Response>, tonic::Status> {
                 let dag = tipb::DagRequest::decode(request.into_inner().data).unwrap();
-                let table = dag.executors[0].tbl_scan.as_ref().and_then(|scan| scan.table_id);
+                let table = dag.executors[0]
+                    .tbl_scan
+                    .as_ref()
+                    .and_then(|scan| scan.table_id);
                 self.0.lock().unwrap().push(table.unwrap_or_default());
                 Ok(tonic::Response::new(coprocessor::Response {
                     data: tipb::SelectResponse::default().encode_to_vec().into(),
@@ -1336,7 +1371,10 @@ mod tests {
             ) -> Result<tonic::Response<coprocessor::Response>, tonic::Status> {
                 let request = request.into_inner();
                 let dag = tipb::DagRequest::decode(request.data.as_ref()).unwrap();
-                let table = dag.executors[0].tbl_scan.as_ref().and_then(|scan| scan.table_id);
+                let table = dag.executors[0]
+                    .tbl_scan
+                    .as_ref()
+                    .and_then(|scan| scan.table_id);
                 self.1.lock().unwrap().push(table.unwrap_or_default());
                 Ok(tonic::Response::new(self.0.handle(request)))
             }
@@ -1368,7 +1406,9 @@ mod tests {
                 .into_iter()
                 .map(|mut info| {
                     (
-                        tidb_domain_serverinfo::serverinfo_syncer::server_info_key_path(&info.static_info.id),
+                        tidb_domain_serverinfo::serverinfo_syncer::server_info_key_path(
+                            &info.static_info.id,
+                        ),
                         info.marshal().unwrap(),
                     )
                 })
@@ -1380,11 +1420,20 @@ mod tests {
         session.set_cluster_peer_client(Arc::new(peer_client()));
         session.set_ddl_owner_manager(Arc::new(FixedOwner));
         session.set_process_privilege(true);
-        session.run("SELECT COUNT(*) FROM information_schema.TIFLASH_REPLICA").unwrap();
-        let tiflash_replica = tidb_infoschema::infoschema_meta::memory_table_id("TIFLASH_REPLICA").unwrap();
+        session
+            .run("SELECT COUNT(*) FROM information_schema.TIFLASH_REPLICA")
+            .unwrap();
+        let tiflash_replica =
+            tidb_infoschema::infoschema_meta::memory_table_id("TIFLASH_REPLICA").unwrap();
         assert_eq!(*owner_received.lock().unwrap(), [tiflash_replica]);
-        assert!(received.lock().unwrap().is_empty(), "{:?}", received.lock().unwrap());
-        session.run("SELECT COUNT(*) FROM information_schema.CLUSTER_MEMORY_USAGE").unwrap();
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "{:?}",
+            received.lock().unwrap()
+        );
+        session
+            .run("SELECT COUNT(*) FROM information_schema.CLUSTER_MEMORY_USAGE")
+            .unwrap();
         assert_eq!(
             *received.lock().unwrap(),
             [tidb_infoschema::infoschema_meta::memory_table_id("CLUSTER_MEMORY_USAGE").unwrap()]
@@ -1460,9 +1509,7 @@ mod tests {
 
     #[test]
     fn cluster_diagnostics_batch_live_registry_catalog_and_collector() {
-        use tidb_deadlockhistory::{
-            DeadlockRecord, WaitChainItem, GLOBAL_DEADLOCK_HISTORY,
-        };
+        use tidb_deadlockhistory::{DeadlockRecord, WaitChainItem, GLOBAL_DEADLOCK_HISTORY};
         let processes = ProcessRegistry::default();
         let _alice = processes.register(
             41,
@@ -1524,10 +1571,7 @@ mod tests {
                 .unwrap()
                 .read()
                 .id;
-            (
-                table.table_id(),
-                index_id,
-            )
+            (table.table_id(), index_id)
         };
         let mut updates = collector.spawn_session_collector();
         updates.update(
@@ -1766,7 +1810,9 @@ mod tests {
         identity.static_info.id = "summary-node".into();
         identity.static_info.ip = "192.0.2.7".into();
         identity.static_info.status_port = 10080;
-        let syncer = Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(identity, None));
+        let syncer = Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(
+            identity, None,
+        ));
         let service = PeerService::new(
             store_sessions(&admin),
             ProcessRegistry::default(),
@@ -1916,15 +1962,16 @@ mod tests {
                 );
             }
         }
-        let columns = tidb_infoschema::infoschema_meta::table_schema(
-            "CLUSTER_STATEMENTS_SUMMARY_EVICTED",
-        )
-        .unwrap();
+        let columns =
+            tidb_infoschema::infoschema_meta::table_schema("CLUSTER_STATEMENTS_SUMMARY_EVICTED")
+                .unwrap();
         let scan_evicted = || {
             outbound.scan(
                 &[address.clone()],
-                tidb_infoschema::infoschema_meta::memory_table_id("CLUSTER_STATEMENTS_SUMMARY_EVICTED")
-                    .unwrap(),
+                tidb_infoschema::infoschema_meta::memory_table_id(
+                    "CLUSTER_STATEMENTS_SUMMARY_EVICTED",
+                )
+                .unwrap(),
                 &columns,
                 Some(("summary_alice", "127.0.0.1")),
                 &tidb_sessionctx::StmtContext::for_query(),
@@ -1958,10 +2005,9 @@ mod tests {
         let mut origin = Session::with_catalog(admin.shared_catalog());
         origin.set_user("summary_alice@%".into(), "summary_alice@127.0.0.1".into());
         origin.attach_privileges(privileges.clone());
-        origin.set_server_info_syncer(Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(
-            local,
-            Some(discovery),
-        )));
+        origin.set_server_info_syncer(Arc::new(
+            tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(local, Some(discovery)),
+        ));
         origin.set_cluster_peer_client(outbound.clone());
         for table in [
             "CLUSTER_STATEMENTS_SUMMARY",
@@ -2140,8 +2186,7 @@ mod tests {
             assert_eq!(chunk.rows_data.as_deref().unwrap(), expected);
             assert!(stream.message().await.unwrap().is_none());
             let columns =
-                tidb_infoschema::infoschema_meta::table_schema("CLUSTER_PROCESSLIST")
-                    .unwrap();
+                tidb_infoschema::infoschema_meta::table_schema("CLUSTER_PROCESSLIST").unwrap();
             let fields = vec![columns[1].1.clone(), columns[2].1.clone()];
             let mut chunk = tidb_chunk::chunk::Chunk::new(&fields, 1, 1024);
             chunk.append_datum(0, &Datum::UInt(10));
@@ -2561,7 +2606,10 @@ mod tests {
             None,
         );
         let captured = Arc::new(std::sync::Mutex::new(Vec::<coprocessor::Request>::new()));
-        struct Recorder(PeerService, Arc<std::sync::Mutex<Vec<coprocessor::Request>>>);
+        struct Recorder(
+            PeerService,
+            Arc<std::sync::Mutex<Vec<coprocessor::Request>>>,
+        );
         #[tonic::async_trait]
         impl Tikv for Recorder {
             async fn coprocessor(
@@ -2637,7 +2685,14 @@ mod tests {
         const PREFIX: &str = "74c00000000000002f5f72";
         // (query, key ranges after the record prefix, scan column ids, Desc,
         // the executors above the scan, rows).
-        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [i64], bool, &'a [&'a str], &'a [&'a [&'a str]]);
+        type Case<'a> = (
+            &'a str,
+            &'a [(&'a str, &'a str)],
+            &'a [i64],
+            bool,
+            &'a [&'a str],
+            &'a [&'a [&'a str]],
+        );
         let cases: &[Case] = &[
             (
                 "select time, query from information_schema.cluster_slow_query where time >= '2020-01-01 11:00:00' and time <= '2020-01-02 10:00:00'",
@@ -2740,12 +2795,19 @@ mod tests {
         ];
         for (sql, ranges, columns, desc, tail, rows) in cases {
             captured.lock().unwrap().clear();
-            let tidb_session::StmtResult::Rows(got) = session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}")) else {
+            let tidb_session::StmtResult::Rows(got) = session
+                .run(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+            else {
                 panic!("{sql}: expected rows")
             };
             let got: Vec<Vec<String>> = got
                 .iter()
-                .map(|row| row.iter().map(|datum| datum.sql_string().unwrap()).collect())
+                .map(|row| {
+                    row.iter()
+                        .map(|datum| datum.sql_string().unwrap())
+                        .collect()
+                })
                 .collect();
             let want: Vec<Vec<String>> = rows
                 .iter()
@@ -2789,17 +2851,19 @@ mod tests {
             assert_eq!(scan.primary_column_ids, vec![2], "{sql}");
             let got_tail: Vec<String> = dag.executors[1..]
                 .iter()
-                .map(|executor| match tipb::ExecType::try_from(executor.tp.unwrap()).unwrap() {
-                    tipb::ExecType::TypeLimit => {
-                        format!("Limit {}", executor.limit.as_ref().unwrap().limit.unwrap())
-                    }
-                    tipb::ExecType::TypeTopN => {
-                        format!("TopN {}", executor.top_n.as_ref().unwrap().limit.unwrap())
-                    }
-                    tipb::ExecType::TypeSelection => "Selection".to_owned(),
-                    tipb::ExecType::TypeAggregation => "Aggregation".to_owned(),
-                    other => format!("{other:?}"),
-                })
+                .map(
+                    |executor| match tipb::ExecType::try_from(executor.tp.unwrap()).unwrap() {
+                        tipb::ExecType::TypeLimit => {
+                            format!("Limit {}", executor.limit.as_ref().unwrap().limit.unwrap())
+                        }
+                        tipb::ExecType::TypeTopN => {
+                            format!("TopN {}", executor.top_n.as_ref().unwrap().limit.unwrap())
+                        }
+                        tipb::ExecType::TypeSelection => "Selection".to_owned(),
+                        tipb::ExecType::TypeAggregation => "Aggregation".to_owned(),
+                        other => format!("{other:?}"),
+                    },
+                )
                 .collect();
             assert_eq!(got_tail, *tail, "{sql}");
         }

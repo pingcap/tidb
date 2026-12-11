@@ -63,7 +63,9 @@ where
     NodeConfig::from_config(
         global_config,
         NodeOptions {
-            affinity_cpus: parse_affinity_cpus(main_flags.affinity_cpus.as_deref().unwrap_or_default())?,
+            affinity_cpus: parse_affinity_cpus(
+                main_flags.affinity_cpus.as_deref().unwrap_or_default(),
+            )?,
         },
     )
 }
@@ -308,14 +310,9 @@ mod tests {
 
     #[test]
     fn command_token_flag_reaches_effective_config() {
-        let mut config = parse_node_config([
-            "tidb-server",
-            "--store",
-            "unistore",
-            "--token-limit",
-            "1",
-        ])
-        .unwrap();
+        let mut config =
+            parse_node_config(["tidb-server", "--store", "unistore", "--token-limit", "1"])
+                .unwrap();
         assert_eq!(config.global_config.token_limit, 1);
         config
             .global_config
@@ -403,8 +400,14 @@ mod tests {
         assert!(secured.cluster_security.verify_cn().is_empty());
 
         // `-cluster-verify-cn` is no flag Go defines.
-        let error = parse_node_config(["tidb-server", "--cluster-verify-cn", "tidb,tikv"]).unwrap_err();
-        assert!(error.to_string().contains("flag provided but not defined: -cluster-verify-cn"), "{error}");
+        let error =
+            parse_node_config(["tidb-server", "--cluster-verify-cn", "tidb,tikv"]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("flag provided but not defined: -cluster-verify-cn"),
+            "{error}"
+        );
 
         // Cert without key is rejected.
         assert!(matches!(
@@ -426,7 +429,9 @@ mod tests {
         for option in ["--auth-file", "--load-privileges"] {
             let error = parse_node_config(["tidb-server", option, "x"]).unwrap_err();
             assert!(
-                error.to_string().contains(&format!("flag provided but not defined: {}", &option[1..])),
+                error
+                    .to_string()
+                    .contains(&format!("flag provided but not defined: {}", &option[1..])),
                 "{error}"
             );
         }
@@ -465,8 +470,8 @@ mod tests {
             let parsed = parsed.expect("effective root may opt in");
             assert!(parsed.skip_grant_table);
             assert_eq!(
-                serde_json::to_value(&parsed.global_config)
-                    .expect("startup projection is JSON")["security"]["skip-grant-table"],
+                serde_json::to_value(&parsed.global_config).expect("startup projection is JSON")
+                    ["security"]["skip-grant-table"],
                 true,
             );
         } else {
@@ -477,14 +482,9 @@ mod tests {
             ));
         }
 
-        let ordinary = parse_node_config([
-            "tidb-server",
-            "--store",
-            "tikv",
-            "--path",
-            "127.0.0.1:2379",
-        ])
-        .expect("ordinary config");
+        let ordinary =
+            parse_node_config(["tidb-server", "--store", "tikv", "--path", "127.0.0.1:2379"])
+                .expect("ordinary config");
         assert!(!ordinary.skip_grant_table);
     }
 
@@ -597,8 +597,7 @@ stats-lease = "-1s"
         assert_eq!(config.socket, "/tmp/from-cli-4000.sock");
         assert_eq!(config.advertise_address, "from-cli");
         assert!(config.auto_tls);
-        let json: serde_json::Value =
-            serde_json::to_value(&config.global_config).unwrap();
+        let json: serde_json::Value = serde_json::to_value(&config.global_config).unwrap();
         assert_eq!(json["status"]["status-port"], 10092);
         assert_eq!(json["status"]["report-status"], true);
         assert_eq!(json["socket"], "/tmp/from-cli-{Port}.sock");
@@ -623,8 +622,7 @@ stats-lease = "-1s"
             "4406",
         ])
         .unwrap();
-        let projected: serde_json::Value =
-            serde_json::to_value(&config.global_config).unwrap();
+        let projected: serde_json::Value = serde_json::to_value(&config.global_config).unwrap();
         assert_eq!(projected["host"], "0.0.0.0");
         assert_eq!(projected["port"], 4406);
         assert_eq!(projected["path"], "127.0.0.1:2379");
@@ -654,13 +652,7 @@ stats-lease = "-1s"
     /// owner election.
     #[test]
     fn run_ddl_defaults_on_and_follows_the_main_go_flag() {
-        let base = [
-            "tidb-server",
-            "--store",
-            "tikv",
-            "--path",
-            "127.0.0.1:2379",
-        ];
+        let base = ["tidb-server", "--store", "tikv", "--path", "127.0.0.1:2379"];
         assert!(parse_node_config(base).unwrap().run_ddl);
         let with_flag = |flag: &'static str| {
             parse_node_config(base.iter().copied().chain([flag]).collect::<Vec<_>>())
@@ -673,13 +665,7 @@ stats-lease = "-1s"
 
     #[test]
     fn affinity_cpu_list_matches_the_source_command_line_parser() {
-        let base = [
-            "tidb-server",
-            "--store",
-            "tikv",
-            "--path",
-            "127.0.0.1:2379",
-        ];
+        let base = ["tidb-server", "--store", "tikv", "--path", "127.0.0.1:2379"];
         assert!(parse_node_config(base).unwrap().affinity_cpus.is_empty());
         assert_eq!(
             parse_node_config(
@@ -707,24 +693,16 @@ stats-lease = "-1s"
     #[test]
     fn store_unistore_is_accepted_without_a_pd_path() {
         // Go's unistore arm has no PD to dial, so `--path` is not required.
-        let config = parse_node_config([
-            "tidb-server",
-            "--store",
-            "unistore",
-        ])
-        .expect("unistore parses without --path");
+        let config = parse_node_config(["tidb-server", "--store", "unistore"])
+            .expect("unistore parses without --path");
         assert_eq!(config.store_kind, StoreKind::Unistore);
         assert!(config.pd_endpoints.is_empty());
     }
 
     #[test]
     fn store_tikv_still_requires_the_pd_path() {
-        let err = parse_node_config([
-            "tidb-server",
-            "--store",
-            "tikv",
-        ])
-        .expect_err("tikv without --path refuses");
+        let err = parse_node_config(["tidb-server", "--store", "tikv"])
+            .expect_err("tikv without --path refuses");
         assert!(format!("{err}").contains("--path"));
     }
 

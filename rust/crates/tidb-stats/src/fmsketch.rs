@@ -94,12 +94,24 @@ impl FmSketch {
     /// Go `newSampledFMSketch`: a sketch of sampled rows, whose `hashset`
     /// hashes were seen once and `multi_hashset` hashes more than once.
     #[must_use]
-    pub fn new_sampled(mask: u64, hashset: &[u64], multi_hashset: &[u64], counts: NdvCounts) -> Self {
-        let mut hashes =
-            HashMap::with_capacity_and_hasher(hashset.len() + multi_hashset.len(), DefaultHashBuilder::default());
+    pub fn new_sampled(
+        mask: u64,
+        hashset: &[u64],
+        multi_hashset: &[u64],
+        counts: NdvCounts,
+    ) -> Self {
+        let mut hashes = HashMap::with_capacity_and_hasher(
+            hashset.len() + multi_hashset.len(),
+            DefaultHashBuilder::default(),
+        );
         hashes.extend(hashset.iter().map(|&hash| (hash, false)));
         hashes.extend(multi_hashset.iter().map(|&hash| (hash, true)));
-        Self { hashes, ndv_counts: Some(counts), mask, max_size: MAX_SKETCH_SIZE }
+        Self {
+            hashes,
+            ndv_counts: Some(counts),
+            mask,
+            max_size: MAX_SKETCH_SIZE,
+        }
     }
 
     /// Go `Sampled`: whether the NDV is estimated from sampled rows.
@@ -144,7 +156,8 @@ impl FmSketch {
         let singles = self.hashes.values().filter(|repeated| !**repeated).count();
         // f1: values the sample has once; a part of d.
         let f1 = d.min(weight * singles as f64);
-        let estimate = (d + ((counts.rows as f64 / counts.samples as f64).sqrt() - 1.0) * f1).round();
+        let estimate =
+            (d + ((counts.rows as f64 / counts.samples as f64).sqrt() - 1.0) * f1).round();
         // The NDV cannot exceed the non-NULL rows.
         (estimate as i64).min(counts.rows.wrapping_sub(counts.nulls))
     }
@@ -202,7 +215,11 @@ impl FmSketch {
     pub fn sorted_hashes_by_repeat(&self) -> (Vec<u64>, Vec<u64>) {
         let (mut once, mut multi) = (Vec::new(), Vec::new());
         for (&hash, &repeated) in &self.hashes {
-            if repeated { multi.push(hash) } else { once.push(hash) }
+            if repeated {
+                multi.push(hash)
+            } else {
+                once.push(hash)
+            }
         }
         once.sort_unstable();
         multi.sort_unstable();
@@ -223,7 +240,11 @@ impl FmSketch {
         // header; an entry takes about 30 bytes.
         let sum = 80_u64.wrapping_add(30_u64.wrapping_mul(self.hashes.len() as u64));
         // A sampled sketch also keeps three 8-byte row counts.
-        if self.ndv_counts.is_some() { sum + 24 } else { sum }
+        if self.ndv_counts.is_some() {
+            sum + 24
+        } else {
+            sum
+        }
     }
 
     /// Inserts an already-hashed value using the source level transition.

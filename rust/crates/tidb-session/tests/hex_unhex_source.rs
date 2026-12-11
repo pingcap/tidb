@@ -42,7 +42,10 @@ fn hex_unhex_edge_rules() {
 
     // unhex('6162') = "ab"; odd length pads a leading 0 ('abc' -> 0x0ABC);
     // invalid digits -> NULL.
-    let unhexes = rows(&mut session, "select unhex('6162'), unhex('abc'), unhex('zz')");
+    let unhexes = rows(
+        &mut session,
+        "select unhex('6162'), unhex('abc'), unhex('zz')",
+    );
     assert!(unhexes.contains("bytes:ab"), "{unhexes}");
     // 0x0A 0xBC renders lossily through the UTF-8 projection.
     assert!(unhexes.contains("\u{a}\u{fffd}"), "{unhexes}");

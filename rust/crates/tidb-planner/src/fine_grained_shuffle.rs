@@ -128,7 +128,9 @@ pub(crate) fn handle_fine_grained_shuffle<C: OptimizeContext>(ctx: &C, plan: &mu
     let mut path = Vec::new();
     walk.setup(plan, &mut path);
     for (path, count) in std::mem::take(&mut walk.assignments) {
-        node_at(plan, &path).base_mut().tiflash_fine_grained_shuffle_stream_count = count;
+        node_at(plan, &path)
+            .base_mut()
+            .tiflash_fine_grained_shuffle_stream_count = count;
     }
 }
 
@@ -169,7 +171,8 @@ impl Walk<'_> {
     /// Go `setupFineGrainedShuffle`.
     fn setup(&mut self, plan: &PhysicalPlan, path: &mut Vec<usize>) {
         if let PhysicalPlan::TableReader(reader) = plan {
-            if let Some(table_plan @ PhysicalPlan::ExchangeSender(_)) = reader.table_plan.as_deref() {
+            if let Some(table_plan @ PhysicalPlan::ExchangeSender(_)) = reader.table_plan.as_deref()
+            {
                 let mut helper = Helper::new(ShuffleTarget::Unknown);
                 path.push(TABLE_PLAN);
                 self.setup_internal(table_plan, &mut helper, path);
@@ -184,7 +187,13 @@ impl Walk<'_> {
         }
     }
 
-    fn setup_child(&mut self, plan: &PhysicalPlan, index: usize, helper: &mut Helper, path: &mut Vec<usize>) {
+    fn setup_child(
+        &mut self,
+        plan: &PhysicalPlan,
+        index: usize,
+        helper: &mut Helper,
+        path: &mut Vec<usize>,
+    ) {
         path.push(index);
         self.setup_internal(&plan.children()[index], helper, path);
         path.pop();
@@ -207,7 +216,9 @@ impl Walk<'_> {
                 }
                 self.setup_child(plan, 0, helper, path);
             }
-            PhysicalPlan::Selection(_) | PhysicalPlan::Projection(_) | PhysicalPlan::ExchangeReceiver(_) => {
+            PhysicalPlan::Selection(_)
+            | PhysicalPlan::Projection(_)
+            | PhysicalPlan::ExchangeReceiver(_) => {
                 helper.plans.push(path.clone());
                 self.setup_child(plan, 0, helper, path);
             }
@@ -222,7 +233,9 @@ impl Walk<'_> {
                 } else {
                     (0, 1, &join.left_join_keys)
                 };
-                if !join_keys.is_empty() && !can_tiflash_use_hash_join_v2(join, self.hash_join_v2_session) {
+                if !join_keys.is_empty()
+                    && !can_tiflash_use_hash_join_v2(join, self.hash_join_v2_session)
+                {
                     let mut build_helper = Helper::new(ShuffleTarget::JoinBuild);
                     build_helper.plans.push(path.clone());
                     build_helper.join_keys.clone_from(join_keys);
@@ -245,9 +258,13 @@ impl Walk<'_> {
                             // Only when the shuffle keys are the join keys, so
                             // the shuffle hash matches the join hash.
                             let keys_match = sender.hash_cols.len() == helper.join_keys.len()
-                                && helper.join_keys.iter().zip(&sender.hash_cols).all(|(key, column)| {
-                                    column.col.equal_column(&tidb_expr::expression::Expression::Column(key.clone()))
-                                });
+                                && helper.join_keys.iter().zip(&sender.hash_cols).all(
+                                    |(key, column)| {
+                                        column.col.equal_column(
+                                            &tidb_expr::expression::Expression::Column(key.clone()),
+                                        )
+                                    },
+                                );
                             if keys_match {
                                 self.check_for_join_agg(exchange_col_count, 600)
                             } else {
@@ -284,16 +301,23 @@ impl Walk<'_> {
     }
 
     /// Go `calculateTiFlashStreamCountUsingMinLogicalCores`.
-    fn stream_count_using_min_logical_cores(&self, servers: &[tidb_sessionctx::TiFlashServer]) -> Option<u64> {
+    fn stream_count_using_min_logical_cores(
+        &self,
+        servers: &[tidb_sessionctx::TiFlashServer],
+    ) -> Option<u64> {
         // Go `getTiFlashServerMinLogicalCores`.
         let mut injected = None;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/mockTiFlashStreamCountUsingMinLogicalCores", |value| {
-            injected = Some(value.string().parse::<u64>().ok());
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/planner/core/mockTiFlashStreamCountUsingMinLogicalCores",
+            |value| {
+                injected = Some(value.string().parse::<u64>().ok());
+            },
+        );
         if let Some(cores) = injected {
             return cores;
         }
-        self.cluster.and_then(|cluster| cluster.min_logical_cores(servers))
+        self.cluster
+            .and_then(|cluster| cluster.min_logical_cores(servers))
     }
 
     /// Go `setDefaultStreamCount`.
@@ -412,8 +436,8 @@ impl Walk<'_> {
 mod tests {
     use super::*;
     use tidb_planner_core_operator_physicalop::{
-        BasePhysicalPlan, PhysicalExchangeReceiver, PhysicalExchangeSender, PhysicalProjection, PhysicalSort,
-        PhysicalTableReader, PhysicalTableScan, PhysicalWindow,
+        BasePhysicalPlan, PhysicalExchangeReceiver, PhysicalExchangeSender, PhysicalProjection,
+        PhysicalSort, PhysicalTableReader, PhysicalTableScan, PhysicalWindow,
     };
 
     fn node(id: i32, tp: &str, children: Vec<PhysicalPlan>) -> BasePhysicalPlan {
@@ -478,7 +502,10 @@ mod tests {
         let mut counts = Vec::new();
         let mut current = reader.table_plan.as_deref();
         while let Some(plan) = current {
-            counts.push((plan.tp().to_owned(), plan.base().tiflash_fine_grained_shuffle_stream_count));
+            counts.push((
+                plan.tp().to_owned(),
+                plan.base().tiflash_fine_grained_shuffle_stream_count,
+            ));
             current = plan.children().first();
         }
         counts
@@ -499,11 +526,19 @@ mod tests {
     }
 
     fn expected(counts: [u64; 7]) -> Vec<(String, u64)> {
-        ["ExchangeSender", "Projection", "Window", "Sort", "ExchangeReceiver", "ExchangeSender", "TableFullScan"]
-            .into_iter()
-            .zip(counts)
-            .map(|(tp, count)| (tp.to_owned(), count))
-            .collect()
+        [
+            "ExchangeSender",
+            "Projection",
+            "Window",
+            "Sort",
+            "ExchangeReceiver",
+            "ExchangeSender",
+            "TableFullScan",
+        ]
+        .into_iter()
+        .zip(counts)
+        .map(|(tp, count)| (tp.to_owned(), count))
+        .collect()
     }
 
     /// Go `handleFineGrainedShuffle` for a window (captured EXPLAIN: every

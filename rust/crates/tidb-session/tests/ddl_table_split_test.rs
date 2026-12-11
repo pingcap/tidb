@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/ddl/table_split_test.go`.
 
 use crate::support::testkit::*;
@@ -60,7 +59,8 @@ fn test_table_split() {
     // Synced split table region.
     tk.must_exec("set @@session.tidb_scatter_region = 'table'");
     tk.must_exec("create table t_part (a int key) partition by range(a) (partition p0 values less than (10), partition p1 values less than (20))");
-    tk.must_query("select @@global.tidb_scatter_region;").check([""]);
+    tk.must_query("select @@global.tidb_scatter_region;")
+        .check([""]);
     tk.must_exec("set @@global.tidb_scatter_region = 'table'");
     let mut tk = tk.new_tk();
     tk.must_exec("use test");
@@ -72,18 +72,32 @@ fn test_table_split() {
     assert_eq!(result.rows().len(), 1);
     // The Region is shared: it does not start at the table's prefix.
     let id = table_id(&mut tk, "test", "t_implicit_split_disabled");
-    assert_ne!(result.rows()[0][1], format!("t_{id}_"), "{:?}", result.rows());
+    assert_ne!(
+        result.rows()[0][1],
+        format!("t_{id}_"),
+        "{:?}",
+        result.rows()
+    );
 
     // Explicit split options take effect even when automatic table splitting
     // is disabled.
     tk.must_exec("create table t_pre_split_with_split_table_disabled (a bigint) shard_row_id_bits = 2 pre_split_regions = 2");
-    assert_eq!(tk.must_query("show table t_pre_split_with_split_table_disabled regions").rows().len(), 4);
+    assert_eq!(
+        tk.must_query("show table t_pre_split_with_split_table_disabled regions")
+            .rows()
+            .len(),
+        4
+    );
 
     let id = table_id(&mut tk, "mysql", "tidb");
     check_region_start_with_table_id(&mut tk, "show table mysql.tidb regions", &id);
     for (table, partitions) in [("t_part", ["p0", "p1"]), ("t_part_2", ["p0", "p1"])] {
         for (partition, id) in partitions.iter().zip(partition_ids(&mut tk, table)) {
-            check_region_start_with_table_id(&mut tk, &format!("show table {table} partition ({partition}) regions"), &id);
+            check_region_start_with_table_id(
+                &mut tk,
+                &format!("show table {table} partition ({partition}) regions"),
+                &id,
+            );
         }
     }
 }

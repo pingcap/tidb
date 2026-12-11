@@ -64,14 +64,12 @@
 //!   `crate::plan_builder`'s header — dropped tree-wide, not narrowed here.
 
 use std::collections::BTreeMap;
-use tidb_mysql::PrivilegeType;
 use tidb_model::{DBInfo, GoShared, GoSharedPointerSlice, SchemaState, TableInfo};
+use tidb_mysql::PrivilegeType;
 
 /// Go `table.Column`: the shared `*model.ColumnInfo` and its parsed
 /// `GeneratedExpr`.
 pub type SourceColumn = tidb_table::column::Column;
-
-
 
 /// What the ported builder bodies read off a `*model.TableInfo` plus the
 /// partition selection `buildDataSource` has already made.
@@ -119,7 +117,12 @@ impl SourceTable {
     pub fn has_mlog(&self) -> bool {
         self.table_info
             .as_ref()
-            .and_then(|info| info.read().materialized_view_base.as_ref().map(|base| base.read().mlog_id))
+            .and_then(|info| {
+                info.read()
+                    .materialized_view_base
+                    .as_ref()
+                    .map(|base| base.read().mlog_id)
+            })
             .is_some_and(|mlog_id| mlog_id != 0)
     }
 
@@ -143,7 +146,10 @@ impl SourceTable {
             .is_some_and(|info| info.read().get_partition_info().is_some())
     }
 
-    fn partition_definitions<U>(&self, map: impl FnMut(&tidb_model::PartitionDefinition) -> U) -> Vec<U> {
+    fn partition_definitions<U>(
+        &self,
+        map: impl FnMut(&tidb_model::PartitionDefinition) -> U,
+    ) -> Vec<U> {
         self.table_info
             .as_ref()
             .and_then(|info| info.read().get_partition_info())
@@ -153,7 +159,9 @@ impl SourceTable {
 
     /// Sets the partition definitions' ids on a copy of `TableInfo` (fixtures).
     pub fn set_partition_definition_ids(&mut self, ids: Vec<i64>) {
-        self.update_partition_definitions(ids.len(), |definition, position| definition.id = ids[position]);
+        self.update_partition_definitions(ids.len(), |definition, position| {
+            definition.id = ids[position]
+        });
     }
 
     /// Sets the partition definitions' names on a copy of `TableInfo` (fixtures).
@@ -245,7 +253,10 @@ impl SourceTable {
         self.common_handle_columns(|column| column.length)
     }
 
-    fn common_handle_columns<U>(&self, mut map: impl FnMut(&tidb_model::IndexColumn) -> U) -> Vec<U> {
+    fn common_handle_columns<U>(
+        &self,
+        mut map: impl FnMut(&tidb_model::IndexColumn) -> U,
+    ) -> Vec<U> {
         if !self.is_common_handle() {
             return Vec::new();
         }
@@ -291,19 +302,25 @@ impl SourceTable {
     /// The source table's Go `TableInfo.PKIsHandle`.
     #[must_use]
     pub fn pk_is_handle(&self) -> bool {
-        self.table_info.as_ref().is_some_and(|info| info.read().pk_is_handle)
+        self.table_info
+            .as_ref()
+            .is_some_and(|info| info.read().pk_is_handle)
     }
 
     /// The source table's Go `TableInfo.IsCommonHandle`.
     #[must_use]
     pub fn is_common_handle(&self) -> bool {
-        self.table_info.as_ref().is_some_and(|info| info.read().is_common_handle)
+        self.table_info
+            .as_ref()
+            .is_some_and(|info| info.read().is_common_handle)
     }
 
     /// The source table's Go `TableInfo.CommonHandleVersion`.
     #[must_use]
     pub fn common_handle_version(&self) -> u16 {
-        self.table_info.as_ref().map_or(0, |info| info.read().common_handle_version)
+        self.table_info
+            .as_ref()
+            .map_or(0, |info| info.read().common_handle_version)
     }
 
     /// Go `TableInfo.TempTableType != model.TempTableNone`.
@@ -341,7 +358,9 @@ impl SourceTable {
     /// Whether Go `TableInfo.Affinity` is non-nil.
     #[must_use]
     pub fn has_affinity(&self) -> bool {
-        self.table_info.as_ref().is_some_and(|info| info.read().affinity.is_some())
+        self.table_info
+            .as_ref()
+            .is_some_and(|info| info.read().affinity.is_some())
     }
 
     /// Marks `TableInfo` temporary (GLOBAL unless already LOCAL), or not, on
@@ -382,7 +401,8 @@ impl SourceTable {
     /// Gives `TableInfo` an `Affinity`, or clears it, on a copy.
     pub fn set_has_affinity(&mut self, value: bool) {
         self.update_table_info(|info| {
-            info.affinity = value.then(|| tidb_model::GoShared::new(tidb_model::TableAffinityInfo::default()));
+            info.affinity =
+                value.then(|| tidb_model::GoShared::new(tidb_model::TableAffinityInfo::default()));
         });
     }
 
@@ -448,9 +468,12 @@ impl SourceTable {
     /// pre-resolved by the catalog.
     #[must_use]
     pub fn tiflash_replica(&self) -> Option<tidb_model::TiFlashReplicaInfo> {
-        self.table_info
-            .as_ref()
-            .and_then(|info| info.read().tiflash_replica.as_ref().map(|replica| replica.read().clone()))
+        self.table_info.as_ref().and_then(|info| {
+            info.read()
+                .tiflash_replica
+                .as_ref()
+                .map(|replica| replica.read().clone())
+        })
     }
 
     /// Sets `TableInfo.TiFlashReplica` on a copy.
@@ -530,18 +553,29 @@ pub trait TableSource {
     fn find_table(&self, db_name: &str, table_name: &str) -> Option<&SourceTable>;
 
     /// Go `InfoSchema.TableByName`: preserve lazy storage errors during planning.
-    fn try_find_table(&self, db: &str, table: &str) -> Result<Option<&SourceTable>, tidb_terror::MysqlError> {
+    fn try_find_table(
+        &self,
+        db: &str,
+        table: &str,
+    ) -> Result<Option<&SourceTable>, tidb_terror::MysqlError> {
         Ok(self.find_table(db, table))
     }
     /// Go `InfoSchema.TableByName` for view metadata.
-    fn try_find_view(&self, db: &str, table: &str) -> Result<Option<&SourceView>, tidb_terror::MysqlError> {
+    fn try_find_view(
+        &self,
+        db: &str,
+        table: &str,
+    ) -> Result<Option<&SourceView>, tidb_terror::MysqlError> {
         Ok(self.find_view(db, table))
     }
     /// Go `DetachLocalTemporaryTableInfoSchema.TableByName`.
-    fn try_find_table_ignoring_local_temporary(&self, db: &str, table: &str) -> Result<Option<&SourceTable>, tidb_terror::MysqlError> {
+    fn try_find_table_ignoring_local_temporary(
+        &self,
+        db: &str,
+        table: &str,
+    ) -> Result<Option<&SourceTable>, tidb_terror::MysqlError> {
         Ok(self.find_table_ignoring_local_temporary(db, table))
     }
-
 
     /// Go `is.SchemaByName(dbName) != nil`, so an unknown DATABASE reports
     /// `ErrBadDB` rather than `ErrNoSuchTable`.
@@ -551,7 +585,11 @@ pub trait TableSource {
     /// `getPossibleAccessPaths` only under `StmtCtx.InExplainStmt`; a source
     /// outside an `EXPLAIN` answers none. Each comes back as the index Go
     /// built for it (`BuildIndexInfo`, no id allocated).
-    fn hypo_indexes(&self, _db_name: &str, _table_name: &str) -> Vec<tidb_model::GoShared<tidb_model::IndexInfo>> {
+    fn hypo_indexes(
+        &self,
+        _db_name: &str,
+        _table_name: &str,
+    ) -> Vec<tidb_model::GoShared<tidb_model::IndexInfo>> {
         Vec::new()
     }
 
@@ -617,7 +655,11 @@ pub trait TableSource {
     }
 
     /// Go `TableByName` on the detached schema, retaining lazy loader errors.
-    fn try_find_view_ignoring_local_temporary(&self, db: &str, table: &str) -> Result<Option<&SourceView>, tidb_terror::MysqlError> {
+    fn try_find_view_ignoring_local_temporary(
+        &self,
+        db: &str,
+        table: &str,
+    ) -> Result<Option<&SourceView>, tidb_terror::MysqlError> {
         Ok(self.find_view_ignoring_local_temporary(db, table))
     }
 
@@ -717,7 +759,11 @@ mod tests {
             columns: std::sync::Arc::new(columns),
             ..SourceTable::default()
         };
-        let infos: Vec<_> = table.columns.iter().map(|column| Some(column.info.clone())).collect();
+        let infos: Vec<_> = table
+            .columns
+            .iter()
+            .map(|column| Some(column.info.clone()))
+            .collect();
         table.update_table_info(|info| {
             info.id = 7;
             info.name = tidb_ast::CiString::new("t");
@@ -761,7 +807,12 @@ mod tests {
         assert_eq!(tbl.find_column("A").map(|c| c.read().offset), Some(0));
         assert_eq!(tbl.find_column("b").map(|c| c.read().offset), Some(1));
         assert!(tbl.find_column("c").is_none());
-        assert_eq!(tbl.column_at(1).map(|c| c.read().name.original().to_owned()).as_deref(), Some("b"));
+        assert_eq!(
+            tbl.column_at(1)
+                .map(|c| c.read().name.original().to_owned())
+                .as_deref(),
+            Some("b")
+        );
         assert!(tbl.column_at(9).is_none());
     }
 }
@@ -817,9 +868,15 @@ pub struct LatestIndexSchema {
 }
 impl LatestIndexSchema {
     /// Go `GetLatestIndexInfo`: retrieve only this logical table's indexes.
-    pub fn indexes_for_table(&self, id: i64) -> Option<Vec<tidb_model::GoShared<tidb_model::IndexInfo>>> {
+    pub fn indexes_for_table(
+        &self,
+        id: i64,
+    ) -> Option<Vec<tidb_model::GoShared<tidb_model::IndexInfo>>> {
         self.table_indexes.get(&id).cloned().or_else(|| {
-            self.lazy.as_ref()?.table_by_id(id, None).map(|t| t.info.read().indices.iter_deref().collect())
+            self.lazy
+                .as_ref()?
+                .table_by_id(id, None)
+                .map(|t| t.info.read().indices.iter_deref().collect())
         })
     }
 }

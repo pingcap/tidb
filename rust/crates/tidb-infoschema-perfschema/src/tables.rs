@@ -95,14 +95,20 @@ pub trait PerfSchemaContext {
 /// Go `logTiDBProfileRequest`.
 fn log_tidb_profile_request(sctx: &dyn PerfSchemaContext, table_name: &str) {
     let mut fields = vec![
-        tidb_log::Field::new("table", tidb_log::Value::Str(format!("performance_schema.{table_name}"))),
+        tidb_log::Field::new(
+            "table",
+            tidb_log::Value::Str(format!("performance_schema.{table_name}")),
+        ),
         tidb_log::Field::new("conn", tidb_log::Value::U64(sctx.connection_id())),
     ];
     if let Some(user) = sctx.login_string() {
         fields.push(tidb_log::Field::new("user", tidb_log::Value::Str(user)));
     }
     if let Some(client_ip) = sctx.client_ip() {
-        fields.push(tidb_log::Field::new("client-ip", tidb_log::Value::Str(client_ip)));
+        fields.push(tidb_log::Field::new(
+            "client-ip",
+            tidb_log::Value::Str(client_ip),
+        ));
     }
     tidb_logutil::bg_logger().info("profiling request received", &fields);
 }
@@ -148,19 +154,32 @@ pub fn get_rows(table_name: &str, sctx: &dyn PerfSchemaContext) -> Result<Vec<Ve
         TABLE_NAME_PD_PROFILE_CPU => data_for_remote_profile(
             sctx,
             "pd",
-            &format!("/pd/api/v1/debug/pprof/profile?seconds={}", interval.as_secs()),
+            &format!(
+                "/pd/api/v1/debug/pprof/profile?seconds={}",
+                interval.as_secs()
+            ),
             false,
         ),
-        TABLE_NAME_PD_PROFILE_MEMORY => data_for_remote_profile(sctx, "pd", "/pd/api/v1/debug/pprof/heap", false),
-        TABLE_NAME_PD_PROFILE_MUTEX => data_for_remote_profile(sctx, "pd", "/pd/api/v1/debug/pprof/mutex", false),
-        TABLE_NAME_PD_PROFILE_ALLOCS => data_for_remote_profile(sctx, "pd", "/pd/api/v1/debug/pprof/allocs", false),
-        TABLE_NAME_PD_PROFILE_BLOCK => data_for_remote_profile(sctx, "pd", "/pd/api/v1/debug/pprof/block", false),
+        TABLE_NAME_PD_PROFILE_MEMORY => {
+            data_for_remote_profile(sctx, "pd", "/pd/api/v1/debug/pprof/heap", false)
+        }
+        TABLE_NAME_PD_PROFILE_MUTEX => {
+            data_for_remote_profile(sctx, "pd", "/pd/api/v1/debug/pprof/mutex", false)
+        }
+        TABLE_NAME_PD_PROFILE_ALLOCS => {
+            data_for_remote_profile(sctx, "pd", "/pd/api/v1/debug/pprof/allocs", false)
+        }
+        TABLE_NAME_PD_PROFILE_BLOCK => {
+            data_for_remote_profile(sctx, "pd", "/pd/api/v1/debug/pprof/block", false)
+        }
         TABLE_NAME_PD_PROFILE_GOROUTINES => {
             data_for_remote_profile(sctx, "pd", "/pd/api/v1/debug/pprof/goroutine?debug=2", true)
         }
         TABLE_NAME_SESSION_VARIABLES => sctx.get_data_from_session_variables(),
         TABLE_NAME_SESSION_CONNECT_ATTRS => Ok(get_data_from_session_connect_attrs(sctx, false)),
-        TABLE_NAME_SESSION_ACCOUNT_CONNECT_ATTRS => Ok(get_data_from_session_connect_attrs(sctx, true)),
+        TABLE_NAME_SESSION_ACCOUNT_CONNECT_ATTRS => {
+            Ok(get_data_from_session_connect_attrs(sctx, true))
+        }
         TABLE_NAME_STATUS_BY_CONNECTION => Ok(get_data_from_status_by_conn(sctx)),
         _ => Ok(Vec::new()),
     }
@@ -168,12 +187,18 @@ pub fn get_rows(table_name: &str, sctx: &dyn PerfSchemaContext) -> Result<Vec<Ve
 
 /// Go `infoschema.GetDataFromSessionConnectAttrs`.
 #[must_use]
-pub fn get_data_from_session_connect_attrs(sctx: &dyn PerfSchemaContext, same_account: bool) -> Vec<Vec<Datum>> {
+pub fn get_data_from_session_connect_attrs(
+    sctx: &dyn PerfSchemaContext,
+    same_account: bool,
+) -> Vec<Vec<Datum>> {
     let Some(sm) = sctx.session_manager() else {
         return Vec::new();
     };
     let user = if same_account { sctx.user() } else { None };
-    let all_attrs = sm.get_con_attrs(user.as_ref().map(|(name, host)| (name.as_str(), host.as_str())));
+    let all_attrs = sm.get_con_attrs(
+        user.as_ref()
+            .map(|(name, host)| (name.as_str(), host.as_str())),
+    );
     let mut rows = Vec::with_capacity(all_attrs.len() * 10);
     for (pid, attrs) in all_attrs {
         // Go sorts the attribute names and numbers them in that order, so
@@ -200,7 +225,11 @@ pub fn get_data_from_status_by_conn(sctx: &dyn PerfSchemaContext) -> Vec<Vec<Dat
     let mut rows = Vec::with_capacity(2 * status_vars.len());
     for (pid, svar) in status_vars {
         for (varkey, varval) in svar {
-            rows.push(vec![Datum::UInt(pid), Datum::new_string_datum(varkey), Datum::new_string_datum(varval)]);
+            rows.push(vec![
+                Datum::UInt(pid),
+                Datum::new_string_datum(varkey),
+                Datum::new_string_datum(varval),
+            ]);
         }
     }
     rows
@@ -208,7 +237,11 @@ pub fn get_data_from_status_by_conn(sctx: &dyn PerfSchemaContext) -> Vec<Vec<Dat
 
 /// Go `util.InternalHTTPSchema`.
 fn internal_http_schema() -> &'static str {
-    if tidb_config::config_tree::config::get_global_config().security.cluster_ssl_ca.is_empty() {
+    if tidb_config::config_tree::config::get_global_config()
+        .security
+        .cluster_ssl_ca
+        .is_empty()
+    {
         "http"
     } else {
         "https"
@@ -238,9 +271,15 @@ fn data_for_remote_profile(
     let mut servers = match node_type {
         "tikv" => sctx.get_store_server_info(),
         "pd" => sctx.get_pd_server_info(),
-        _ => return Err(format!("{node_type} does not support profile remote component")),
+        _ => {
+            return Err(format!(
+                "{node_type} does not support profile remote component"
+            ))
+        }
     };
-    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/perfschema/mockRemoteNodeStatusAddress") {
+    if let Some(value) = tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/infoschema/perfschema/mockRemoteNodeStatusAddress",
+    ) {
         // The cluster topology is injected by the failpoint expression with
         // no extra checks for it.
         let s = value.string();
@@ -268,7 +307,10 @@ fn data_for_remote_profile(
     for server in servers {
         let status_addr = server.status_address;
         if status_addr.is_empty() {
-            sctx.append_warning(format!("TiKV node {} does not contain status address", server.address));
+            sctx.append_warning(format!(
+                "TiKV node {} does not contain status address",
+                server.address
+            ));
             continue;
         }
         let uri = uri.to_owned();
@@ -301,7 +343,9 @@ fn data_for_remote_profile(
 
     let mut results = Vec::new();
     for handle in handles {
-        let (addr, fetched) = handle.join().map_err(|_| "remote profile worker panicked".to_owned())?;
+        let (addr, fetched) = handle
+            .join()
+            .map_err(|_| "remote profile worker panicked".to_owned())?;
         match fetched {
             Err(error) => sctx.append_warning(error),
             Ok(rows) => results.push((addr, rows)),

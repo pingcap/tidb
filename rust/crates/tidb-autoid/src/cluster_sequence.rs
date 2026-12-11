@@ -35,16 +35,14 @@
 //! and commits it as one optimistic mutation, losing prewrite races to a
 //! re-read -- which is what keeps two nodes' ranges disjoint.
 
-use tidb_model::table::SequenceInfo;
 use std::sync::Arc;
 use std::time::Duration;
+use tidb_model::table::SequenceInfo;
 
-use crate::sequence::{
-    calc_sequence_batch_size, get_offset, SequenceCounter, SequenceError,
-};
-use tidb_tablecodec::table_key::encode_meta_key;
-use tidb_meta::{key, value};
+use crate::sequence::{calc_sequence_batch_size, get_offset, SequenceCounter, SequenceError};
 use tidb_kv::kv_storage::{Storage, Transaction};
+use tidb_meta::{key, value};
+use tidb_tablecodec::table_key::encode_meta_key;
 
 use crate::cluster_auto_id::MAX_RESERVE_RETRIES;
 
@@ -75,19 +73,11 @@ impl std::fmt::Debug for ClusterSequenceCounter {
 impl ClusterSequenceCounter {
     /// The counter for sequence `table_id` stored in database `db_id`.
     #[must_use]
-    pub fn new(
-        opener: Arc<dyn Storage>,
-        db_id: i64,
-        table_id: i64,
-        timeout: Duration,
-    ) -> Self {
+    pub fn new(opener: Arc<dyn Storage>, db_id: i64, table_id: i64, timeout: Duration) -> Self {
         ClusterSequenceCounter {
             opener,
             value_key: encode_meta_key(&key::db_key(db_id), &key::sequence_key(table_id)),
-            cycle_key: encode_meta_key(
-                &key::db_key(db_id),
-                &key::sequence_cycle_key(table_id),
-            ),
+            cycle_key: encode_meta_key(&key::db_key(db_id), &key::sequence_cycle_key(table_id)),
             timeout,
         }
     }
@@ -103,7 +93,14 @@ impl ClusterSequenceCounter {
     fn read(&self, transaction: &mut CounterTransaction) -> Result<(i64, i64), String> {
         let mut get = |key: &[u8]| {
             transaction
-                .get(key, &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0)
+                .get(
+                    key,
+                    &tidb_gocontext::Context::with_timeout(
+                        &tidb_gocontext::Context::background(),
+                        self.timeout,
+                    )
+                    .0,
+                )
                 .map_err(crate::cluster_auto_id::snapshot_read_error)
         };
         let stored = get(&self.value_key)?;
@@ -139,7 +136,9 @@ impl ClusterSequenceCounter {
             // A peer reserved from this same key first. Go's `RunInNewTxn`
             // re-reads and tries again on a retryable error, which is the
             // only answer that keeps the two ranges disjoint.
-            Err(error) if tidb_kv::is_txn_retryable_error(Some(&*error)) => Err(CommitFailure::Conflict),
+            Err(error) if tidb_kv::is_txn_retryable_error(Some(&*error)) => {
+                Err(CommitFailure::Conflict)
+            }
             Err(error) => Err(CommitFailure::Failed(error.to_string())),
         }
     }
@@ -158,7 +157,11 @@ impl SequenceCounter for ClusterSequenceCounter {
         let size = if info.cache { info.cache_value } else { 1 };
         let mut conflicts = 0usize;
         loop {
-            let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
+            let call = tidb_gocontext::Context::with_timeout(
+                &tidb_gocontext::Context::background(),
+                self.timeout,
+            )
+            .0;
             // Two keys at most: the batch end, and the cycle round only when
             // a wrap happens -- sharing the transaction so the wrap and its
             // round bump commit together.
@@ -252,7 +255,11 @@ impl SequenceCounter for ClusterSequenceCounter {
 
     fn rebase_seq(&self, info: &SequenceInfo, required: i64) -> Result<(i64, bool), SequenceError> {
         loop {
-            let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
+            let call = tidb_gocontext::Context::with_timeout(
+                &tidb_gocontext::Context::background(),
+                self.timeout,
+            )
+            .0;
             let mut transaction = self
                 .opener
                 .begin()
@@ -294,9 +301,16 @@ impl SequenceCounter for ClusterSequenceCounter {
         // not serve `ALTER SEQUENCE`; the arm exists so the trait contract
         // holds should that change. Go returns a failure to the statement and
         // logs nothing; this contract has no error to return.
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
+        let call = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            self.timeout,
+        )
+        .0;
         if let Ok(mut transaction) = self.opener.begin() {
-            if transaction.set(self.value_key.clone(), value::encode_int_value(stored)).is_ok() {
+            if transaction
+                .set(self.value_key.clone(), value::encode_int_value(stored))
+                .is_ok()
+            {
                 let _ = transaction.commit(&call);
             }
         }
@@ -309,7 +323,13 @@ mod tests {
     use crate::scripted_store::{not_retryable, write_conflict, ScriptedStore};
 
     fn info() -> SequenceInfo {
-        SequenceInfo { start: 1, min_value: 1, max_value: 100, increment: 1, ..Default::default() }
+        SequenceInfo {
+            start: 1,
+            min_value: 1,
+            max_value: 100,
+            increment: 1,
+            ..Default::default()
+        }
     }
 
     // Go `alloc4Sequence` / `RebaseSeq` run in `kv.RunInNewTxn`: a commit

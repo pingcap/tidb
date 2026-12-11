@@ -62,10 +62,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_context::WarningCollector;
-use tidb_expr::expression::Expression;
+use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_expr::expr_to_pb::PbConverterContext;
+use tidb_expr::expression::Expression;
 use tidb_kv::Key;
 
 use tidb_kv::storage::StorageError;
@@ -216,7 +216,10 @@ impl PushdownTopNOrder {
     pub fn column(offset: usize, field_type: FieldType, desc: bool) -> Self {
         let mut column = tidb_expr::column::Column::new(offset as i64 + 1, field_type);
         column.index = offset as i64;
-        Self { expr: Expression::Column(column), desc }
+        Self {
+            expr: Expression::Column(column),
+            desc,
+        }
     }
 }
 
@@ -554,7 +557,8 @@ impl Default for PushdownStatementContext {
             alloc_pool: None,
             lookup_table_limit: None,
             lookup_table_topn: None,
-            tiflash_fine_grained_shuffle_batch_size: tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64,
+            tiflash_fine_grained_shuffle_batch_size:
+                tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64,
             deferred_open: false,
             paging_size_bytes: 0,
             paging: true,
@@ -565,7 +569,6 @@ impl Default for PushdownStatementContext {
 }
 
 impl PushdownStatementContext {
-
     /// A reader whose storage holds no buffered writes to merge -- Go's
     /// reader executors read the statement's snapshot alone, and a union
     /// scan's mem reader the buffered entries alone -- keeps no staged-write
@@ -664,8 +667,12 @@ pub trait PushdownRowStream: Send {
     /// Go `SelectResultIter.Next`: the next row with the channel it came on.
     /// A request without intermediate channels has the final one only,
     /// channel `0`.
-    fn next_channel_row(&mut self) -> Result<Option<crate::SelectResultRow<Vec<Datum>>>, StorageError> {
-        Ok(self.next_row()?.map(|row| crate::SelectResultRow::new(0, row)))
+    fn next_channel_row(
+        &mut self,
+    ) -> Result<Option<crate::SelectResultRow<Vec<Datum>>>, StorageError> {
+        Ok(self
+            .next_row()?
+            .map(|row| crate::SelectResultRow::new(0, row)))
     }
 
     /// Whether this stream can transfer decoded columnar batches without
@@ -686,7 +693,11 @@ pub trait PushdownRowStream: Send {
     /// the caller's `chk` (reset first), which keeps its columns unless the
     /// backend hands over a whole decoded batch. Answers whether the stream
     /// had rows left.
-    fn next_chunk_into(&mut self, required_rows: usize, chk: &mut Chunk) -> Result<bool, StorageError> {
+    fn next_chunk_into(
+        &mut self,
+        required_rows: usize,
+        chk: &mut Chunk,
+    ) -> Result<bool, StorageError> {
         chk.reset();
         match self.next_chunk(required_rows)? {
             Some(batch) => {
@@ -738,4 +749,3 @@ impl fmt::Debug for PushdownScan {
             .finish()
     }
 }
-

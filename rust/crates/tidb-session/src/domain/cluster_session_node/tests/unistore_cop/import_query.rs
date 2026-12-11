@@ -16,8 +16,11 @@ fn capture(tk: &mut Session, sel: &str) -> Result<QuerySource, String> {
     let sql = format!("import into unused_target from {sel}");
     // Go `PrepareTxnCtx` before the capture: the statement's read snapshot.
     tk.with_committed_snapshot(|tk| {
-        let ctx = tk.plan_import_query_for_test(&sql).map_err(|e| format!("{e:?}"))?;
-        tk.capture_query_source(&sql, &ctx).map_err(|e| format!("{e:?}"))
+        let ctx = tk
+            .plan_import_query_for_test(&sql)
+            .map_err(|e| format!("{e:?}"))?;
+        tk.capture_query_source(&sql, &ctx)
+            .map_err(|e| format!("{e:?}"))
     })
     .map_err(|e| format!("{e:?}"))?
 }
@@ -30,7 +33,11 @@ fn source_tables(tk: &Session, q: &QuerySource) -> std::collections::BTreeMap<St
         .map(|src| {
             let db = is.schema_by_id(src.db_id).expect("source database");
             let tbl = is.table_info_by_id(src.id).expect("source table");
-            let name = format!("{}.{}", db.read().name.lowercase(), tbl.read().name.lowercase());
+            let name = format!(
+                "{}.{}",
+                db.read().name.lowercase(),
+                tbl.read().name.lowercase()
+            );
             (name, *src)
         })
         .collect()
@@ -41,16 +48,42 @@ fn source_tables(tk: &Session, q: &QuerySource) -> std::collections::BTreeMap<St
 fn test_capture_query_source() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 1);
-    exec_all(&mut tk, &["create table query_src(i bigint)", "create table unused_target(i bigint)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "create table query_src(i bigint)",
+            "create table unused_target(i bigint)",
+        ],
+    );
 
     // "session variables"
-    exec_all(&mut tk, &["set cte_max_recursion_depth = 5", "set tidb_mem_quota_query = 1048576", "set @v = 1", "begin"]);
+    exec_all(
+        &mut tk,
+        &[
+            "set cte_max_recursion_depth = 5",
+            "set tidb_mem_quota_query = 1048576",
+            "set @v = 1",
+            "begin",
+        ],
+    );
     let captured = capture(&mut tk, "select i from query_src").unwrap();
     let states = captured.session_states.as_ref().unwrap();
-    assert_eq!(states.system_vars.get("cte_max_recursion_depth").map(String::as_str), Some("5"));
+    assert_eq!(
+        states
+            .system_vars
+            .get("cte_max_recursion_depth")
+            .map(String::as_str),
+        Some("5")
+    );
     assert!(!states.system_vars.get("timestamp").unwrap().is_empty());
     assert!(states.user_vars.contains_key("v"));
-    exec_all(&mut tk, &["rollback", "set cte_max_recursion_depth = default, tidb_mem_quota_query = default"]);
+    exec_all(
+        &mut tk,
+        &[
+            "rollback",
+            "set cte_max_recursion_depth = default, tidb_mem_quota_query = default",
+        ],
+    );
 
     // "source tables"
     exec_all(&mut tk, &["create table query_other(i int)", "begin"]);
@@ -59,28 +92,59 @@ fn test_capture_query_source() {
     let sql = "import into unused_target from (select i from query_src union all select i from query_other)";
     let captured = tk
         .with_committed_snapshot(|tk| {
-            let ctx = tk.plan_import_query_for_test(sql).unwrap().with_resource_group_name("rg1");
+            let ctx = tk
+                .plan_import_query_for_test(sql)
+                .unwrap()
+                .with_resource_group_name("rg1");
             tk.capture_query_source(sql, &ctx).unwrap()
         })
         .unwrap();
-    assert_eq!(captured.session_states.as_ref().unwrap().resource_group_name, "rg1");
+    assert_eq!(
+        captured
+            .session_states
+            .as_ref()
+            .unwrap()
+            .resource_group_name,
+        "rg1"
+    );
     let tables = source_tables(&tk, &captured);
-    assert_eq!(tables.keys().cloned().collect::<Vec<_>>(), ["test.query_other", "test.query_src"]);
+    assert_eq!(
+        tables.keys().cloned().collect::<Vec<_>>(),
+        ["test.query_other", "test.query_src"]
+    );
     exec_all(&mut tk, &["rollback"]);
-    exec_all(&mut tk, &[
-        "create temporary table query_tmp(i int)",
-        "create global temporary table query_gtmp(i int) on commit delete rows",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "create temporary table query_tmp(i int)",
+            "create global temporary table query_gtmp(i int) on commit delete rows",
+        ],
+    );
     for tbl in ["query_tmp", "query_gtmp"] {
         let err = capture(&mut tk, &format!("select * from {tbl}")).unwrap_err();
-        assert!(err.contains("temporary source tables in IMPORT INTO FROM SELECT"), "{tbl}: {err}");
+        assert!(
+            err.contains("temporary source tables in IMPORT INTO FROM SELECT"),
+            "{tbl}: {err}"
+        );
     }
     exec_all(&mut tk, &["create sequence query_seq"]);
     for (sql, msg) in [
-        ("select nextval(query_seq)", "sequences in IMPORT INTO FROM SELECT"),
-        ("select 1 from query_seq", "sequences in IMPORT INTO FROM SELECT"),
-        ("select table_name from information_schema.tables", "virtual source tables in IMPORT INTO FROM SELECT"),
-        ("select variable_name from performance_schema.session_variables", "virtual source tables in IMPORT INTO FROM SELECT"),
+        (
+            "select nextval(query_seq)",
+            "sequences in IMPORT INTO FROM SELECT",
+        ),
+        (
+            "select 1 from query_seq",
+            "sequences in IMPORT INTO FROM SELECT",
+        ),
+        (
+            "select table_name from information_schema.tables",
+            "virtual source tables in IMPORT INTO FROM SELECT",
+        ),
+        (
+            "select variable_name from performance_schema.session_variables",
+            "virtual source tables in IMPORT INTO FROM SELECT",
+        ),
         (
             "select i from query_src where i in (select 1 from information_schema.processlist)",
             "virtual source tables in IMPORT INTO FROM SELECT",
@@ -95,15 +159,28 @@ fn test_capture_query_source() {
     assert!(err.contains("unexpected '?'"), "{err}");
     // A stale read replaces the txn context of the session, so use a new one.
     let mut stale_tk = session(&stack, 2);
-    let err = capture(&mut stale_tk, "select i from query_src as of timestamp now(6)").unwrap_err();
-    assert!(err.contains("stale reads in IMPORT INTO FROM SELECT"), "{err}");
+    let err = capture(
+        &mut stale_tk,
+        "select i from query_src as of timestamp now(6)",
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("stale reads in IMPORT INTO FROM SELECT"),
+        "{err}"
+    );
 
     // "memory system tables"
     let mut se = session(&stack, 3);
     exec_all(&mut se, &["begin"]);
-    for query in ["select table_name from information_schema.tables", "select id from information_schema.cluster_processlist"] {
+    for query in [
+        "select table_name from information_schema.tables",
+        "select id from information_schema.cluster_processlist",
+    ] {
         let err = capture(&mut se, query).unwrap_err();
-        assert!(err.contains("virtual source tables in IMPORT INTO FROM SELECT"), "{query}: {err}");
+        assert!(
+            err.contains("virtual source tables in IMPORT INTO FROM SELECT"),
+            "{query}: {err}"
+        );
     }
     exec_all(&mut se, &["rollback"]);
 
@@ -124,52 +201,97 @@ fn test_capture_query_source() {
     let tables = source_tables(&tk, &captured);
     assert_eq!(
         tables.keys().cloned().collect::<Vec<_>>(),
-        ["query_view_db.base", "query_view_db.inner_v", "test.outer_v", "test.query_cached"]
+        [
+            "query_view_db.base",
+            "query_view_db.inner_v",
+            "test.outer_v",
+            "test.query_cached"
+        ]
     );
     // The worker rebuilds the schema the submitter resolved the query with.
     let domain = &stack.factory;
     let parent = tk.lock_catalog().unwrap().clone();
-    let is = crate::domain::cluster_session_node::build_import_query_info_schema(domain, &captured, &parent).unwrap();
+    let is = crate::domain::cluster_session_node::build_import_query_info_schema(
+        domain, &captured, &parent,
+    )
+    .unwrap();
     for (name, src) in &tables {
-        let tbl = is.table_info_by_id(src.id).unwrap_or_else(|| panic!("{name}"));
+        let tbl = is
+            .table_info_by_id(src.id)
+            .unwrap_or_else(|| panic!("{name}"));
         assert_eq!(src.revision, tbl.read().revision, "{name}");
     }
     assert_eq!(captured.schema_version, is.schema_meta_version());
     // A table that changed after the query was resolved fails the rebuild.
     let mut changed = captured.clone();
     changed.tables[0].revision += 1;
-    let err = crate::domain::cluster_session_node::build_import_query_info_schema(domain, &changed, &parent).unwrap_err();
-    assert!(format!("{err:?}").contains("changed before the import query snapshot"), "{err:?}");
+    let err = crate::domain::cluster_session_node::build_import_query_info_schema(
+        domain, &changed, &parent,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:?}").contains("changed before the import query snapshot"),
+        "{err:?}"
+    );
 
     // "views ignore local temporary tables"
-    exec_all(&mut tk, &["create table query_shadowed(i int)", "create view query_shadowed_v as select i from query_shadowed"]);
+    exec_all(
+        &mut tk,
+        &[
+            "create table query_shadowed(i int)",
+            "create view query_shadowed_v as select i from query_shadowed",
+        ],
+    );
     let shadowed_id = tk
         .lock_catalog()
         .unwrap()
         .table_info_by_name("test", "query_shadowed")
         .map(|(_, t)| t.read().id)
         .expect("query_shadowed");
-    exec_all(&mut tk, &["create temporary table query_shadowed(i int)", "begin"]);
+    exec_all(
+        &mut tk,
+        &["create temporary table query_shadowed(i int)", "begin"],
+    );
     let captured = capture(&mut tk, "select * from query_shadowed_v").unwrap();
-    exec_all(&mut tk, &["rollback", "drop temporary table query_shadowed"]);
+    exec_all(
+        &mut tk,
+        &["rollback", "drop temporary table query_shadowed"],
+    );
     let tables = source_tables(&tk, &captured);
     assert_eq!(tables.len(), 2);
     assert_eq!(tables["test.query_shadowed"].id, shadowed_id);
 
     // "restore session states"
     let mut submit_tk = session(&stack, 3);
-    exec_all(&mut submit_tk, &["set cte_max_recursion_depth = 5, tidb_mem_quota_query = 1048576, @v = 1", "begin"]);
+    exec_all(
+        &mut submit_tk,
+        &[
+            "set cte_max_recursion_depth = 5, tidb_mem_quota_query = 1048576, @v = 1",
+            "begin",
+        ],
+    );
     let captured = capture(&mut submit_tk, "select i from query_src").unwrap();
     exec_all(&mut submit_tk, &["rollback"]);
-    let mut worker = stack.factory.open_session(session_context(4)).expect("session opens");
+    let mut worker = stack
+        .factory
+        .open_session(session_context(4))
+        .expect("session opens");
     let mem_quota = worker.vars.mem_quota_query;
     captured.restore_states(&mut worker).unwrap();
     assert_eq!(worker.current_database(), "test");
-    assert_eq!(worker.vars.get_system("cte_max_recursion_depth").unwrap(), "5");
+    assert_eq!(
+        worker.vars.get_system("cte_max_recursion_depth").unwrap(),
+        "5"
+    );
     assert_eq!(q(&mut worker, "select @v"), [["1"]]);
     assert_eq!(
         Some(&worker.vars.get_system("timestamp").unwrap()),
-        captured.session_states.as_ref().unwrap().system_vars.get("timestamp")
+        captured
+            .session_states
+            .as_ref()
+            .unwrap()
+            .system_vars
+            .get("timestamp")
     );
     // The worker keeps its own memory budget and transaction, and drops the
     // warnings of the submitter.
@@ -192,9 +314,22 @@ fn capture_import_query(tk: &mut Session, sql: &str) -> QuerySource {
 
 /// Go `runImportQuery`: runs the captured query in `se`, and returns its
 /// rows.
-fn run_import_query(se: &mut Session, q: &QuerySource, sql: &str, column_cnt: usize) -> Vec<String> {
+fn run_import_query(
+    se: &mut Session,
+    q: &QuerySource,
+    sql: &str,
+    column_cnt: usize,
+) -> Vec<String> {
     let (tx, rx) = crossbeam_channel::unbounded::<QueryChunk>();
-    se.run_import_query(&tidb_gocontext::Context::background(), q, sql, column_cnt, IMPORT_QUERY_MEM_QUOTA, &tx).unwrap();
+    se.run_import_query(
+        &tidb_gocontext::Context::background(),
+        q,
+        sql,
+        column_cnt,
+        IMPORT_QUERY_MEM_QUOTA,
+        &tx,
+    )
+    .unwrap();
     drop(tx);
     rx.into_iter()
         .flat_map(|chunk| displayed(chunk.rows))
@@ -223,13 +358,18 @@ fn test_import_query_plan_execution() {
         "set @runtime_v = 42",
     ]);
     let quota = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
-    let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/executor/afterImportQueryOptimize", {
-        let quota = quota.clone();
-        move |session: &mut dyn std::any::Any| {
-            let session = session.downcast_mut::<Session>().expect("the worker session");
-            quota.lock().unwrap().push(session.vars.mem_quota_query);
-        }
-    });
+    let _hook = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/executor/afterImportQueryOptimize",
+        {
+            let quota = quota.clone();
+            move |session: &mut dyn std::any::Any| {
+                let session = session
+                    .downcast_mut::<Session>()
+                    .expect("the worker session");
+                quota.lock().unwrap().push(session.vars.mem_quota_query);
+            }
+        },
+    );
     for (sql_mode, sql) in [
         ("", "select i from (select i from query_src where i>0) c"),
         ("", r"select hex(_binary'\0\\a'), _latin1'a', 'a''b'"),
@@ -270,7 +410,10 @@ fn test_import_query_plan_execution() {
 
     // "checks column count before execution"
     exec_all(&mut tk, &["begin"]);
-    let captured = capture_import_query(&mut tk, "import into unused_target from select i from query_src");
+    let captured = capture_import_query(
+        &mut tk,
+        "import into unused_target from select i from query_src",
+    );
     exec_all(&mut tk, &["rollback"]);
     for empty in [false, true] {
         for projection in ["i", "i, g, v"] {
@@ -279,11 +422,24 @@ fn test_import_query_plan_execution() {
                 if empty { " where 1=0" } else { "" }
             );
             let (tx, rx) = crossbeam_channel::bounded::<QueryChunk>(1);
-            let mut worker = stack.factory.open_session(session_context(16)).expect("session opens");
+            let mut worker = stack
+                .factory
+                .open_session(session_context(16))
+                .expect("session opens");
             let error = worker
-                .run_import_query(&tidb_gocontext::Context::background(), &captured, &sql, 2, IMPORT_QUERY_MEM_QUOTA, &tx)
+                .run_import_query(
+                    &tidb_gocontext::Context::background(),
+                    &captured,
+                    &sql,
+                    2,
+                    IMPORT_QUERY_MEM_QUOTA,
+                    &tx,
+                )
                 .unwrap_err();
-            assert!(format!("{error:?}").contains("but the target expects 2"), "{sql}: {error:?}");
+            assert!(
+                format!("{error:?}").contains("but the target expects 2"),
+                "{sql}: {error:?}"
+            );
             assert!(rx.is_empty(), "mismatched queries must not emit chunks");
         }
     }
@@ -294,9 +450,19 @@ fn test_import_query_plan_execution() {
     let captured = capture_import_query(&mut tk, sql);
     exec_all(&mut tk, &["rollback"]);
     let (tx, rx) = crossbeam_channel::bounded::<QueryChunk>(1);
-    let mut worker = stack.factory.open_session(session_context(17)).expect("session opens");
+    let mut worker = stack
+        .factory
+        .open_session(session_context(17))
+        .expect("session opens");
     worker
-        .run_import_query(&tidb_gocontext::Context::background(), &captured, sql, 1, IMPORT_QUERY_MEM_QUOTA, &tx)
+        .run_import_query(
+            &tidb_gocontext::Context::background(),
+            &captured,
+            sql,
+            1,
+            IMPORT_QUERY_MEM_QUOTA,
+            &tx,
+        )
         .unwrap();
     assert!(rx.is_empty());
 
@@ -309,7 +475,10 @@ fn test_import_query_plan_execution() {
         exec_all(&mut tk, &["rollback"]);
         tk.vars.in_mview_maintenance = false;
         assert_eq!(captured.in_mview_maintenance, in_maintenance);
-        let mut worker = stack.factory.open_session(session_context(11)).expect("session opens");
+        let mut worker = stack
+            .factory
+            .open_session(session_context(11))
+            .expect("session opens");
         run_import_query(&mut worker, &captured, sql, 1);
         assert_eq!(worker.vars.in_mview_maintenance, in_maintenance);
     }
@@ -319,8 +488,14 @@ fn test_import_query_plan_execution() {
     exec_all(&mut tk, &["set @@timestamp = 1000000000", "begin"]);
     let captured = capture_import_query(&mut tk, sql);
     exec_all(&mut tk, &["rollback", "set @@timestamp = default"]);
-    let mut worker = stack.factory.open_session(session_context(12)).expect("session opens");
-    assert_eq!(run_import_query(&mut worker, &captured, sql, 1), ["[1000000000]"]);
+    let mut worker = stack
+        .factory
+        .open_session(session_context(12))
+        .expect("session opens");
+    assert_eq!(
+        run_import_query(&mut worker, &captured, sql, 1),
+        ["[1000000000]"]
+    );
     // The submitter's transaction does not carry over to the worker.
     assert!(!worker.in_transaction());
     assert!(worker.is_autocommit());
@@ -331,9 +506,17 @@ fn test_import_query_plan_execution() {
     exec_all(&mut tk, &["rollback"]);
     let states = captured.session_states.as_mut().unwrap();
     assert!(!states.system_vars["timestamp"].is_empty());
-    states.system_vars.insert("timestamp".to_owned(), "1000000000".to_owned());
-    let mut worker = stack.factory.open_session(session_context(13)).expect("session opens");
-    assert_eq!(run_import_query(&mut worker, &captured, sql, 1), ["[1000000000]"]);
+    states
+        .system_vars
+        .insert("timestamp".to_owned(), "1000000000".to_owned());
+    let mut worker = stack
+        .factory
+        .open_session(session_context(13))
+        .expect("session opens");
+    assert_eq!(
+        run_import_query(&mut worker, &captured, sql, 1),
+        ["[1000000000]"]
+    );
 
     // "source tables at read ts"
     exec_all(&mut tk, &["begin"]);
@@ -341,8 +524,17 @@ fn test_import_query_plan_execution() {
     let captured = capture_import_query(&mut tk, sql);
     exec_all(&mut tk, &["rollback"]);
     assert_ne!(captured.schema_version, 0);
-    exec_all(&mut tk, &["insert into query_src values (9,90,9)", "rename table query_src to query_renamed"]);
-    let mut worker = stack.factory.open_session(session_context(14)).expect("session opens");
+    exec_all(
+        &mut tk,
+        &[
+            "insert into query_src values (9,90,9)",
+            "rename table query_src to query_renamed",
+        ],
+    );
+    let mut worker = stack
+        .factory
+        .open_session(session_context(14))
+        .expect("session opens");
     assert_eq!(run_import_query(&mut worker, &captured, sql, 1), ["[7]"]);
     // Retrying the persisted query must keep the same snapshot.
     assert_eq!(run_import_query(&mut worker, &captured, sql, 1), ["[7]"]);
@@ -351,7 +543,10 @@ fn test_import_query_plan_execution() {
     let sql = "import into unused_target from select (select count(*) from query_renamed)";
     let captured = capture_import_query(&mut tk, sql);
     exec_all(&mut tk, &["rollback"]);
-    let mut worker = stack.factory.open_session(session_context(15)).expect("session opens");
+    let mut worker = stack
+        .factory
+        .open_session(session_context(15))
+        .expect("session opens");
     assert_eq!(run_import_query(&mut worker, &captured, sql, 1), ["[8]"]);
 }
 
@@ -364,13 +559,21 @@ fn new_query_step_executor(
     stack: &UnistoreClusterStack,
     tk: &mut Session,
     sql: &str,
-) -> (Arc<dyn tidb_dxf_execute::StepExecutor>, Arc<dyn tidb_objstore::storeapi::Storage>, tempfile::TempDir) {
+) -> (
+    Arc<dyn tidb_dxf_execute::StepExecutor>,
+    Arc<dyn tidb_objstore::storeapi::Storage>,
+    tempfile::TempDir,
+) {
     let ctx = tidb_gocontext::Context::background();
     let sort_dir = tempfile::tempdir().unwrap();
     let mut plan = tk.new_import_plan_for_test(sql).unwrap();
     plan.cloud_storage_uri = sort_dir.path().to_str().unwrap().to_owned();
     plan.query_source = Some(capture_import_query(tk, sql));
-    let meta = tidb_dxf_importinto::proto::TaskMeta { plan, stmt: sql.to_owned(), ..Default::default() };
+    let meta = tidb_dxf_importinto::proto::TaskMeta {
+        plan,
+        stmt: sql.to_owned(),
+        ..Default::default()
+    };
     let task = tidb_dxf::Task {
         base: tidb_dxf::TaskBase {
             id: QUERY_STEP_TASK_ID,
@@ -382,7 +585,9 @@ fn new_query_step_executor(
         meta: meta.to_json(),
         ..Default::default()
     };
-    let mgr = Arc::new(tidb_dxf_storage::TaskManager::new(stack.factory.dxf_session_pool()));
+    let mgr = Arc::new(tidb_dxf_storage::TaskManager::new(
+        stack.factory.dxf_session_pool(),
+    ));
     let mut param = tidb_dxf_taskexecutor::Param::new_for_test(
         mgr as Arc<dyn tidb_dxf_taskexecutor::TaskTable>,
         Arc::new(tidb_dxf_taskexecutor::SlotManager::new(2)),
@@ -390,26 +595,39 @@ fn new_query_step_executor(
         ":4000",
     );
     // The query runs in a session of the runtime, like on a worker.
-    param.task_runtime = Some(Arc::new(tidb_domain_core::domain::sqlsvr::DomainSqlServer(Arc::clone(&stack.factory))));
-    let executor = tidb_dxf_importinto::task_executor::new_import_executor(&ctx, task.clone(), param);
+    param.task_runtime = Some(Arc::new(tidb_domain_core::domain::sqlsvr::DomainSqlServer(
+        Arc::clone(&stack.factory),
+    )));
+    let executor =
+        tidb_dxf_importinto::task_executor::new_import_executor(&ctx, task.clone(), param);
     let step = tidb_dxf_taskexecutor::Extension::get_step_executor(&*executor, &task).unwrap();
     tidb_dxf_execute::set_framework_info(
         step.as_ref(),
         &task,
-        Arc::new(tidb_dxf::StepResource { cpu: tidb_dxf::Allocatable::new(2), mem: tidb_dxf::Allocatable::new(64 << 20) }),
+        Arc::new(tidb_dxf::StepResource {
+            cpu: tidb_dxf::Allocatable::new(2),
+            mem: tidb_dxf::Allocatable::new(64 << 20),
+        }),
         None,
         None,
     );
     step.init(&ctx).unwrap();
-    let sort_store = tidb_executor_importer::get_sort_store(&ctx, sort_dir.path().to_str().unwrap()).unwrap();
+    let sort_store =
+        tidb_executor_importer::get_sort_store(&ctx, sort_dir.path().to_str().unwrap()).unwrap();
     (step, sort_store, sort_dir)
 }
 
 /// Go `newQuerySubtask`: a subtask of the query step, whose meta the
 /// planner puts in the storage of global sort.
-fn new_query_subtask(sort_store: &dyn tidb_objstore::storeapi::Storage, id: i64) -> tidb_dxf::Subtask {
+fn new_query_subtask(
+    sort_store: &dyn tidb_objstore::storeapi::Storage,
+    id: i64,
+) -> tidb_dxf::Subtask {
     let ctx = tidb_gocontext::Context::background();
-    let mut input = tidb_dxf_importinto::proto::ImportStepMeta { id: id as i32, ..Default::default() };
+    let mut input = tidb_dxf_importinto::proto::ImportStepMeta {
+        id: id as i32,
+        ..Default::default()
+    };
     input.external_path = tidb_ingestor_globalsort::plan_meta_path(
         QUERY_STEP_TASK_ID,
         &tidb_dxf::step_2_str(&tidb_dxf::IMPORT_INTO, tidb_dxf::IMPORT_STEP_QUERY),
@@ -417,7 +635,11 @@ fn new_query_subtask(sort_store: &dyn tidb_objstore::storeapi::Storage, id: i64)
     );
     input.write_external(&ctx, sort_store).unwrap();
     tidb_dxf::Subtask {
-        base: tidb_dxf::SubtaskBase { id, task_id: QUERY_STEP_TASK_ID, ..Default::default() },
+        base: tidb_dxf::SubtaskBase {
+            id,
+            task_id: QUERY_STEP_TASK_ID,
+            ..Default::default()
+        },
         meta: input.marshal(),
         ..Default::default()
     }
@@ -430,8 +652,13 @@ fn query_step_output(
 ) -> tidb_dxf_importinto::proto::ImportStepMeta {
     let mut output: tidb_dxf_importinto::proto::ImportStepMeta =
         tidb_dxf_importinto::proto::unmarshal(&subtask.meta).unwrap();
-    assert_eq!(output.external_path, tidb_ingestor_globalsort::subtask_meta_path(QUERY_STEP_TASK_ID, subtask.base.id));
-    output.read_external(&tidb_gocontext::Context::background(), sort_store).unwrap();
+    assert_eq!(
+        output.external_path,
+        tidb_ingestor_globalsort::subtask_meta_path(QUERY_STEP_TASK_ID, subtask.base.id)
+    );
+    output
+        .read_external(&tidb_gocontext::Context::background(), sort_store)
+        .unwrap();
     output
 }
 
@@ -447,11 +674,14 @@ fn test_import_query_step() {
     );
     let ctx = tidb_gocontext::Context::background();
     let mut tk = session(&stack, 1);
-    exec_all(&mut tk, &[
-        "create table query_src(g bigint not null, v bigint not null, key idx_g(g))",
-        "insert into query_src values (1,10),(1,20),(2,30)",
-        "create table query_dst(g bigint primary key, c bigint, s decimal(42,0))",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "create table query_src(g bigint not null, v bigint not null, key idx_g(g))",
+            "insert into query_src values (1,10),(1,20),(2,30)",
+            "create table query_dst(g bigint primary key, c bigint, s decimal(42,0))",
+        ],
+    );
 
     // "encode the query result"
     let sql = "import into query_dst from (select /*+ STREAM_AGG() */ g, count(*), sum(v) from query_src use index(idx_g) group by g) with thread=2";
@@ -476,27 +706,48 @@ fn test_import_query_step() {
 
     // "query failure": the SELECT fails only when the worker runs it, after
     // the capture.
-    exec_all(&mut tk, &[
-        "create table query_bad(g bigint not null, j varchar(16))",
-        "insert into query_bad values (1, 'not json')",
-        "create table query_bad_dst(g bigint primary key, j json)",
-    ]);
-    let bad_sql = "import into query_bad_dst from (select g, cast(j as json) from query_bad) with thread=2";
+    exec_all(
+        &mut tk,
+        &[
+            "create table query_bad(g bigint not null, j varchar(16))",
+            "insert into query_bad values (1, 'not json')",
+            "create table query_bad_dst(g bigint primary key, j json)",
+        ],
+    );
+    let bad_sql =
+        "import into query_bad_dst from (select g, cast(j as json) from query_bad) with thread=2";
     let (bad_step, bad_store, _bad_dir) = new_query_step_executor(&stack, &mut tk, bad_sql);
     let mut subtask = new_query_subtask(bad_store.as_ref(), 3);
     let input_meta = subtask.meta.clone();
     let err = bad_step.run_subtask(&ctx, &mut subtask).unwrap_err();
     assert!(err.to_string().contains("Invalid JSON text"), "{err}");
     assert_eq!(subtask.meta, input_meta);
-    assert!(!bad_store.file_exists(&ctx, &tidb_ingestor_globalsort::subtask_meta_path(QUERY_STEP_TASK_ID, 3)).unwrap());
+    assert!(!bad_store
+        .file_exists(
+            &ctx,
+            &tidb_ingestor_globalsort::subtask_meta_path(QUERY_STEP_TASK_ID, 3)
+        )
+        .unwrap());
     bad_step.cleanup(&ctx).unwrap();
 
     // Many rows make the query send many chunks to the encoders.
-    exec_all(&mut tk, &["create table query_many(v bigint not null)", "insert into query_many values (1)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "create table query_many(v bigint not null)",
+            "insert into query_many values (1)",
+        ],
+    );
     for _ in 0..11 {
         exec_all(&mut tk, &["insert into query_many select v + (select count(*) from query_many) from query_many"]);
     }
-    exec_all(&mut tk, &["create table query_many_dst(v bigint)", "set tidb_max_chunk_size=32"]);
+    exec_all(
+        &mut tk,
+        &[
+            "create table query_many_dst(v bigint)",
+            "set tidb_max_chunk_size=32",
+        ],
+    );
 
     // "encode many chunks"
     let many_sql = "import into query_many_dst from (select v from query_many) with thread=2";
@@ -518,28 +769,46 @@ fn test_import_query_step() {
     let data = output.sorted_data_meta.as_ref().unwrap();
     assert_eq!(data.total_kv_cnt, 2048);
     // The rows of different chunks get different row IDs.
-    let (kvs, reader) = tidb_ingestor_globalsort::read_kv_files_async(&ctx, Arc::clone(&many_store), data.get_data_files());
+    let (kvs, reader) = tidb_ingestor_globalsort::read_kv_files_async(
+        &ctx,
+        Arc::clone(&many_store),
+        data.get_data_files(),
+    );
     let handles: std::collections::BTreeSet<String> = kvs
         .into_iter()
-        .map(|kv| tidb_tablecodec::table_key::decode_row_key(&kv.key).unwrap().to_string())
+        .map(|kv| {
+            tidb_tablecodec::table_key::decode_row_key(&kv.key)
+                .unwrap()
+                .to_string()
+        })
         .collect();
     reader.join().unwrap().unwrap();
     assert_eq!(handles.len(), 2048);
     many_step.cleanup(&ctx).unwrap();
 
     // "empty query result"
-    let empty_sql = "import into query_many_dst from (select v from query_many where v < 0) with thread=2";
+    let empty_sql =
+        "import into query_many_dst from (select v from query_many where v < 0) with thread=2";
     let (empty_step, empty_store, _empty_dir) = new_query_step_executor(&stack, &mut tk, empty_sql);
     let mut subtask = new_query_subtask(empty_store.as_ref(), 5);
     empty_step.run_subtask(&ctx, &mut subtask).unwrap();
     let output = query_step_output(empty_store.as_ref(), &subtask);
-    assert_eq!(output.sorted_data_meta.as_ref().map_or(0, |m| m.total_kv_cnt), 0);
+    assert_eq!(
+        output
+            .sorted_data_meta
+            .as_ref()
+            .map_or(0, |m| m.total_kv_cnt),
+        0
+    );
     empty_step.cleanup(&ctx).unwrap();
 
     // "encode failure stops the query": the encoders fail before reading any
     // chunk, so the query blocks on sending until the pipeline is canceled.
     let (fail_step, fail_store, _fail_dir) = new_query_step_executor(&stack, &mut tk, many_sql);
-    let _sort = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/dxf/importinto/errorWhenSortChunk", "return(true)");
+    let _sort = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/dxf/importinto/errorWhenSortChunk",
+        "return(true)",
+    );
     let mut subtask = new_query_subtask(fail_store.as_ref(), 6);
     let input_meta = subtask.meta.clone();
     let (done_tx, done_rx) = crossbeam_channel::bounded(1);
@@ -552,13 +821,20 @@ fn test_import_query_step() {
         })
     };
     match done_rx.recv_timeout(std::time::Duration::from_secs(10)) {
-        Ok(result) => assert!(result.unwrap_err().contains("occur an error when sort chunk")),
+        Ok(result) => assert!(result
+            .unwrap_err()
+            .contains("occur an error when sort chunk")),
         Err(_) => panic!("the query step does not stop after the encoders fail"),
     }
     let subtask = runner.join().unwrap();
     // A failed subtask keeps its input meta and writes no output meta.
     assert_eq!(subtask.meta, input_meta);
-    assert!(!fail_store.file_exists(&ctx, &tidb_ingestor_globalsort::subtask_meta_path(QUERY_STEP_TASK_ID, 6)).unwrap());
+    assert!(!fail_store
+        .file_exists(
+            &ctx,
+            &tidb_ingestor_globalsort::subtask_meta_path(QUERY_STEP_TASK_ID, 6)
+        )
+        .unwrap());
     fail_step.cleanup(&ctx).unwrap();
     exec_all(&mut tk, &["set tidb_max_chunk_size=default"]);
 }
@@ -571,13 +847,26 @@ fn test_import_query_step() {
 fn test_import_query_routing() {
     let (stack, _users) = cop_backed_stack();
     // Go's testkit domain starts the DXF task manager and registers its node.
-    let tm = Arc::new(tidb_dxf_storage::TaskManager::new(stack.factory.dxf_session_pool()));
+    let tm = Arc::new(tidb_dxf_storage::TaskManager::new(
+        stack.factory.dxf_session_pool(),
+    ));
     tidb_dxf_storage::set_task_manager(Some(Arc::clone(&tm)));
-    tm.init_meta(&tidb_gocontext::Context::background(), ":4000", "").unwrap();
+    tm.init_meta(&tidb_gocontext::Context::background(), ":4000", "")
+        .unwrap();
     let mut tk = session(&stack, 1);
-    exec_all(&mut tk, &["create table query_route_src(id int)", "create table query_route_dst(id int)"]);
-    let _setup = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockImportFromSelectSetupErr", "return(true)");
-    let sql = "import into query_route_dst from select id from query_route_src with disable_precheck";
+    exec_all(
+        &mut tk,
+        &[
+            "create table query_route_src(id int)",
+            "create table query_route_dst(id int)",
+        ],
+    );
+    let _setup = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/mockImportFromSelectSetupErr",
+        "return(true)",
+    );
+    let sql =
+        "import into query_route_dst from select id from query_route_src with disable_precheck";
     struct RestoreUri(String);
     impl Drop for RestoreUri {
         fn drop(&mut self) {
@@ -590,7 +879,10 @@ fn test_import_query_routing() {
     if tidb_config_kerneltype::is_next_gen() {
         set_uri("s3://query-sort");
         let err = refused(&mut tk);
-        assert!(err.contains("IMPORT INTO FROM SELECT outside materialized view maintenance"), "{err}");
+        assert!(
+            err.contains("IMPORT INTO FROM SELECT outside materialized view maintenance"),
+            "{err}"
+        );
     }
     tk.vars.in_mview_maintenance = true;
     if !tidb_config_kerneltype::is_next_gen() {
@@ -602,11 +894,13 @@ fn test_import_query_routing() {
     }
     set_uri("");
     let err = refused(&mut tk);
-    assert!(err.contains("IMPORT INTO FROM SELECT without global sort storage"), "{err}");
+    assert!(
+        err.contains("IMPORT INTO FROM SELECT without global sort storage"),
+        "{err}"
+    );
     tk.vars.in_mview_maintenance = false;
     // Go continues with a sort store: the query is captured and the import
     // reaches the prechecks ("target table is not empty"). The session test
     // stacks set no `tidb_dxf_importinto` import store (only the server's TiKV
     // boot does), so that half is registered, not run.
 }
-

@@ -51,7 +51,8 @@ fn test_init_default_options() {
 #[test]
 fn test_init_options_from_query_positive_case() {
     // all allowed options for import from query: thread, disable_precheck, disk_quota
-    let sql = "import into t from select * from t2 with thread=4, disable_precheck, disk_quota='100gib'";
+    let sql =
+        "import into t from select * from t2 with thread=4, disable_precheck, disk_quota='100gib'";
     let plan = Plan::new_import_plan(&import(sql), 8, "").unwrap();
     assert_eq!(plan.data_source_type, "query");
     assert_eq!(plan.thread_cnt, 4);
@@ -501,7 +502,9 @@ fn test_supported_suffix_for_server_disk() {
                     .split_once(']')
                     .map_or(expected[2].as_str().unwrap(), |(_, s)| s);
                 assert_eq!(
-                    e.to_mysql_error().message.replace(dir.path().to_str().unwrap(), "<dir>"),
+                    e.to_mysql_error()
+                        .message
+                        .replace(dir.path().to_str().unwrap(), "<dir>"),
                     expected_message,
                     "{line}"
                 );

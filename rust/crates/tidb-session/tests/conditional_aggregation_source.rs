@@ -10,9 +10,7 @@ use crate::support::decimal_integer_rows_with_sql as rows;
 #[test]
 fn case_inside_aggregates() {
     let mut session = Session::new();
-    session
-        .run("create table t (g int, v int)")
-        .unwrap();
+    session.run("create table t (g int, v int)").unwrap();
     session
         .run("insert into t values (1, 10), (1, -5), (2, 7), (2, null)")
         .unwrap();
@@ -29,7 +27,10 @@ fn case_inside_aggregates() {
 
     // v > 5 holds for rows 10 and 7; the NULL-else row is not counted.
     assert_eq!(
-        rows(&mut session, "select count(case when v > 5 then 1 end) from t"),
+        rows(
+            &mut session,
+            "select count(case when v > 5 then 1 end) from t"
+        ),
         "i:2"
     );
 }

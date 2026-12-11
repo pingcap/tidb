@@ -43,7 +43,11 @@ pub(crate) enum AutoIdFn {
     /// `shardFmt.Compose(shard, id)` for an AUTO_RANDOM handle.
     AutoRandom { format: ShardIdFormat, shard: i64 },
     /// SHARD_ROW_ID_BITS: a shard drawn from a generator re-seeded by id.
-    ShardRowId { rand: Box<tidb_go_rand::Rand>, mask: i64, shift: u64 },
+    ShardRowId {
+        rand: Box<tidb_go_rand::Rand>,
+        mask: i64,
+        shift: u64,
+    },
 }
 
 impl AutoIdFn {
@@ -78,7 +82,10 @@ impl ShardIdFormat {
         if field_type.flags() & FieldTypeFlags::UNSIGNED == 0 {
             incremental_bits -= 1;
         }
-        Self { shard_bits, incremental_bits }
+        Self {
+            shard_bits,
+            incremental_bits,
+        }
     }
 
     /// Go `IncrementalMask`.
@@ -107,7 +114,10 @@ pub struct BaseKVEncoder {
 impl BaseKVEncoder {
     /// Go `NewBaseKVEncoder`, over allocators the caller shares with the
     /// importer (Go's `table.Table` carries them).
-    pub fn new(config: &EncodingConfig, allocators: PanickingAllocators) -> Result<Self, EncodeError> {
+    pub fn new(
+        config: &EncodingConfig,
+        allocators: PanickingAllocators,
+    ) -> Result<Self, EncodeError> {
         let meta = &config.table;
         let use_new_collation = tidb_datatype::new_collation_enabled();
         let table = tidb_table::table_from_meta::table_from_meta(
@@ -130,12 +140,15 @@ impl BaseKVEncoder {
                         meta.auto_random_bits,
                         meta.auto_random_range_bits,
                     );
-                    let shard = tidb_go_rand::Rand::new(config.session_options.auto_random_seed).int63();
+                    let shard =
+                        tidb_go_rand::Rand::new(config.session_options.auto_random_seed).int63();
                     auto_id_fn = AutoIdFn::AutoRandom { format, shard };
                 }
             } else if meta.shard_row_id_bits > 0 {
                 auto_id_fn = AutoIdFn::ShardRowId {
-                    rand: Box::new(tidb_go_rand::Rand::new(config.session_options.auto_random_seed)),
+                    rand: Box::new(tidb_go_rand::Rand::new(
+                        config.session_options.auto_random_seed,
+                    )),
                     mask: (1_i64 << meta.shard_row_id_bits) - 1,
                     shift: ROW_ID_BIT_LENGTH - meta.shard_row_id_bits - 1,
                 };
@@ -196,7 +209,12 @@ impl BaseKVEncoder {
 
     /// Go `Record2KV`: `AddRecord` with `DupKeyCheckSkip`, then every pair
     /// tagged with the row id.
-    pub fn record_to_kv(&mut self, record: &[Datum], record_id: Option<i64>, row_id: i64) -> Result<Vec<KvPair>, EncodeError> {
+    pub fn record_to_kv(
+        &mut self,
+        record: &[Datum],
+        record_id: Option<i64>,
+        row_id: i64,
+    ) -> Result<Vec<KvPair>, EncodeError> {
         let columns = self.columns.len();
         self.table
             .add_record_with_record_id(
@@ -229,7 +247,11 @@ impl BaseKVEncoder {
         if self.is_auto_random_col(&info) {
             let meta = self.table.meta();
             let meta = meta.read();
-            let format = ShardIdFormat::new(&info.field_type, meta.auto_random_bits, meta.auto_random_range_bits);
+            let format = ShardIdFormat::new(
+                &info.field_type,
+                meta.auto_random_bits,
+                meta.auto_random_range_bits,
+            );
             self.allocators
                 .get(AllocatorType::AutoRandom)
                 .rebase(datum_int64(&value) & format.incremental_mask());
@@ -287,8 +309,14 @@ impl BaseKVEncoder {
                 tidb_exprctx::ErrorLevel::Error => tidb_table::bad_null::NullLevel::Error,
                 _ => tidb_table::bad_null::NullLevel::Warn,
             };
-            tidb_table::bad_null::handle_bad_null(&mut value, &info.field_type, info.name.original(), level, ctx)
-                .map_err(column_error)?;
+            tidb_table::bad_null::handle_bad_null(
+                &mut value,
+                &info.field_type,
+                info.name.original(),
+                level,
+                ctx,
+            )
+            .map_err(column_error)?;
             return Ok(value);
         }
         tidb_table::column_default::get_col_default_value(
@@ -305,8 +333,14 @@ impl BaseKVEncoder {
 
     /// Go `table.CastColumnValue(exprCtx, value, col, false, false)`.
     pub fn cast(&self, value: Datum, info: &ColumnInfo) -> Result<Datum, EncodeError> {
-        tidb_table::column::cast_value(value, &info.field_type, info.name.original(), &self.session.ctx, false)
-            .map_err(|error| mysql_error(error.to_mysql_error()))
+        tidb_table::column::cast_value(
+            value,
+            &info.field_type,
+            info.name.original(),
+            &self.session.ctx,
+            false,
+        )
+        .map_err(|error| mysql_error(error.to_mysql_error()))
     }
 
     /// Go `IsAutoRandomCol`.
@@ -317,7 +351,10 @@ impl BaseKVEncoder {
 
     /// Go `EvalGeneratedColumns`: every generated column, in offset order,
     /// evaluated over the record and cast into its column.
-    pub fn eval_generated_columns(&self, record: &mut [Datum]) -> Result<(), (String, EncodeError)> {
+    pub fn eval_generated_columns(
+        &self,
+        record: &mut [Datum],
+    ) -> Result<(), (String, EncodeError)> {
         let ctx = &self.session.ctx;
         let columns = &self.columns;
         tidb_table::generated_column::materialize_with(
@@ -336,15 +373,27 @@ impl BaseKVEncoder {
 
     /// Go `LogKVConvertFailed`: `ErrCastValue` naming the column, its type,
     /// the input value at `j` (NULL when the input has none) and the cause.
-    pub fn log_kv_convert_failed(&self, row: &[Datum], j: isize, col: &ColumnInfo, error: EncodeError) -> EncodeError {
-        let original = usize::try_from(j).ok().and_then(|j| row.get(j)).cloned().unwrap_or(Datum::Null);
+    pub fn log_kv_convert_failed(
+        &self,
+        row: &[Datum],
+        j: isize,
+        col: &ColumnInfo,
+        error: EncodeError,
+    ) -> EncodeError {
+        let original = usize::try_from(j)
+            .ok()
+            .and_then(|j| row.get(j))
+            .cloned()
+            .unwrap_or(Datum::Null);
         let bad_value = datum_to_value_string_for_cast_error(&original);
-        EncodeError::Terror(tidb_lightning_common::errors::ERR_CAST_VALUE.gen_with_stack_by_args(&[
-            col.name.original().into(),
-            col.field_type.source_string().into(),
-            bad_value.into(),
-            error.to_string().into(),
-        ]))
+        EncodeError::Terror(
+            tidb_lightning_common::errors::ERR_CAST_VALUE.gen_with_stack_by_args(&[
+                col.name.original().into(),
+                col.field_type.source_string().into(),
+                bad_value.into(),
+                error.to_string().into(),
+            ]),
+        )
     }
 
     /// Go `LogEvalGenExprFailed`.

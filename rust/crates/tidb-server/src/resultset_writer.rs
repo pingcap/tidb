@@ -14,12 +14,12 @@
 
 //! Incremental MySQL result-set writer lifecycle.
 
+use crate::resultset::ResultSetOptions;
+use crate::resultset_stream::{ResultSetStream, ResultSetStreamError, TextRowWriter};
 use tidb_chunk::row::Row;
 use tidb_datatype::{FieldType, FieldTypeCode};
-use crate::resultset_stream::{ResultSetStream, ResultSetStreamError, TextRowWriter};
 use tidb_format_textrow::TextScalar;
 use tidb_protocol::PacketWriter;
-use crate::resultset::ResultSetOptions;
 
 use tidb_session::domain::resultset_source::ResultSetSource;
 
@@ -175,16 +175,17 @@ pub(crate) fn write_result_set_tracked<S: ResultSetSource, W: ResultSetSink>(
         return write_chunk_result_set(source, sink, options, chunk);
     }
     let batch_size = batch_size.max(1);
-    let mut batch = source
-        .next_batch(batch_size)
-        .map_err(|message| TrackedResultSetWriteError {
-            error: ResultSetWriteError {
-                cause: message.into(),
-                retryable: true,
-                bytes_escaped: false,
-            },
-            finish_attempted: false,
-        })?;
+    let mut batch =
+        source
+            .next_batch(batch_size)
+            .map_err(|message| TrackedResultSetWriteError {
+                error: ResultSetWriteError {
+                    cause: message.into(),
+                    retryable: true,
+                    bytes_escaped: false,
+                },
+                finish_attempted: false,
+            })?;
 
     // Go deliberately calls Next before Columns because lazy execution can
     // finalize field metadata during the first pull.

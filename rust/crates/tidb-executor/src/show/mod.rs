@@ -15,7 +15,6 @@
 //! Go `pkg/executor/show.go`: the `ShowExec` fetchers that moved here from
 //! the session.
 
-
 use tidb_datatype::Datum;
 use tidb_variable::sysvar;
 
@@ -71,7 +70,8 @@ pub fn fetch_show_variables(
         }
         // Go `fetchShowVariables`: an internal session variable is hidden
         // from the SESSION listing only; SHOW GLOBAL VARIABLES lists it.
-        if sys_var_hidden_for_sem(ctx, definition.name) || (!global && definition.is_internal_session_variable())
+        if sys_var_hidden_for_sem(ctx, definition.name)
+            || (!global && definition.is_internal_session_variable())
         {
             continue;
         }
@@ -280,8 +280,9 @@ pub fn fetch_show_collation(ctx: &dyn SessionContext, extractor: Extractor<'_>) 
             continue;
         }
         let (sortlen, pad_attribute): (i64, &str) = match collation {
-            tidb_charset::Collation::Utf8UnicodeCi
-            | tidb_charset::Collation::Utf8Mb4UnicodeCi => (8, "PAD SPACE"),
+            tidb_charset::Collation::Utf8UnicodeCi | tidb_charset::Collation::Utf8Mb4UnicodeCi => {
+                (8, "PAD SPACE")
+            }
             tidb_charset::Collation::Utf8Mb40900AiCi => (0, "NO PAD"),
             tidb_charset::Collation::Binary | tidb_charset::Collation::Utf8Mb40900Bin => {
                 (1, "NO PAD")
@@ -304,7 +305,6 @@ pub fn fetch_show_collation(ctx: &dyn SessionContext, extractor: Extractor<'_>) 
     }
     rows
 }
-
 
 /// What follows `DEFAULT ` in `SHOW CREATE TABLE`, quoting included.
 ///
@@ -358,7 +358,8 @@ mod show_create_default_tests {
     fn literal_show_create_clause_uses_util_output_format() {
         let default = ColumnDefault::Value(Datum::new_string_datum("unused"));
         let field_type = FieldType::new(FieldTypeCode::Varchar);
-        let clause = show_create_default_clause(&default, &field_type, "slash\\quote'\0nul\nline\rcarriage");
+        let clause =
+            show_create_default_clause(&default, &field_type, "slash\\quote'\0nul\nline\rcarriage");
 
         assert_eq!(clause, "'slash\\\\quote''\\0nul\\nline\\rcarriage'");
     }
@@ -387,40 +388,124 @@ pub fn master_status_rows(position: i64) -> Vec<Vec<Datum>> {
 pub fn show_privileges_rows() -> Vec<Vec<Datum>> {
     const STATIC_PRIVILEGES: &[(&str, &str, &str)] = &[
         ("Alter", "Tables", "To alter the table"),
-        ("Alter routine", "Functions,Procedures", "To alter or drop stored functions/procedures"),
-        ("Config", "Server Admin", "To use SHOW CONFIG and SET CONFIG statements"),
-        ("Create", "Databases,Tables,Indexes", "To create new databases and tables"),
-        ("Create routine", "Databases", "To use CREATE FUNCTION/PROCEDURE"),
+        (
+            "Alter routine",
+            "Functions,Procedures",
+            "To alter or drop stored functions/procedures",
+        ),
+        (
+            "Config",
+            "Server Admin",
+            "To use SHOW CONFIG and SET CONFIG statements",
+        ),
+        (
+            "Create",
+            "Databases,Tables,Indexes",
+            "To create new databases and tables",
+        ),
+        (
+            "Create routine",
+            "Databases",
+            "To use CREATE FUNCTION/PROCEDURE",
+        ),
         ("Create role", "Server Admin", "To create new roles"),
-        ("Create temporary tables", "Databases", "To use CREATE TEMPORARY TABLE"),
+        (
+            "Create temporary tables",
+            "Databases",
+            "To use CREATE TEMPORARY TABLE",
+        ),
         ("Create view", "Tables", "To create new views"),
         ("Create user", "Server Admin", "To create new users"),
         ("Delete", "Tables", "To delete existing rows"),
-        ("Drop", "Databases,Tables", "To drop databases, tables, and views"),
+        (
+            "Drop",
+            "Databases,Tables",
+            "To drop databases, tables, and views",
+        ),
         ("Drop role", "Server Admin", "To drop roles"),
-        ("Event", "Server Admin", "To create, alter, drop and execute events"),
-        ("Execute", "Functions,Procedures", "To execute stored routines"),
-        ("File", "File access on server", "To read and write files on the server"),
-        ("Grant option", "Databases,Tables,Functions,Procedures", "To give to other users those privileges you possess"),
+        (
+            "Event",
+            "Server Admin",
+            "To create, alter, drop and execute events",
+        ),
+        (
+            "Execute",
+            "Functions,Procedures",
+            "To execute stored routines",
+        ),
+        (
+            "File",
+            "File access on server",
+            "To read and write files on the server",
+        ),
+        (
+            "Grant option",
+            "Databases,Tables,Functions,Procedures",
+            "To give to other users those privileges you possess",
+        ),
         ("Index", "Tables", "To create or drop indexes"),
         ("Insert", "Tables", "To insert data into tables"),
-        ("Lock tables", "Databases", "To use LOCK TABLES (together with SELECT privilege)"),
-        ("Process", "Server Admin", "To view the plain text of currently executing queries"),
+        (
+            "Lock tables",
+            "Databases",
+            "To use LOCK TABLES (together with SELECT privilege)",
+        ),
+        (
+            "Process",
+            "Server Admin",
+            "To view the plain text of currently executing queries",
+        ),
         ("Proxy", "Server Admin", "To make proxy user possible"),
-        ("Operate view", "Tables", "To execute materialized view and materialized view log maintenance operations"),
-        ("References", "Databases,Tables", "To have references on tables"),
-        ("Reload", "Server Admin", "To reload or refresh tables, logs and privileges"),
-        ("Replication client", "Server Admin", "To ask where the slave or master servers are"),
-        ("Replication slave", "Server Admin", "To read binary log events from the master"),
+        (
+            "Operate view",
+            "Tables",
+            "To execute materialized view and materialized view log maintenance operations",
+        ),
+        (
+            "References",
+            "Databases,Tables",
+            "To have references on tables",
+        ),
+        (
+            "Reload",
+            "Server Admin",
+            "To reload or refresh tables, logs and privileges",
+        ),
+        (
+            "Replication client",
+            "Server Admin",
+            "To ask where the slave or master servers are",
+        ),
+        (
+            "Replication slave",
+            "Server Admin",
+            "To read binary log events from the master",
+        ),
         ("Select", "Tables", "To retrieve rows from table"),
-        ("Show databases", "Server Admin", "To see all databases with SHOW DATABASES"),
+        (
+            "Show databases",
+            "Server Admin",
+            "To see all databases with SHOW DATABASES",
+        ),
         ("Show view", "Tables", "To see views with SHOW CREATE VIEW"),
         ("Shutdown", "Server Admin", "To shut down the server"),
-        ("Super", "Server Admin", "To use KILL thread, SET GLOBAL, CHANGE MASTER, etc."),
+        (
+            "Super",
+            "Server Admin",
+            "To use KILL thread, SET GLOBAL, CHANGE MASTER, etc.",
+        ),
         ("Trigger", "Tables", "To use triggers"),
-        ("Create tablespace", "Server Admin", "To create/alter/drop tablespaces"),
+        (
+            "Create tablespace",
+            "Server Admin",
+            "To create/alter/drop tablespaces",
+        ),
         ("Update", "Tables", "To update existing rows"),
-        ("Usage", "Server Admin", "No privileges - allow connect only"),
+        (
+            "Usage",
+            "Server Admin",
+            "No privileges - allow connect only",
+        ),
     ];
     let mut rows: Vec<Vec<Datum>> = STATIC_PRIVILEGES
         .iter()
@@ -432,13 +517,17 @@ pub fn show_privileges_rows() -> Vec<Vec<Datum>> {
             ]
         })
         .collect();
-    rows.extend(tidb_privilege::get_dynamic_privileges().iter().map(|privilege| {
-        vec![
-            Datum::Bytes(privilege.as_bytes().to_vec()),
-            Datum::Bytes(b"Server Admin".to_vec()),
-            Datum::Bytes(Vec::new()),
-        ]
-    }));
+    rows.extend(
+        tidb_privilege::get_dynamic_privileges()
+            .iter()
+            .map(|privilege| {
+                vec![
+                    Datum::Bytes(privilege.as_bytes().to_vec()),
+                    Datum::Bytes(b"Server Admin".to_vec()),
+                    Datum::Bytes(Vec::new()),
+                ]
+            }),
+    );
     rows
 }
 

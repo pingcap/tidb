@@ -27,9 +27,9 @@
 //! Go charges slice CAPACITIES; every list in this port is built exact-sized,
 //! so lengths stand in for them.
 
-use tidb_expression_aggregation::{AggFuncDesc, BaseFuncDesc, ByItems};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
+use tidb_expression_aggregation::{AggFuncDesc, BaseFuncDesc, ByItems};
 use tidb_size::{
     SIZE_OF_BOOL, SIZE_OF_FLOAT64, SIZE_OF_INT, SIZE_OF_INT32, SIZE_OF_INTERFACE, SIZE_OF_MAP,
     SIZE_OF_POINTER, SIZE_OF_SLICE, SIZE_OF_STRING, SIZE_OF_UINT64, SIZE_OF_UINT8,
@@ -186,8 +186,10 @@ fn table_scan_usage(scan: &PhysicalTableScan) -> i64 {
 }
 
 fn index_scan_usage(scan: &super::PhysicalIndexScan) -> i64 {
-    let (access_conditions, index_columns) =
-        (exprs_memory_usage(&scan.access_condition), columns_memory_usage(&scan.idx_cols));
+    let (access_conditions, index_columns) = (
+        exprs_memory_usage(&scan.access_condition),
+        columns_memory_usage(&scan.idx_cols),
+    );
     GO_EMPTY_PHYSICAL_INDEX_SCAN_SIZE
         + scan.base.go_schema_producer_memory_usage()
         // `IdxColLens`.
@@ -315,14 +317,15 @@ pub(super) fn go_node_memory_usage(node: &PhysicalPlan) -> i64 {
                         tidb_size::SIZE_OF_INT64
                             + SIZE_OF_SLICE
                             + vals.capacity() as i64 * SIZE_OF_INTERFACE
-                            + vals.iter().map(tidb_planner_util::handle_cols::HandleCols::memory_usage).sum::<i64>()
+                            + vals
+                                .iter()
+                                .map(tidb_planner_util::handle_cols::HandleCols::memory_usage)
+                                .sum::<i64>()
                     })
                     .sum::<i64>()
                 + op.tbl_id2_phys_tbl_id_col
                     .values()
-                    .map(|col| {
-                        tidb_size::SIZE_OF_INT64 + SIZE_OF_POINTER + col.memory_usage()
-                    })
+                    .map(|col| tidb_size::SIZE_OF_INT64 + SIZE_OF_POINTER + col.memory_usage())
                     .sum::<i64>()
         }
         PhysicalPlan::Window(op) => {
@@ -358,13 +361,15 @@ pub(super) fn go_node_memory_usage(node: &PhysicalPlan) -> i64 {
                 + point_plan_keys_usage(op.range_rebuild.as_ref(), op.index_id.is_none(), true)
         }
         PhysicalPlan::CTE(op) => {
-            op.base.go_schema_producer_memory_usage() + ci_str_memory_usage(&op.cte_as_name)
+            op.base.go_schema_producer_memory_usage()
+                + ci_str_memory_usage(&op.cte_as_name)
                 + subtree_usage(&op.seed_plan)
                 + optional_subtree_usage(op.recur_plan.as_deref())
                 + op.cte.read().unwrap().memory_usage()
         }
         PhysicalPlan::CTEStorage(op) => {
-            op.base.go_schema_producer_memory_usage() + ci_str_memory_usage(&op.cte_as_name)
+            op.base.go_schema_producer_memory_usage()
+                + ci_str_memory_usage(&op.cte_as_name)
                 + op.cte.read().unwrap().memory_usage()
         }
         PhysicalPlan::CTETable(op) => op.base.go_schema_producer_memory_usage() + SIZE_OF_INT,
@@ -390,7 +395,8 @@ pub(super) fn go_node_memory_usage(node: &PhysicalPlan) -> i64 {
         }
         PhysicalPlan::ShuffleReceiver(receiver) => {
             receiver.base.go_schema_producer_memory_usage()
-                + SIZE_OF_POINTER + SIZE_OF_INTERFACE
+                + SIZE_OF_POINTER
+                + SIZE_OF_INTERFACE
                 + receiver.data_source.memory_usage()
         }
         PhysicalPlan::ExchangeReceiver(receiver) => {

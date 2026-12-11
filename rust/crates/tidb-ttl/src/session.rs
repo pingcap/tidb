@@ -64,9 +64,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tidb_datatype::Datum;
 use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::SqlExecutor;
-use tidb_ttl_metrics::{PhaseTracer, PhaseTracerExt, PHASE_BEGIN_TXN, PHASE_COMMIT_TXN, PHASE_OTHER};
 use tidb_sqlkiller::{KillSignal, SqlKiller};
 use tidb_timeutil::{parse_time_zone, TimeZone};
+use tidb_ttl_metrics::{
+    PhaseTracer, PhaseTracerExt, PHASE_BEGIN_TXN, PHASE_COMMIT_TXN, PHASE_OTHER,
+};
 
 /// Go `vardef.TimeZone`, the system variable both time-zone paths read.
 const VAR_TIME_ZONE: &str = "time_zone";
@@ -213,7 +215,12 @@ pub trait Session {
     /// Go `Session.GetSQLExecutor`.
     fn get_sql_executor(&self) -> &dyn SqlExecutor;
     /// Go `Session.ExecuteSQL`.
-    fn execute_sql(&self, ctx: &tidb_gocontext::Context, sql: &str, args: &[Datum]) -> Result<Vec<Self::Row>>;
+    fn execute_sql(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        sql: &str,
+        args: &[Datum],
+    ) -> Result<Vec<Self::Row>>;
     /// Go `Session.RunInTxn`.
     fn run_in_txn(
         &self,
@@ -251,18 +258,25 @@ fn sql_args(args: &[Datum]) -> Result<Vec<SqlArg<'_>>> {
             Datum::Time(value) => {
                 let core = value.core_time();
                 Ok(SqlArg::Time(
-                    chrono::NaiveDate::from_ymd_opt(core.year(), u32::from(core.month()), u32::from(core.day()))
-                        .and_then(|date| {
-                            date.and_hms_micro_opt(
-                                u32::from(core.hour()),
-                                u32::from(core.minute()),
-                                u32::from(core.second()),
-                                core.microsecond(),
-                            )
-                        }),
+                    chrono::NaiveDate::from_ymd_opt(
+                        core.year(),
+                        u32::from(core.month()),
+                        u32::from(core.day()),
+                    )
+                    .and_then(|date| {
+                        date.and_hms_micro_opt(
+                            u32::from(core.hour()),
+                            u32::from(core.minute()),
+                            u32::from(core.second()),
+                            core.microsecond(),
+                        )
+                    }),
                 ))
             }
-            other => Err(SessionError(format!("unsupported internal SQL argument: {:?}", other.kind()))),
+            other => Err(SessionError(format!(
+                "unsupported internal SQL argument: {:?}",
+                other.kind()
+            ))),
         })
         .collect()
 }
@@ -319,18 +333,30 @@ impl<C: SessionContext> Session for TtlSession<C> {
         self.sctx.get_sql_executor()
     }
 
-    fn execute_sql(&self, ctx: &tidb_gocontext::Context, sql: &str, args: &[Datum]) -> Result<Vec<Self::Row>> {
+    fn execute_sql(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        sql: &str,
+        args: &[Datum],
+    ) -> Result<Vec<Self::Row>> {
         // Go `kv.WithInternalSourceType(ctx, kv.InternalTxnTTL)`.
         let ctx = tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_TTL);
         let args = sql_args(args)?;
-        let rs = self.get_sql_executor().execute_internal(&ctx, sql, &args).map_err(sql_exec_error)?;
+        let rs = self
+            .get_sql_executor()
+            .execute_internal(&ctx, sql, &args)
+            .map_err(sql_exec_error)?;
         let Some(mut rs) = rs else {
             return Ok(Vec::new());
         };
         let rows = tidb_sqlexec::drain_record_set(&ctx, rs.as_mut(), 8);
         // Go `defer terror.Log(rs.Close())`.
         let _ = rs.close();
-        Ok(rows.map_err(sql_exec_error)?.into_iter().map(C::Row::from).collect())
+        Ok(rows
+            .map_err(sql_exec_error)?
+            .into_iter()
+            .map(C::Row::from)
+            .collect())
     }
 
     fn run_in_txn(
@@ -354,8 +380,10 @@ impl<C: SessionContext> Session for TtlSession<C> {
             // context to avoid that this behavior will be changed in the
             // future. Go logs the rollback error through `terror.Log` and
             // drops it.
-            let (rollback_ctx, cancel) =
-                tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), std::time::Duration::from_secs(1));
+            let (rollback_ctx, cancel) = tidb_gocontext::Context::with_timeout(
+                &tidb_gocontext::Context::background(),
+                std::time::Duration::from_secs(1),
+            );
             let _ = self.execute_sql(&rollback_ctx, "ROLLBACK", &[]);
             cancel.cancel();
         }

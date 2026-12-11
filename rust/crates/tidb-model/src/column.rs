@@ -44,16 +44,14 @@ use tidb_datatype::type_to_str;
 use tidb_datatype::FieldType;
 use tidb_datatype::FieldTypeCode;
 use tidb_datatype::FieldTypeFlags;
-use tidb_goruntime::GoString;
-use tidb_parser_types::parser_types_errors::ERR_INVALID_DEFAULT;
 use tidb_datatype::STRICT_INTEGER_DISPLAY_WIDTH;
+use tidb_goruntime::GoString;
 use tidb_mysql::errors::{errname, FormatArg};
+use tidb_parser_types::parser_types_errors::ERR_INVALID_DEFAULT;
 use tidb_terror::TerrorError;
 
 pub use crate::go_any::{ColumnDefaultValue, GoAny};
 use crate::go_runtime::{go_64_next_slice_capacity_for_element, GoShared, GoSharedPointerSlice};
-use tidb_goruntime::go_runtime::GoSliceElementLayout;
-use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::schema_state::SchemaState;
 use crate::serde_helpers::{
     deserialize_go_object, go_json_field_matches, ignore_unknown, impl_go_json_deserialize,
@@ -61,6 +59,8 @@ use crate::serde_helpers::{
     OptionSharedAtomicReplaceSeed, OptionSharedMergeSeed, ValueMergeSeed,
 };
 use crate::table_info::TableInfo;
+use tidb_goruntime::go_runtime::GoSharedSlice;
+use tidb_goruntime::go_runtime::GoSliceElementLayout;
 
 /// Go `ColumnInfoVersion0`.
 pub const COLUMN_INFO_VERSION0: u64 = 0;
@@ -82,9 +82,12 @@ pub const REMOVING_OBJ_PREFIX: &str = "_Tombstone$_";
 /// changing-column name, comparing candidates case-insensitively.
 #[must_use]
 pub fn gen_unique_changing_column_name(table: &TableInfo, old_column: &ColumnInfo) -> String {
-    unique_changing_name(CHANGING_COLUMN_PREFIX, &old_column.name, &table.columns, |col| {
-        &col.name
-    })
+    unique_changing_name(
+        CHANGING_COLUMN_PREFIX,
+        &old_column.name,
+        &table.columns,
+        |col| &col.name,
+    )
 }
 
 // Go probes names ending in 0, 1, ... . With N objects, at least one of
@@ -1205,9 +1208,7 @@ impl std::error::Error for DuplicateColumnError {}
 
 /// Go `table.CheckOnce`: checks the case-insensitive column-name namespace
 /// and stops at the first duplicate.
-pub fn check_once(
-    cols: &GoSharedPointerSlice<ColumnInfo>,
-) -> Result<(), DuplicateColumnError> {
+pub fn check_once(cols: &GoSharedPointerSlice<ColumnInfo>) -> Result<(), DuplicateColumnError> {
     use std::ops::ControlFlow;
 
     if cols.len() <= 1 {
@@ -1288,7 +1289,10 @@ mod tests {
         assert!(set.is_allocated());
         assert!(set.is_empty());
         assert_eq!(serde_json::to_string(&set).unwrap(), "{}");
-        assert_eq!(original_snapshot, [GoString::from("b"), GoString::from("z")]);
+        assert_eq!(
+            original_snapshot,
+            [GoString::from("b"), GoString::from("z")]
+        );
     }
 
     #[test]
@@ -1484,7 +1488,10 @@ mod tests {
             assert!(found.iter_deref().all(|column| column.ptr_eq(&first)));
         }
         assert!(std::panic::catch_unwind(|| find_cols(&cols, &["i"], true)).is_err());
-        assert!(!find_cols::<&str>(&cols, &[], true).0.unwrap().is_allocated());
+        assert!(!find_cols::<&str>(&cols, &[], true)
+            .0
+            .unwrap()
+            .is_allocated());
     }
 
     #[test]

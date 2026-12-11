@@ -42,7 +42,8 @@ fn deterministic_sql_function_in_generated_column_is_readable() {
     let mut tk = TestKit::new();
     tk.must_exec("create table b103_generated (a int, b int generated always as (abs(a)) virtual)");
     tk.must_exec("insert into b103_generated values (-1, default)");
-    tk.must_query("select * from b103_generated").check(["-1 1"]);
+    tk.must_query("select * from b103_generated")
+        .check(["-1 1"]);
 }
 
 // --- TestDropColumnWithIndex (pkg/ddl/db_integration_test.go:2017) ---
@@ -56,7 +57,8 @@ fn drop_column_with_index_removes_index_and_column() {
     tk.must_exec("alter table b103_drop_index add index idx(b)");
     tk.must_exec("alter table b103_drop_index drop column b");
     tk.must_exec("insert into b103_drop_index values (1, 3)");
-    tk.must_query("select * from b103_drop_index").check(["1 3"]);
+    tk.must_query("select * from b103_drop_index")
+        .check(["1 3"]);
 }
 
 // --- TestDropColumnWithMultiIndex (pkg/ddl/db_integration_test.go:2047) ---
@@ -69,7 +71,8 @@ fn drop_column_with_multiple_indexes_removes_all_covering_indexes() {
     tk.must_exec("alter table b103_drop_multi add index idx_1(b)");
     tk.must_exec("alter table b103_drop_multi add index idx_2(b)");
     tk.must_exec("alter table b103_drop_multi drop column b");
-    tk.must_query("select * from b103_drop_multi").check(Vec::<&str>::new());
+    tk.must_query("select * from b103_drop_multi")
+        .check(Vec::<&str>::new());
 }
 
 // --- TestDropColumnsWithMultiIndex (pkg/ddl/db_integration_test.go:2061) ---
@@ -87,5 +90,6 @@ fn drop_columns_with_multiple_indexes_removes_all_covering_indexes() {
     ] {
         tk.must_exec(sql);
     }
-    tk.must_query("select * from b103_drop_both").check(Vec::<&str>::new());
+    tk.must_query("select * from b103_drop_both")
+        .check(Vec::<&str>::new());
 }

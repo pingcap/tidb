@@ -19,10 +19,10 @@ use super::super::*;
 use super::mock_cluster::MockTransactions;
 use super::mock_seams::MockAnalyze;
 use super::node_fixture::*;
-use tidb_domain_core::cluster_sysvar_seam::{ClusterSysvarWriter, PendingSysvarChange};
+use crate::GlobalSysvars;
 use std::sync::Arc;
 use tidb_datatype::Datum;
-use crate::GlobalSysvars;
+use tidb_domain_core::cluster_sysvar_seam::{ClusterSysvarWriter, PendingSysvarChange};
 
 struct UndeterminedSysvarWriter(GlobalSysvars);
 
@@ -434,21 +434,29 @@ fn mixed_set_reads_its_subqueries_through_the_node() {
 #[test]
 fn an_interactive_client_waits_for_interactive_timeout() {
     let node = MockNode::start();
-    let globals = GlobalSysvars::from_cluster_rows([(
-        "interactive_timeout".to_owned(),
-        "7".to_owned(),
-    )]);
+    let globals =
+        GlobalSysvars::from_cluster_rows([("interactive_timeout".to_owned(), "7".to_owned())]);
     let factory = factory_with_globals(&node, globals).shared();
     let mut interactive = session_context(61);
     interactive.client_capability = tidb_mysql::consts::ClientInteractive;
-    let mut session = factory.open_session(interactive).expect("interactive session");
-    assert_eq!(session.wait_timeout(), std::time::Duration::from_secs(28800));
+    let mut session = factory
+        .open_session(interactive)
+        .expect("interactive session");
+    assert_eq!(
+        session.wait_timeout(),
+        std::time::Duration::from_secs(28800)
+    );
     session.node_conn().execute_internal("SELECT 1").unwrap();
     assert_eq!(session.vars().system_value("wait_timeout").unwrap(), "7");
     assert_eq!(session.wait_timeout(), std::time::Duration::from_secs(7));
-    let mut session = factory.open_session(session_context(62)).expect("batch session");
+    let mut session = factory
+        .open_session(session_context(62))
+        .expect("batch session");
     session.node_conn().execute_internal("SELECT 1").unwrap();
-    assert_eq!(session.vars().system_value("wait_timeout").unwrap(), "28800");
+    assert_eq!(
+        session.vars().system_value("wait_timeout").unwrap(),
+        "28800"
+    );
 }
 
 /// Go `Domain.Close`: the DDL stops first, once, whoever still holds the
@@ -464,7 +472,11 @@ fn closing_the_domain_stops_its_ddl_once() {
     domain.close();
     assert_eq!(stops(), 1, "closing again is a no-op");
     drop(domain);
-    assert_eq!(stops(), 1, "the drop of a closed domain does not stop it again");
+    assert_eq!(
+        stops(),
+        1,
+        "the drop of a closed domain does not stop it again"
+    );
     let unclosed = factory_with_globals(&node, GlobalSysvars::default());
     drop(unclosed);
     assert_eq!(stops(), 2, "a domain no one closed is closed by its drop");
@@ -482,7 +494,12 @@ fn opening_a_session_keeps_a_set_global_hooks_process_state() {
         .node_conn()
         .execute_write("SET GLOBAL tidb_enable_instance_plan_cache = ON")
         .unwrap();
-    let read = |session: &mut Session| format!("{:?}", rows(session, "SELECT @@global.tidb_enable_instance_plan_cache"));
+    let read = |session: &mut Session| {
+        format!(
+            "{:?}",
+            rows(session, "SELECT @@global.tidb_enable_instance_plan_cache")
+        )
+    };
     let before = read(&mut first);
     let mut second = factory.open_session(session_context(82)).unwrap();
     assert_eq!(before, read(&mut first));

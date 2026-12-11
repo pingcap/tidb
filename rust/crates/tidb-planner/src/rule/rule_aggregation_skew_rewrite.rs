@@ -16,16 +16,18 @@
 
 use std::collections::HashSet;
 
-use tidb_expression_aggregation::{names, AggFuncDesc, AggFunctionMode};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::extract_columns;
 use tidb_exprctx::NoColumns;
+use tidb_expression_aggregation::{names, AggFuncDesc, AggFunctionMode};
 
+use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
-use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalAggregation, LogicalPlan, LogicalProjection};
-use tidb_planner_core_base::{PlanError};
+use tidb_planner_core_operator_logicalop::{
+    BaseLogicalPlan, LogicalAggregation, LogicalPlan, LogicalProjection,
+};
 
 /// Go `SkewDistinctAggRewriter`.
 pub struct SkewDistinctAggRewriter;
@@ -308,10 +310,10 @@ mod tests {
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::constant::Constant;
 
-    use tidb_planner_core_operator_logicalop::plan_context::LogicalOptRule;
     use crate::rule::rule_tests::test_context;
-    use tidb_planner_core_operator_logicalop::{LogicalTableDual};
-    use tidb_planner_core_base::{PlanIdAllocator};
+    use tidb_planner_core_base::PlanIdAllocator;
+    use tidb_planner_core_operator_logicalop::plan_context::LogicalOptRule;
+    use tidb_planner_core_operator_logicalop::LogicalTableDual;
 
     use super::*;
 

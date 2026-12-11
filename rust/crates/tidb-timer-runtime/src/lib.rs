@@ -63,7 +63,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, never, select};
+use crossbeam_channel::{never, select, Receiver, Sender};
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 
@@ -248,12 +248,18 @@ impl WaitGroup {
 
     #[cold]
     fn wait_parked(&self) {
-        let park = self.state.park.lock().unwrap_or_else(PoisonError::into_inner);
+        let park = self
+            .state
+            .park
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.state.active.fetch_add(1, Ordering::Relaxed);
         let park = self
             .state
             .completed
-            .wait_while(park, |_| self.state.active.load(Ordering::Acquire) >= CALLBACK)
+            .wait_while(park, |_| {
+                self.state.active.load(Ordering::Acquire) >= CALLBACK
+            })
             .unwrap_or_else(PoisonError::into_inner);
         self.state.active.fetch_sub(1, Ordering::Relaxed);
         self.state.waited.store(true, Ordering::Relaxed);

@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `util/memory.errMemExceedThreshold` (`pkg/util/memory/action.go:190`).
 pub static ERR_MEM_EXCEED_THRESHOLD: LazyLock<TerrorError> =

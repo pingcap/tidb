@@ -57,7 +57,9 @@ pub fn update_list_generated_columns(
             continue;
         }
         let may_modified = depends_on(&column, |dependency| {
-            on_update_now.iter().any(|name| name.go_lower_eq(dependency))
+            on_update_now
+                .iter()
+                .any(|name| name.go_lower_eq(dependency))
                 || modified.iter().any(|name| name.go_lower_eq(dependency))
         });
         if may_modified {
@@ -142,7 +144,10 @@ mod tests {
             column("k", &["ts"], false),
         ];
         let assigned = vec!["a".to_owned()];
-        assert_eq!(update_list_generated_columns(&columns, &assigned), ["g", "h", "k"]);
+        assert_eq!(
+            update_list_generated_columns(&columns, &assigned),
+            ["g", "h", "k"]
+        );
         assert_eq!(on_duplicate_generated_columns(&columns, &assigned), ["k"]);
     }
 
@@ -158,7 +163,13 @@ mod tests {
             column("g3", &["b"], false),
         ];
         let assigned = vec!["A".to_owned()];
-        assert_eq!(update_list_generated_columns(&columns, &assigned), ["g1", "g2"]);
-        assert_eq!(on_duplicate_generated_columns(&columns, &assigned), ["g1", "g2"]);
+        assert_eq!(
+            update_list_generated_columns(&columns, &assigned),
+            ["g1", "g2"]
+        );
+        assert_eq!(
+            on_duplicate_generated_columns(&columns, &assigned),
+            ["g1", "g2"]
+        );
     }
 }

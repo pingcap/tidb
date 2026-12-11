@@ -5,9 +5,9 @@
 use super::*;
 use crate::cluster_ddl::add_index::AddIndexSubmission;
 use crate::cluster_ddl::{split_name, CreateTableBuild, DdlContext};
-use tidb_infoschema::cluster_catalog::MetaSnapshot;
 use crate::real_tikv_ddl::{check_flashback_cluster_job, ddl_transaction_options};
 use tidb_ddl_build::session_context::DdlSessionContext;
+use tidb_infoschema::cluster_catalog::MetaSnapshot;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
 
@@ -176,12 +176,14 @@ pub(super) fn create_materialized_view_log<S: StoreClient>(
     current_db: &str,
     context: &dyn DdlSessionContext,
 ) -> Result<ClusterDdlReport, SqlQueryError> {
-    let (report, schema, name) =
-        match if_not_exists_note(stmt.if_not_exists, submit_create_materialized_view_log(executor, stmt, current_db, context)) {
-            Ok(Ok(submitted)) => submitted,
-            Ok(Err(satisfied)) => return Ok(satisfied),
-            Err(error) => return Err(error),
-        };
+    let (report, schema, name) = match if_not_exists_note(
+        stmt.if_not_exists,
+        submit_create_materialized_view_log(executor, stmt, current_db, context),
+    ) {
+        Ok(Ok(submitted)) => submitted,
+        Ok(Err(satisfied)) => return Ok(satisfied),
+        Err(error) => return Err(error),
+    };
     if matches!(report, ClusterDdlReport::Applied { .. }) {
         after_create_tables(executor, &schema, &[name], context)?;
     }
@@ -197,13 +199,22 @@ pub fn drop_materialized_view_log<E: ExecutorStore>(
     context: &DdlContext,
 ) -> Result<ClusterDdlReport, SqlQueryError> {
     let catalog = executor.latest_schema();
-    let (schema, mlog) =
-        match super::executor_mview::drop_materialized_view_log_target(&catalog, stmt, current_db, context.as_ref())
-            .map_err(mysql_query_error)?
-        {
-            Ok(target) => target,
-            Err(missing) => return Ok(drop_missing_note("the materialized view log does not exist", &missing)),
-        };
+    let (schema, mlog) = match super::executor_mview::drop_materialized_view_log_target(
+        &catalog,
+        stmt,
+        current_db,
+        context.as_ref(),
+    )
+    .map_err(mysql_query_error)?
+    {
+        Ok(target) => target,
+        Err(missing) => {
+            return Ok(drop_missing_note(
+                "the materialized view log does not exist",
+                &missing,
+            ))
+        }
+    };
     let result = executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
         crate::cluster_ddl::drop_object::drop_materialized_view_object(
             snapshot,
@@ -219,7 +230,9 @@ pub fn drop_materialized_view_log<E: ExecutorStore>(
         Err(error)
             if stmt.if_exists
                 && error.code
-                    == tidb_infoschema::infoschema_errors::ERR_TABLE_DROP_EXISTS.to_sql_error().code =>
+                    == tidb_infoschema::infoschema_errors::ERR_TABLE_DROP_EXISTS
+                        .to_sql_error()
+                        .code =>
         {
             Ok(ClusterDdlReport::AlreadySatisfied {
                 detail: "the materialized view log does not exist".into(),
@@ -243,13 +256,24 @@ pub(super) fn alter_materialized_view_log<S: StoreClient>(
     context: &DdlContext,
 ) -> Result<ClusterDdlReport, SqlQueryError> {
     let catalog = executor.latest_schema();
-    let steps = super::executor_mview::alter_materialized_view_log_steps(&catalog, stmt, current_db, context.as_ref())
-        .map_err(mysql_query_error)?;
+    let steps = super::executor_mview::alter_materialized_view_log_steps(
+        &catalog,
+        stmt,
+        current_db,
+        context.as_ref(),
+    )
+    .map_err(mysql_query_error)?;
     let mut last = None;
     let mut warnings = Vec::new();
     for step in steps {
         let report = match step {
-            super::executor_mview::AlterMaterializedViewLogStep::Purge { job, start_with, next, sql_mode, mlog_id } => {
+            super::executor_mview::AlterMaterializedViewLogStep::Purge {
+                job,
+                start_with,
+                next,
+                sql_mode,
+                mlog_id,
+            } => {
                 let report = do_ddl_job_wrapper(executor, context.as_ref(), job)?;
                 // Go keeps the metadata change and the schedule row
                 // decoupled: an error below does not undo the finished job.
@@ -273,7 +297,12 @@ pub(super) fn alter_materialized_view_log<S: StoreClient>(
                 }
                 report
             }
-            super::executor_mview::AlterMaterializedViewLogStep::AddColumns { schema, mlog, base_columns, after } => {
+            super::executor_mview::AlterMaterializedViewLogStep::AddColumns {
+                schema,
+                mlog,
+                base_columns,
+                after,
+            } => {
                 let store_count = executor.store_count();
                 executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
                     crate::cluster_ddl::add_materialized_view_log_columns(
@@ -294,8 +323,14 @@ pub(super) fn alter_materialized_view_log<S: StoreClient>(
     }
     let mut report = last.expect("a statement has at least one action");
     match &mut report {
-        ClusterDdlReport::Applied { warnings: report_warnings, .. }
-        | ClusterDdlReport::AlreadySatisfied { warnings: report_warnings, .. } => report_warnings.extend(warnings),
+        ClusterDdlReport::Applied {
+            warnings: report_warnings,
+            ..
+        }
+        | ClusterDdlReport::AlreadySatisfied {
+            warnings: report_warnings,
+            ..
+        } => report_warnings.extend(warnings),
     }
     Ok(report)
 }
@@ -310,8 +345,13 @@ pub(super) fn create_materialized_view<S: StoreClient>(
 ) -> Result<ClusterDdlReport, SqlQueryError> {
     let submitted = (|| {
         let catalog = executor.latest_schema();
-        let plan = super::executor_mview::create_materialized_view_plan(&catalog, stmt, current_db, context.as_ref())
-            .map_err(mysql_query_error)?;
+        let plan = super::executor_mview::create_materialized_view_plan(
+            &catalog,
+            stmt,
+            current_db,
+            context.as_ref(),
+        )
+        .map_err(mysql_query_error)?;
         let field_types = super::executor_mview::materialized_view_query_output_types(
             executor.scheduler.session_pool.as_ref(),
             &plan.select_sql,
@@ -319,8 +359,13 @@ pub(super) fn create_materialized_view<S: StoreClient>(
         )
         .map_err(mysql_query_error)?;
         let schema = plan.schema.name.original().to_owned();
-        let job = super::executor_mview::create_materialized_view_job(plan, stmt, field_types, context.as_ref())
-            .map_err(mysql_query_error)?;
+        let job = super::executor_mview::create_materialized_view_job(
+            plan,
+            stmt,
+            field_types,
+            context.as_ref(),
+        )
+        .map_err(mysql_query_error)?;
         let name = job.job.table_name.to_string();
         let report = do_ddl_job_wrapper(executor, context.as_ref(), job)?;
         if matches!(report, ClusterDdlReport::Applied { .. }) {
@@ -344,8 +389,14 @@ pub(super) fn create_materialized_view_shadow_table<S: StoreClient>(
 ) -> Result<ClusterDdlReport, SqlQueryError> {
     let catalog = executor.latest_schema();
     let name = shadow.name.original().to_owned();
-    let job = super::executor_mview::create_materialized_view_shadow_table_job(&catalog, schema_id, schema_name, shadow, context)
-        .map_err(mysql_query_error)?;
+    let job = super::executor_mview::create_materialized_view_shadow_table_job(
+        &catalog,
+        schema_id,
+        schema_name,
+        shadow,
+        context,
+    )
+    .map_err(mysql_query_error)?;
     let report = do_ddl_job_wrapper(executor, context, job)?;
     if matches!(report, ClusterDdlReport::Applied { .. }) {
         after_create_tables(executor, schema_name, &[name], context)?;
@@ -376,9 +427,15 @@ pub fn drop_materialized_view_shadow_table<E: ExecutorStore>(
     });
     match result {
         Err(error)
-            if error.code == tidb_infoschema::infoschema_errors::ERR_TABLE_DROP_EXISTS.to_sql_error().code =>
+            if error.code
+                == tidb_infoschema::infoschema_errors::ERR_TABLE_DROP_EXISTS
+                    .to_sql_error()
+                    .code =>
         {
-            Ok(drop_missing_note("the shadow table does not exist", &format!("{schema_name}.{shadow_name}")))
+            Ok(drop_missing_note(
+                "the shadow table does not exist",
+                &format!("{schema_name}.{shadow_name}"),
+            ))
         }
         other => other,
     }
@@ -395,7 +452,12 @@ pub(super) fn refresh_materialized_view_complete_out_of_place_cutover<S: StoreCl
 ) -> Result<ClusterDdlReport, SqlQueryError> {
     let catalog = executor.latest_schema();
     let job = super::executor_mview::refresh_materialized_view_complete_out_of_place_cutover_job(
-        &catalog, schema_id, schema_name, view_name, args, context,
+        &catalog,
+        schema_id,
+        schema_name,
+        view_name,
+        args,
+        context,
     )
     .map_err(mysql_query_error)?;
     do_ddl_job_wrapper(executor, context, job)
@@ -426,7 +488,8 @@ fn drop_missing_note(detail: &str, qualified: &str) -> ClusterDdlReport {
     ClusterDdlReport::AlreadySatisfied {
         detail: detail.into(),
         warnings: vec![crate::real_tikv_ddl::ddl_note(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_DROP_EXISTS.gen_with_stack_by_args(&[qualified.to_owned().into()]),
+            tidb_infoschema::infoschema_errors::ERR_TABLE_DROP_EXISTS
+                .gen_with_stack_by_args(&[qualified.to_owned().into()]),
         )],
     }
 }
@@ -440,12 +503,18 @@ pub fn drop_materialized_view<E: ExecutorStore>(
     context: &DdlContext,
 ) -> Result<ClusterDdlReport, SqlQueryError> {
     let catalog = executor.latest_schema();
-    let (schema, mview) = match super::executor_mview::drop_materialized_view_target(&catalog, stmt, current_db)
-        .map_err(mysql_query_error)?
-    {
-        Ok(target) => target,
-        Err(missing) => return Ok(drop_missing_note("the materialized view does not exist", &missing)),
-    };
+    let (schema, mview) =
+        match super::executor_mview::drop_materialized_view_target(&catalog, stmt, current_db)
+            .map_err(mysql_query_error)?
+        {
+            Ok(target) => target,
+            Err(missing) => {
+                return Ok(drop_missing_note(
+                    "the materialized view does not exist",
+                    &missing,
+                ))
+            }
+        };
     executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
         crate::cluster_ddl::drop_object::drop_materialized_view_object(
             snapshot,
@@ -470,8 +539,13 @@ pub(super) fn alter_materialized_view<S: StoreClient>(
     context: &DdlContext,
 ) -> Result<ClusterDdlReport, SqlQueryError> {
     let catalog = executor.latest_schema();
-    let steps = super::executor_mview::alter_materialized_view_steps(&catalog, stmt, current_db, context.as_ref())
-        .map_err(mysql_query_error)?;
+    let steps = super::executor_mview::alter_materialized_view_steps(
+        &catalog,
+        stmt,
+        current_db,
+        context.as_ref(),
+    )
+    .map_err(mysql_query_error)?;
     let mut last = None;
     let mut warnings = Vec::new();
     for step in steps {
@@ -482,7 +556,13 @@ pub(super) fn alter_materialized_view<S: StoreClient>(
             super::executor_mview::AlterMaterializedViewStep::Attributes(job) => {
                 do_ddl_job_wrapper(executor, context.as_ref(), job)?
             }
-            super::executor_mview::AlterMaterializedViewStep::Refresh { job, start_with, next, sql_mode, mview_id } => {
+            super::executor_mview::AlterMaterializedViewStep::Refresh {
+                job,
+                start_with,
+                next,
+                sql_mode,
+                mview_id,
+            } => {
                 let report = do_ddl_job_wrapper(executor, context.as_ref(), job)?;
                 let (next_unix_seconds, should_update) =
                     tidb_ddl_build::materialized_view::derive_materialized_schedule_next_unix_seconds(
@@ -516,8 +596,14 @@ pub(super) fn alter_materialized_view<S: StoreClient>(
     }
     let mut report = last.expect("a statement has at least one action");
     match &mut report {
-        ClusterDdlReport::Applied { warnings: report_warnings, .. }
-        | ClusterDdlReport::AlreadySatisfied { warnings: report_warnings, .. } => report_warnings.extend(warnings),
+        ClusterDdlReport::Applied {
+            warnings: report_warnings,
+            ..
+        }
+        | ClusterDdlReport::AlreadySatisfied {
+            warnings: report_warnings,
+            ..
+        } => report_warnings.extend(warnings),
     }
     Ok(report)
 }
@@ -531,8 +617,10 @@ pub fn submit_create_materialized_view_log<E: ExecutorStore>(
     context: &dyn DdlSessionContext,
 ) -> Result<(ClusterDdlReport, String, String), SqlQueryError> {
     let catalog = executor.latest_schema();
-    let (job, schema) = super::executor_mview::create_materialized_view_log_job(&catalog, stmt, current_db, context)
-        .map_err(mysql_query_error)?;
+    let (job, schema) = super::executor_mview::create_materialized_view_log_job(
+        &catalog, stmt, current_db, context,
+    )
+    .map_err(mysql_query_error)?;
     let name = job.job.table_name.to_string();
     let report = do_ddl_job_wrapper(executor, context, job)?;
     Ok((report, schema, name))
@@ -657,7 +745,12 @@ fn after_create_tables<S: StoreClient>(
         let table = table.read().clone();
         if executor.scheduler.start_mode != crate::StartMode::Br {
             if let Some(regions) = regions.as_ref() {
-                crate::pre_split::pre_split_and_scatter(regions.as_ref(), &table, &scatter_scope, &context.session_zone());
+                crate::pre_split::pre_split_and_scatter(
+                    regions.as_ref(),
+                    &table,
+                    &scatter_scope,
+                    &context.session_zone(),
+                );
             }
         } else {
             let store = tidb_store_driver_txn::meta_txn::MetaStore::new(
@@ -877,7 +970,10 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
                 let report = self.deliver_job_and_wait(context, *spec);
                 // Go `ReorganizePartitions`, after its `doDDLJob2`.
                 if action == tidb_model::ActionType::ACTION_REORGANIZE_PARTITION {
-                    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterReorganizePartition", &mut ());
+                    tidb_failpoint::inject_call(
+                        "github.com/pingcap/tidb/pkg/ddl/afterReorganizePartition",
+                        &mut (),
+                    );
                 }
                 let mut report = report?;
                 let (ClusterDdlReport::Applied { warnings, .. }
@@ -911,16 +1007,20 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
         table: &tidb_model::TableInfo,
         column_id: i64,
     ) -> Result<bool, DdlPlanError> {
-        KvTableIndexBackfiller::new(&self.scheduler.row_ids, &self.scheduler.session_pool, &self.scheduler.schema_ver)
-            .with_region_store(self.scheduler.region_store.get().cloned())
-            .with_start_mode(self.scheduler.start_mode)
-            .has_null_value(schema, table, column_id)
-            .map_err(|error| {
-                DdlPlanError::from_mysql_error(
-                    tidb_terror::MysqlError::from_parts(error.code, error.state, error.message)
-                        .with_identity_opt(error.identity),
-                )
-            })
+        KvTableIndexBackfiller::new(
+            &self.scheduler.row_ids,
+            &self.scheduler.session_pool,
+            &self.scheduler.schema_ver,
+        )
+        .with_region_store(self.scheduler.region_store.get().cloned())
+        .with_start_mode(self.scheduler.start_mode)
+        .has_null_value(schema, table, column_id)
+        .map_err(|error| {
+            DdlPlanError::from_mysql_error(
+                tidb_terror::MysqlError::from_parts(error.code, error.state, error.message)
+                    .with_identity_opt(error.identity),
+            )
+        })
     }
 
     fn uuid(&self) -> &str {
@@ -1892,15 +1992,14 @@ pub fn create_masking_policy<E: ExecutorStore>(
     context: &dyn DdlSessionContext,
 ) -> Result<ClusterDdlReport, SqlQueryError> {
     let catalog = executor.latest_schema();
-    let Some(job) =
-        super::executor_masking::create_masking_policy_job(
-            &catalog,
-            executor.sess_pool(),
-            stmt,
-            current_db,
-            context,
-        )
-            .map_err(mysql_query_error)?
+    let Some(job) = super::executor_masking::create_masking_policy_job(
+        &catalog,
+        executor.sess_pool(),
+        stmt,
+        current_db,
+        context,
+    )
+    .map_err(mysql_query_error)?
     else {
         return Ok(ClusterDdlReport::AlreadySatisfied {
             detail: "the masking policy exists".into(),
@@ -1953,7 +2052,10 @@ pub fn capture_ddl_job_for_test<R>(run: impl FnOnce() -> R) -> (R, Option<crate:
 /// Go `DoDDLJobWrapper` (3189a0ef128): the submitting session's week mode,
 /// for DDL replay consumers, which apply it before replaying the unchanged
 /// `job.Query`.
-fn add_default_week_format(spec: &mut tidb_ddl_jobsubmit::JobSpec, context: &dyn DdlSessionContext) {
+fn add_default_week_format(
+    spec: &mut tidb_ddl_jobsubmit::JobSpec,
+    context: &dyn DdlSessionContext,
+) {
     let job = &mut spec.job;
     if job.session_vars.is_none() {
         job.session_vars = Some(tidb_model::GoShared::new(std::collections::BTreeMap::new()));
@@ -1968,7 +2070,10 @@ fn add_default_week_format(spec: &mut tidb_ddl_jobsubmit::JobSpec, context: &dyn
 /// wait behind a read-only transition after its SQL passed preprocessing,
 /// so the submitter's bypass decision is persisted for the owner, which
 /// rechecks the job's exclusive databases before its first step.
-fn mark_check_schema_read_only(spec: &mut tidb_ddl_jobsubmit::JobSpec, context: &dyn DdlSessionContext) {
+fn mark_check_schema_read_only(
+    spec: &mut tidb_ddl_jobsubmit::JobSpec,
+    context: &dyn DdlSessionContext,
+) {
     use tidb_model::ActionType;
     let job = &mut spec.job;
     job.check_schema_read_only = !matches!(
@@ -1979,11 +2084,15 @@ fn mark_check_schema_read_only(spec: &mut tidb_ddl_jobsubmit::JobSpec, context: 
             | ActionType::ACTION_UNLOCK_TABLE
     ) && !context.has_explicit_replica_writer_admin();
     if job.check_schema_read_only {
-        job.check_schema_read_only = job.get_involving_schema_info().snapshot().iter().any(|target| {
-            target.mode == tidb_model::InvolvingSchemaInfoMode::EXCLUSIVE
-                && target.database.to_string() != tidb_model::job::INVOLVING_NONE
-                && !context.can_write_read_only_schema(&target.database.to_string())
-        });
+        job.check_schema_read_only =
+            job.get_involving_schema_info()
+                .snapshot()
+                .iter()
+                .any(|target| {
+                    target.mode == tidb_model::InvolvingSchemaInfoMode::EXCLUSIVE
+                        && target.database.to_string() != tidb_model::job::INVOLVING_NONE
+                        && !context.can_write_read_only_schema(&target.database.to_string())
+                });
     }
     if job.type_ == ActionType::ACTION_ALTER_TABLE_MODE {
         if let tidb_model::JobArgsValue::AlterTableMode(Some(args)) = &spec.args {

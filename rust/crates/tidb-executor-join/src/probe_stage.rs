@@ -17,13 +17,13 @@
 //! The parent owns child Open/Close and the built table until this stage closes.
 
 use std::collections::VecDeque;
-use std::sync::mpsc::Receiver as CompletionReceiver;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver as CompletionReceiver;
 use std::sync::Arc;
 
-use tidb_goruntime::goroutine::GiveBack;
 use crossbeam_channel::{bounded, select_biased, Receiver, Sender, TryRecvError, TrySendError};
 use tidb_chunk::chunk::Chunk;
+use tidb_goruntime::goroutine::GiveBack;
 
 use super::probe_worker::{ProbeWorkerEvent, ProbeWorkerV2};
 use super::HashJoinV2Exec;
@@ -89,7 +89,10 @@ pub struct ProbeStage {
     memory: StatementMemory,
     collisions: u64,
     /// Go `HashJoinCtxV2.stats` and `fetchAndProbeHashTable`'s `start`.
-    stats: Option<(super::stats::SharedHashJoinRuntimeStatsV2, std::time::Instant)>,
+    stats: Option<(
+        super::stats::SharedHashJoinRuntimeStatsV2,
+        std::time::Instant,
+    )>,
 }
 
 impl ProbeStage {
@@ -260,8 +263,9 @@ impl ProbeStage {
             requests: Some(requests_tx),
             completion: completion_rx,
         });
-        tidb_goruntime::goroutine::go(move || fetcher.run(held))
-            .map_err(|error| ExecError::internal(format!("hash join probe fetcher creation failure: {error}")))?;
+        tidb_goruntime::goroutine::go(move || fetcher.run(held)).map_err(|error| {
+            ExecError::internal(format!("hash join probe fetcher creation failure: {error}"))
+        })?;
         Ok(stage)
     }
 
@@ -317,7 +321,8 @@ impl ProbeStage {
         if self.finished {
             return Ok(());
         }
-        let result = tidb_driver_error::panic_recovery::recover_worker_panic(|| self.next_inner(output));
+        let result =
+            tidb_driver_error::panic_recovery::recover_worker_panic(|| self.next_inner(output));
         if result.is_err() {
             // Preserve the original error; Close only drains and joins workers.
             let _ = self.close();
@@ -491,8 +496,9 @@ impl ProbeFetcher {
     /// `handleProbeSideFetcherPanic` at its exit.
     fn run(self, mut held: GiveBack<Box<dyn Executor>>) {
         let source = held.get_mut().as_mut();
-        let result =
-            tidb_driver_error::panic_recovery::recover_worker_panic(|| self.fetch_probe_side_chunks(source));
+        let result = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
+            self.fetch_probe_side_chunks(source)
+        });
         match result {
             Ok(true) => self.report_done(),
             Ok(false) => {}

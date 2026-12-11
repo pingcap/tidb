@@ -26,16 +26,16 @@
 use crate::StatsStmtCtx as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use tidb_datatype::Datum;
-use tidb_kv::region_map::RegionStore;
-use crate::SessionExtendedInfoSchema;
 use crate::DriverError;
+use crate::SessionExtendedInfoSchema;
+use tidb_datatype::Datum;
 use tidb_hack::{GoCaseCompare, GoToLower};
-use tidb_planner_core_operator_logicalop::mem_table::QueryTimeRange;
+use tidb_kv::region_map::RegionStore;
 use tidb_planner::memtable_predicate_extractor::{
     HotRegionsHistoryTableExtractor, MetricSummaryTableExtractor, TableStorageStatsExtractor,
     TiKVRegionStatusExtractor, TikvRegionPeersExtractor,
 };
+use tidb_planner_core_operator_logicalop::mem_table::QueryTimeRange;
 use tikv_client::pd_http;
 
 use crate::infoschema_reader::{PrivMask, SchemaVisibility};
@@ -317,9 +317,7 @@ impl ShowPlacementLabelsResultBuilder {
 /// `LABEL` cells directly (the internal session is never SEM-redacted, and
 /// the builder's sets make `DISTINCT` moot). A failure is the retriever's
 /// error text.
-pub fn fetch_show_placement_labels(
-    store: &dyn RegionStore,
-) -> Result<Vec<Vec<Datum>>, String> {
+pub fn fetch_show_placement_labels(store: &dyn RegionStore) -> Result<Vec<Vec<Datum>>, String> {
     let client = store_helper::try_get_pdhttp_client(store)
         .ok_or_else(|| PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
     let stores_stat = store_helper::block_on_pd(client.get_stores())?;
@@ -719,7 +717,10 @@ pub fn tidb_hot_regions_history_rows(
             break;
         };
         if let Some(his_hot_region) = results[min_index].pop_front() {
-            final_rows.extend(get_hot_region_row_with_schema_info(&his_hot_region, &tables));
+            final_rows.extend(get_hot_region_row_with_schema_info(
+                &his_hot_region,
+                &tables,
+            ));
         }
         if results[min_index].is_empty() {
             results.remove(min_index);
@@ -1239,12 +1240,15 @@ mod tests {
 pub fn table_storage_statistics_catalog_of(
     mut scratch: crate::SessionExtendedInfoSchema,
     stats_handle: &tidb_stats_handle::StatsHandle,
-    table_storage_stats: Option<&dyn tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider>,
+    table_storage_stats: Option<
+        &dyn tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider,
+    >,
     need_col_length: bool,
 ) -> Result<crate::SessionExtendedInfoSchema, DriverError> {
     let estimates = match table_storage_stats {
         Some(provider) => {
-            let physical_ids = tidb_stats_handle_storage::table_size_stats::physical_table_ids(&scratch);
+            let physical_ids =
+                tidb_stats_handle_storage::table_size_stats::physical_table_ids(&scratch);
             match provider.load_table_row_stats(&physical_ids, need_col_length) {
                 Ok(row_stats) => {
                     tidb_stats_handle_storage::table_size_stats::table_storage_estimates_from_row_stats(
@@ -1266,7 +1270,9 @@ pub fn table_storage_statistics_catalog_of(
         // The in-process store is its own statistics handle: Go's
         // `TableRowStatsCache` reads `stats_meta` and the column
         // histograms, which here are the catalog's table statistics.
-        None => tidb_stats_handle::table_size_stats::table_storage_estimates(&scratch, stats_handle),
+        None => {
+            tidb_stats_handle::table_size_stats::table_storage_estimates(&scratch, stats_handle)
+        }
     };
     for estimate in estimates {
         scratch.set_table_storage_statistics(
@@ -1284,13 +1290,19 @@ pub fn table_storage_statistics_catalog_of(
 /// statement was built with and a snapshot of what the viewer may see.
 pub struct InformationSchemaRetriever {
     visibility: SchemaVisibility,
-    table_storage_stats: Option<std::sync::Arc<dyn tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider>>,
+    table_storage_stats: Option<
+        std::sync::Arc<dyn tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider>,
+    >,
 }
 
 impl InformationSchemaRetriever {
     pub fn new(
         visibility: SchemaVisibility,
-        table_storage_stats: Option<std::sync::Arc<dyn tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider>>,
+        table_storage_stats: Option<
+            std::sync::Arc<
+                dyn tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider,
+            >,
+        >,
     ) -> Self {
         Self {
             visibility,
@@ -1330,8 +1342,10 @@ impl crate::mem_table_retrieval::MemTableRetriever for InformationSchemaRetrieve
         } else {
             catalog
         };
-        Ok(crate::infoschema_reader::table_rows(&read.table_name, catalog, &self.visibility, ctx)
-            .unwrap_or_default())
+        Ok(
+            crate::infoschema_reader::table_rows(&read.table_name, catalog, &self.visibility, ctx)
+                .unwrap_or_default(),
+        )
     }
 }
 
@@ -1434,7 +1448,9 @@ impl crate::mem_table_retrieval::MemTableRetriever for CatalogTablesRetriever {
 /// Go table IDs (`perfschema.tableIDMap`) have no port here. Its IDs lie
 /// between the other two memory schemas' and hold no keys, so no region
 /// boundary falls among them.
-pub fn all_schemas(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> Vec<store_helper::HelperSchema> {
+pub fn all_schemas(
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+) -> Vec<store_helper::HelperSchema> {
     let mut stored = catalog
         .database_names()
         .into_iter()
@@ -1457,12 +1473,12 @@ pub fn all_schemas(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> Vec<
                         .read()
                         .get_partition_info()
                         .map(|pi| {
-                            pi.read()
-                                .definitions
-                                .map_visible(|definition| store_helper::HelperPartition {
+                            pi.read().definitions.map_visible(|definition| {
+                                store_helper::HelperPartition {
                                     id: definition.id,
                                     name: definition.name.original().to_owned(),
-                                })
+                                }
+                            })
                         })
                         .unwrap_or_default(),
                     indices: table
@@ -1511,7 +1527,8 @@ pub fn all_schemas(catalog: &tidb_infoschema::SessionExtendedInfoSchema) -> Vec<
         .unwrap_or_default()
         .into_iter()
         .filter_map(|name| {
-            tidb_infoschema::infoschema_meta::memory_table_id(&name).map(|id| memory_table(id, &name))
+            tidb_infoschema::infoschema_meta::memory_table_id(&name)
+                .map(|id| memory_table(id, &name))
         })
         .collect::<Vec<_>>();
     if !information_schema.is_empty() {

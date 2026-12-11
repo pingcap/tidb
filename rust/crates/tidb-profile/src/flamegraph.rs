@@ -28,7 +28,10 @@ pub(crate) struct FlamegraphNode {
 impl FlamegraphNode {
     /// Go `newFlamegraphNode`.
     pub(crate) fn new() -> Self {
-        Self { children: HashMap::new(), cum_value: 0 }
+        Self {
+            children: HashMap::new(),
+            cum_value: 0,
+        }
     }
 
     /// Go `add`: the value from a sample into the flamegraph DAG. Called on
@@ -58,8 +61,11 @@ impl FlamegraphNode {
     /// Go `sortedChildren`: the children by cumulative value, descending,
     /// then location id.
     fn sorted_children(&self) -> Vec<(u64, &FlamegraphNode)> {
-        let mut children: Vec<(u64, &FlamegraphNode)> =
-            self.children.iter().map(|(loc_id, child)| (*loc_id, child)).collect();
+        let mut children: Vec<(u64, &FlamegraphNode)> = self
+            .children
+            .iter()
+            .map(|(loc_id, child)| (*loc_id, child))
+            .collect();
         children.sort_by(|i, j| j.1.cum_value.cmp(&i.1.cum_value).then(i.0.cmp(&j.0)));
         children
     }
@@ -81,7 +87,11 @@ impl<'a> FlamegraphCollector<'a> {
         Self {
             profile: p,
             locations: p.location.iter().map(|loc| (loc.id, loc)).collect(),
-            functions: p.function.iter().map(|function| (function.id, function)).collect(),
+            functions: p
+                .function
+                .iter()
+                .map(|function| (function.id, function))
+                .collect(),
             rows: Vec::new(),
             total: 0,
             root_child: 0,
@@ -102,8 +112,9 @@ impl<'a> FlamegraphCollector<'a> {
             return ("<unknown>".to_owned(), "<unknown>".to_owned());
         };
         let function = self.functions.get(&line.function_id);
-        let (name, filename) =
-            function.map_or(("", ""), |function| (self.string(function.name), self.string(function.filename)));
+        let (name, filename) = function.map_or(("", ""), |function| {
+            (self.string(function.name), self.string(function.filename))
+        });
         (name.to_owned(), format!("{filename}:{}", line.line))
     }
 
@@ -120,7 +131,8 @@ impl<'a> FlamegraphCollector<'a> {
         let (func_name, file_line) = self.location_name(loc_id);
         self.rows.push(vec![
             Datum::new_string_datum(
-                tidb_texttree::pretty_identifier(func_name.as_str(), indent, is_last_child).as_bytes(),
+                tidb_texttree::pretty_identifier(func_name.as_str(), indent, is_last_child)
+                    .as_bytes(),
             ),
             Datum::new_string_datum(percentage(node.cum_value, self.total)),
             Datum::new_string_datum(percentage(node.cum_value, parent_cum_value)),
@@ -165,12 +177,22 @@ impl<'a> FlamegraphCollector<'a> {
 
 /// Go `percentage`.
 pub(crate) fn percentage(value: i64, total: i64) -> String {
-    let ratio = if total != 0 { (value as f64 / total as f64).abs() * 100.0 } else { 0.0 };
+    let ratio = if total != 0 {
+        (value as f64 / total as f64).abs() * 100.0
+    } else {
+        0.0
+    };
     if (99.95..=100.05).contains(&ratio) {
         "100%".to_owned()
     } else if ratio >= 1.0 {
-        format!("{}%", tidb_goruntime::go_strconv::format_float(ratio, b'f', 2, 64))
+        format!(
+            "{}%",
+            tidb_goruntime::go_strconv::format_float(ratio, b'f', 2, 64)
+        )
     } else {
-        format!("{}%", tidb_goruntime::go_strconv::format_float(ratio, b'g', 2, 64))
+        format!(
+            "{}%",
+            tidb_goruntime::go_strconv::format_float(ratio, b'g', 2, 64)
+        )
     }
 }

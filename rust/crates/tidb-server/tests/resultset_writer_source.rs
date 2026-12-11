@@ -14,19 +14,14 @@
 
 #![allow(missing_docs)]
 
-use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use std::collections::VecDeque;
+use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 
-use tidb_datatype::{BinaryJSON, BinaryLiteral, CoreTime, Datum, Decimal, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType, VectorFloat32};
 use tidb_charset::Collation;
-use tidb_server::resultset::ResultSetOptions;
-use tidb_server_internal_column::TYPE_BIT;
-use tidb_server_internal_column::TYPE_ENUM;
-use tidb_server_internal_column::TYPE_JSON;
-use tidb_server_internal_column::TYPE_SET;
-use tidb_server_internal_column::TYPE_TIDB_VECTOR_FLOAT32;
-use tidb_server_internal_column::TYPE_VAR_STRING;
-use tidb_server_internal_dump::append_length_encoded_bytes;
+use tidb_datatype::{
+    BinaryJSON, BinaryLiteral, CoreTime, Datum, Decimal, MySqlDuration, MysqlEnum, MysqlSet, Time,
+    TimeType, VectorFloat32,
+};
 use tidb_format_textrow::TYPE_DATETIME;
 use tidb_format_textrow::TYPE_DOUBLE;
 use tidb_format_textrow::TYPE_DURATION;
@@ -38,8 +33,16 @@ use tidb_format_textrow::TYPE_NEW_DECIMAL;
 use tidb_format_textrow::TYPE_YEAR;
 use tidb_format_textrow::UNSIGNED_FLAG;
 use tidb_server::connection_resultset::write_connection_result_set_to_sink;
-use tidb_session::domain::resultset_source::ResultSetSource;
+use tidb_server::resultset::ResultSetOptions;
 use tidb_server::resultset_writer::{write_result_set, ResultSetSink, SinkWriteError};
+use tidb_server_internal_column::TYPE_BIT;
+use tidb_server_internal_column::TYPE_ENUM;
+use tidb_server_internal_column::TYPE_JSON;
+use tidb_server_internal_column::TYPE_SET;
+use tidb_server_internal_column::TYPE_TIDB_VECTOR_FLOAT32;
+use tidb_server_internal_column::TYPE_VAR_STRING;
+use tidb_server_internal_dump::append_length_encoded_bytes;
+use tidb_session::domain::resultset_source::ResultSetSource;
 
 #[derive(Default)]
 struct Source {
@@ -72,7 +75,9 @@ impl Source {
 }
 
 impl ResultSetSource for Source {
-    fn statement_status(&self) -> Option<tidb_session::domain::resultset_source::StatementStatus<'_>> {
+    fn statement_status(
+        &self,
+    ) -> Option<tidb_session::domain::resultset_source::StatementStatus<'_>> {
         self.live_status
             .then(|| tidb_session::domain::resultset_source::StatementStatus {
                 warnings: if self.log.contains(&"finish") { 7 } else { 3 },

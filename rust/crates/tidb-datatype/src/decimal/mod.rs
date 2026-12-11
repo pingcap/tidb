@@ -71,9 +71,10 @@ impl DecimalDigits {
     fn unsigned_coefficient(&self) -> Option<u128> {
         if self.0.len() < 20 {
             // Every 19-digit unsigned decimal fits in u64.
-            let value = self.0.iter().fold(0_u64, |value, &digit| {
-                value * 10 + u64::from(digit - b'0')
-            });
+            let value = self
+                .0
+                .iter()
+                .fold(0_u64, |value, &digit| value * 10 + u64::from(digit - b'0'));
             Some(u128::from(value))
         } else {
             self.as_str().parse().ok()
@@ -226,8 +227,8 @@ impl Decimal {
         while digits.len() > min_len && digits.as_bytes()[0] == b'0' {
             digits.remove(0);
         }
-        let negative =
-            negative && (preserve_zero_sign || digits.as_bytes().iter().any(|&digit| digit != b'0'));
+        let negative = negative
+            && (preserve_zero_sign || digits.as_bytes().iter().any(|&digit| digit != b'0'));
         Decimal {
             negative,
             digits,
@@ -266,7 +267,11 @@ impl Decimal {
         if digits.is_empty() {
             digits.push(b'0');
         }
-        Self::new(negative, DecimalDigits::from_ascii(digits), fraction.len() as u32)
+        Self::new(
+            negative,
+            DecimalDigits::from_ascii(digits),
+            fraction.len() as u32,
+        )
     }
 
     /// Builds an exact decimal from a signed base-10 coefficient and scale.
@@ -318,7 +323,7 @@ impl Decimal {
         &self,
         cell: &[u8; crate::mydecimal::MYDECIMAL_STRUCT_SIZE],
     ) -> Result<Ordering, &'static str> {
-        use crate::mydecimal::{MAX_WORD_BUF_LEN, parse_decimal_group};
+        use crate::mydecimal::{parse_decimal_group, MAX_WORD_BUF_LEN};
 
         if self.storage_scale == self.scale {
             let digits = self.digits.as_bytes();
@@ -328,7 +333,9 @@ impl Decimal {
                 && integer_len == usize::from(cell[0])
                 && digits[0] != b'0'
                 && integer_len.div_ceil(9) + scale.div_ceil(9) <= MAX_WORD_BUF_LEN
-                && digits.iter().fold(true, |valid, digit| valid & digit.is_ascii_digit())
+                && digits
+                    .iter()
+                    .fold(true, |valid, digit| valid & digit.is_ascii_digit())
             {
                 let leading = (integer_len - 1) % 9 + 1;
                 let word = parse_decimal_group(&digits[..leading]);
@@ -528,7 +535,11 @@ impl Decimal {
     /// Promotes an integer to a decimal of scale 0, for mixed `int op decimal`
     /// arithmetic/comparison (MySQL's implicit promotion rule).
     pub fn from_int(i: i64) -> Self {
-        Decimal::new(i < 0, DecimalDigits::from_unsigned(u128::from(i.unsigned_abs())), 0)
+        Decimal::new(
+            i < 0,
+            DecimalDigits::from_unsigned(u128::from(i.unsigned_abs())),
+            0,
+        )
     }
 
     /// Promotes an unsigned integer to a decimal of scale 0. This must not
@@ -1264,7 +1275,10 @@ impl Decimal {
         let left = scaled_big_uint(&self.digits, left_shift);
         let right = scaled_big_uint(&other.digits, right_shift);
         let (quotient, remainder) = left.div_rem(&right);
-        (quotient.to_str_radix(10).into(), remainder.to_str_radix(10).into())
+        (
+            quotient.to_str_radix(10).into(),
+            remainder.to_str_radix(10).into(),
+        )
     }
 
     /// Source `DecimalDiv`: retain the whole base-1e9 fraction words produced
@@ -1543,9 +1557,11 @@ impl Decimal {
             // For this width, both integers are exactly representable. Go's
             // short conversion rounds back to the same integer coefficient
             // before dividing it by the power of ten.
-            let coefficient = self.digits.0.iter().fold(0_u64, |value, &digit| {
-                value * 10 + u64::from(digit - b'0')
-            });
+            let coefficient = self
+                .digits
+                .0
+                .iter()
+                .fold(0_u64, |value, &digit| value * 10 + u64::from(digit - b'0'));
             let magnitude = coefficient as f64 / POWERS_OF_TEN[self.scale as usize];
             return if self.negative { -magnitude } else { magnitude };
         }
@@ -1703,7 +1719,10 @@ impl Decimal {
         // Go `MyDecimal.Round`: `int(d.digitsInt)+frac < 0` is the zero
         // decimal at once. Without it a huge negative scale (`ROUND(d,
         // -8385959)`) would build millions of zero digits.
-        let int_len = self.digits.len().saturating_sub(self.storage_scale as usize);
+        let int_len = self
+            .digits
+            .len()
+            .saturating_sub(self.storage_scale as usize);
         let significant_int = self.digits[..int_len].trim_start_matches('0').len().max(1);
         if (significant_int as i64) + i64::from(target_scale) < 0 {
             return Decimal::new(false, "0".to_owned(), 0);
@@ -1840,7 +1859,12 @@ impl Ord for Decimal {
                 .cmp(&other_digits.len())
                 .then_with(|| digits.cmp(other_digits))
         } else {
-            cmp_magnitude(digits, self.storage_scale, other_digits, other.storage_scale)
+            cmp_magnitude(
+                digits,
+                self.storage_scale,
+                other_digits,
+                other.storage_scale,
+            )
         };
         if self.negative {
             mag_cmp.reverse()

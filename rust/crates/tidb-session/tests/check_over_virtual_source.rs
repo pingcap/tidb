@@ -27,8 +27,14 @@ fn check_follows_the_virtual_value() {
         .run("insert into t (a) values (60)")
         .expect_err("the virtual 120 violates the CHECK");
     assert!(
-        error.to_string().contains("Check constraint 't_chk_1' is violated."),
+        error
+            .to_string()
+            .contains("Check constraint 't_chk_1' is violated."),
         "{error}"
     );
-    assert_eq!(rows(&mut session, "select a, b from t"), "40|80", "nothing stored");
+    assert_eq!(
+        rows(&mut session, "select a, b from t"),
+        "40|80",
+        "nothing stored"
+    );
 }

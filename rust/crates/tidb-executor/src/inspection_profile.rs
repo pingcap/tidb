@@ -126,7 +126,11 @@ struct MetricNode {
 impl MetricNode {
     /// Go `metricNode.getName`.
     fn get_name(&self, label: &str) -> String {
-        let name = if self.name.is_empty() { self.table } else { self.name };
+        let name = if self.name.is_empty() {
+            self.table
+        } else {
+            self.name
+        };
         if label.is_empty() {
             name.to_owned()
         } else {
@@ -156,7 +160,10 @@ impl ProfileTime {
             text.push_str(fraction.trim_end_matches('0'));
         }
         let offset = self.time.format("%z").to_string();
-        let zone = self.zone_abbreviation.clone().unwrap_or_else(|| offset.clone());
+        let zone = self
+            .zone_abbreviation
+            .clone()
+            .unwrap_or_else(|| offset.clone());
         format!("{text} {offset} {zone}")
     }
 }
@@ -256,7 +263,9 @@ impl<'a> ProfileBuilder<'a> {
             MetricValueType::Cnt => "total_count",
             MetricValueType::Sum => "total_time",
         };
-        let duration = (self.end.time - self.start.time).num_nanoseconds().unwrap_or(i64::MAX);
+        let duration = (self.end.time - self.start.time)
+            .num_nanoseconds()
+            .unwrap_or(i64::MAX);
         let _ = writeln!(self.buf, r#"digraph "tidb_profile" {{"#);
         let _ = writeln!(self.buf, r##"node [style=filled fillcolor="#f8f8f8"]"##);
         let _ = writeln!(
@@ -371,10 +380,14 @@ impl<'a> ProfileBuilder<'a> {
 
         // 1. Get total count value.
         let mut total_count = 0.0;
-        self.query_rows_by_label(n, &query_for("total_count", "sum", &query_condition), |node, label, v| {
-            total_count += v;
-            node.label_value.entry(label).or_default().count = v as i64;
-        })?;
+        self.query_rows_by_label(
+            n,
+            &query_for("total_count", "sum", &query_condition),
+            |node, label, v| {
+                total_count += v;
+                node.label_value.entry(label).or_default().count = v as i64;
+            },
+        )?;
         // Return early if the metric doesn't has value
         if total_count as i64 == 0 {
             return Ok(());
@@ -383,13 +396,17 @@ impl<'a> ProfileBuilder<'a> {
 
         // 2. Get total sum time.
         let mut total_sum = 0.0;
-        self.query_rows_by_label(n, &query_for("total_time", "sum", &query_condition), |node, label, mut v| {
-            if node.unit != 0 {
-                v /= node.unit as f64;
-            }
-            total_sum += v;
-            node.label_value.entry(label).or_default().sum = v;
-        })?;
+        self.query_rows_by_label(
+            n,
+            &query_for("total_time", "sum", &query_condition),
+            |node, label, mut v| {
+                if node.unit != 0 {
+                    v /= node.unit as f64;
+                }
+                total_sum += v;
+                node.label_value.entry(label).or_default().sum = v;
+            },
+        )?;
         self.nodes[n].value.sum = total_sum;
 
         // 3. Get quantile value.
@@ -406,20 +423,31 @@ impl<'a> ProfileBuilder<'a> {
             let condition = format!("{query_condition} and quantile={text}");
             let mut total_value = 0.0;
             let mut cnt = 0;
-            self.query_rows_by_label(n, &query_for("duration", "avg", &condition), |node, label, mut v| {
-                if node.unit != 0 {
-                    v /= node.unit as f64;
-                }
-                total_value += v;
-                cnt += 1;
-                set_quantile_value(node.label_value.entry(label).or_default(), quantile, v);
-            })?;
-            set_quantile_value(&mut self.nodes[n].value, quantile, total_value / f64::from(cnt));
+            self.query_rows_by_label(
+                n,
+                &query_for("duration", "avg", &condition),
+                |node, label, mut v| {
+                    if node.unit != 0 {
+                        v /= node.unit as f64;
+                    }
+                    total_value += v;
+                    cnt += 1;
+                    set_quantile_value(node.label_value.entry(label).or_default(), quantile, v);
+                },
+            )?;
+            set_quantile_value(
+                &mut self.nodes[n].value,
+                quantile,
+                total_value / f64::from(cnt),
+            );
         }
 
         // 4. Add metric comment.
         let node = &mut self.nodes[n];
-        if let Some(def) = tidb_infoschema::metric_table_def::get_metric_table_def(&format!("{}_total_time", node.table)) {
+        if let Some(def) = tidb_infoschema::metric_table_def::get_metric_table_def(&format!(
+            "{}_total_time",
+            node.table
+        )) {
             node.value.comment = def.comment.to_owned();
             let labels = node.label.join(",");
             for (label, value) in &mut node.label_value {
@@ -461,7 +489,11 @@ impl<'a> ProfileBuilder<'a> {
         if self.ignore_fraction(child_value, self.total_value) {
             return;
         }
-        let style = if self.nodes[child].is_part_of_parent { "dotted" } else { "" };
+        let style = if self.nodes[child].is_part_of_parent {
+            "dotted"
+        } else {
+            ""
+        };
         let value = child_value.get_value(self.value_tp);
         let child_name = self.nodes[child].get_name("");
         if self.nodes[parent].label.is_empty() {
@@ -506,7 +538,10 @@ impl<'a> ProfileBuilder<'a> {
                 let v_str = self.format_value_by_tp(v);
                 let label_name = self.nodes[n].get_name(&label);
                 self.add_edge(&name, &label_name, &format!(" {v_str}"), "", v);
-                let label_value = format!("{label_name}\n {v_str} ({:.2}%)", v * 100.0 / self.total_value);
+                let label_value = format!(
+                    "{label_name}\n {v_str} ({:.2}%)",
+                    v * 100.0 / self.total_value
+                );
                 self.add_node_def(&label_name, &label_value, &value.get_comment(), v, v);
             }
             weight = self_cost / 2.0;
@@ -526,7 +561,14 @@ impl<'a> ProfileBuilder<'a> {
     }
 
     /// Go `addNodeDef`.
-    fn add_node_def(&mut self, name: &str, label_value: &str, comment: &str, font_weight: f64, color_weight: f64) {
+    fn add_node_def(
+        &mut self,
+        name: &str,
+        label_value: &str,
+        comment: &str,
+        font_weight: f64,
+        color_weight: f64,
+    ) {
         let (base_font_size, max_font_size, max_font_growth) = (5_i64, 64_i64, 18.0_f64);
         let font_size = (base_font_size
             + (max_font_growth * (font_weight.abs() / self.total_value).sqrt()).ceil() as i64)
@@ -585,7 +627,11 @@ impl<'a> ProfileBuilder<'a> {
 
     /// Go `genTiDBGCTree`.
     fn gen_tidb_gc_tree(&mut self) -> usize {
-        let kv_request = self.node(MetricNode { table: "tidb_kv_request", is_part_of_parent: true, ..MetricNode::default() });
+        let kv_request = self.node(MetricNode {
+            table: "tidb_kv_request",
+            is_part_of_parent: true,
+            ..MetricNode::default()
+        });
         self.node(MetricNode {
             table: "tidb_gc",
             is_part_of_parent: true,
@@ -597,8 +643,15 @@ impl<'a> ProfileBuilder<'a> {
 
     /// Go `genTiDBQueryTree`.
     fn gen_tidb_query_tree(&mut self) -> usize {
-        let leaf = |table: &'static str| MetricNode { table, ..MetricNode::default() };
-        let batch_client_wait = self.node(MetricNode { table: "tidb_batch_client_wait", unit: 1_000_000_000, ..MetricNode::default() });
+        let leaf = |table: &'static str| MetricNode {
+            table,
+            ..MetricNode::default()
+        };
+        let batch_client_wait = self.node(MetricNode {
+            table: "tidb_batch_client_wait",
+            unit: 1_000_000_000,
+            ..MetricNode::default()
+        });
         let batch_client_wait_conn = self.node(leaf("tidb_batch_client_wait_conn"));
         let batch_client_unavailable = self.node(leaf("tidb_batch_client_unavailable"));
         let pd_client_cmd = self.node(MetricNode {
@@ -613,7 +666,11 @@ impl<'a> ProfileBuilder<'a> {
             ..MetricNode::default()
         });
         let cop_handle = self.node(leaf("tikv_cop_handle"));
-        let cop_request = self.node(MetricNode { table: "tikv_cop_request", children: vec![cop_wait, cop_handle], ..MetricNode::default() });
+        let cop_request = self.node(MetricNode {
+            table: "tikv_cop_request",
+            children: vec![cop_wait, cop_handle],
+            ..MetricNode::default()
+        });
         let latch_wait = self.node(leaf("tikv_scheduler_latch_wait"));
         let processing_read = self.node(leaf("tikv_scheduler_processing_read"));
         let snapshot = self.node(MetricNode {
@@ -624,7 +681,11 @@ impl<'a> ProfileBuilder<'a> {
         });
         let propose_wait = self.node(leaf("tikv_raftstore_propose_wait"));
         let append_log = self.node(leaf("tikv_raftstore_append_log"));
-        let raft_process = self.node(MetricNode { table: "tikv_raftstore_process", children: vec![append_log], ..MetricNode::default() });
+        let raft_process = self.node(MetricNode {
+            table: "tikv_raftstore_process",
+            children: vec![append_log],
+            ..MetricNode::default()
+        });
         let commit_log = self.node(leaf("tikv_raftstore_commit_log"));
         let apply_wait = self.node(leaf("tikv_raftstore_apply_wait"));
         let apply_log = self.node(leaf("tikv_raftstore_apply_log"));
@@ -632,16 +693,30 @@ impl<'a> ProfileBuilder<'a> {
             table: "tikv_storage_async_request",
             name: "tikv_storage_async_request.write",
             condition: "type='write'",
-            children: vec![propose_wait, raft_process, commit_log, apply_wait, apply_log],
+            children: vec![
+                propose_wait,
+                raft_process,
+                commit_log,
+                apply_wait,
+                apply_log,
+            ],
             ..MetricNode::default()
         });
-        let async_request = self.node(MetricNode { table: "tikv_storage_async_request", children: vec![snapshot, write], ..MetricNode::default() });
+        let async_request = self.node(MetricNode {
+            table: "tikv_storage_async_request",
+            children: vec![snapshot, write],
+            ..MetricNode::default()
+        });
         let scheduler_command = self.node(MetricNode {
             table: "tikv_scheduler_command",
             children: vec![latch_wait, processing_read, async_request],
             ..MetricNode::default()
         });
-        let gc_tasks = self.node(MetricNode { table: "tikv_gc_tasks", label: &["task"], ..MetricNode::default() });
+        let gc_tasks = self.node(MetricNode {
+            table: "tikv_gc_tasks",
+            label: &["task"],
+            ..MetricNode::default()
+        });
         let grpc_message = self.node(MetricNode {
             table: "tikv_grpc_message",
             children: vec![cop_request, scheduler_command, gc_tasks],
@@ -651,7 +726,13 @@ impl<'a> ProfileBuilder<'a> {
             table: "tidb_kv_request",
             is_part_of_parent: true,
             label: &["type"],
-            children: vec![batch_client_wait, batch_client_wait_conn, batch_client_unavailable, pd_client_cmd, grpc_message],
+            children: vec![
+                batch_client_wait,
+                batch_client_wait_conn,
+                batch_client_unavailable,
+                pd_client_cmd,
+                grpc_message,
+            ],
             ..MetricNode::default()
         });
         let ddl_children = [
@@ -663,18 +744,38 @@ impl<'a> ProfileBuilder<'a> {
         ]
         .map(|table| self.node(leaf(table)))
         .to_vec();
-        let ddl_worker = self.node(MetricNode { table: "tidb_ddl_worker", label: &["type"], children: ddl_children, ..MetricNode::default() });
-        let ddl_time = self.node(MetricNode { table: "tidb_ddl", label: &["type"], children: vec![ddl_worker], ..MetricNode::default() });
+        let ddl_worker = self.node(MetricNode {
+            table: "tidb_ddl_worker",
+            label: &["type"],
+            children: ddl_children,
+            ..MetricNode::default()
+        });
+        let ddl_time = self.node(MetricNode {
+            table: "tidb_ddl",
+            label: &["type"],
+            children: vec![ddl_worker],
+            ..MetricNode::default()
+        });
         let start_tso_wait = self.node(leaf("pd_start_tso_wait"));
         let auto_id_request = self.node(leaf("tidb_auto_id_request"));
-        let cop_backoff = self.node(MetricNode { table: "tidb_kv_backoff", label: &["type"], is_part_of_parent: true, ..MetricNode::default() });
+        let cop_backoff = self.node(MetricNode {
+            table: "tidb_kv_backoff",
+            label: &["type"],
+            is_part_of_parent: true,
+            ..MetricNode::default()
+        });
         let cop = self.node(MetricNode {
             table: "tidb_cop",
             is_part_of_parent: true,
             children: vec![cop_backoff, tidb_kv_request],
             ..MetricNode::default()
         });
-        let txn_backoff = self.node(MetricNode { table: "tidb_kv_backoff", label: &["type"], is_part_of_parent: true, ..MetricNode::default() });
+        let txn_backoff = self.node(MetricNode {
+            table: "tidb_kv_backoff",
+            label: &["type"],
+            is_part_of_parent: true,
+            ..MetricNode::default()
+        });
         let txn_cmd = self.node(MetricNode {
             table: "tidb_txn_cmd",
             label: &["type"],
@@ -686,7 +787,11 @@ impl<'a> ProfileBuilder<'a> {
             children: vec![start_tso_wait, auto_id_request, cop, txn_cmd, ddl_time],
             ..MetricNode::default()
         });
-        let get_token = self.node(MetricNode { table: "tidb_get_token", unit: 1_000_000, ..MetricNode::default() });
+        let get_token = self.node(MetricNode {
+            table: "tidb_get_token",
+            unit: 1_000_000,
+            ..MetricNode::default()
+        });
         let parse = self.node(leaf("tidb_parse"));
         let compile = self.node(leaf("tidb_compile"));
         self.node(MetricNode {
@@ -735,7 +840,12 @@ fn dot_color(score: f64, is_background: bool) -> String {
     };
     let b = value * (1.0 - saturation);
     // Go's `uint8(f)` truncates toward zero.
-    format!("#{:02x}{:02x}{:02x}", (r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        (r * 255.0) as u8,
+        (g * 255.0) as u8,
+        (b * 255.0) as u8
+    )
 }
 
 #[cfg(test)]
@@ -772,7 +882,13 @@ mod tests {
             ProfileBuilder::new(&exec, at("2026-11-05T00:00:00Z"), at("2026-11-05T00:10:00Z"), "max").err(),
             Some("unknown metric profile type: max, expect value should be one of 'sum', 'avg' or 'count'".to_owned())
         );
-        let mut pb = ProfileBuilder::new(&exec, at("2026-11-05T00:00:00Z"), at("2026-11-05T00:10:00Z"), "").unwrap();
+        let mut pb = ProfileBuilder::new(
+            &exec,
+            at("2026-11-05T00:00:00Z"),
+            at("2026-11-05T00:10:00Z"),
+            "",
+        )
+        .unwrap();
         pb.collect().unwrap();
         let dot = String::from_utf8(pb.build()).unwrap();
         assert!(dot.starts_with("digraph \"tidb_profile\" {\n"), "{dot}");
@@ -803,15 +919,30 @@ mod tests {
                 Vec::new()
             })
         };
-        let mut pb = ProfileBuilder::new(&exec, at("2026-11-05T00:00:00Z"), at("2026-11-05T00:10:00Z"), "sum").unwrap();
+        let mut pb = ProfileBuilder::new(
+            &exec,
+            at("2026-11-05T00:00:00Z"),
+            at("2026-11-05T00:10:00Z"),
+            "sum",
+        )
+        .unwrap();
         pb.collect().unwrap();
         let dot = String::from_utf8(pb.build()).unwrap();
         // The label node tidb_query.Select (N1) -> tidb_parse (N2), then the
         // node tidb_query (N3) -> its label.
-        assert!(dot.contains(r##"N1 -> N2 [ weight=26 color="#b23c00"]"##), "{dot}");
-        assert!(dot.contains(r##"N3 -> N1 [ label=" 4.00s"  weight=101 color="#b20000"]"##), "{dot}");
+        assert!(
+            dot.contains(r##"N1 -> N2 [ weight=26 color="#b23c00"]"##),
+            "{dot}"
+        );
+        assert!(
+            dot.contains(r##"N3 -> N1 [ label=" 4.00s"  weight=101 color="#b20000"]"##),
+            "{dot}"
+        );
         assert!(dot.contains("tidb_query.Select\n 4.00s (100.00%)"), "{dot}");
         // Go formats one second as `1000.00 ms` (its seconds branch is `> 1`).
-        assert!(dot.contains("tidb_parse\n 1000.00 ms (25.00%)\nof 1000.00 ms (25.00%)"), "{dot}");
+        assert!(
+            dot.contains("tidb_parse\n 1000.00 ms (25.00%)\nof 1000.00 ms (25.00%)"),
+            "{dot}"
+        );
     }
 }

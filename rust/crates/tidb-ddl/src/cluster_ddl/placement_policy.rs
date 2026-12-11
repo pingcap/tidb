@@ -83,7 +83,8 @@ fn check_policy_not_in_use(
 ) -> Result<(), DdlPlanError> {
     let named_by_database = catalog.stored_schemas().iter().any(|database| {
         database
-            .read().placement_policy_ref
+            .read()
+            .placement_policy_ref
             .as_ref()
             .is_some_and(|reference| reference.read().name.lowercase() == policy.lowercase())
     });
@@ -162,7 +163,11 @@ pub fn create_placement_policy_with_info<S: MetaSnapshot>(
             crate::OnExist::Replace => {}
         }
     }
-    let settings = policy.placement_settings.as_ref().map(|settings| settings.read().clone()).unwrap_or_default();
+    let settings = policy
+        .placement_settings
+        .as_ref()
+        .map(|settings| settings.read().clone())
+        .unwrap_or_default();
     check_policy_validation(&settings)?;
     // The id comes from the policies' own sequence at submission
     // (Go `genPlacementPolicyID`).
@@ -398,8 +403,14 @@ fn update_exist_placement_policy(
     let bundle = tidb_placement::new_bundle_from_options(Some(&settings))
         .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string())))?;
     for (range_name, range_bundle_id) in [
-        (tidb_placement::KEY_RANGE_GLOBAL, tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_GLOBAL),
-        (tidb_placement::KEY_RANGE_META, tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_META),
+        (
+            tidb_placement::KEY_RANGE_GLOBAL,
+            tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_GLOBAL,
+        ),
+        (
+            tidb_placement::KEY_RANGE_META,
+            tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_META,
+        ),
     ] {
         let policy_name = get_range_placement_policy_name(range_bundle_id)
             .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::plain(error)))?;
@@ -454,7 +465,12 @@ pub(super) fn on_create_placement_policy(
         let bundles = update_exist_placement_policy(catalog, &replacement)
             .map_err(|error| cancel_ddl_job(active, error))?;
         active.job.schema_id = replacement.id;
-        let write = policy_step(txn, active, |meta| meta.update_policy(&replacement), bundles)?;
+        let write = policy_step(
+            txn,
+            active,
+            |meta| meta.update_policy(&replacement),
+            bundles,
+        )?;
         active.job.finish_db_job(
             JobState::DONE,
             SchemaState::PUBLIC,

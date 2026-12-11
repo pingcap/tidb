@@ -457,8 +457,17 @@ fn global_index_statistics_match_go() {
         "SELECT b,c FROM global_index_stats USE INDEX(idx) WHERE b < 17",
     ));
     unordered.sort_unstable();
-    assert_eq!(unordered,
-        [["1", "0"], ["15", "0"], ["16", "0"], ["2", "0"], ["3", "0"], ["4", "0"]]);
+    assert_eq!(
+        unordered,
+        [
+            ["1", "0"],
+            ["15", "0"],
+            ["16", "0"],
+            ["2", "0"],
+            ["3", "0"],
+            ["4", "0"]
+        ]
+    );
     assert_eq!(
         displayed(rows(
             &mut session,
@@ -1365,11 +1374,19 @@ fn force_index_join_hint_still_builds_the_other_sides_inner_task() {
     };
     assert_eq!(
         ids(&mut session, "INL_JOIN"),
-        ["└─IndexJoin_22", "  ├─TableReader_62(Build)", "  └─IndexLookUp_59(Probe)"]
+        [
+            "└─IndexJoin_22",
+            "  ├─TableReader_62(Build)",
+            "  └─IndexLookUp_59(Probe)"
+        ]
     );
     assert_eq!(
         ids(&mut session, "INL_HASH_JOIN"),
-        ["└─IndexHashJoin_26", "  ├─TableReader_62(Build)", "  └─IndexLookUp_59(Probe)"]
+        [
+            "└─IndexHashJoin_26",
+            "  ├─TableReader_62(Build)",
+            "  └─IndexLookUp_59(Probe)"
+        ]
     );
 }
 
@@ -1612,11 +1629,17 @@ fn add_index_runs_as_a_persisted_job_like_go() {
     // cleanup is waited for rather than assumed to precede the answer.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        let left = displayed(rows(&mut session, "select count(*) from mysql.tidb_ddl_reorg"));
+        let left = displayed(rows(
+            &mut session,
+            "select count(*) from mysql.tidb_ddl_reorg",
+        ));
         if left == vec![vec!["0".to_owned()]] {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "reorg handles left behind: {left:?}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reorg handles left behind: {left:?}"
+        );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
@@ -1845,12 +1868,16 @@ fn test_alter_index_visibility() {
              where table_schema = 'test' and table_name = '{table}' order by key_name"
         )
     };
-    tk.must_exec("create table t_invisible (k int, key idx_k(k), key idx_k_1(k), key idx_k_copy(k))");
+    tk.must_exec(
+        "create table t_invisible (k int, key idx_k(k), key idx_k_1(k), key idx_k_copy(k))",
+    );
     tk.must_exec("alter table t_invisible alter index idx_k invisible");
-    tk.must_query(&query("t_invisible")).check(["idx_k NO", "idx_k_1 YES", "idx_k_copy YES"]);
+    tk.must_query(&query("t_invisible"))
+        .check(["idx_k NO", "idx_k_1 YES", "idx_k_copy YES"]);
     tk.must_exec("create table t_visible (k int, key idx_k(k) invisible, key idx_k_1(k) invisible, key idx_k_copy(k) invisible)");
     tk.must_exec("alter table t_visible alter index idx_k visible");
-    tk.must_query(&query("t_visible")).check(["idx_k YES", "idx_k_1 NO", "idx_k_copy NO"]);
+    tk.must_query(&query("t_visible"))
+        .check(["idx_k YES", "idx_k_1 NO", "idx_k_copy NO"]);
 
     tk.must_exec("create table t (a int, b int, key idx(a), key idx_1(a))");
     tk.must_exec("insert into t values (1, 1)");
@@ -1863,7 +1890,11 @@ fn test_alter_index_visibility() {
     tk.must_exec("insert into t2 values (1, 2)");
     tk.must_exec("alter table t2 alter index idx invisible, modify column a tinyint, alter index idx_1 invisible");
     // One row per index column, as Go's TIDB_INDEXES has.
-    tk.must_query(&query("t2")).check(["idx NO", "idx NO", "idx_1 NO"]);
-    assert_eq!(tk.must_exec_to_err("select * from t2 use index (idx)").code, 1176);
+    tk.must_query(&query("t2"))
+        .check(["idx NO", "idx NO", "idx_1 NO"]);
+    assert_eq!(
+        tk.must_exec_to_err("select * from t2 use index (idx)").code,
+        1176
+    );
     tk.must_exec("admin check table t2");
 }

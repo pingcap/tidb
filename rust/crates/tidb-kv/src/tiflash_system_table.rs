@@ -25,5 +25,10 @@ pub trait TiFlashSystemTableClient: Send + Sync {
     /// Sends a `kvrpcpb.TiFlashSystemTableRequest{Sql: sql}` to the TiFlash
     /// store at `address` and returns the response's `Data` (TiFlash's JSON
     /// result).
-    fn get_tiflash_system_table(&self, address: &str, sql: &str, timeout: Duration) -> Result<Vec<u8>, String>;
+    fn get_tiflash_system_table(
+        &self,
+        address: &str,
+        sql: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String>;
 }

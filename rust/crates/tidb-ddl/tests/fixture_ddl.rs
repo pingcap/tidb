@@ -216,9 +216,15 @@ impl ExecutorStore for FixtureDdl<'_> {
         // `insertDDLJobs2Table` on the submitting session.
         let row_ids = store.row_ids.clone();
         let submitted = (|| {
-            let sessions = tidb_session::ddl_session_pool::recorded::RecordedDdlSession::new(&mut **store, row_ids)?;
-            let mut mutations = tidb_ddl_jobsubmit::plan_assign_global_ids(&mut **store, std::slice::from_mut(&mut spec))
-                .map_err(|error| DdlPlanError::Encode(error.to_string()))?;
+            let sessions = tidb_session::ddl_session_pool::recorded::RecordedDdlSession::new(
+                &mut **store,
+                row_ids,
+            )?;
+            let mut mutations = tidb_ddl_jobsubmit::plan_assign_global_ids(
+                &mut **store,
+                std::slice::from_mut(&mut spec),
+            )
+            .map_err(|error| DdlPlanError::Encode(error.to_string()))?;
             sessions.insert_jobs(self.start_ts, std::slice::from_mut(&mut spec))?;
             sessions.append_mutations(&mut mutations)?;
             Ok::<_, DdlPlanError>(mutations)
@@ -313,7 +319,9 @@ impl ClusterDdl for FixtureDdl<'_> {
         _current_db: &str,
         _context: &tidb_ddl::cluster_ddl::DdlContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the fixture DDL has no recover_schema"))
+        Err(SqlQueryError::unknown(
+            "the fixture DDL has no recover_schema",
+        ))
     }
 
     fn recover_table(
@@ -325,7 +333,9 @@ impl ClusterDdl for FixtureDdl<'_> {
         _current_db: &str,
         _context: &tidb_ddl::cluster_ddl::DdlContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the fixture DDL has no recover_table"))
+        Err(SqlQueryError::unknown(
+            "the fixture DDL has no recover_table",
+        ))
     }
 
     fn drop_index(
@@ -515,7 +525,8 @@ impl ClusterDdl for FixtureDdl<'_> {
         current_db: &str,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        tidb_ddl::executor::submit_create_materialized_view_log(self, stmt, current_db, context).map(|(report, ..)| report)
+        tidb_ddl::executor::submit_create_materialized_view_log(self, stmt, current_db, context)
+            .map(|(report, ..)| report)
     }
 
     fn create_view(
@@ -554,7 +565,9 @@ impl ClusterDdl for FixtureDdl<'_> {
         _config: tidb_ddl::CreateTableConfig,
         _context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the fixture DDL has no create_table_with_info"))
+        Err(SqlQueryError::unknown(
+            "the fixture DDL has no create_table_with_info",
+        ))
     }
 
     fn batch_create_table_with_info(
@@ -564,7 +577,9 @@ impl ClusterDdl for FixtureDdl<'_> {
         _config: tidb_ddl::CreateTableConfig,
         _context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the fixture DDL has no batch_create_table_with_info"))
+        Err(SqlQueryError::unknown(
+            "the fixture DDL has no batch_create_table_with_info",
+        ))
     }
 
     fn create_placement_policy_with_info(
@@ -655,7 +670,9 @@ impl ClusterDdl for FixtureDdl<'_> {
         _current_db: &str,
         _context: &tidb_ddl::cluster_ddl::DdlContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the fixture DDL has no repair_table"))
+        Err(SqlQueryError::unknown(
+            "the fixture DDL has no repair_table",
+        ))
     }
 
     fn truncate_table(

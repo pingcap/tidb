@@ -162,7 +162,10 @@ pub(crate) fn pad(
             .saturating_mul(MAX_BYTES_OF_CHARACTER)
     };
     if requested > ctx.max_allowed_packet() {
-        crate::expression_errors::handle_allowed_packet_overflowed(ctx, if left { "lpad" } else { "rpad" })?;
+        crate::expression_errors::handle_allowed_packet_overflowed(
+            ctx,
+            if left { "lpad" } else { "rpad" },
+        )?;
         return Ok(Datum::Null);
     }
     if !(0..=MAX_BLOB_WIDTH).contains(&len) {
@@ -275,7 +278,10 @@ pub(crate) fn weight_string(
                 )
             } else {
                 if (length - runes.len()) as u64 > ctx.max_allowed_packet() {
-                    crate::expression_errors::handle_allowed_packet_overflowed(ctx, "weight_string")?;
+                    crate::expression_errors::handle_allowed_packet_overflowed(
+                        ctx,
+                        "weight_string",
+                    )?;
                     return Ok(Datum::Null);
                 }
                 let mut padded = bytes;
@@ -297,7 +303,10 @@ pub(crate) fn weight_string(
             } else {
                 if (length - bytes.len()) as u64 > ctx.max_allowed_packet() {
                     // Go names this one `cast_as_binary`, not `weight_string`.
-                    crate::expression_errors::handle_allowed_packet_overflowed(ctx, "cast_as_binary")?;
+                    crate::expression_errors::handle_allowed_packet_overflowed(
+                        ctx,
+                        "cast_as_binary",
+                    )?;
                     return Ok(Datum::Null);
                 }
                 let mut padded = bytes;
@@ -458,7 +467,9 @@ mod space_tests {
         // per 76 output characters: 741 input bytes need exactly 1000 and fit,
         // 742 need 1005 and do not.
         let ctx = Packet::new(1_000);
-        assert!(to_base64(&[Datum::new_string_datum("a".repeat(741))], &ctx).unwrap() != Datum::Null);
+        assert!(
+            to_base64(&[Datum::new_string_datum("a".repeat(741))], &ctx).unwrap() != Datum::Null
+        );
         assert!(ctx.warnings().is_empty());
         let ctx = Packet::new(1_000);
         over(
@@ -558,7 +569,12 @@ mod to_base64_tests {
 
     /// Length and newline count of `TO_BASE64` over `byte_count` `'a'` bytes.
     fn shape(byte_count: usize) -> (usize, usize) {
-        match to_base64(&[Datum::new_bytes_datum(vec![b'a'; byte_count])], &NoColumns).unwrap() {
+        match to_base64(
+            &[Datum::new_bytes_datum(vec![b'a'; byte_count])],
+            &NoColumns,
+        )
+        .unwrap()
+        {
             Datum::String(text) => {
                 let bytes = text.bytes();
                 (bytes.len(), bytes.iter().filter(|&&b| b == b'\n').count())

@@ -119,7 +119,9 @@ fn go_compile_error_text(pattern: &str, reason: &str) -> String {
         format!("missing closing ]: `{tail}`")
     } else if reason.contains("repetition operator missing expression") {
         "missing argument to repetition operator".to_owned()
-    } else if reason.contains("invalid repeat count") || reason.contains("repetition quantifier exceeds") {
+    } else if reason.contains("invalid repeat count")
+        || reason.contains("repetition quantifier exceeds")
+    {
         "invalid repeat count".to_owned()
     } else {
         reason.lines().last().unwrap_or(reason).trim().to_owned()
@@ -131,35 +133,59 @@ fn go_compile_error_text(pattern: &str, reason: &str) -> String {
 /// functions in `builtin_ext::regexp`. Keeping compilation here makes the
 /// `[NOT] REGEXP` predicate and the positional regexp family share exactly
 /// the same empty-pattern, flag, and syntax validation rules.
-pub(crate) fn compile_regexp(pattern: &str, match_type: &str) -> Result<PositionalRegexp, EvalError> {
-    with_regexp_flags(pattern, match_type, |pattern, insensitive, multiline, dot_all| {
-        let literal = pattern.as_bytes();
-        if is_plain_regexp(literal) {
-            if !insensitive {
-                return Ok(PositionalRegexp::Literal(Arc::new(Finder::new(pattern).into_owned())));
+pub(crate) fn compile_regexp(
+    pattern: &str,
+    match_type: &str,
+) -> Result<PositionalRegexp, EvalError> {
+    with_regexp_flags(
+        pattern,
+        match_type,
+        |pattern, insensitive, multiline, dot_all| {
+            let literal = pattern.as_bytes();
+            if is_plain_regexp(literal) {
+                if !insensitive {
+                    return Ok(PositionalRegexp::Literal(Arc::new(
+                        Finder::new(pattern).into_owned(),
+                    )));
+                }
+                // Go's Unicode simple fold can match K with K and S with ſ.
+                // Only use byte matching for short ASCII literals without those folds.
+                if literal.len() <= 16
+                    && literal
+                        .iter()
+                        .all(|byte| byte.is_ascii() && !matches!(byte, b'k' | b'K' | b's' | b'S'))
+                {
+                    return Ok(PositionalRegexp::AsciiFolded(literal.into()));
+                }
             }
-            // Go's Unicode simple fold can match K with K and S with ſ.
-            // Only use byte matching for short ASCII literals without those folds.
-            if literal.len() <= 16
-                && literal
-                    .iter()
-                    .all(|byte| byte.is_ascii() && !matches!(byte, b'k' | b'K' | b's' | b'S'))
-            {
-                return Ok(PositionalRegexp::AsciiFolded(literal.into()));
-            }
-        }
-        tidb_go_regexp::compile_with_flags(pattern, insensitive, multiline, dot_all)
-            .map(PositionalRegexp::Regex)
-    })
+            tidb_go_regexp::compile_with_flags(pattern, insensitive, multiline, dot_all)
+                .map(PositionalRegexp::Regex)
+        },
+    )
 }
 
 pub(crate) fn is_plain_regexp(pattern: &[u8]) -> bool {
-    !pattern.is_empty() && pattern.len() <= 256 && !pattern.iter().any(|byte| {
-        matches!(
-            byte,
-            b'\\' | b'.' | b'+' | b'*' | b'?' | b'(' | b')' | b'|' | b'[' | b']' | b'{' | b'}' | b'^' | b'$'
-        )
-    })
+    !pattern.is_empty()
+        && pattern.len() <= 256
+        && !pattern.iter().any(|byte| {
+            matches!(
+                byte,
+                b'\\'
+                    | b'.'
+                    | b'+'
+                    | b'*'
+                    | b'?'
+                    | b'('
+                    | b')'
+                    | b'|'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'^'
+                    | b'$'
+            )
+        })
 }
 
 /// Go `ErrRegexp` (`ClassExpression.NewStd(mysql.ErrRegexp)`, 1139):
@@ -167,9 +193,8 @@ pub(crate) fn is_plain_regexp(pattern: &[u8]) -> bool {
 pub(crate) fn err_regexp(message: &str) -> EvalError {
     use tidb_mysql::errors::FormatArg;
     use tidb_terror::{TerrorClass, TerrorError};
-    static ERR_REGEXP: std::sync::LazyLock<TerrorError> = std::sync::LazyLock::new(|| {
-        tidb_dbterror::ErrClass(TerrorClass::Expression).new_std(1139)
-    });
+    static ERR_REGEXP: std::sync::LazyLock<TerrorError> =
+        std::sync::LazyLock::new(|| tidb_dbterror::ErrClass(TerrorClass::Expression).new_std(1139));
     EvalError::Conversion(ERR_REGEXP.gen_with_stack_by_args(&[FormatArg::from(message)]))
 }
 
@@ -180,9 +205,8 @@ pub(crate) fn err_regexp(message: &str) -> EvalError {
 pub(crate) fn err_regexp_wrapping_error(message: &str) -> EvalError {
     use tidb_mysql::errors::FormatArg;
     use tidb_terror::{TerrorClass, TerrorError};
-    static ERR_REGEXP: std::sync::LazyLock<TerrorError> = std::sync::LazyLock::new(|| {
-        tidb_dbterror::ErrClass(TerrorClass::Expression).new_std(1139)
-    });
+    static ERR_REGEXP: std::sync::LazyLock<TerrorError> =
+        std::sync::LazyLock::new(|| tidb_dbterror::ErrClass(TerrorClass::Expression).new_std(1139));
     EvalError::Conversion(ERR_REGEXP.gen_with_stack_by_args(&[FormatArg::new(
         message,
         message,
@@ -252,9 +276,13 @@ pub(crate) fn regexp_like_with_cache(
 /// scalar-function layer supplies statement-context caching where the Go
 /// signature permits it.
 pub(crate) fn regexp_like(text: &str, pattern: &str, match_type: &str) -> Result<bool, EvalError> {
-    with_regexp_flags(pattern, match_type, |pattern, insensitive, multiline, dot_all| {
-        tidb_go_regexp::is_match_with_flags(text, pattern, insensitive, multiline, dot_all)
-    })
+    with_regexp_flags(
+        pattern,
+        match_type,
+        |pattern, insensitive, multiline, dot_all| {
+            tidb_go_regexp::is_match_with_flags(text, pattern, insensitive, multiline, dot_all)
+        },
+    )
 }
 
 /// Whether `text` matches `pattern` anywhere within it — a genuine
@@ -349,10 +377,7 @@ mod tests {
     fn regexp_source_malformed_patterns() {
         for pattern in ["(", "(*", "[a", "\\"] {
             assert!(
-                matches!(
-                    regexp_match("", pattern),
-                    Err(EvalError::Conversion(_))
-                ),
+                matches!(regexp_match("", pattern), Err(EvalError::Conversion(_))),
                 "pattern {pattern:?}"
             );
         }

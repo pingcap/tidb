@@ -17,12 +17,12 @@
 //! `SELECT` runs through. The mechanics they build on live in
 //! [`tidb_bindinfo::binding`]; read that module's doc first.
 
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use tidb_ast::Stmt;
 use tidb_driver_error::DriverError;
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 
-use tidb_bindinfo::binding::{self, Binding};
 use crate::Session;
+use tidb_bindinfo::binding::{self, Binding};
 
 use tidb_bindinfo::binding::BIND_INFO_COLUMNS;
 
@@ -55,7 +55,10 @@ impl GlobalBindingSource {
 
 impl Session {
     /// Install the node's committed global-binding cache.
-    pub fn set_global_binding_cache(&mut self, cache: tidb_bindinfo::binding_cache::SharedBindingCache) {
+    pub fn set_global_binding_cache(
+        &mut self,
+        cache: tidb_bindinfo::binding_cache::SharedBindingCache,
+    ) {
         self.global_binding_source = GlobalBindingSource::Cache(cache);
     }
 
@@ -86,9 +89,10 @@ impl Session {
             &dyn tidb_bindinfo::binding_operator::BindingOperatorSession,
         ) -> Result<u64, DriverError>,
     ) -> Result<u64, DriverError> {
-        let writer = self.global_binding_writer.clone().ok_or_else(|| {
-            DriverError::unsupported("the session's node has no binding handle")
-        })?;
+        let writer = self
+            .global_binding_writer
+            .clone()
+            .ok_or_else(|| DriverError::unsupported("the session's node has no binding handle"))?;
         writer.execute(operation)
     }
 
@@ -179,15 +183,20 @@ impl Session {
         schema: &str,
         table: &str,
     ) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
-        self.with_catalog_mut(|catalog| Ok(catalog.table_info_by_name(schema, table).map(|(_, info)| info)))
-            .ok()
-            .flatten()
+        self.with_catalog_mut(|catalog| {
+            Ok(catalog
+                .table_info_by_name(schema, table)
+                .map(|(_, info)| info))
+        })
+        .ok()
+        .flatten()
     }
 
     /// Go `StatementContext.GetExecDetails().ScanDetail.ProcessedKeys` of the last
     /// statement.
     pub(crate) fn statement_processed_keys(&self) -> u64 {
-        self.statement_keys_read.load(std::sync::atomic::Ordering::Relaxed)
+        self.statement_keys_read
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Go `BindingHandle().ExplorePlansForSQL(sctx, sqlOrDigest, analyze)`
@@ -197,13 +206,21 @@ impl Session {
         sql_or_digest: &str,
         analyze: bool,
     ) -> Result<Vec<tidb_bindinfo::binding_auto::BindingPlanInfo>, DriverError> {
-        let writer = self.global_binding_writer.clone().ok_or_else(|| {
-            DriverError::unsupported("the session's node has no binding handle")
-        })?;
+        let writer = self
+            .global_binding_writer
+            .clone()
+            .ok_or_else(|| DriverError::unsupported("the session's node has no binding handle"))?;
         let current_db = self.vars.current_db.clone();
         let (charset, collation) = (self.binding_charset(), self.binding_collation());
         let redact_log = self.vars.enable_redact_log().to_owned();
-        writer.explore_plans_for_sql(&current_db, &charset, &collation, sql_or_digest, analyze, &redact_log)
+        writer.explore_plans_for_sql(
+            &current_db,
+            &charset,
+            &collation,
+            sql_or_digest,
+            analyze,
+            &redact_log,
+        )
     }
 
     /// Go stores `types.NewTime(FromGoTime(now.In(tz)), TypeTimestamp, 3)`,
@@ -350,7 +367,9 @@ impl binding::BindingMatchContext for Session {
         &self.session_bindings
     }
 
-    fn global_binding_cache(&self) -> Option<Option<tidb_bindinfo::binding_cache::SharedBindingCache>> {
+    fn global_binding_cache(
+        &self,
+    ) -> Option<Option<tidb_bindinfo::binding_cache::SharedBindingCache>> {
         self.global_binding_source.cache()
     }
 

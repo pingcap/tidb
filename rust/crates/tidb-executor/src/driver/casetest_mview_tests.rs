@@ -23,7 +23,9 @@ use tidb_planner::common_plans::MViewDeltaMerge;
 use tidb_planner::mview::{AggKind, BuildOptions};
 use tidb_sessionctx::explain_format::ExplainFormat;
 
-use super::planner_mview_tests::{base_and_mlog, col_at, index, mk_col, mock_info_schema, mview_table, mview_test_context};
+use super::planner_mview_tests::{
+    base_and_mlog, col_at, index, mk_col, mock_info_schema, mview_table, mview_test_context,
+};
 
 /// Go `mviewRefreshTestContext`'s mock transaction start TS, which bounds
 /// the retained mlog window when no transaction manager provides one.
@@ -34,7 +36,9 @@ fn row_cells(row: &[tidb_datatype::Datum]) -> Vec<String> {
     row.iter()
         .map(|datum| match datum {
             tidb_datatype::Datum::Null => "<nil>".to_owned(),
-            tidb_datatype::Datum::String(value) => String::from_utf8_lossy(value.bytes()).into_owned(),
+            tidb_datatype::Datum::String(value) => {
+                String::from_utf8_lossy(value.bytes()).into_owned()
+            }
             tidb_datatype::Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
             other => format!("{other:?}"),
         })
@@ -42,7 +46,12 @@ fn row_cells(row: &[tidb_datatype::Datum]) -> Vec<String> {
 }
 
 /// Go `plannercore.Explain{TargetPlan: <FAST implement plan>, Format: brief}.RenderResult()`.
-fn explain_fast_refresh(tables: &[&TableInfo], view: &str, options: BuildOptions, mlog_retained_lower_tso: u64) -> Vec<Vec<String>> {
+fn explain_fast_refresh(
+    tables: &[&TableInfo],
+    view: &str,
+    options: BuildOptions,
+    mlog_retained_lower_tso: u64,
+) -> Vec<Vec<String>> {
     let is = mock_info_schema(tables);
     let mut plan = MViewDeltaMerge {
         database: "test".to_owned(),
@@ -53,18 +62,32 @@ fn explain_fast_refresh(tables: &[&TableInfo], view: &str, options: BuildOptions
         planned: None,
     };
     // Go's mock store under the mock context.
-    let ctx = mview_test_context()
-        .with_txn_store(Box::new(tidb_store_driver_txn::cluster_storage_test_util::empty_mock_store()));
-    let no_snapshot = |_: u64| -> Result<tidb_planner::common_plans::DataReaderSnapshot, super::DriverError> {
-        panic!("the test reads no AS OF snapshot")
-    };
-    super::mview_delta_merge::optimize_mview_delta_merge(&mut plan, &is, "test", &ctx, MOCK_START_TS, &no_snapshot).unwrap();
-    let (_, rows) = crate::explain_mview_delta_merge(&plan, &is, &ctx, ExplainFormat::Brief).unwrap();
+    let ctx = mview_test_context().with_txn_store(Box::new(
+        tidb_store_driver_txn::cluster_storage_test_util::empty_mock_store(),
+    ));
+    let no_snapshot = |_: u64| -> Result<
+        tidb_planner::common_plans::DataReaderSnapshot,
+        super::DriverError,
+    > { panic!("the test reads no AS OF snapshot") };
+    super::mview_delta_merge::optimize_mview_delta_merge(
+        &mut plan,
+        &is,
+        "test",
+        &ctx,
+        MOCK_START_TS,
+        &no_snapshot,
+    )
+    .unwrap();
+    let (_, rows) =
+        crate::explain_mview_delta_merge(&plan, &is, &ctx, ExplainFormat::Brief).unwrap();
     rows.iter().map(|row| row_cells(row)).collect()
 }
 
 fn rows(expected: &[[&str; 5]]) -> Vec<Vec<String>> {
-    expected.iter().map(|row| row.iter().map(|cell| (*cell).to_owned()).collect()).collect()
+    expected
+        .iter()
+        .map(|row| row.iter().map(|cell| (*cell).to_owned()).collect())
+        .collect()
 }
 
 #[test]
@@ -74,18 +97,36 @@ fn test_explain_refresh_mv_fast_plan_tree() {
     base.columns = vec![mk_col(1, "a", 0, FieldTypeCode::Long)].into();
     mlog.columns = vec![
         mk_col(1, "a", 0, FieldTypeCode::Long),
-        mk_col(2, tidb_model::table::MATERIALIZED_VIEW_LOG_DML_TYPE_COLUMN_NAME, 1, FieldTypeCode::Varchar),
-        mk_col(3, tidb_model::table::MATERIALIZED_VIEW_LOG_OLD_NEW_COLUMN_NAME, 2, FieldTypeCode::Tiny),
+        mk_col(
+            2,
+            tidb_model::table::MATERIALIZED_VIEW_LOG_DML_TYPE_COLUMN_NAME,
+            1,
+            FieldTypeCode::Varchar,
+        ),
+        mk_col(
+            3,
+            tidb_model::table::MATERIALIZED_VIEW_LOG_OLD_NEW_COLUMN_NAME,
+            2,
+            FieldTypeCode::Tiny,
+        ),
     ]
     .into();
     let mv = mview_table(
         mv_id,
         "mv_tbl_explain",
-        vec![mk_col(1, "a", 0, FieldTypeCode::Long), mk_col(2, "cnt", 1, FieldTypeCode::LongLong)],
+        vec![
+            mk_col(1, "a", 0, FieldTypeCode::Long),
+            mk_col(2, "cnt", 1, FieldTypeCode::LongLong),
+        ],
         vec![base_id],
         "select a, count(1) from t group by a",
     );
-    let got = explain_fast_refresh(&[&base, &mlog, &mv], "mv_tbl_explain", BuildOptions::default(), 0);
+    let got = explain_fast_refresh(
+        &[&base, &mlog, &mv],
+        "mv_tbl_explain",
+        BuildOptions::default(),
+        0,
+    );
     assert_eq!(
         got,
         rows(&[
@@ -107,8 +148,14 @@ fn test_explain_refresh_mv_fast_plan_tree_min_max() {
     let (base_id, mlog_id, mv_id) = (201, 202, 203);
     let (mut base, mlog) = base_and_mlog(base_id, mlog_id);
     base.indices = vec![index(1, "idx_a", &[("a", 0)], false)].into();
-    col_at(&base, 1).write().field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
-    col_at(&mlog, 1).write().field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    col_at(&base, 1)
+        .write()
+        .field_type
+        .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    col_at(&mlog, 1)
+        .write()
+        .field_type
+        .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     let mv = mview_table(
         mv_id,
         "mv_tbl_explain_minmax",
@@ -121,7 +168,12 @@ fn test_explain_refresh_mv_fast_plan_tree_min_max() {
         vec![base_id],
         "select a, count(1), max(b), min(b) from t group by a",
     );
-    let got = explain_fast_refresh(&[&base, &mlog, &mv], "mv_tbl_explain_minmax", BuildOptions::default(), 0);
+    let got = explain_fast_refresh(
+        &[&base, &mlog, &mv],
+        "mv_tbl_explain_minmax",
+        BuildOptions::default(),
+        0,
+    );
     assert_eq!(
         got,
         rows(&[
@@ -145,17 +197,25 @@ fn test_explain_refresh_mv_fast_plan_tree_min_max() {
 /// Go `plannercore.Explain{TargetPlan: <COMPLETE DELTA APPLY implement plan>, Format: brief}.RenderResult()`.
 fn explain_complete_delta_apply(tables: &[&TableInfo], mv: &TableInfo) -> Vec<Vec<String>> {
     let is = mock_info_schema(tables);
-    let diff = tidb_planner::mview::build_complete_diff_source(&super::planner_mview_tests::parse, &is, mv).unwrap();
+    let diff = tidb_planner::mview::build_complete_diff_source(
+        &super::planner_mview_tests::parse,
+        &is,
+        mv,
+    )
+    .unwrap();
     let mut plan = tidb_planner::common_plans::MViewCompleteDeltaApply {
         database: "test".to_owned(),
         name: mv.name.original().to_owned(),
         diff,
         root: None,
     };
-    let ctx = mview_test_context()
-        .with_txn_store(Box::new(tidb_store_driver_txn::cluster_storage_test_util::empty_mock_store()));
-    super::mview_delta_apply::optimize_mview_complete_delta_apply(&mut plan, &is, "test", &ctx).unwrap();
-    let (_, rows) = crate::explain_mview_complete_delta_apply(&plan, &is, &ctx, ExplainFormat::Brief).unwrap();
+    let ctx = mview_test_context().with_txn_store(Box::new(
+        tidb_store_driver_txn::cluster_storage_test_util::empty_mock_store(),
+    ));
+    super::mview_delta_apply::optimize_mview_complete_delta_apply(&mut plan, &is, "test", &ctx)
+        .unwrap();
+    let (_, rows) =
+        crate::explain_mview_complete_delta_apply(&plan, &is, &ctx, ExplainFormat::Brief).unwrap();
     rows.iter().map(|row| row_cells(row)).collect()
 }
 
@@ -165,24 +225,33 @@ fn test_explain_refresh_m_view_complete_delta_plan_tree() {
     let base = super::planner_mview_tests::table(
         base_id,
         "t",
-        vec![mk_col(1, "a", 0, FieldTypeCode::Long), mk_col(2, "b", 1, FieldTypeCode::Long)],
+        vec![
+            mk_col(1, "a", 0, FieldTypeCode::Long),
+            mk_col(2, "b", 1, FieldTypeCode::Long),
+        ],
     );
-    col_at(&base, 0).write().field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    col_at(&base, 0)
+        .write()
+        .field_type
+        .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     let mut mv = mview_table(
         mv_id,
         "mv_tbl_complete_diff",
-        vec![mk_col(1, "a", 0, FieldTypeCode::Long), mk_col(2, "cnt", 1, FieldTypeCode::LongLong)],
+        vec![
+            mk_col(1, "a", 0, FieldTypeCode::Long),
+            mk_col(2, "cnt", 1, FieldTypeCode::LongLong),
+        ],
         vec![base_id],
         "select a, count(1) from t group by a",
     );
     mv.pk_is_handle = true;
-    col_at(&mv, 0)
-        .write()
-        .field_type
-        .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL | tidb_datatype::FieldTypeFlags::PRI_KEY);
+    col_at(&mv, 0).write().field_type.add_flags(
+        tidb_datatype::FieldTypeFlags::NOT_NULL | tidb_datatype::FieldTypeFlags::PRI_KEY,
+    );
     let got = explain_complete_delta_apply(&[&base, &mv], &mv);
     assert!(!got.is_empty());
-    let (mut has_apply, mut has_projection, mut has_selection, mut has_full_outer_join) = (false, false, false, false);
+    let (mut has_apply, mut has_projection, mut has_selection, mut has_full_outer_join) =
+        (false, false, false, false);
     for row in &got {
         if row[0].ends_with("MViewCompleteDeltaApply") {
             has_apply = true;
@@ -194,7 +263,10 @@ fn test_explain_refresh_m_view_complete_delta_plan_tree() {
             has_full_outer_join = true;
         }
     }
-    assert!(has_apply && has_projection && has_selection && has_full_outer_join, "{got:#?}");
+    assert!(
+        has_apply && has_projection && has_selection && has_full_outer_join,
+        "{got:#?}"
+    );
 }
 
 /// Go `builder.Build(<FAST implement stmt>)`: this tier's merge plan (the
@@ -203,7 +275,14 @@ fn build_fast_refresh(
     is: &tidb_infoschema::SessionExtendedInfoSchema,
     view: &str,
     retained_upper_tso: u64,
-) -> Result<(tidb_planner::mview::BuildResult, bool, Option<tidb_planner::common_plans::MViewFullUpdateLookup>), super::DriverError> {
+) -> Result<
+    (
+        tidb_planner::mview::BuildResult,
+        bool,
+        Option<tidb_planner::common_plans::MViewFullUpdateLookup>,
+    ),
+    super::DriverError,
+> {
     let mut plan = MViewDeltaMerge {
         database: "test".to_owned(),
         name: view.to_owned(),
@@ -212,12 +291,21 @@ fn build_fast_refresh(
         registered_mlog_ids: Vec::new(),
         planned: None,
     };
-    let ctx = mview_test_context()
-        .with_txn_store(Box::new(tidb_store_driver_txn::cluster_storage_test_util::empty_mock_store()));
-    let no_snapshot = |_: u64| -> Result<tidb_planner::common_plans::DataReaderSnapshot, super::DriverError> {
-        panic!("the test reads no AS OF snapshot")
-    };
-    super::mview_delta_merge::optimize_mview_delta_merge(&mut plan, is, "test", &ctx, retained_upper_tso, &no_snapshot)?;
+    let ctx = mview_test_context().with_txn_store(Box::new(
+        tidb_store_driver_txn::cluster_storage_test_util::empty_mock_store(),
+    ));
+    let no_snapshot = |_: u64| -> Result<
+        tidb_planner::common_plans::DataReaderSnapshot,
+        super::DriverError,
+    > { panic!("the test reads no AS OF snapshot") };
+    super::mview_delta_merge::optimize_mview_delta_merge(
+        &mut plan,
+        is,
+        "test",
+        &ctx,
+        retained_upper_tso,
+        &no_snapshot,
+    )?;
     let planned = *plan.planned.expect("the optimizer plans the merge");
     Ok((planned.build, planned.mlog_empty, planned.full_update))
 }
@@ -272,7 +360,13 @@ fn test_build_refresh_mv_fast_plan() {
     let rows = explain_fast_refresh(&[&base, &mlog, &mv], "mv_tbl", BuildOptions::default(), 0);
     assert_eq!(
         rows[0],
-        ["MViewDeltaMerge", "N/A", "root", "", "agg_deps:[count(*)@1->[0], count(b)@2->[1], sum(b)@3->[2,5]]"]
+        [
+            "MViewDeltaMerge",
+            "N/A",
+            "root",
+            "",
+            "agg_deps:[count(*)@1->[0], count(b)@2->[1], sum(b)@3->[2,5]]"
+        ]
     );
 
     // Go `mviewRefreshZeroStartTSContext`: a transaction whose start TS is
@@ -280,7 +374,10 @@ fn test_build_refresh_mv_fast_plan() {
     let Err(err) = build_fast_refresh(&is, "mv_tbl", 0) else {
         panic!("a zero start TS plans");
     };
-    assert_eq!(err.to_string(), "RefreshMaterializedViewImplementStmt: invalid transaction start tso");
+    assert_eq!(
+        err.to_string(),
+        "RefreshMaterializedViewImplementStmt: invalid transaction start tso"
+    );
 }
 
 #[test]
@@ -290,7 +387,10 @@ fn test_build_refresh_mv_fast_as_of_timestamp_plan_with_min_max_carries_full_upd
     base.indices = vec![index(1, "idx_a", &[("a", 0)], false)].into();
     for table in [&base, &mlog] {
         for i in 0..2 {
-            col_at(table, i).write().field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+            col_at(table, i)
+                .write()
+                .field_type
+                .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
         }
     }
     let mv = mview_table(
@@ -312,21 +412,38 @@ fn test_build_refresh_mv_fast_as_of_timestamp_plan_with_min_max_carries_full_upd
     let mut plan = MViewDeltaMerge {
         database: "test".to_owned(),
         name: "mv_refresh_asof_plan".to_owned(),
-        options: BuildOptions { from_ts: 1, to_ts: target_tso },
+        options: BuildOptions {
+            from_ts: 1,
+            to_ts: target_tso,
+        },
         mlog_retained_lower_tso: 0,
         registered_mlog_ids: Vec::new(),
         planned: None,
     };
-    let ctx = mview_test_context()
-        .with_txn_store(Box::new(tidb_store_driver_txn::cluster_storage_test_util::empty_mock_store()));
+    let ctx = mview_test_context().with_txn_store(Box::new(
+        tidb_store_driver_txn::cluster_storage_test_util::empty_mock_store(),
+    ));
     // The session's `staleread.GetSessionSnapshotInfoSchema` at the target.
     let requested = std::cell::Cell::new(0);
-    let snapshot_at = |to_ts: u64| -> Result<tidb_planner::common_plans::DataReaderSnapshot, super::DriverError> {
+    let snapshot_at = |to_ts: u64| -> Result<
+        tidb_planner::common_plans::DataReaderSnapshot,
+        super::DriverError,
+    > {
         requested.set(to_ts);
-        Ok(tidb_planner::common_plans::DataReaderSnapshot { ts: to_ts, info_schema: mock_info_schema(&tables) })
+        Ok(tidb_planner::common_plans::DataReaderSnapshot {
+            ts: to_ts,
+            info_schema: mock_info_schema(&tables),
+        })
     };
-    super::mview_delta_merge::optimize_mview_delta_merge(&mut plan, &is, "test", &ctx, compose_ts(START_PHYSICAL), &snapshot_at)
-        .unwrap();
+    super::mview_delta_merge::optimize_mview_delta_merge(
+        &mut plan,
+        &is,
+        "test",
+        &ctx,
+        compose_ts(START_PHYSICAL),
+        &snapshot_at,
+    )
+    .unwrap();
     let planned = plan.planned.expect("the optimizer plans the merge");
     let full_update = planned.full_update.as_ref().expect("FullUpdateInnerSource");
     let snapshot = full_update.snapshot.as_ref().expect("FullUpdateSnapshot");
@@ -340,8 +457,14 @@ fn test_build_refresh_mv_fast_plan_with_min_max_has_full_update() {
     let (base_id, mlog_id, mv_id) = (10001, 10002, 10003);
     let (mut base, mlog) = base_and_mlog(base_id, mlog_id);
     base.indices = vec![index(1, "idx_a", &[("a", 0)], false)].into();
-    col_at(&base, 1).write().field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
-    col_at(&mlog, 1).write().field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    col_at(&base, 1)
+        .write()
+        .field_type
+        .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    col_at(&mlog, 1)
+        .write()
+        .field_type
+        .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     let mv = mview_table(
         mv_id,
         "mv_tbl_minmax",
@@ -356,25 +479,56 @@ fn test_build_refresh_mv_fast_plan_with_min_max_has_full_update() {
         "select a, count(1), max(b), min(b), sum(b) from t group by a",
     );
     let is = mock_info_schema(&[&base, &mlog, &mv]);
-    let (merge_plan, mlog_empty, full_update) = build_fast_refresh(&is, "mv_tbl_minmax", MOCK_START_TS).unwrap();
+    let (merge_plan, mlog_empty, full_update) =
+        build_fast_refresh(&is, "mv_tbl_minmax", MOCK_START_TS).unwrap();
     let full_update = full_update.expect("FullUpdateInnerSource");
     assert!(!mlog_empty);
-    let min_max_count =
-        merge_plan.agg_infos.iter().filter(|ai| matches!(ai.kind, AggKind::Min | AggKind::Max)).count();
-    assert_eq!(merge_plan.group_key_mv_offsets.len() + min_max_count, full_update.inner_column_count());
-    assert_eq!(full_update.key_off2_idx_off().len(), merge_plan.group_key_mv_offsets.len());
-    assert_eq!(full_update.key_result_col_idxes.len(), merge_plan.group_key_mv_offsets.len());
-    assert_eq!(full_update.output_mv_offsets.len(), full_update.inner_column_count());
+    let min_max_count = merge_plan
+        .agg_infos
+        .iter()
+        .filter(|ai| matches!(ai.kind, AggKind::Min | AggKind::Max))
+        .count();
+    assert_eq!(
+        merge_plan.group_key_mv_offsets.len() + min_max_count,
+        full_update.inner_column_count()
+    );
+    assert_eq!(
+        full_update.key_off2_idx_off().len(),
+        merge_plan.group_key_mv_offsets.len()
+    );
+    assert_eq!(
+        full_update.key_result_col_idxes.len(),
+        merge_plan.group_key_mv_offsets.len()
+    );
+    assert_eq!(
+        full_update.output_mv_offsets.len(),
+        full_update.inner_column_count()
+    );
     for (i, &key_result_col_idx) in full_update.key_result_col_idxes.iter().enumerate() {
         assert!(key_result_col_idx < full_update.inner_column_count());
-        assert_eq!(merge_plan.group_key_mv_offsets[i], full_update.output_mv_offsets[key_result_col_idx]);
+        assert_eq!(
+            merge_plan.group_key_mv_offsets[i],
+            full_update.output_mv_offsets[key_result_col_idx]
+        );
     }
     for ai in &merge_plan.agg_infos {
         if matches!(ai.kind, AggKind::Min | AggKind::Max) {
-            assert_eq!(1, full_update.output_mv_offsets.iter().filter(|&&offset| offset == ai.mv_offset).count());
+            assert_eq!(
+                1,
+                full_update
+                    .output_mv_offsets
+                    .iter()
+                    .filter(|&&offset| offset == ai.mv_offset)
+                    .count()
+            );
         }
     }
-    let rows = explain_fast_refresh(&[&base, &mlog, &mv], "mv_tbl_minmax", BuildOptions::default(), 0);
+    let rows = explain_fast_refresh(
+        &[&base, &mlog, &mv],
+        "mv_tbl_minmax",
+        BuildOptions::default(),
+        0,
+    );
     assert!(rows[0][4].contains("full_update:index_lookup"), "{rows:?}");
 
     for (predicate, empty) in [
@@ -384,26 +538,38 @@ fn test_build_refresh_mv_fast_plan_with_min_max_has_full_update() {
         ("a > 1 and a < 0", false),
         ("a is null and a is not null", false),
     ] {
-        mv.materialized_view.as_ref().unwrap().write().sql_content =
-            format!("select a, count(1), max(b), min(b), sum(b) from t where {predicate} group by a");
+        mv.materialized_view.as_ref().unwrap().write().sql_content = format!(
+            "select a, count(1), max(b), min(b), sum(b) from t where {predicate} group by a"
+        );
         let is = mock_info_schema(&[&base, &mlog, &mv]);
-        let (_, mlog_empty, full_update) = build_fast_refresh(&is, "mv_tbl_minmax", MOCK_START_TS).unwrap();
+        let (_, mlog_empty, full_update) =
+            build_fast_refresh(&is, "mv_tbl_minmax", MOCK_START_TS).unwrap();
         assert_eq!(empty, mlog_empty, "{predicate}");
         assert_eq!(empty, full_update.is_none(), "{predicate}");
     }
 }
 
 /// Go `builder.Build(<COMPLETE DELTA APPLY implement stmt>)`.
-fn build_complete_delta_apply(tables: &[&TableInfo], mv: &TableInfo, ctx: &crate::StmtContext) -> (tidb_planner::common_plans::MViewCompleteDeltaApply, String) {
+fn build_complete_delta_apply(
+    tables: &[&TableInfo],
+    mv: &TableInfo,
+    ctx: &crate::StmtContext,
+) -> (tidb_planner::common_plans::MViewCompleteDeltaApply, String) {
     let is = mock_info_schema(tables);
-    let diff = tidb_planner::mview::build_complete_diff_source(&super::planner_mview_tests::parse, &is, mv).unwrap();
+    let diff = tidb_planner::mview::build_complete_diff_source(
+        &super::planner_mview_tests::parse,
+        &is,
+        mv,
+    )
+    .unwrap();
     let mut plan = tidb_planner::common_plans::MViewCompleteDeltaApply {
         database: "test".to_owned(),
         name: mv.name.original().to_owned(),
         diff,
         root: None,
     };
-    super::mview_delta_apply::optimize_mview_complete_delta_apply(&mut plan, &is, "test", ctx).unwrap();
+    super::mview_delta_apply::optimize_mview_complete_delta_apply(&mut plan, &is, "test", ctx)
+        .unwrap();
     let physical = plan.root.clone().expect("the optimizer plans the source");
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = &physical else {
         panic!("not an MViewCompleteDeltaApply root");
@@ -413,35 +579,52 @@ fn build_complete_delta_apply(tables: &[&TableInfo], mv: &TableInfo, ctx: &crate
     (plan, explain_info)
 }
 
-fn complete_apply_tables(base_id: i64, mv_id: i64, mv_name: &str, pk_is_handle: bool) -> (TableInfo, TableInfo) {
+fn complete_apply_tables(
+    base_id: i64,
+    mv_id: i64,
+    mv_name: &str,
+    pk_is_handle: bool,
+) -> (TableInfo, TableInfo) {
     let base = super::planner_mview_tests::table(
         base_id,
         "t",
-        vec![mk_col(1, "a", 0, FieldTypeCode::Long), mk_col(2, "b", 1, FieldTypeCode::Long)],
+        vec![
+            mk_col(1, "a", 0, FieldTypeCode::Long),
+            mk_col(2, "b", 1, FieldTypeCode::Long),
+        ],
     );
     let mut mv = mview_table(
         mv_id,
         mv_name,
-        vec![mk_col(1, "a", 0, FieldTypeCode::Long), mk_col(2, "cnt", 1, FieldTypeCode::LongLong)],
+        vec![
+            mk_col(1, "a", 0, FieldTypeCode::Long),
+            mk_col(2, "cnt", 1, FieldTypeCode::LongLong),
+        ],
         vec![base_id],
         "select a, count(1) from t group by a",
     );
     if pk_is_handle {
-        col_at(&base, 0).write().field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
-        mv.pk_is_handle = true;
-        col_at(&mv, 0)
+        col_at(&base, 0)
             .write()
             .field_type
-            .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL | tidb_datatype::FieldTypeFlags::PRI_KEY);
+            .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+        mv.pk_is_handle = true;
+        col_at(&mv, 0).write().field_type.add_flags(
+            tidb_datatype::FieldTypeFlags::NOT_NULL | tidb_datatype::FieldTypeFlags::PRI_KEY,
+        );
     }
-    col_at(&mv, 1).write().field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    col_at(&mv, 1)
+        .write()
+        .field_type
+        .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     (base, mv)
 }
 
 #[test]
 fn test_build_refresh_m_view_complete_delta_apply_plan() {
     let (base, mv) = complete_apply_tables(1101, 1102, "mv_tbl_complete_apply", true);
-    let (apply_plan, explain_info) = build_complete_delta_apply(&[&base, &mv], &mv, &mview_test_context());
+    let (apply_plan, explain_info) =
+        build_complete_delta_apply(&[&base, &mv], &mv, &mview_test_context());
     let diff = &apply_plan.diff;
     assert_eq!(1102, diff.mv_table_id);
     assert_eq!(mv.columns.len(), diff.mv_column_count);
@@ -471,7 +654,8 @@ fn test_build_refresh_m_view_complete_delta_apply_plan_with_cascades_enabled() {
 #[test]
 fn test_build_refresh_m_view_complete_delta_apply_plan_nullable_group_key() {
     let (base, mv) = complete_apply_tables(1201, 1202, "mv_tbl_complete_apply_nullable_gk", false);
-    let (apply_plan, explain_info) = build_complete_delta_apply(&[&base, &mv], &mv, &mview_test_context());
+    let (apply_plan, explain_info) =
+        build_complete_delta_apply(&[&base, &mv], &mv, &mview_test_context());
     let diff = &apply_plan.diff;
     assert_eq!(1202, diff.mv_table_id);
     assert_eq!(mv.columns.len(), diff.mv_column_count);
@@ -481,7 +665,10 @@ fn test_build_refresh_m_view_complete_delta_apply_plan_nullable_group_key() {
     assert_eq!(vec![2, 3], diff.current_row_offsets);
     assert_eq!(vec![4, 5], diff.recomputed_row_offsets);
     assert_eq!(1, diff.current_handle_cols.num_cols());
-    assert_eq!(tidb_model::column::EXTRA_HANDLE_ID, diff.current_handle_cols.get_col(0).id);
+    assert_eq!(
+        tidb_model::column::EXTRA_HANDLE_ID,
+        diff.current_handle_cols.get_col(0).id
+    );
     assert_eq!(1, diff.current_handle_cols.get_col(0).index);
     assert_eq!(
         "op_offset:0, current_marker_offset:3, recomputed_marker_offset:5, current_group_keys_offset:[2], recomputed_group_keys_offset:[4], current_handle_offset:[1], current_row_offset:[2,3], recomputed_row_offset:[4,5]",
@@ -493,8 +680,14 @@ fn test_build_refresh_m_view_complete_delta_apply_plan_nullable_group_key() {
 fn test_build_refresh_mv_fast_sum_not_null_no_count_expr() {
     let (base_id, mlog_id, mv_id) = (11, 22, 33);
     let (base, mlog) = base_and_mlog(base_id, mlog_id);
-    col_at(&base, 1).write().field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
-    col_at(&mlog, 1).write().field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    col_at(&base, 1)
+        .write()
+        .field_type
+        .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    col_at(&mlog, 1)
+        .write()
+        .field_type
+        .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     let mv = mview_table(
         mv_id,
         "mv_tbl_not_null",
@@ -541,7 +734,11 @@ struct HandleColDef {
 }
 
 /// Go `buildBaseAndMLogForHandleTest`.
-fn build_base_and_m_log_for_handle_test(base_id: i64, mlog_id: i64, cols: &[HandleColDef]) -> (TableInfo, TableInfo) {
+fn build_base_and_m_log_for_handle_test(
+    base_id: i64,
+    mlog_id: i64,
+    cols: &[HandleColDef],
+) -> (TableInfo, TableInfo) {
     let mut base_cols = Vec::new();
     let mut mlog_cols = Vec::new();
     let mut mlog_payload_cols = Vec::new();
@@ -565,16 +762,20 @@ fn build_base_and_m_log_for_handle_test(base_id: i64, mlog_id: i64, cols: &[Hand
         FieldTypeCode::Tiny,
     ));
     let mut base = super::planner_mview_tests::table(base_id, "t", base_cols);
-    base.materialized_view_base = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewBaseInfo {
-        mlog_id,
-        ..Default::default()
-    }));
+    base.materialized_view_base = Some(tidb_model::GoShared::new(
+        tidb_model::table::MaterializedViewBaseInfo {
+            mlog_id,
+            ..Default::default()
+        },
+    ));
     let mut mlog = super::planner_mview_tests::table(mlog_id, "$mlog$t", mlog_cols);
-    mlog.materialized_view_log = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewLogInfo {
-        base_table_id: base_id,
-        columns: mlog_payload_cols.into(),
-        ..Default::default()
-    }));
+    mlog.materialized_view_log = Some(tidb_model::GoShared::new(
+        tidb_model::table::MaterializedViewLogInfo {
+            base_table_id: base_id,
+            columns: mlog_payload_cols.into(),
+            ..Default::default()
+        },
+    ));
     (base, mlog)
 }
 
@@ -589,7 +790,11 @@ fn test_m_view_build_result_handle_cols() {
         expect_handle_idxs: Vec<i64>,
         expect_handle_layout: Vec<&'static str>,
     }
-    let a = || HandleColDef { id: 1, name: "a", tp: FieldTypeCode::Long };
+    let a = || HandleColDef {
+        id: 1,
+        name: "a",
+        tp: FieldTypeCode::Long,
+    };
     let cases = vec![
         HandleCase {
             name: "tidb_rowid",
@@ -599,7 +804,10 @@ fn test_m_view_build_result_handle_cols() {
                 mview_table(
                     mv_id,
                     "mv_tidb_rowid",
-                    vec![mk_col(1, "x", 0, FieldTypeCode::Long), mk_col(2, "cnt", 1, FieldTypeCode::LongLong)],
+                    vec![
+                        mk_col(1, "x", 0, FieldTypeCode::Long),
+                        mk_col(2, "cnt", 1, FieldTypeCode::LongLong),
+                    ],
                     vec![base_id],
                     "select a, count(1) from t group by a",
                 )
@@ -614,8 +822,12 @@ fn test_m_view_build_result_handle_cols() {
             base_cols: vec![a()],
             build_mv: |base_id, mv_id| {
                 let mut pk_col = mk_col(2, "x", 1, FieldTypeCode::Long);
-                pk_col.field_type.add_flags(tidb_datatype::FieldTypeFlags::PRI_KEY);
-                pk_col.field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+                pk_col
+                    .field_type
+                    .add_flags(tidb_datatype::FieldTypeFlags::PRI_KEY);
+                pk_col
+                    .field_type
+                    .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
                 let mut mv = mview_table(
                     mv_id,
                     "mv_int_handle",
@@ -633,7 +845,14 @@ fn test_m_view_build_result_handle_cols() {
         HandleCase {
             name: "common_handle",
             ids: (3001, 3002, 3003),
-            base_cols: vec![a(), HandleColDef { id: 2, name: "b", tp: FieldTypeCode::Long }],
+            base_cols: vec![
+                a(),
+                HandleColDef {
+                    id: 2,
+                    name: "b",
+                    tp: FieldTypeCode::Long,
+                },
+            ],
             build_mv: |base_id, mv_id| {
                 let mut mv = mview_table(
                     mv_id,
@@ -667,14 +886,23 @@ fn test_m_view_build_result_handle_cols() {
             &super::planner_mview_tests::parse,
             &is,
             &mv,
-            BuildOptions { from_ts: 1, to_ts: 0 },
+            BuildOptions {
+                from_ts: 1,
+                to_ts: 0,
+            },
             None,
         )
         .unwrap();
-        let (_, output_names) = super::planner_mview_tests::optimize_for_test(&is, &res.merge_source_select);
+        let (_, output_names) =
+            super::planner_mview_tests::optimize_for_test(&is, &res.merge_source_select);
         let handle_cols = &res.mv_table_pk_cols;
         assert_eq!(tc.expect_handle_is_int, handle_cols.is_int(), "{}", tc.name);
-        assert_eq!(tc.expect_handle_idxs.len(), handle_cols.num_cols(), "{}", tc.name);
+        assert_eq!(
+            tc.expect_handle_idxs.len(),
+            handle_cols.num_cols(),
+            "{}",
+            tc.name
+        );
         for (i, &idx) in tc.expect_handle_idxs.iter().enumerate() {
             assert_eq!(idx, handle_cols.get_col(i).index, "{}", tc.name);
         }
@@ -682,7 +910,12 @@ fn test_m_view_build_result_handle_cols() {
         let fields = res.merge_source_select.fields.fields();
         assert_eq!(fields.len(), res.source_column_count, "{}", tc.name);
         assert_eq!(output_names.len(), res.source_column_count, "{}", tc.name);
-        assert_eq!(tc.expect_handle_layout.len(), handle_cols.num_cols(), "{}", tc.name);
+        assert_eq!(
+            tc.expect_handle_layout.len(),
+            handle_cols.num_cols(),
+            "{}",
+            tc.name
+        );
         for (i, expected_col) in tc.expect_handle_layout.iter().enumerate() {
             let idx = usize::try_from(handle_cols.get_col(i).index).unwrap();
             assert!(idx < fields.len(), "{}", tc.name);
@@ -690,7 +923,11 @@ fn test_m_view_build_result_handle_cols() {
                 panic!("{}: not an expression field", tc.name);
             };
             assert_eq!(Some(*expected_col), alias.as_deref(), "{}", tc.name);
-            assert_eq!(*expected_col, output_names[idx].names.column.original, "{}", tc.name);
+            assert_eq!(
+                *expected_col, output_names[idx].names.column.original,
+                "{}",
+                tc.name
+            );
         }
     }
 }
@@ -701,20 +938,42 @@ const fn compose_ts(physical: u64) -> u64 {
 }
 
 /// Go `requireMLogCommitTSSelectionEstRows`.
-fn require_m_log_commit_ts_selection_est_rows(rows: &[Vec<String>], commit_ts_info: &str, est_rows: &str) {
-    let row = rows.iter().find(|row| row[4].contains(commit_ts_info)).unwrap_or_else(|| {
-        panic!("mlog commit-ts selection not found: commitTSInfo={commit_ts_info} rows={rows:?}")
-    });
+fn require_m_log_commit_ts_selection_est_rows(
+    rows: &[Vec<String>],
+    commit_ts_info: &str,
+    est_rows: &str,
+) {
+    let row = rows
+        .iter()
+        .find(|row| row[4].contains(commit_ts_info))
+        .unwrap_or_else(|| {
+            panic!(
+                "mlog commit-ts selection not found: commitTSInfo={commit_ts_info} rows={rows:?}"
+            )
+        });
     assert_eq!(est_rows, row[1], "{rows:?}");
 }
 
 /// Go `requireMLogCommitTSSelectionContains`.
-fn require_m_log_commit_ts_selection_contains(rows: &[Vec<String>], commit_ts_info: &str, contains: &[String]) {
-    let row = rows.iter().find(|row| row[4].contains(commit_ts_info)).unwrap_or_else(|| {
-        panic!("mlog commit-ts selection not found: commitTSInfo={commit_ts_info} rows={rows:?}")
-    });
+fn require_m_log_commit_ts_selection_contains(
+    rows: &[Vec<String>],
+    commit_ts_info: &str,
+    contains: &[String],
+) {
+    let row = rows
+        .iter()
+        .find(|row| row[4].contains(commit_ts_info))
+        .unwrap_or_else(|| {
+            panic!(
+                "mlog commit-ts selection not found: commitTSInfo={commit_ts_info} rows={rows:?}"
+            )
+        });
     for expected in contains {
-        assert!(row[4].contains(expected.as_str()), "{} lacks {expected}", row[4]);
+        assert!(
+            row[4].contains(expected.as_str()),
+            "{} lacks {expected}",
+            row[4]
+        );
     }
 }
 
@@ -724,13 +983,19 @@ fn commit_ts_estimation_tables() -> (TableInfo, TableInfo, TableInfo) {
     let (base, mlog) = base_and_mlog(1, 2);
     for table in [&base, &mlog] {
         for i in 0..2 {
-            col_at(table, i).write().field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+            col_at(table, i)
+                .write()
+                .field_type
+                .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
         }
     }
     let mv = mview_table(
         3,
         "mv",
-        vec![mk_col(1, "a", 0, FieldTypeCode::Long), mk_col(2, "cnt", 1, FieldTypeCode::LongLong)],
+        vec![
+            mk_col(1, "a", 0, FieldTypeCode::Long),
+            mk_col(2, "cnt", 1, FieldTypeCode::LongLong),
+        ],
         vec![1],
         "select a, count(1) from t group by a",
     );
@@ -755,14 +1020,24 @@ fn explain_fast_refresh_at(
         registered_mlog_ids: Vec::new(),
         planned: None,
     };
-    let ctx = mview_test_context()
-        .with_txn_store(Box::new(tidb_store_driver_txn::cluster_storage_test_util::empty_mock_store()));
-    let no_snapshot = |_: u64| -> Result<tidb_planner::common_plans::DataReaderSnapshot, super::DriverError> {
-        panic!("the test reads no AS OF snapshot")
-    };
-    super::mview_delta_merge::optimize_mview_delta_merge(&mut plan, &is, "test", &ctx, retained_upper_tso, &no_snapshot)
-        .unwrap();
-    let (_, rows) = crate::explain_mview_delta_merge(&plan, &is, &ctx, ExplainFormat::Brief).unwrap();
+    let ctx = mview_test_context().with_txn_store(Box::new(
+        tidb_store_driver_txn::cluster_storage_test_util::empty_mock_store(),
+    ));
+    let no_snapshot = |_: u64| -> Result<
+        tidb_planner::common_plans::DataReaderSnapshot,
+        super::DriverError,
+    > { panic!("the test reads no AS OF snapshot") };
+    super::mview_delta_merge::optimize_mview_delta_merge(
+        &mut plan,
+        &is,
+        "test",
+        &ctx,
+        retained_upper_tso,
+        &no_snapshot,
+    )
+    .unwrap();
+    let (_, rows) =
+        crate::explain_mview_delta_merge(&plan, &is, &ctx, ExplainFormat::Brief).unwrap();
     rows.iter().map(|row| row_cells(row)).collect()
 }
 
@@ -779,16 +1054,24 @@ fn test_explain_refresh_mv_fast_plan_uses_m_log_commit_ts_window_selectivity() {
     let retained_upper_tso = compose_ts(START_PHYSICAL);
     let expected_rows = format!(
         "{:.2}",
-        10000.0 * (START_PHYSICAL - 1000 - (START_PHYSICAL - 5000)) as f64 / (START_PHYSICAL - (START_PHYSICAL - 10000)) as f64
+        10000.0 * (START_PHYSICAL - 1000 - (START_PHYSICAL - 5000)) as f64
+            / (START_PHYSICAL - (START_PHYSICAL - 10000)) as f64
     );
     let rows = explain_fast_refresh_at(
         &[&base, &mlog, &mv],
         "mv",
-        BuildOptions { from_ts: last_success_tso, to_ts: target_tso },
+        BuildOptions {
+            from_ts: last_success_tso,
+            to_ts: target_tso,
+        },
         retained_lower_tso,
         retained_upper_tso,
     );
-    require_m_log_commit_ts_selection_est_rows(&rows, "test.$mlog$t._tidb_commit_ts", &expected_rows);
+    require_m_log_commit_ts_selection_est_rows(
+        &rows,
+        "test.$mlog$t._tidb_commit_ts",
+        &expected_rows,
+    );
 }
 
 #[test]
@@ -800,7 +1083,10 @@ fn test_explain_refresh_mv_fast_plan_clamps_m_log_commit_ts_filter_to_retained_w
     let rows = explain_fast_refresh_at(
         &[&base, &mlog, &mv],
         "mv",
-        BuildOptions { from_ts: last_success_tso, to_ts: target_tso },
+        BuildOptions {
+            from_ts: last_success_tso,
+            to_ts: target_tso,
+        },
         retained_lower_tso,
         compose_ts(START_PHYSICAL),
     );
@@ -824,7 +1110,10 @@ fn test_explain_refresh_mv_fast_plan_estimates_zero_rows_for_disjoint_m_log_comm
     let rows = explain_fast_refresh_at(
         &[&base, &mlog, &mv],
         "mv",
-        BuildOptions { from_ts: last_success_tso, to_ts: target_tso },
+        BuildOptions {
+            from_ts: last_success_tso,
+            to_ts: target_tso,
+        },
         retained_lower_tso,
         compose_ts(START_PHYSICAL),
     );

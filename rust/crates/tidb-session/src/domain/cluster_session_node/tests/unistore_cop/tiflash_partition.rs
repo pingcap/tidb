@@ -31,7 +31,10 @@ fn available_replica_table(
         session,
         "create table ddltiflash(z int) PARTITION BY RANGE(z) (PARTITION p0 VALUES LESS THAN (10))",
     );
-    rows(session, &format!("alter table ddltiflash set tiflash replica {replica_count}"));
+    rows(
+        session,
+        &format!("alter table ddltiflash set tiflash replica {replica_count}"),
+    );
     let table_id: i64 = displayed(rows(
         session,
         "select tidb_table_id from information_schema.tables where table_name = 'ddltiflash'",
@@ -41,9 +44,7 @@ fn available_replica_table(
     stack
         .factory
         .ddl
-        .update_table_replica_info(table_id, true,
-            &tidb_sessionctx::StmtContext::for_query(),
-        )
+        .update_table_replica_info(table_id, true, &tidb_sessionctx::StmtContext::for_query())
         .expect("the replica turns available");
     table_id
 }
@@ -74,8 +75,10 @@ pub(super) fn tiflash_stack(nodes: usize) -> UnistoreClusterStack {
         ConfiguredUserStore::parse(&format!("root\t%\tmysql_native_password\t{ABC_HASH}\n"))
             .expect("configured user store"),
     );
-    crate::domain::unistore_node::unistore_cluster_session_stack_from(&config, &users, None, None, None, nodes)
-        .expect("unistore stack")
+    crate::domain::unistore_node::unistore_cluster_session_stack_from(
+        &config, &users, None, None, None, nodes,
+    )
+    .expect("unistore stack")
 }
 
 /// Go `TestTiFlashAvailableAfterAddPartition`: the new partition's regions
@@ -90,7 +93,10 @@ fn add_partition_keeps_an_available_tiflash_replica_available_like_go() {
     // instead of the default 512.
     rows(&mut session, "set @@global.tidb_ddl_error_count_limit = 1");
 
-    rows(&mut session, "ALTER TABLE ddltiflash ADD PARTITION (PARTITION pn VALUES LESS THAN (20))");
+    rows(
+        &mut session,
+        "ALTER TABLE ddltiflash ADD PARTITION (PARTITION pn VALUES LESS THAN (20))",
+    );
     assert_eq!(partition_names(&mut session), [["p0"], ["pn"]]);
     let pn: i64 = displayed(rows(
         &mut session,
@@ -120,7 +126,10 @@ fn add_partition_keeps_an_available_tiflash_replica_available_like_go() {
 fn add_partition_rolls_back_when_tiflash_stores_are_too_few_like_go() {
     // Go `TestSetTableFlashReplica`'s failpoint lets the replica be set
     // without TiFlash stores.
-    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount", "return(true)");
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount",
+        "return(true)",
+    );
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(2102)).unwrap();
     available_replica_table(&stack, &mut session, 1);
@@ -148,7 +157,10 @@ fn add_partition_rolls_back_when_tiflash_stores_are_too_few_like_go() {
 /// limit cancels it, and the adding partition is rolled back.
 #[test]
 fn add_partition_waits_for_the_tiflash_replica_until_the_error_limit_like_go() {
-    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockWaitTiFlashReplica", "return(true)");
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockWaitTiFlashReplica",
+        "return(true)",
+    );
     let stack = tiflash_stack(1);
     let mut session = stack.factory.open_session(session_context(2103)).unwrap();
     available_replica_table(&stack, &mut session, 1);
@@ -161,7 +173,10 @@ fn add_partition_waits_for_the_tiflash_replica_until_the_error_limit_like_go() {
         .expect("the wait ends the job");
     assert_eq!(
         (error.code, error.message.as_str()),
-        (1105, "DDL job rollback, error msg: [ddl] add partition wait for tiflash replica to complete")
+        (
+            1105,
+            "DDL job rollback, error msg: [ddl] add partition wait for tiflash replica to complete"
+        )
     );
     assert_eq!(partition_names(&mut session), [["p0"]]);
 }

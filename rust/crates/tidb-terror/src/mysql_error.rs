@@ -245,7 +245,6 @@ impl From<&str> for MysqlError {
     }
 }
 
-
 #[cfg(test)]
 mod annotate_tests {
     use super::MysqlError;
@@ -254,10 +253,15 @@ mod annotate_tests {
     /// `errors.Cause` -- what the client sees -- is the cause alone.
     #[test]
     fn annotations_prefix_error_string_but_not_the_wire_message() {
-        let error = MysqlError::unknown("mlog purge lock conflict").annotate("inner").annotate("outer");
+        let error = MysqlError::unknown("mlog purge lock conflict")
+            .annotate("inner")
+            .annotate("outer");
         assert_eq!(error.message, "mlog purge lock conflict");
         assert_eq!(error.code, 1105);
-        assert_eq!(error.error_string(), "outer: inner: mlog purge lock conflict");
+        assert_eq!(
+            error.error_string(),
+            "outer: inner: mlog purge lock conflict"
+        );
         assert_eq!(MysqlError::unknown("plain").error_string(), "plain");
     }
 

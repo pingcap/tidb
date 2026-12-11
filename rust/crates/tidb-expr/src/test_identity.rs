@@ -108,7 +108,10 @@ impl tidb_expropt::SessionVars for Vars {
         self.session.current_ts
     }
 
-    fn curr_insert_values_at(&self, offset: usize) -> Option<(usize, Option<tidb_datatype::Datum>)> {
+    fn curr_insert_values_at(
+        &self,
+        offset: usize,
+    ) -> Option<(usize, Option<tidb_datatype::Datum>)> {
         let values = self.session.curr_insert_values.lock().unwrap();
         let values = values.as_ref().filter(|values| !values.is_empty())?;
         Some((values.len(), values.get(offset).cloned()))
@@ -116,11 +119,12 @@ impl tidb_expropt::SessionVars for Vars {
 
     fn get_global_sys_var(&self, name: &str) -> Result<String, tidb_expropt::ExprOptError> {
         match &self.session.global_vars {
-            Some(vars) => vars
-                .get(name)
-                .cloned()
-                .ok_or_else(|| tidb_expropt::ExprOptError::new(format!("unknown system variable '{name}'"))),
-            None => Err(tidb_expropt::ExprOptError::new("no global variable accessor")),
+            Some(vars) => vars.get(name).cloned().ok_or_else(|| {
+                tidb_expropt::ExprOptError::new(format!("unknown system variable '{name}'"))
+            }),
+            None => Err(tidb_expropt::ExprOptError::new(
+                "no global variable accessor",
+            )),
         }
     }
 }
@@ -144,17 +148,36 @@ impl TestSession {
         let user = self.login_user.as_deref().or(current).map(|login| {
             let (auth_username, auth_hostname) = current.map(split).unwrap_or_default();
             let (username, hostname) = split(login);
-            Arc::new(UserIdentity { username, hostname, auth_username, auth_hostname, ..UserIdentity::default() })
+            Arc::new(UserIdentity {
+                username,
+                hostname,
+                auth_username,
+                auth_hostname,
+                ..UserIdentity::default()
+            })
         });
         let roles: Vec<Arc<RoleIdentity>> = self
             .roles
             .iter()
-            .map(|(username, hostname)| Arc::new(RoleIdentity { username: username.clone(), hostname: hostname.clone() }))
+            .map(|(username, hostname)| {
+                Arc::new(RoleIdentity {
+                    username: username.clone(),
+                    hostname: hostname.clone(),
+                })
+            })
             .collect();
-        let vars = Vars { session: self.clone(), user: user.clone(), roles: roles.clone() };
+        let vars = Vars {
+            session: self.clone(),
+            user: user.clone(),
+            roles: roles.clone(),
+        };
         let mut props = tidb_expropt::OptionalEvalPropProviders::new();
-        props.add(Arc::new(tidb_expropt::CurrentUserPropProvider::new(move || (user.clone(), roles.clone()))));
-        props.add(Arc::new(tidb_expropt::new_session_vars_provider(Arc::new(vars))));
+        props.add(Arc::new(tidb_expropt::CurrentUserPropProvider::new(
+            move || (user.clone(), roles.clone()),
+        )));
+        props.add(Arc::new(tidb_expropt::new_session_vars_provider(Arc::new(
+            vars,
+        ))));
         props
     }
 }
@@ -169,7 +192,10 @@ pub(crate) fn identity_props(
     TestSession {
         current_user: current.map(str::to_owned),
         login_user: login.map(str::to_owned),
-        roles: roles.iter().map(|(user, host)| ((*user).to_owned(), (*host).to_owned())).collect(),
+        roles: roles
+            .iter()
+            .map(|(user, host)| ((*user).to_owned(), (*host).to_owned()))
+            .collect(),
         ..TestSession::default()
     }
     .props()

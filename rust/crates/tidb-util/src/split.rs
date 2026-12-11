@@ -79,7 +79,16 @@ mod tests {
     /// Go `TestLongestCommonPrefixLen`.
     #[test]
     fn test_longest_common_prefix_len() {
-        let cases = [("", "", 0), ("", "a", 0), ("a", "", 0), ("a", "a", 1), ("ab", "a", 1), ("a", "ab", 1), ("b", "ab", 0), ("ba", "ab", 0)];
+        let cases = [
+            ("", "", 0),
+            ("", "a", 0),
+            ("a", "", 0),
+            ("a", "a", 1),
+            ("ab", "a", 1),
+            ("a", "ab", 1),
+            ("b", "ab", 0),
+            ("ba", "ab", 0),
+        ];
         for (s1, s2, l) in cases {
             assert_eq!(longest_common_prefix_len(s1.as_bytes(), s2.as_bytes()), l);
         }
@@ -99,12 +108,51 @@ mod tests {
         let be = |b: [u8; 8]| u64::from_be_bytes(b);
         let cases: [(&[u8], &[u8], usize, u64); 7] = [
             (b"", b"", 0, u64::MAX),
-            (&[0], &[128], 0, be([128, 255, 255, 255, 255, 255, 255, 255])),
-            (b"a", b"z", 0, be([b'z' - b'a', 255, 255, 255, 255, 255, 255, 255])),
-            (b"abc", b"z", 0, be([b'z' - b'a', 255 - b'b', 255 - b'c', 255, 255, 255, 255, 255])),
-            (b"abc", b"xyz", 0, be([b'x' - b'a', b'y' - b'b', b'z' - b'c', 255, 255, 255, 255, 255])),
-            (b"abc", b"axyz", 1, be([b'x' - b'b', b'y' - b'c', b'z', 255, 255, 255, 255, 255])),
-            (b"abc0123456", b"xyz01234", 0, be([b'x' - b'a', b'y' - b'b', b'z' - b'c', 0, 0, 0, 0, 0])),
+            (
+                &[0],
+                &[128],
+                0,
+                be([128, 255, 255, 255, 255, 255, 255, 255]),
+            ),
+            (
+                b"a",
+                b"z",
+                0,
+                be([b'z' - b'a', 255, 255, 255, 255, 255, 255, 255]),
+            ),
+            (
+                b"abc",
+                b"z",
+                0,
+                be([b'z' - b'a', 255 - b'b', 255 - b'c', 255, 255, 255, 255, 255]),
+            ),
+            (
+                b"abc",
+                b"xyz",
+                0,
+                be([
+                    b'x' - b'a',
+                    b'y' - b'b',
+                    b'z' - b'c',
+                    255,
+                    255,
+                    255,
+                    255,
+                    255,
+                ]),
+            ),
+            (
+                b"abc",
+                b"axyz",
+                1,
+                be([b'x' - b'b', b'y' - b'c', b'z', 255, 255, 255, 255, 255]),
+            ),
+            (
+                b"abc0123456",
+                b"xyz01234",
+                0,
+                be([b'x' - b'a', b'y' - b'b', b'z' - b'c', 0, 0, 0, 0, 0]),
+            ),
         ];
         for (lower, upper, l, v) in cases {
             assert_eq!(longest_common_prefix_len(lower, upper), l);

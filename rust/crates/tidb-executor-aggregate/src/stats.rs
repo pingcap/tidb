@@ -133,7 +133,8 @@ impl HashAggRuntimeStats {
     /// The stats as Close registers them.
     #[must_use]
     pub fn snapshot(&self) -> HashAggRuntimeStatsSnapshot {
-        let collect = |stats: &[Arc<AggWorkerStat>]| stats.iter().map(|stat| stat.snapshot()).collect();
+        let collect =
+            |stats: &[Arc<AggWorkerStat>]| stats.iter().map(|stat| stat.snapshot()).collect();
         HashAggRuntimeStatsSnapshot {
             partial_concurrency: self.partial_concurrency,
             partial_wall_time: self.partial_wall_time.load(Ordering::Relaxed),

@@ -121,13 +121,25 @@ pub fn get_all_tikv_stores_with_retry(
     with_retry(
         ctx,
         || {
-            if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/conn/hint-GetAllTiKVStores-error").is_some_and(|v| v.bool()) {
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/br/pkg/conn/hint-GetAllTiKVStores-error",
+            )
+            .is_some_and(|v| v.bool())
+            {
                 return Err(errors::grpc(tonic::Status::unknown("Retryable error")));
             }
-            if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/conn/hint-GetAllTiKVStores-grpc-cancel").is_some_and(|v| v.bool()) {
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/br/pkg/conn/hint-GetAllTiKVStores-grpc-cancel",
+            )
+            .is_some_and(|v| v.bool())
+            {
                 return Err(errors::grpc(tonic::Status::cancelled("Cancel Retry")));
             }
-            if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/conn/hint-GetAllTiKVStores-ctx-cancel").is_some_and(|v| v.bool()) {
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/br/pkg/conn/hint-GetAllTiKVStores-ctx-cancel",
+            )
+            .is_some_and(|v| v.bool())
+            {
                 return Err(Arc::new(tidb_gocontext::CtxError::Canceled));
             }
             stores = get_all_tikv_stores(ctx, pd_client, behavior)?;
@@ -166,7 +178,10 @@ pub fn get_current_ts_from_pd_with_retry(ctx: &Context, pd_client: &dyn PdClient
                 Err(err) => {
                     tidb_log::warn(
                         "failed to get current TS from PD, retry it",
-                        &[Field::new("retry time", Value::U64(retry)), Field::new("error", Value::Str(err.to_string()))],
+                        &[
+                            Field::new("retry time", Value::U64(retry)),
+                            Field::new("error", Value::Str(err.to_string())),
+                        ],
                     );
                     Err(err)
                 }
@@ -175,7 +190,10 @@ pub fn get_current_ts_from_pd_with_retry(ctx: &Context, pd_client: &dyn PdClient
         &mut new_aggressive_pd_backoff_strategy(),
     );
     if let Err(err) = &res {
-        tidb_log::error("failed to get current TS from PD", &[Field::new("error", Value::Str(err.to_string()))]);
+        tidb_log::error(
+            "failed to get current TS from PD",
+            &[Field::new("error", Value::Str(err.to_string()))],
+        );
     }
     res.map(|()| ts)
 }
@@ -187,7 +205,10 @@ pub fn get_current_ts_from_pd_with_retry(ctx: &Context, pd_client: &dyn PdClient
 /// No status address, or an unparsable address.
 pub fn handle_tikv_address(store: &metapb::Store, http_prefix: &str) -> Result<String> {
     if store.status_address.is_empty() {
-        return Err(errors::errorf(format!("TiKV store {} does not have status address", store.id)));
+        return Err(errors::errorf(format!(
+            "TiKV store {} does not have status address",
+            store.id
+        )));
     }
     let mut status_addr = store.status_address.clone();
     let mut node_addr = store.address.clone();
@@ -197,7 +218,8 @@ pub fn handle_tikv_address(store: &metapb::Store, http_prefix: &str) -> Result<S
     if !node_addr.starts_with("http") {
         node_addr = format!("{http_prefix}{node_addr}");
     }
-    let parse = |s: &str| tidb_go_url::parse(s.as_bytes()).map_err(|e| errors::errorf(e.to_string()));
+    let parse =
+        |s: &str| tidb_go_url::parse(s.as_bytes()).map_err(|e| errors::errorf(e.to_string()));
     let mut status_url = parse(&status_addr)?;
     let node_url = parse(&node_addr)?;
     if status_url.hostname() != node_url.hostname() {
@@ -224,16 +246,23 @@ use tidb_go_net::join_host_port_str;
 ///
 /// # Errors
 /// The TLS files cannot be read.
-pub fn new_http_client(security: &tidb_pd_client::ClusterSecurity) -> Result<reqwest::blocking::Client> {
+pub fn new_http_client(
+    security: &tidb_pd_client::ClusterSecurity,
+) -> Result<reqwest::blocking::Client> {
     let mut builder = reqwest::blocking::Client::builder().no_proxy();
     if security.is_tls_enabled() {
         let ca = std::fs::read(security.ca_path()).map_err(|e| errors::errorf(e.to_string()))?;
-        let cert = reqwest::Certificate::from_pem(&ca).map_err(|e| errors::errorf(e.to_string()))?;
+        let cert =
+            reqwest::Certificate::from_pem(&ca).map_err(|e| errors::errorf(e.to_string()))?;
         builder = builder.add_root_certificate(cert);
         if !security.cert_path().is_empty() {
-            let mut pem = std::fs::read(security.cert_path()).map_err(|e| errors::errorf(e.to_string()))?;
-            pem.extend(std::fs::read(security.key_path()).map_err(|e| errors::errorf(e.to_string()))?);
-            let identity = reqwest::Identity::from_pem(&pem).map_err(|e| errors::errorf(e.to_string()))?;
+            let mut pem =
+                std::fs::read(security.cert_path()).map_err(|e| errors::errorf(e.to_string()))?;
+            pem.extend(
+                std::fs::read(security.key_path()).map_err(|e| errors::errorf(e.to_string()))?,
+            );
+            let identity =
+                reqwest::Identity::from_pem(&pem).map_err(|e| errors::errorf(e.to_string()))?;
             builder = builder.identity(identity);
         }
     }
@@ -261,7 +290,10 @@ pub fn get_config_from_tikv_stores(
         with_retry(
             ctx,
             || {
-                let resp = cli.get(&config_addr).send().map_err(|e| errors::errorf(e.to_string()))?;
+                let resp = cli
+                    .get(&config_addr)
+                    .send()
+                    .map_err(|e| errors::errorf(e.to_string()))?;
                 f(resp)
             },
             &mut new_aggressive_pd_backoff_strategy(),
@@ -300,14 +332,27 @@ fn go_http_status(s: reqwest::StatusCode) -> String {
 }
 
 /// Go `checkStoresAlive`: logs how many stores are up.
-fn check_stores_alive(ctx: &Context, pd_client: &dyn PdClient, behavior: StoreBehavior) -> Result<()> {
+fn check_stores_alive(
+    ctx: &Context,
+    pd_client: &dyn PdClient,
+    behavior: StoreBehavior,
+) -> Result<()> {
     let stores = get_all_tikv_stores(ctx, pd_client, behavior).inspect_err(|err| {
-        tidb_log::error("failed to get store", &[Field::new("error", Value::Str(err.to_string()))]);
+        tidb_log::error(
+            "failed to get store",
+            &[Field::new("error", Value::Str(err.to_string()))],
+        );
     })?;
-    let live = stores.iter().filter(|s| s.state == metapb::StoreState::Up as i32).count();
+    let live = stores
+        .iter()
+        .filter(|s| s.state == metapb::StoreState::Up as i32)
+        .count();
     tidb_log::info(
         "checked alive KV stores",
-        &[Field::new("aliveStores", Value::I64(live as i64)), Field::new("totalStores", Value::I64(stores.len() as i64))],
+        &[
+            Field::new("aliveStores", Value::I64(live as i64)),
+            Field::new("totalStores", Value::I64(stores.len() as i64)),
+        ],
     );
     Ok(())
 }
@@ -350,7 +395,13 @@ impl Mgr {
     /// # Errors
     /// The storage, PD, version, store or domain error.
     pub fn new(ctx: &Context, g: &dyn Glue, opts: MgrOptions<'_>) -> Result<Self> {
-        tidb_log::info("new mgr", &[Field::new("pdAddrs", Value::Str(format!("{:?}", opts.pd_addrs)))]);
+        tidb_log::info(
+            "new mgr",
+            &[Field::new(
+                "pdAddrs",
+                Value::Str(format!("{:?}", opts.pd_addrs)),
+            )],
+        );
         let storage = g.open()?;
         let pd_client: Arc<dyn PdClient> = Arc::new(TikvPdClient::new(storage.tikv().clone()));
         let pd_http = storage
@@ -358,17 +409,25 @@ impl Mgr {
             .pd_http_client()
             .ok_or_else(|| errors::new(&errors::ERR_KV_NOT_TIKV))?;
         let runtime = Arc::clone(storage.tikv().runtime());
-        let controller = PdController::new(Arc::clone(&pd_client), pd_http, Arc::clone(&runtime)).inspect_err(|err| {
-            tidb_log::error("failed to create pd controller", &[Field::new("error", Value::Str(err.to_string()))]);
+        let controller = PdController::new(Arc::clone(&pd_client), pd_http, Arc::clone(&runtime))
+            .inspect_err(|err| {
+            tidb_log::error(
+                "failed to create pd controller",
+                &[Field::new("error", Value::Str(err.to_string()))],
+            );
         })?;
         if opts.check_requirements {
             let res = match opts.version_checker {
-                VersionCheckerType::Normal => {
-                    version::check_cluster_version(ctx, pd_client.as_ref(), &version::check_version_for_br)
-                }
-                VersionCheckerType::Stream => {
-                    version::check_cluster_version(ctx, pd_client.as_ref(), &version::check_version_for_br_pitr)
-                }
+                VersionCheckerType::Normal => version::check_cluster_version(
+                    ctx,
+                    pd_client.as_ref(),
+                    &version::check_version_for_br,
+                ),
+                VersionCheckerType::Stream => version::check_cluster_version(
+                    ctx,
+                    pd_client.as_ref(),
+                    &version::check_version_for_br_pitr,
+                ),
                 VersionCheckerType::None => Ok(()),
             };
             res.map_err(|err| {
@@ -381,14 +440,23 @@ impl Mgr {
         check_stores_alive(ctx, pd_client.as_ref(), opts.store_behavior)?;
         let dom = if opts.need_domain {
             let dom = g.get_domain()?;
-            version::check_cluster_version(ctx, pd_client.as_ref(), &version::check_version_for_ddl)
-                .map_err(|err| errors::annotate(err, "unable to check cluster version for ddl"))?;
+            version::check_cluster_version(
+                ctx,
+                pd_client.as_ref(),
+                &version::check_version_for_ddl,
+            )
+            .map_err(|err| errors::annotate(err, "unable to check cluster version for ddl"))?;
             Some(dom)
         } else {
             None
         };
         let gc_manager = gc::new_manager(Arc::clone(&pd_client), storage.keyspace_id());
-        let store_manager = StoreManager::new(Arc::clone(&pd_client), opts.keepalive, opts.security, runtime);
+        let store_manager = StoreManager::new(
+            Arc::clone(&pd_client),
+            opts.keepalive,
+            opts.security,
+            runtime,
+        );
         Ok(Self {
             pd_controller: Arc::new(controller),
             dom,
@@ -408,7 +476,11 @@ impl Mgr {
         ctx: &Context,
         store_id: u64,
     ) -> Result<tidb_proto::backup::backup_client::BackupClient<tonic::transport::Channel>> {
-        self.store_manager.with_conn(ctx, store_id, crate::utils::store_manager::new_backup_client)
+        self.store_manager.with_conn(
+            ctx,
+            store_id,
+            crate::utils::store_manager::new_backup_client,
+        )
     }
 
     /// Go `GetPDClient`.
@@ -472,33 +544,51 @@ impl Mgr {
 
     /// Go `ProcessTiKVConfigs`: the region merge size and import threads
     /// from TiKV's config, for the settings the user did not set.
-    pub fn process_tikv_configs(&self, ctx: &Context, cfg: &mut KvConfig, client: &reqwest::blocking::Client) {
+    pub fn process_tikv_configs(
+        &self,
+        ctx: &Context,
+        cfg: &mut KvConfig,
+        client: &reqwest::blocking::Client,
+    ) {
         let mut merge_size = cfg.merge_region_size;
         let mut merge_keys = cfg.merge_region_key_count;
         let mut import = cfg.import_goroutines;
         if merge_size.modified && merge_keys.modified && import.modified {
-            tidb_log::info("no need to retrieve the config from tikv if user has set the config", &[]);
+            tidb_log::info(
+                "no need to retrieve the config from tikv if user has set the config",
+                &[],
+            );
             return;
         }
         let res = self.get_config_from_tikv(ctx, client, &mut |resp| {
             let bytes = resp.bytes().map_err(|e| errors::errorf(e.to_string()))?;
             if !merge_size.modified || !merge_keys.modified {
-                let (size, keys) = crate::config::parse_merge_region_size_from_config(&bytes).map_err(|e| {
-                    tidb_log::warn("Failed to parse region split size and keys from config", &[Field::new("error", Value::Str(e.clone()))]);
-                    errors::errorf(e)
-                })?;
+                let (size, keys) = crate::config::parse_merge_region_size_from_config(&bytes)
+                    .map_err(|e| {
+                        tidb_log::warn(
+                            "Failed to parse region split size and keys from config",
+                            &[Field::new("error", Value::Str(e.clone()))],
+                        );
+                        errors::errorf(e)
+                    })?;
                 if merge_keys.value == DEFAULT_MERGE_REGION_KEY_COUNT || keys < merge_keys.value {
                     merge_size.value = size;
                     merge_keys.value = keys;
                 }
             }
             if !import.modified {
-                let threads = crate::config::parse_import_threads_from_config(&bytes).map_err(|e| {
-                    tidb_log::warn("Failed to parse import num-threads from config", &[Field::new("error", Value::Str(e.clone()))]);
-                    errors::errorf(e)
-                })?;
+                let threads =
+                    crate::config::parse_import_threads_from_config(&bytes).map_err(|e| {
+                        tidb_log::warn(
+                            "Failed to parse import num-threads from config",
+                            &[Field::new("error", Value::Str(e.clone()))],
+                        );
+                        errors::errorf(e)
+                    })?;
                 if threads > 0 {
-                    import.value = import.value.max(threads + MIN_RESTORE_CONCURRENCY_OVER_IMPORT_THREADS);
+                    import.value = import
+                        .value
+                        .max(threads + MIN_RESTORE_CONCURRENCY_OVER_IMPORT_THREADS);
                 }
             }
             cfg.merge_region_size = merge_size;
@@ -507,7 +597,10 @@ impl Mgr {
             Ok(())
         });
         if let Err(err) = res {
-            tidb_log::warn("Failed to get config from TiKV; using default", &[Field::new("error", Value::Str(err.to_string()))]);
+            tidb_log::warn(
+                "Failed to get config from TiKV; using default",
+                &[Field::new("error", Value::Str(err.to_string()))],
+            );
         }
     }
 
@@ -515,14 +608,22 @@ impl Mgr {
     ///
     /// # Errors
     /// A request or parse error.
-    pub fn is_log_backup_enabled(&self, ctx: &Context, client: &reqwest::blocking::Client) -> Result<bool> {
+    pub fn is_log_backup_enabled(
+        &self,
+        ctx: &Context,
+        client: &reqwest::blocking::Client,
+    ) -> Result<bool> {
         let mut enabled = true;
         self.get_config_from_tikv(ctx, client, &mut |resp| {
             let bytes = resp.bytes().map_err(|e| errors::errorf(e.to_string()))?;
-            let enable = crate::config::parse_log_backup_enable_from_config(&bytes).map_err(|e| {
-                tidb_log::warn("Failed to parse log-backup enable from config", &[Field::new("error", Value::Str(e.clone()))]);
-                errors::errorf(e)
-            })?;
+            let enable =
+                crate::config::parse_log_backup_enable_from_config(&bytes).map_err(|e| {
+                    tidb_log::warn(
+                        "Failed to parse log-backup enable from config",
+                        &[Field::new("error", Value::Str(e.clone()))],
+                    );
+                    errors::errorf(e)
+                })?;
             enabled = enabled && enable;
             Ok(())
         })?;
@@ -539,7 +640,11 @@ impl Mgr {
         client: &reqwest::blocking::Client,
         f: &mut dyn FnMut(reqwest::blocking::Response) -> Result<()>,
     ) -> Result<()> {
-        let stores = get_all_tikv_stores_with_retry(ctx, self.get_pd_client().as_ref(), StoreBehavior::SkipTiFlash)?;
+        let stores = get_all_tikv_stores_with_retry(
+            ctx,
+            self.get_pd_client().as_ref(),
+            StoreBehavior::SkipTiFlash,
+        )?;
         get_config_from_tikv_stores(ctx, &stores, client, self.http_prefix(), f)
     }
 
@@ -553,7 +658,11 @@ impl Mgr {
         client: &reqwest::blocking::Client,
         collect: &mut dyn FnMut(Vec<u8>) -> Result<()>,
     ) -> Result<()> {
-        let stores = get_all_tikv_stores_with_retry(ctx, self.get_pd_client().as_ref(), StoreBehavior::SkipTiFlash)?;
+        let stores = get_all_tikv_stores_with_retry(
+            ctx,
+            self.get_pd_client().as_ref(),
+            StoreBehavior::SkipTiFlash,
+        )?;
         get_config_bytes_from_tikv_stores(ctx, &stores, client, self.http_prefix(), collect)
     }
 }

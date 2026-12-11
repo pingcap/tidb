@@ -22,15 +22,15 @@ use std::io::Write;
 use tidb_format_textrow::result_encoder::ResultEncoder;
 
 use crate::error_packet::encode_error_packet;
-use crate::resultset::encode_ok_packet;
-use tidb_server_internal_column::ColumnInfo;
 use crate::error_packet::ErrorPacket;
+use crate::prepared_statement::MYSQL_TYPE_LONGLONG;
+use crate::resultset::encode_ok_packet;
 use crate::resultset::OkPacket;
+use crate::resultset::ResultSetOptions;
 use tidb_protocol::PacketIoWriter;
 use tidb_protocol::PacketWriter;
-use crate::resultset::ResultSetOptions;
+use tidb_server_internal_column::ColumnInfo;
 use tidb_server_internal_column::BINARY_DEFAULT_COLLATION_ID;
-use crate::prepared_statement::MYSQL_TYPE_LONGLONG;
 
 use crate::mysql_connection::MysqlConnectionError;
 use crate::mysql_connection::ER_UNKNOWN_STMT_HANDLER;
@@ -218,7 +218,10 @@ pub(crate) fn write_unknown_statement<O: ConnectionPacketOutput + ?Sized>(
 /// reads `cc.ctx.LastMessage()`, `AffectedRows()`, `LastInsertID()` and
 /// `WarningCount()` at that moment, so a comment-only query after a
 /// three-row INSERT answers `3 rows affected, Records: 3 ...`.
-pub(crate) fn write_ok<O: ConnectionPacketOutput + ?Sized, S: crate::driver::QuerySession + ?Sized>(
+pub(crate) fn write_ok<
+    O: ConnectionPacketOutput + ?Sized,
+    S: crate::driver::QuerySession + ?Sized,
+>(
     output: &mut O,
     sequence: u8,
     session: &S,
@@ -618,8 +621,7 @@ mod tests {
         sink.flush().unwrap();
 
         let bytes = output.into_inner();
-        let mut reader =
-            PacketIoReader::new(bytes.as_slice(), CompressionAlgorithm::None).unwrap();
+        let mut reader = PacketIoReader::new(bytes.as_slice(), CompressionAlgorithm::None).unwrap();
         reader.set_sequence(254);
         for expected in [small.as_slice(), wide.as_slice(), b"terminal"] {
             assert_eq!(reader.read_packet().unwrap(), expected);

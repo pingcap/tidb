@@ -17,7 +17,9 @@ fn modify_replaces_column_default() {
         .unwrap();
 
     session.run("insert into t (id) values (1)").unwrap();
-    session.run("alter table t modify column v int default 9").unwrap();
+    session
+        .run("alter table t modify column v int default 9")
+        .unwrap();
     session.run("insert into t (id) values (2)").unwrap();
 
     // Row 1 keeps its stored 1; row 2 takes the NEW default 9.

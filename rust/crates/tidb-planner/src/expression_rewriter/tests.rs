@@ -240,7 +240,10 @@ fn correlated_inner(f: &Fixture) -> LogicalPlan {
         "eq",
         FieldType::new(FieldTypeCode::Tiny),
         vec![Expression::Column(col(2)), correlated(1)],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     let mut plan = LogicalPlan::Selection(LogicalSelection::new(
         base,
         vec![Expression::ScalarFunction(cond)],
@@ -452,7 +455,10 @@ fn incompatible_collations_forbid_the_inner_join_rewrite() {
     // A utf8mb4_general_ci operand against the inner BIGINT's binary
     // collation: Go's `collate.CompatibleCollate` refuses the pair.
     let mut outer_col = col(1);
-    outer_col.ret_type = Some(FieldType::new(tidb_datatype::FieldTypeCode::VarString).with_collation_name("utf8mb4_general_ci"));
+    outer_col.ret_type = Some(
+        FieldType::new(tidb_datatype::FieldTypeCode::VarString)
+            .with_collation_name("utf8mb4_general_ci"),
+    );
     let lexpr = Expression::Column(outer_col);
     let plan = er
         .handle_in_subquery(f.outer(), &lexpr, f.inner(), false, false, 0, true)
@@ -942,7 +948,8 @@ fn a_reference_the_outer_schema_does_not_supply_stays_correlated() {
         "eq",
         FieldType::new(FieldTypeCode::Tiny),
         vec![Expression::Column(col(2)), correlated(99)],
-    ).unwrap();
+    )
+    .unwrap();
     let decorrelated = decorrelate_expr(&cond, &Schema::new(vec![col(1)]));
     let Expression::ScalarFunction(func) = &decorrelated else {
         panic!("expected a function");
@@ -1015,7 +1022,11 @@ fn the_ctx_stack_pops_names_with_expressions() {
 fn a_childless_unary_chain_panics_when_resolving_a_natural_join_name_like_go() {
     let _fixture = Fixture::new();
     let plan = LogicalPlan::Selection(LogicalSelection::new(
-        tidb_planner_core_operator_logicalop::BaseLogicalPlan::with_id(1, LogicalSelection::TYPE, 0),
+        tidb_planner_core_operator_logicalop::BaseLogicalPlan::with_id(
+            1,
+            LogicalSelection::TYPE,
+            0,
+        ),
         Vec::new(),
     ));
 

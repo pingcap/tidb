@@ -62,7 +62,10 @@ pub struct DdlStepWorker {
     /// Shared by the worker's clones, as Go's one `*worker` is.
     pub advisory_locks: Arc<
         std::sync::Mutex<
-            std::collections::HashMap<String, Box<dyn tidb_sessionctx::advisory_lock_state::AdvisoryLockLease>>,
+            std::collections::HashMap<
+                String,
+                Box<dyn tidb_sessionctx::advisory_lock_state::AdvisoryLockLease>,
+            >,
         >,
     >,
 }
@@ -75,7 +78,10 @@ impl DdlStepWorker {
         name: &str,
         timeout_secs: u64,
     ) -> Result<(), tidb_sessionctx::advisory_lock_state::AdvisoryLockError> {
-        let mut locks = self.advisory_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut locks = self
+            .advisory_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if locks.contains_key(name) {
             return Ok(());
         }
@@ -91,7 +97,12 @@ impl DdlStepWorker {
 
     /// Go `w.sess.ReleaseAllAdvisoryLocks()`.
     pub fn release_all_advisory_locks(&self) {
-        let locks = std::mem::take(&mut *self.advisory_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let locks = std::mem::take(
+            &mut *self
+                .advisory_locks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         for (_, lease) in locks {
             lease.release();
         }
@@ -131,7 +142,9 @@ impl tidb_gcutil::Context for WorkerGcContext<'_> {
     type Error = tidb_terror::MysqlError;
 
     fn get_global_sys_var(&mut self, name: &str) -> Result<String, Self::Error> {
-        let rows = self.0.exec_restricted_sql(&format!("SELECT @@global.{name}"))?;
+        let rows = self
+            .0
+            .exec_restricted_sql(&format!("SELECT @@global.{name}"))?;
         Ok(rows
             .first()
             .and_then(|row| row.first())
@@ -163,7 +176,9 @@ pub(super) fn gc_error(error: tidb_gcutil::Error<tidb_terror::MysqlError>) -> Dd
             tidb_variable::variable_errors::ERR_SNAPSHOT_TOO_OLD
                 .gen_with_stack_by_args(&[safe_point_time.into()]),
         ),
-        other => DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(other.to_string())),
+        other => {
+            DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(other.to_string()))
+        }
     }
 }
 
@@ -193,12 +208,22 @@ fn set_recover_gc_barrier(
     job_id: i64,
     snapshot_ts: u64,
 ) -> Result<(), String> {
-    let Some((store, keyspace_id)) = store.and_then(|store| Some((store, store.gc_states_keyspace_id()?))) else {
+    let Some((store, keyspace_id)) =
+        store.and_then(|store| Some((store, store.gc_states_keyspace_id()?)))
+    else {
         return Ok(());
     };
     let barrier_id = recover_gc_barrier_id(keyspace_id, job_id);
-    match store.set_gc_barrier(keyspace_id, &barrier_id, snapshot_ts, RECOVER_GC_BARRIER_TTL) {
-        Err(error) if !tidb_config_kerneltype::is_next_gen() && is_gc_barrier_unimplemented_err(&error) => {
+    match store.set_gc_barrier(
+        keyspace_id,
+        &barrier_id,
+        snapshot_ts,
+        RECOVER_GC_BARRIER_TTL,
+    ) {
+        Err(error)
+            if !tidb_config_kerneltype::is_next_gen()
+                && is_gc_barrier_unimplemented_err(&error) =>
+        {
             tidb_ddl_logutil::ddl_logger().warn(
                 "PD does not support SetGCBarrier, skip setting recover GC barrier",
                 &[
@@ -213,12 +238,22 @@ fn set_recover_gc_barrier(
 }
 
 /// Go `deleteRecoverGCBarrier`.
-fn delete_recover_gc_barrier(store: Option<&dyn tidb_kv::region_map::RegionStore>, job_id: i64) -> Result<(), String> {
-    let Some((store, keyspace_id)) = store.and_then(|store| Some((store, store.gc_states_keyspace_id()?))) else {
+fn delete_recover_gc_barrier(
+    store: Option<&dyn tidb_kv::region_map::RegionStore>,
+    job_id: i64,
+) -> Result<(), String> {
+    let Some((store, keyspace_id)) =
+        store.and_then(|store| Some((store, store.gc_states_keyspace_id()?)))
+    else {
         return Ok(());
     };
     match store.delete_gc_barrier(keyspace_id, &recover_gc_barrier_id(keyspace_id, job_id)) {
-        Err(error) if !tidb_config_kerneltype::is_next_gen() && is_gc_barrier_unimplemented_err(&error) => Ok(()),
+        Err(error)
+            if !tidb_config_kerneltype::is_next_gen()
+                && is_gc_barrier_unimplemented_err(&error) =>
+        {
+            Ok(())
+        }
         result => result,
     }
 }
@@ -234,10 +269,18 @@ struct RecoverGcBarrierRenewer {
 }
 
 impl RecoverGcBarrierRenewer {
-    fn start(store: Option<Arc<dyn tidb_kv::region_map::RegionStore>>, job_id: i64, snapshot_ts: u64) -> Self {
+    fn start(
+        store: Option<Arc<dyn tidb_kv::region_map::RegionStore>>,
+        job_id: i64,
+        snapshot_ts: u64,
+    ) -> Self {
         let renew_err = Arc::new(std::sync::Mutex::new(None));
         let Some(store) = store.filter(|store| store.gc_states_keyspace_id().is_some()) else {
-            return Self { stop: None, worker: None, renew_err };
+            return Self {
+                stop: None,
+                worker: None,
+                renew_err,
+            };
         };
         let interval = std::time::Duration::from_millis(
             RECOVER_GC_BARRIER_RENEW_INTERVAL_MS.load(std::sync::atomic::Ordering::Relaxed),
@@ -253,17 +296,26 @@ impl RecoverGcBarrierRenewer {
                 if stopped.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty) {
                     return;
                 }
-                let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut slot = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 slot.get_or_insert(error);
                 return;
             }
         });
-        Self { stop: Some(stop), worker: Some(worker), renew_err }
+        Self {
+            stop: Some(stop),
+            worker: Some(worker),
+            renew_err,
+        }
     }
 
     /// Go `barrierRenewErr`.
     fn renew_err(&self) -> Option<String> {
-        self.renew_err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.renew_err
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -284,7 +336,10 @@ fn cancel_on_recover_barrier_renew_err<T>(
     renewer: &RecoverGcBarrierRenewer,
 ) -> Result<T, DdlPlanError> {
     match renewer.renew_err() {
-        Some(error) => Err(cancel_ddl_job(active, DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)))),
+        Some(error) => Err(cancel_ddl_job(
+            active,
+            DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)),
+        )),
         None => result,
     }
 }
@@ -297,10 +352,19 @@ fn start_recover_gc_barrier(
     snapshot_ts: u64,
 ) -> Result<RecoverGcBarrierRenewer, DdlPlanError> {
     let job_id = active.job.id;
-    set_recover_gc_barrier(sessions.region_store.as_deref(), job_id, snapshot_ts).map_err(|error| {
-        cancel_ddl_job(active, DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)))
-    })?;
-    Ok(RecoverGcBarrierRenewer::start(sessions.region_store.clone(), job_id, snapshot_ts))
+    set_recover_gc_barrier(sessions.region_store.as_deref(), job_id, snapshot_ts).map_err(
+        |error| {
+            cancel_ddl_job(
+                active,
+                DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)),
+            )
+        },
+    )?;
+    Ok(RecoverGcBarrierRenewer::start(
+        sessions.region_store.clone(),
+        job_id,
+        snapshot_ts,
+    ))
 }
 
 pub(super) fn on_recover_table(
@@ -319,7 +383,12 @@ pub(super) fn on_recover_table(
                 DdlPlanError::Encode("RECOVER TABLE job has nil args".to_owned()),
             ))
         }
-        Err(error) => return Err(cancel_ddl_job(active, DdlPlanError::Encode(error.to_string()))),
+        Err(error) => {
+            return Err(cancel_ddl_job(
+                active,
+                DdlPlanError::Encode(error.to_string()),
+            ))
+        }
     };
     let recover_info = args
         .read()
@@ -329,10 +398,9 @@ pub(super) fn on_recover_table(
         .ok_or_else(|| DdlPlanError::Encode("RECOVER TABLE job has no table".to_owned()))?;
     let (schema_id, table, snapshot_ts) = {
         let info = recover_info.read();
-        let table = info
-            .table_info
-            .clone()
-            .ok_or_else(|| DdlPlanError::Encode("RECOVER TABLE job has nil table_info".to_owned()))?;
+        let table = info.table_info.clone().ok_or_else(|| {
+            DdlPlanError::Encode("RECOVER TABLE job has nil table_info".to_owned())
+        })?;
         (info.schema_id, table, info.snapshot_ts)
     };
     // Force-disable the TTL job schedule of the recovered table.
@@ -341,8 +409,9 @@ pub(super) fn on_recover_table(
     }
 
     // Check GC and the safe point.
-    let gc_enable = tidb_gcutil::check_gc_enable(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()))
-        .map_err(|error| cancel_ddl_job(active, gc_error(error)))?;
+    let gc_enable =
+        tidb_gcutil::check_gc_enable(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()))
+            .map_err(|error| cancel_ddl_job(active, gc_error(error)))?;
 
     // Go `checkTableNotExists` against the info cache, then
     // `checkTableIDNotExists` against meta.
@@ -350,18 +419,20 @@ pub(super) fn on_recover_table(
     let Some(database) = catalog.schema_by_id(schema_id) else {
         return Err(cancel_ddl_job(
             active,
-            DdlPlanError::from(tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[
-                format!("(Schema ID {schema_id})").into(),
-            ])),
+            DdlPlanError::from(
+                tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
+                    .gen_with_stack_by_args(&[format!("(Schema ID {schema_id})").into()]),
+            ),
         ));
     };
     let schema_name = database.read().name.original().to_owned();
     if catalog.table_exists(&schema_name, name.original()) {
         return Err(cancel_ddl_job(
             active,
-            DdlPlanError::from(tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS.gen_with_stack_by_args(&[
-                format!("{schema_name}.{}", name.original()).into(),
-            ])),
+            DdlPlanError::from(
+                tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS
+                    .gen_with_stack_by_args(&[format!("{schema_name}.{}", name.original()).into()]),
+            ),
         ));
     }
     let table_id = table.read().id;
@@ -372,9 +443,10 @@ pub(super) fn on_recover_table(
     if let Some(existing) = existing {
         return Err(cancel_ddl_job(
             active,
-            DdlPlanError::from(tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS.gen_with_stack_by_args(&[
-                existing.name.original().into(),
-            ])),
+            DdlPlanError::from(
+                tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS
+                    .gen_with_stack_by_args(&[existing.name.original().into()]),
+            ),
         ));
     }
     // Go `onRecoverTable`: the foreign keys checked again by the owner, a
@@ -383,7 +455,10 @@ pub(super) fn on_recover_table(
         let info = recover_info.read().clone();
         // A test may replace the snapshot reader.
         let mut hook = (info.clone(), Arc::clone(store));
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/recoverTableForeignKeySnapshot", &mut hook);
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/recoverTableForeignKeySnapshot",
+            &mut hook,
+        );
         let store = hook.1;
         let get_table = snapshot_get_table(&*store, snapshot_ts);
         let checked = crate::foreign_key_build::check_recover_table_foreign_keys(
@@ -427,20 +502,26 @@ pub(super) fn on_recover_table(
         SchemaState::WRITE_ONLY => {
             // write only -> public
             if gc_enable {
-                tidb_gcutil::disable_gc(&mut WorkerGcContext::new(sessions.sess_pool.as_ref())).map_err(|error| {
-                    cancel_ddl_job(
-                        active,
-                        DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(format!(
-                            "disable gc failed, try again later. err: {}",
-                            gc_error(error)
-                        ))),
-                    )
-                })?;
+                tidb_gcutil::disable_gc(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()))
+                    .map_err(|error| {
+                        cancel_ddl_job(
+                            active,
+                            DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
+                                format!(
+                                    "disable gc failed, try again later. err: {}",
+                                    gc_error(error)
+                                ),
+                            )),
+                        )
+                    })?;
             }
             let renewer = start_recover_gc_barrier(active, sessions, snapshot_ts)?;
             // check GC safe point
-            let checked = tidb_gcutil::validate_snapshot(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()), snapshot_ts)
-                .map_err(|error| cancel_ddl_job(active, gc_error(error)));
+            let checked = tidb_gcutil::validate_snapshot(
+                &mut WorkerGcContext::new(sessions.sess_pool.as_ref()),
+                snapshot_ts,
+            )
+            .map_err(|error| cancel_ddl_job(active, gc_error(error)));
             cancel_on_recover_barrier_renew_err(checked, active, &renewer)?;
             let removed = remove_recover_gc_delete_range(txn, recover_info.read().drop_job_id);
             cancel_on_recover_barrier_renew_err(removed, active, &renewer)?;
@@ -475,7 +556,9 @@ pub(super) fn on_recover_table(
                 start_ts,
                 // Go `SetSchemaDiffForRecoverTable`: the placement rule cache
                 // is updated for every physical table.
-                |diff| diff.affected_options = partition::build_placement_affects(&tids, &tids).into(),
+                |diff| {
+                    diff.affected_options = partition::build_placement_affects(&tids, &tids).into()
+                },
             )?;
             {
                 let mut table = table.write();
@@ -524,21 +607,25 @@ pub(super) fn on_recover_schema(
                 DdlPlanError::Encode("RECOVER SCHEMA job has nil args".to_owned()),
             ))
         }
-        Err(error) => return Err(cancel_ddl_job(active, DdlPlanError::Encode(error.to_string()))),
+        Err(error) => {
+            return Err(cancel_ddl_job(
+                active,
+                DdlPlanError::Encode(error.to_string()),
+            ))
+        }
     };
-    let recover_schema_info = args
-        .read()
-        .recover_info
-        .clone()
-        .ok_or_else(|| DdlPlanError::Encode("RECOVER SCHEMA job has nil recover_info".to_owned()))?;
+    let recover_schema_info = args.read().recover_info.clone().ok_or_else(|| {
+        DdlPlanError::Encode("RECOVER SCHEMA job has nil recover_info".to_owned())
+    })?;
     let schema_info = recover_schema_info
         .read()
         .db_info
         .clone()
         .ok_or_else(|| DdlPlanError::Encode("RECOVER SCHEMA job has nil DBInfo".to_owned()))?;
     // Check GC and the safe point.
-    let gc_enable = tidb_gcutil::check_gc_enable(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()))
-        .map_err(|error| cancel_ddl_job(active, gc_error(error)))?;
+    let gc_enable =
+        tidb_gcutil::check_gc_enable(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()))
+            .map_err(|error| cancel_ddl_job(active, gc_error(error)))?;
     let state = schema_info.read().state;
     match state {
         SchemaState::NONE => {
@@ -562,17 +649,21 @@ pub(super) fn on_recover_schema(
         SchemaState::WRITE_ONLY => {
             // write only -> public: recover the schema and its tables.
             if gc_enable {
-                tidb_gcutil::disable_gc(&mut WorkerGcContext::new(sessions.sess_pool.as_ref())).map_err(|error| {
-                    cancel_ddl_job(
-                        active,
-                        DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(format!(
-                            "disable gc failed, try again later. err: {}",
-                            gc_error(error)
-                        ))),
-                    )
-                })?;
+                tidb_gcutil::disable_gc(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()))
+                    .map_err(|error| {
+                        cancel_ddl_job(
+                            active,
+                            DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
+                                format!(
+                                    "disable gc failed, try again later. err: {}",
+                                    gc_error(error)
+                                ),
+                            )),
+                        )
+                    })?;
             }
-            let renewer = start_recover_gc_barrier(active, sessions, recover_schema_info.read().snapshot_ts)?;
+            let renewer =
+                start_recover_gc_barrier(active, sessions, recover_schema_info.read().snapshot_ts)?;
             let (snapshot_ts, load_tables_on_execute, drop_job_id, old_schema_name) = {
                 let info = recover_schema_info.read();
                 (
@@ -582,7 +673,11 @@ pub(super) fn on_recover_schema(
                     info.old_schema_name.lowercase().to_owned(),
                 )
             };
-            let mut recover_tables = recover_schema_info.read().recover_table_infos.clone().unwrap_or_default();
+            let mut recover_tables = recover_schema_info
+                .read()
+                .recover_table_infos
+                .clone()
+                .unwrap_or_default();
             if load_tables_on_execute {
                 let schema_id = schema_info.read().id;
                 let store = sessions.store.as_ref().ok_or_else(|| {
@@ -622,8 +717,12 @@ pub(super) fn on_recover_schema(
                         continue;
                     };
                     cancel_on_recover_barrier_renew_err(Ok(()), active, &renewer)?;
-                    let rewritten = rewrite_recovered_view_schema(&mut *table.write(), &old_name, &new_schema_name)
-                        .map_err(|error| cancel_ddl_job(active, error));
+                    let rewritten = rewrite_recovered_view_schema(
+                        &mut *table.write(),
+                        &old_name,
+                        &new_schema_name,
+                    )
+                    .map_err(|error| cancel_ddl_job(active, error));
                     cancel_on_recover_barrier_renew_err(rewritten, active, &renewer)?;
                 }
             }
@@ -632,12 +731,17 @@ pub(super) fn on_recover_schema(
             let mut db_info = schema_info.read().clone();
             db_info.state = SchemaState::PUBLIC;
             let meta = txn.meta();
-            let created = meta.create_database(&db_info).map_err(|error| job_meta_error(&meta, error));
+            let created = meta
+                .create_database(&db_info)
+                .map_err(|error| job_meta_error(&meta, error));
             drop(meta);
             cancel_on_recover_barrier_renew_err(created, active, &renewer)?;
             // Check the GC safe point.
-            let checked = tidb_gcutil::validate_snapshot(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()), snapshot_ts)
-                .map_err(|error| cancel_ddl_job(active, gc_error(error)));
+            let checked = tidb_gcutil::validate_snapshot(
+                &mut WorkerGcContext::new(sessions.sess_pool.as_ref()),
+                snapshot_ts,
+            )
+            .map_err(|error| cancel_ddl_job(active, gc_error(error)));
             cancel_on_recover_barrier_renew_err(checked, active, &renewer)?;
             let removed = remove_recover_schema_gc_delete_range(txn, drop_job_id, &recover_tables);
             cancel_on_recover_barrier_renew_err(removed, active, &renewer)?;
@@ -663,7 +767,9 @@ pub(super) fn on_recover_schema(
                 );
                 cancel_on_recover_barrier_renew_err(recovered, active, &renewer)?;
             }
-            if let Err(error) = recover_schema_materialized_view_infos(txn, sessions, &recover_tables, snapshot_ts) {
+            if let Err(error) =
+                recover_schema_materialized_view_infos(txn, sessions, &recover_tables, snapshot_ts)
+            {
                 if error.equal(&tidb_dbterror::ERR_INVALID_DDL_JOB) {
                     return Err(cancel_ddl_job(active, error));
                 }
@@ -730,12 +836,16 @@ const MATERIALIZED_VIEW_INFO_DELETE_BATCH_SIZE: usize = 1000;
 
 /// A maintenance row's value as Go's `row.GetDatum(i, ...).GetValue()`
 /// hands it to `sqlescape`: these tables hold only integers.
-fn maintenance_datum_arg(datum: &tidb_datatype::Datum) -> Result<tidb_sqlescape::SqlArg<'static>, DdlPlanError> {
+fn maintenance_datum_arg(
+    datum: &tidb_datatype::Datum,
+) -> Result<tidb_sqlescape::SqlArg<'static>, DdlPlanError> {
     match datum {
         tidb_datatype::Datum::Null => Ok(tidb_sqlescape::SqlArg::Null),
         tidb_datatype::Datum::Int(value) => Ok(tidb_sqlescape::SqlArg::Signed(*value)),
         tidb_datatype::Datum::UInt(value) => Ok(tidb_sqlescape::SqlArg::Unsigned(*value)),
-        other => Err(unknown(format!("unexpected materialized view maintenance value {other:?}"))),
+        other => Err(unknown(format!(
+            "unexpected materialized view maintenance value {other:?}"
+        ))),
     }
 }
 
@@ -775,11 +885,26 @@ fn recover_schema_materialized_view_infos(
         (
             "tidb_mview_refresh_info",
             "MVIEW_ID",
-            &["MVIEW_ID", "LAST_SUCCESS_READ_TSO", "LAST_SUCCESS_REFRESH_END_UNIX_SECONDS", "NEXT_REFRESH_UNIX_SECONDS"][..],
+            &[
+                "MVIEW_ID",
+                "LAST_SUCCESS_READ_TSO",
+                "LAST_SUCCESS_REFRESH_END_UNIX_SECONDS",
+                "NEXT_REFRESH_UNIX_SECONDS",
+            ][..],
             &mview_ids,
         ),
-        ("tidb_mlog_purge_info", "MLOG_ID", &["MLOG_ID", "NEXT_PURGE_UNIX_SECONDS", "LAST_PURGED_TSO"][..], &mlog_ids),
-        ("tidb_mview_fast_refresh_source_info", "MVIEW_ID", &["MVIEW_ID", "MLOG_ID"][..], &mview_ids),
+        (
+            "tidb_mlog_purge_info",
+            "MLOG_ID",
+            &["MLOG_ID", "NEXT_PURGE_UNIX_SECONDS", "LAST_PURGED_TSO"][..],
+            &mlog_ids,
+        ),
+        (
+            "tidb_mview_fast_refresh_source_info",
+            "MVIEW_ID",
+            &["MVIEW_ID", "MLOG_ID"][..],
+            &mview_ids,
+        ),
     ] {
         for batch in ids.chunks(MATERIALIZED_VIEW_INFO_DELETE_BATCH_SIZE) {
             let mut read_args = Vec::with_capacity(batch.len() + 3);
@@ -797,7 +922,9 @@ fn recover_schema_materialized_view_infos(
                 .map(|(rows, _)| rows)
                 .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
                 .map_err(|error| {
-                    unknown(format!("flashback database: read mysql.{table_name} at TSO {snapshot_ts}: {error}"))
+                    unknown(format!(
+                        "flashback database: read mysql.{table_name} at TSO {snapshot_ts}: {error}"
+                    ))
                 })?;
             let mut seen = std::collections::HashSet::with_capacity(batch.len());
             let mut write_args = Vec::with_capacity(rows.len() * columns.len() + 1);
@@ -819,11 +946,19 @@ fn recover_schema_materialized_view_infos(
                 columns.join(", "),
                 format!("{values},").repeat(rows.len() - 1)
             );
-            let mut result = txn.execute(&insert_sql, "recover-schema-mview-info", &write_args).map(|_| ());
-            if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockRecoverSchemaMaterializedViewInfoError") {
+            let mut result = txn
+                .execute(&insert_sql, "recover-schema-mview-info", &write_args)
+                .map(|_| ());
+            if let Some(value) = tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/ddl/mockRecoverSchemaMaterializedViewInfoError",
+            ) {
                 result = Err(tidb_terror::MysqlError::unknown(value.string()));
             }
-            result.map_err(|error| unknown(format!("flashback database: restore mysql.{table_name}: {error}")))?;
+            result.map_err(|error| {
+                unknown(format!(
+                    "flashback database: restore mysql.{table_name}: {error}"
+                ))
+            })?;
         }
     }
     Ok(())
@@ -845,12 +980,17 @@ fn rewrite_recovered_view_schema(
             tidb_mysql::SqlMode(mview.definition_sql_mode & !tidb_mysql::ModeNoBackslashEscapes.0),
             // "Match the canonical form used when materialized views are
             // created."
-            tidb_parser_format::RestoreFlags::DEFAULT | tidb_parser_format::RestoreFlags::STRING_WITHOUT_CHARSET,
+            tidb_parser_format::RestoreFlags::DEFAULT
+                | tidb_parser_format::RestoreFlags::STRING_WITHOUT_CHARSET,
         )
     } else if let Some(view) = &info.view {
         // "Ordinary views preserve charset introducers, as BuildViewInfo
         // does."
-        (view.read().select_stmt.clone(), tidb_mysql::ModeNone, tidb_parser_format::RestoreFlags::DEFAULT)
+        (
+            view.read().select_stmt.clone(),
+            tidb_mysql::ModeNone,
+            tidb_parser_format::RestoreFlags::DEFAULT,
+        )
     } else {
         return Ok(());
     };
@@ -869,7 +1009,10 @@ fn rewrite_recovered_view_schema(
     })?;
     tidb_ast::Visitable::accept(
         &mut stmt,
-        &mut RecoveredViewSchemaRewriter { old_name: old_name.lowercase().to_owned(), new_name: new_name.original().to_owned() },
+        &mut RecoveredViewSchemaRewriter {
+            old_name: old_name.lowercase().to_owned(),
+            new_name: new_name.original().to_owned(),
+        },
     );
     let restored = stmt.restore_with_flags(restore_flags);
     if let Some(mview) = &info.materialized_view {
@@ -903,18 +1046,28 @@ impl tidb_ast::Visitor for RecoveredViewSchemaRewriter {
         } else if let Some(expr) = node.downcast_mut::<tidb_ast::Expr>() {
             // Go `*ast.ColumnName`.
             match expr {
-                tidb_ast::Expr::Column(path) | tidb_ast::Expr::Default(Some(path)) => self.rewrite_qualified(path, 3),
+                tidb_ast::Expr::Column(path) | tidb_ast::Expr::Default(Some(path)) => {
+                    self.rewrite_qualified(path, 3)
+                }
                 tidb_ast::Expr::MatchAgainst { columns, .. } => {
-                    columns.iter_mut().for_each(|path| self.rewrite_qualified(path, 3));
+                    columns
+                        .iter_mut()
+                        .for_each(|path| self.rewrite_qualified(path, 3));
                 }
                 _ => {}
             }
-        } else if let Some(tidb_ast::SelectField::Wildcard(path)) = node.downcast_mut::<tidb_ast::SelectField>() {
+        } else if let Some(tidb_ast::SelectField::Wildcard(path)) =
+            node.downcast_mut::<tidb_ast::SelectField>()
+        {
             // Go `*ast.SelectField`'s wildcard.
             self.rewrite_qualified(path, 2);
         } else if let Some(table) = node.downcast_mut::<tidb_ast::HintTable>() {
             // Go `*ast.TableOptimizerHint`'s tables.
-            if table.db_name.as_deref().is_some_and(|db| db.go_to_lower() == self.old_name) {
+            if table
+                .db_name
+                .as_deref()
+                .is_some_and(|db| db.go_to_lower() == self.old_name)
+            {
                 table.db_name = Some(self.new_name.clone());
             }
         }
@@ -978,7 +1131,12 @@ fn recover_table(
         &old_schema_name,
         &old_table_name,
     )
-    .map_err(|error| cancel_ddl_job(active, pd_step_error(Some("failed to get old label rules from PD"), error)))?;
+    .map_err(|error| {
+        cancel_ddl_job(
+            active,
+            pd_step_error(Some("failed to get old label rules from PD"), error),
+        )
+    })?;
     clear_table_placement_and_bundles(&table, placement_bundles)?;
     let mut table_info = table.read().clone_like_go();
     table_info.state = SchemaState::PUBLIC;
@@ -987,9 +1145,15 @@ fn recover_table(
     meta.create_table_and_set_auto_id(schema_id, &table_info, auto_ids)
         .map_err(|error| job_meta_error(&meta, error))?;
 
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockRecoverTableCommitErr").is_some_and(|val| val.bool())
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockRecoverTableCommitErr")
+        .is_some_and(|val| val.bool())
         && MOCK_RECOVER_TABLE_COMMIT_ERR_ONCE
-            .compare_exchange(0, 1, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst)
+            .compare_exchange(
+                0,
+                1,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
             .is_ok()
     {
         // Go ignores an Enable error here: the step's error is the label
@@ -1016,7 +1180,10 @@ fn recover_table(
 /// step that fails keeps them. Go's `w.sess == nil` branch
 /// (`delRange.removeFromGCDeleteRange` over the pool) has no counterpart: a
 /// step here always runs with its session.
-fn remove_recover_gc_delete_range(txn: &mut JobTxn<'_>, drop_job_id: i64) -> Result<(), DdlPlanError> {
+fn remove_recover_gc_delete_range(
+    txn: &mut JobTxn<'_>,
+    drop_job_id: i64,
+) -> Result<(), DdlPlanError> {
     if drop_job_id == 0 {
         return Ok(());
     }
@@ -1060,8 +1227,12 @@ fn clear_table_placement_and_bundles(
     table: &GoShared<tidb_model::TableInfo>,
     placement_bundles: &mut Vec<tidb_placement::Bundle>,
 ) -> Result<(), DdlPlanError> {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockClearTablePlacementAndBundlesErr").is_some() {
-        return Err(DdlPlanError::plain_refusal("mock error for clearTablePlacementAndBundles"));
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockClearTablePlacementAndBundlesErr")
+        .is_some()
+    {
+        return Err(DdlPlanError::plain_refusal(
+            "mock error for clearTablePlacementAndBundles",
+        ));
     }
     let mut table = table.write();
     if table.placement_policy_ref.take().is_some() {
@@ -1085,14 +1256,12 @@ fn clear_table_placement_and_bundles(
 
 /// Go `mockRecoverTableCommitErrOnce`: `mockRecoverTableCommitErr` mocks the
 /// commit error once.
-static MOCK_RECOVER_TABLE_COMMIT_ERR_ONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MOCK_RECOVER_TABLE_COMMIT_ERR_ONCE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 
 /// Go `finishRecoverTable` / `finishRecoverSchema`: a recover job that found
 /// GC on enables it again, however it ended.
-pub(super) fn finish_recover(
-    job: &mut Job,
-    sessions: &DdlStepWorker,
-) -> Result<(), DdlPlanError> {
+pub(super) fn finish_recover(job: &mut Job, sessions: &DdlStepWorker) -> Result<(), DdlPlanError> {
     if !matches!(
         job.type_,
         ActionType::ACTION_RECOVER_TABLE | ActionType::ACTION_RECOVER_SCHEMA
@@ -1106,16 +1275,21 @@ pub(super) fn finish_recover(
         .map(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)));
     let check_flag = match tidb_model::get_recover_args(job) {
         Ok(args) => args.map_or(0, |args| args.read().check_flag),
-        Err(error) => return Err(first_err.unwrap_or_else(|| DdlPlanError::Encode(error.to_string()))),
+        Err(error) => {
+            return Err(first_err.unwrap_or_else(|| DdlPlanError::Encode(error.to_string())))
+        }
     };
     if check_flag == RECOVER_CHECK_FLAG_ENABLE_GC {
-        tidb_gcutil::enable_gc(&mut WorkerGcContext::new(sessions.sess_pool.as_ref())).map_err(gc_error)?;
+        tidb_gcutil::enable_gc(&mut WorkerGcContext::new(sessions.sess_pool.as_ref()))
+            .map_err(gc_error)?;
     }
     first_err.map_or(Ok(()), Err)
 }
 
 /// Go `gcutil.GetGCSafePoint(sctx)` over one of the pool's sessions.
-pub fn get_gc_safe_point(sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool) -> Result<u64, DdlPlanError> {
+pub fn get_gc_safe_point(
+    sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+) -> Result<u64, DdlPlanError> {
     tidb_gcutil::get_gc_safe_point(&mut WorkerGcContext::new(sess_pool)).map_err(gc_error)
 }
 
@@ -1124,11 +1298,25 @@ pub fn get_gc_safe_point(sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessio
 pub trait SnapshotMetaAt {
     /// Go `snapMeta.GetTable(schemaID, tableID)`; `None` also when the
     /// schema does not exist at that timestamp.
-    fn table_at(&self, ts: u64, schema_id: i64, table_id: i64) -> Result<Option<TableInfo>, DdlPlanError>;
+    fn table_at(
+        &self,
+        ts: u64,
+        schema_id: i64,
+        table_id: i64,
+    ) -> Result<Option<TableInfo>, DdlPlanError>;
     /// Go `GetAutoIDAccessors(schemaID, tableID).Get()`.
-    fn auto_ids_at(&self, ts: u64, schema_id: i64, table_id: i64) -> Result<tidb_model::AutoIdGroup, DdlPlanError>;
+    fn auto_ids_at(
+        &self,
+        ts: u64,
+        schema_id: i64,
+        table_id: i64,
+    ) -> Result<tidb_model::AutoIdGroup, DdlPlanError>;
     /// Go `snapMeta.GetDatabase(schemaID)`.
-    fn database_at(&self, ts: u64, schema_id: i64) -> Result<Option<tidb_model::db::DBInfo>, DdlPlanError>;
+    fn database_at(
+        &self,
+        ts: u64,
+        schema_id: i64,
+    ) -> Result<Option<tidb_model::db::DBInfo>, DdlPlanError>;
     /// Go `snapMeta.ListTables(ctx, schemaID)`.
     fn tables_at(&self, ts: u64, schema_id: i64) -> Result<Vec<TableInfo>, DdlPlanError>;
     /// Go `snapMeta.GetSchemaVersion()`.
@@ -1158,9 +1346,15 @@ pub(crate) fn recover_table_by_job_or_name<S: MetaSnapshot>(
     at: &dyn SnapshotMetaAt,
 ) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
     let (job, mut table_info) = match by_name {
-        Some((schema, table)) => {
-            recover_table_by_name(snapshot, catalog, schema, table, gc_safe_point, at, *flashback)?
-        }
+        Some((schema, table)) => recover_table_by_name(
+            snapshot,
+            catalog,
+            schema,
+            table,
+            gc_safe_point,
+            at,
+            *flashback,
+        )?,
         None => {
             // Go `getRecoverTableByJobID`.
             let job = tidb_infoschema::cluster_catalog::with_meta_reader(snapshot, |reader| {
@@ -1374,14 +1568,18 @@ pub fn get_drop_or_truncate_table_info_from_jobs_by_store(
 
         let snapshot_ts = get_recover_snapshot_ts(job);
         // Check GC safe point for getting snapshot infoSchema.
-        tidb_gcutil::validate_snapshot_with_gc_safe_point(snapshot_ts, gc_safe_point).map_err(|error| {
-            gc_error(match error {
-                tidb_gcutil::Error::SnapshotTooOld { safe_point_time } => {
-                    tidb_gcutil::Error::SnapshotTooOld { safe_point_time }
-                }
-                other => tidb_gcutil::Error::Context(tidb_terror::MysqlError::unknown(other.to_string())),
-            })
-        })?;
+        tidb_gcutil::validate_snapshot_with_gc_safe_point(snapshot_ts, gc_safe_point).map_err(
+            |error| {
+                gc_error(match error {
+                    tidb_gcutil::Error::SnapshotTooOld { safe_point_time } => {
+                        tidb_gcutil::Error::SnapshotTooOld { safe_point_time }
+                    }
+                    other => tidb_gcutil::Error::Context(tidb_terror::MysqlError::unknown(
+                        other.to_string(),
+                    )),
+                })
+            },
+        )?;
 
         // The dropped/truncated DDL maybe execute failed that caused by the
         // parallel DDL execution, then can't find the table from the snapshot
@@ -1578,7 +1776,9 @@ fn recover_schema_by_name<S: MetaSnapshot>(
         }
         let snapshot_ts = get_recover_snapshot_ts(&job);
         // Check the GC safe point for reading the snapshot.
-        if let Err(error) = tidb_gcutil::validate_snapshot_with_gc_safe_point(snapshot_ts, gc_safe_point) {
+        if let Err(error) =
+            tidb_gcutil::validate_snapshot_with_gc_safe_point(snapshot_ts, gc_safe_point)
+        {
             let tidb_gcutil::Error::SnapshotTooOld { safe_point_time } = error else {
                 return Err(unknown(error.to_string()));
             };
@@ -1598,32 +1798,49 @@ fn recover_schema_by_name<S: MetaSnapshot>(
         // refresh/purge. Recover both metadata and maintenance state
         // immediately before the transaction that removed the database and
         // its maintenance records.
-        let schema_version = job.binlog_info.as_ref().map_or(0, |info| info.read().schema_version);
+        let schema_version = job
+            .binlog_info
+            .as_ref()
+            .map_or(0, |info| info.read().schema_version);
         if schema_version <= 0 {
-            return Err(unknown("flashback database: dropped database has no final schema version".to_owned()));
+            return Err(unknown(
+                "flashback database: dropped database has no final schema version".to_owned(),
+            ));
         }
         let start_ts = snapshot.start_ts();
-        let diff = tidb_infoschema::cluster_catalog::with_meta_reader(snapshot, |reader| reader.schema_diff(schema_version))
-            .map_err(DdlPlanError::Meta)?;
+        let diff = tidb_infoschema::cluster_catalog::with_meta_reader(snapshot, |reader| {
+            reader.schema_diff(schema_version)
+        })
+        .map_err(DdlPlanError::Meta)?;
         if !diff.as_ref().is_some_and(|diff| {
             diff.version == schema_version
                 && diff.action_type == ActionType::ACTION_DROP_SCHEMA
                 && diff.schema_id == job.schema_id
         }) {
-            return Err(unknown("flashback database: final drop schema diff is missing or inconsistent".to_owned()));
+            return Err(unknown(
+                "flashback database: final drop schema diff is missing or inconsistent".to_owned(),
+            ));
         }
-        let commit_ts = at.schema_diff_commit_ts(schema_version, start_ts).map_err(|error| {
-            unknown(format!("flashback database: cannot determine drop commit timestamp: {error}"))
-        })?;
+        let commit_ts = at
+            .schema_diff_commit_ts(schema_version, start_ts)
+            .map_err(|error| {
+                unknown(format!(
+                    "flashback database: cannot determine drop commit timestamp: {error}"
+                ))
+            })?;
         if commit_ts <= job.start_ts {
-            return Err(unknown("flashback database: invalid drop commit timestamp".to_owned()));
+            return Err(unknown(
+                "flashback database: invalid drop commit timestamp".to_owned(),
+            ));
         }
         let snapshot_ts = commit_ts - 1;
         let Some(schema_info) = at
             .database_at(snapshot_ts, job.schema_id)?
             .filter(|schema_info| schema_info.name.lowercase() == lower)
         else {
-            return Err(unknown("flashback database: schema metadata missing before drop commit".to_owned()));
+            return Err(unknown(
+                "flashback database: schema metadata missing before drop commit".to_owned(),
+            ));
         };
         return Ok(tidb_model::RecoverSchemaInfo {
             db_info: Some(GoShared::new(schema_info)),
@@ -1677,7 +1894,12 @@ mod recover_gc_barrier_tests {
     }
 
     impl RegionStore for BarrierStore {
-        fn split_regions(&self, _: Vec<Vec<u8>>, _: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
+        fn split_regions(
+            &self,
+            _: Vec<Vec<u8>>,
+            _: bool,
+            _: Option<i64>,
+        ) -> (Vec<u64>, Option<String>) {
             (Vec::new(), None)
         }
         fn wait_scatter_region_finish(&self, _: u64, _: i64) -> Result<(), String> {
@@ -1686,13 +1908,23 @@ mod recover_gc_barrier_tests {
         fn check_region_in_scattering(&self, _: u64) -> Result<bool, String> {
             Ok(false)
         }
-        fn load_regions_in_key_range(&self, _: &[u8], _: &[u8]) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
+        fn load_regions_in_key_range(
+            &self,
+            _: &[u8],
+            _: &[u8],
+        ) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
             Ok(Vec::new())
         }
         fn gc_states_keyspace_id(&self) -> Option<u32> {
             Some(42)
         }
-        fn set_gc_barrier(&self, keyspace_id: u32, barrier_id: &str, barrier_ts: u64, ttl: Duration) -> Result<(), String> {
+        fn set_gc_barrier(
+            &self,
+            keyspace_id: u32,
+            barrier_id: &str,
+            barrier_ts: u64,
+            ttl: Duration,
+        ) -> Result<(), String> {
             assert_eq!(ttl, RECOVER_GC_BARRIER_TTL);
             if self.unimplemented {
                 return Err("Unimplemented feature".to_owned());
@@ -1711,14 +1943,19 @@ mod recover_gc_barrier_tests {
             if self.unimplemented {
                 return Err("Unimplemented feature".to_owned());
             }
-            self.barriers.lock().unwrap().retain(|(ks, id, _)| !(*ks == keyspace_id && id == barrier_id));
+            self.barriers
+                .lock()
+                .unwrap()
+                .retain(|(ks, id, _)| !(*ks == keyspace_id && id == barrier_id));
             Ok(())
         }
     }
 
     fn with_renew_interval<T>(interval: Duration, body: impl FnOnce() -> T) -> T {
-        let previous = RECOVER_GC_BARRIER_RENEW_INTERVAL_MS
-            .swap(interval.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+        let previous = RECOVER_GC_BARRIER_RENEW_INTERVAL_MS.swap(
+            interval.as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let result = body();
         RECOVER_GC_BARRIER_RENEW_INTERVAL_MS.store(previous, std::sync::atomic::Ordering::Relaxed);
         result
@@ -1740,13 +1977,27 @@ mod recover_gc_barrier_tests {
         let store = Arc::new(BarrierStore::default());
         let job_id = 1001;
         set_recover_gc_barrier(Some(store.as_ref()), job_id, 100).unwrap();
-        assert_eq!(*store.barriers.lock().unwrap(), [(42, recover_gc_barrier_id(42, job_id), 100)]);
+        assert_eq!(
+            *store.barriers.lock().unwrap(),
+            [(42, recover_gc_barrier_id(42, job_id), 100)]
+        );
         assert_eq!(recover_gc_barrier_id(42, job_id), "ddl-recover-42-1001");
 
         // Background renewer updates the barrier independently while work runs.
         with_renew_interval(Duration::from_millis(15), || {
-            let renewer = RecoverGcBarrierRenewer::start(Some(store.clone() as Arc<dyn RegionStore>), job_id, 150);
-            eventually(|| store.barriers.lock().unwrap().first().is_some_and(|barrier| barrier.2 == 150));
+            let renewer = RecoverGcBarrierRenewer::start(
+                Some(store.clone() as Arc<dyn RegionStore>),
+                job_id,
+                150,
+            );
+            eventually(|| {
+                store
+                    .barriers
+                    .lock()
+                    .unwrap()
+                    .first()
+                    .is_some_and(|barrier| barrier.2 == 150)
+            });
             assert_eq!(renewer.renew_err(), None);
         });
         assert_eq!(store.barriers.lock().unwrap().len(), 1);
@@ -1763,12 +2014,19 @@ mod recover_gc_barrier_tests {
     /// kept, and the renewer stops on drop.
     #[test]
     fn recover_gc_barrier_renewal_failure_is_reported() {
-        let store = Arc::new(BarrierStore { fail_set_after: Some(1), ..BarrierStore::default() });
+        let store = Arc::new(BarrierStore {
+            fail_set_after: Some(1),
+            ..BarrierStore::default()
+        });
         set_recover_gc_barrier(Some(store.as_ref()), 7, 100).unwrap();
         with_renew_interval(Duration::from_millis(15), || {
-            let renewer = RecoverGcBarrierRenewer::start(Some(store.clone() as Arc<dyn RegionStore>), 7, 100);
+            let renewer =
+                RecoverGcBarrierRenewer::start(Some(store.clone() as Arc<dyn RegionStore>), 7, 100);
             eventually(|| renewer.renew_err().is_some());
-            assert_eq!(renewer.renew_err().as_deref(), Some("injected renew failure"));
+            assert_eq!(
+                renewer.renew_err().as_deref(),
+                Some("injected renew failure")
+            );
         });
     }
 
@@ -1776,7 +2034,10 @@ mod recover_gc_barrier_tests {
     /// without GC barriers is skipped, NextGen fails.
     #[test]
     fn recover_gc_barrier_unimplemented_pd() {
-        let store = BarrierStore { unimplemented: true, ..BarrierStore::default() };
+        let store = BarrierStore {
+            unimplemented: true,
+            ..BarrierStore::default()
+        };
         let set = set_recover_gc_barrier(Some(&store), 7, 100);
         let delete = delete_recover_gc_barrier(Some(&store), 7);
         if tidb_config_kerneltype::is_next_gen() {

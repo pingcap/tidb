@@ -31,7 +31,7 @@ use tidb_datatype::{Datum, SessionTimeZone};
 use tidb_kv::storage::TableStorage;
 use tidb_kv::Key;
 
-use super::{Index, TableCommon, KvTableError, NonPublicIndex, RowDecodeContext, TableHandle};
+use super::{Index, KvTableError, NonPublicIndex, RowDecodeContext, TableCommon, TableHandle};
 use crate::partition_routing::PartitionExpr;
 
 /// One table's ongoing partition reorganization, as Go's
@@ -101,7 +101,10 @@ impl TableCommon {
         // Go's write loops (`addIndices`, `rebuildUpdateRecordIndices`,
         // `removeRowIndices`) skip `IsColumnarIndex`: the columnar replica
         // builds it, no entry is filed under the table.
-        let indexes = self.indexes.iter().filter(|index| !index.read().is_columnar_index());
+        let indexes = self
+            .indexes
+            .iter()
+            .filter(|index| !index.read().is_columnar_index());
         let nonpublic = self
             .nonpublic_indexes
             .iter()
@@ -123,7 +126,9 @@ impl TableCommon {
                 continue;
             }
             match mode.state {
-                Some(state) if !index.clustered_primary && !mode.changed.contains(&index.read().id) => {
+                Some(state)
+                    if !index.clustered_primary && !mode.changed.contains(&index.read().id) =>
+                {
                     stateful.push(NonPublicIndex {
                         index: index.clone(),
                         state,
@@ -224,13 +229,15 @@ impl TableCommon {
                 TableHandle::Common(_) => unreachable!("a heap table has an integer handle"),
             }
         };
-        let presume = self.check_insert_key(store, 
+        let presume = self.check_insert_key(
+            store,
             &key,
             &duplicate_value,
             &self.qualified_key("PRIMARY"),
             lazy_dup_check,
         )?;
-        self.write_index_entries(store, 
+        self.write_index_entries(
+            store,
             row,
             handle,
             physical_id,
@@ -243,7 +250,10 @@ impl TableCommon {
             .set_with_flags(
                 key,
                 value,
-                super::index_entries::deferred_check_flags(presume, pessimistic && check_in_prewrite),
+                super::index_entries::deferred_check_flags(
+                    presume,
+                    pessimistic && check_in_prewrite,
+                ),
                 tidb_kv::AssertionOp::AssertNone,
             )
             .map_err(KvTableError::from)
@@ -321,7 +331,8 @@ impl TableCommon {
         let Some(target) = self.locate_reorg_partition(row, ctx)? else {
             return Ok(());
         };
-        self.add_partition_copy(store, 
+        self.add_partition_copy(
+            store,
             target,
             row,
             handle,
@@ -462,7 +473,8 @@ impl TableCommon {
             self.remove_record(store, from, old_row, handle, &zone)?;
         }
         if let Some(to) = plan.add_to {
-            self.add_partition_copy(store, 
+            self.add_partition_copy(
+                store,
                 to,
                 new_row,
                 &plan.copy_handle,
@@ -489,4 +501,3 @@ impl TableCommon {
         .map(|plan| &plan.copy_handle)
     }
 }
-

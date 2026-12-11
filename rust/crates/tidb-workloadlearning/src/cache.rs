@@ -152,7 +152,11 @@ impl WlCacheWorker {
     }
 
     /// Go `updateTableReadCostCacheWithMetrics`.
-    fn update_table_read_cost_cache_with_metrics(&self, new_metrics: HashMap<i64, TableReadCostMetrics>, version: u64) {
+    fn update_table_read_cost_cache_with_metrics(
+        &self,
+        new_metrics: HashMap<i64, TableReadCostMetrics>,
+        version: u64,
+    ) {
         let mut cache = self
             .table_read_cost_cache
             .write()
@@ -168,12 +172,15 @@ impl WlCacheWorker {
             .table_read_cost_cache
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        cache.table_read_cost_metrics.get(&table_id).map(|metric| TableReadCostMetrics {
-            table_scan_time: metric.table_scan_time,
-            table_mem_usage: metric.table_mem_usage,
-            read_frequency: metric.read_frequency,
-            table_read_cost: metric.table_read_cost,
-            ..TableReadCostMetrics::default()
-        })
+        cache
+            .table_read_cost_metrics
+            .get(&table_id)
+            .map(|metric| TableReadCostMetrics {
+                table_scan_time: metric.table_scan_time,
+                table_mem_usage: metric.table_mem_usage,
+                read_frequency: metric.read_frequency,
+                table_read_cost: metric.table_read_cost,
+                ..TableReadCostMetrics::default()
+            })
     }
 }

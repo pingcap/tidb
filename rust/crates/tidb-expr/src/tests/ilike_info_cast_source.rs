@@ -136,7 +136,11 @@ fn test_ilike() {
                     int_type,
                 )),
             ];
-            let sf = crate::new_function::new_function_base(&crate::NoColumns, "ilike", bool_type, args).unwrap().into_scalar_function().unwrap();
+            let sf =
+                crate::new_function::new_function_base(&crate::NoColumns, "ilike", bool_type, args)
+                    .unwrap()
+                    .into_scalar_function()
+                    .unwrap();
             let result = sf
                 .eval(&super::NoColumns, tidb_chunk::row::Row::empty())
                 .unwrap_or_else(|err| panic!("{input}/{pattern}/{escape}@{collation}: {err:?}"));
@@ -247,7 +251,6 @@ impl Columns for InfoSession {
         .props()
         .get(key)
     }
-
 }
 
 fn eval_zero_arg(name: &str, ctx: &InfoSession) -> Datum {
@@ -258,7 +261,10 @@ fn eval_zero_arg(name: &str, ctx: &InfoSession) -> Datum {
         ret = FieldType::new(tidb_datatype::FieldTypeCode::LongLong);
         ret.add_flags(FieldTypeFlags::UNSIGNED);
     }
-    crate::new_function::new_function_base(&crate::NoColumns, name, ret, vec![]).unwrap().into_scalar_function().unwrap()
+    crate::new_function::new_function_base(&crate::NoColumns, name, ret, vec![])
+        .unwrap()
+        .into_scalar_function()
+        .unwrap()
         .eval(ctx, tidb_chunk::row::Row::empty())
         .expect("zero-argument information builtin must evaluate")
 }

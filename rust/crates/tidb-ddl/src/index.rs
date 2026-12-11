@@ -4,34 +4,50 @@ use tidb_model::GoShared;
 
 /// Go `MockDMLExecution`: the hook the `mockDMLExecution` failpoint calls
 /// after a backfill or global-index cleanup batch, test-only.
-pub static MOCK_DML_EXECUTION: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+pub static MOCK_DML_EXECUTION: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> =
+    std::sync::Mutex::new(None);
 
 /// An adapter over `inject`: Go `failpoint.Inject("mockDMLExecution", ...)`: `MockDMLExecution` runs
 /// when the failpoint answers true.
 pub(crate) fn inject_mock_dml_execution() {
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockDMLExecution", |value| {
-        if value.as_bool() == Some(true) {
-            if let Some(hook) = MOCK_DML_EXECUTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
-                hook();
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/ddl/mockDMLExecution",
+        |value| {
+            if value.as_bool() == Some(true) {
+                if let Some(hook) = MOCK_DML_EXECUTION
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                {
+                    hook();
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 /// Go `MockDMLExecutionMerging`: the hook the `mockDMLExecutionMerging`
 /// failpoint calls after a temp-index merge batch, test-only.
-pub static MOCK_DML_EXECUTION_MERGING: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+pub static MOCK_DML_EXECUTION_MERGING: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> =
+    std::sync::Mutex::new(None);
 
 /// Go `failpoint.Inject("mockDMLExecutionMerging", ...)`:
 /// `MockDMLExecutionMerging` runs when the failpoint answers true.
 pub(crate) fn inject_mock_dml_execution_merging() {
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockDMLExecutionMerging", |value| {
-        if value.as_bool() == Some(true) {
-            if let Some(hook) = MOCK_DML_EXECUTION_MERGING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
-                hook();
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/ddl/mockDMLExecutionMerging",
+        |value| {
+            if value.as_bool() == Some(true) {
+                if let Some(hook) = MOCK_DML_EXECUTION_MERGING
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                {
+                    hook();
+                }
             }
-        }
-    });
+        },
+    );
 }
 use tidb_model::job::{JOB_PAUSE_REASON_KV_DISK_FULL, JOB_RESUME_REASON_KV_DISK_FULL};
 use tidb_model::{AdminCommandOperator, Job, JobState};
@@ -145,7 +161,11 @@ pub fn modify_task_param_loop(
         };
         let latest_job = latest_job.job.expect("GetJobByID returns a job");
         let latest_job = latest_job.read();
-        let reorg_meta = latest_job.reorg_meta.as_ref().expect("a DXF job has reorg meta").read();
+        let reorg_meta = latest_job
+            .reorg_meta
+            .as_ref()
+            .expect("a DXF job has reorg meta")
+            .read();
 
         let mut modifies = Vec::with_capacity(3);
         let worker_cnt_limit = reorg_meta.get_concurrency(reorg_defaults());
@@ -164,7 +184,10 @@ pub fn modify_task_param_loop(
         }
         let batch_size = reorg_meta.get_batch_size(reorg_defaults());
         if batch_size != last_batch_size {
-            modifies.push(tidb_dxf::Modification { tp: tidb_dxf::MODIFY_BATCH_SIZE, to: batch_size });
+            modifies.push(tidb_dxf::Modification {
+                tp: tidb_dxf::MODIFY_BATCH_SIZE,
+                to: batch_size,
+            });
         }
         let max_write_speed = reorg_meta.get_max_write_speed();
         if max_write_speed != last_max_write_speed {
@@ -193,14 +216,20 @@ pub fn modify_task_param_loop(
             // user might modify param again while another modify is ongoing.
             logger.info(
                 "task state is not suitable for modifying, will retry later",
-                &[Field::new("state", Value::Str(curr_task.base.state.to_string()))],
+                &[Field::new(
+                    "state",
+                    Value::Str(curr_task.base.state.to_string()),
+                )],
             );
             continue;
         }
         if let Err(error) = task_manager.modify_task_by_id(
             ctx,
             task_id,
-            &tidb_dxf::ModifyParam { prev_state: curr_task.base.state, modifications: modifies },
+            &tidb_dxf::ModifyParam {
+                prev_state: curr_task.base.state,
+                modifications: modifies,
+            },
         ) {
             logger.error("modify task failed", &[zap_error(&error)]);
             continue;
@@ -212,8 +241,14 @@ pub fn modify_task_param_loop(
                 Field::new("newRequiredSlots", Value::I64(required_slots)),
                 Field::new("oldBatchSize", Value::I64(last_batch_size)),
                 Field::new("newBatchSize", Value::I64(batch_size)),
-                Field::new("oldMaxWriteSpeed", Value::Str(human_size(last_max_write_speed as f64))),
-                Field::new("newMaxWriteSpeed", Value::Str(human_size(max_write_speed as f64))),
+                Field::new(
+                    "oldMaxWriteSpeed",
+                    Value::Str(human_size(last_max_write_speed as f64)),
+                ),
+                Field::new(
+                    "newMaxWriteSpeed",
+                    Value::Str(human_size(max_write_speed as f64)),
+                ),
             ],
         );
         last_required_slots = required_slots;
@@ -285,9 +320,11 @@ fn estimate_row_size_from_region<S: tikv_client::PdClient>(
     };
     // We use the second region to prevent the influence of the front and back tables.
     let region_limit = 3;
-    let region_infos = tidb_store_driver_txn::cluster_http::block_on_pd_http(
-        pd_cli.get_regions_by_key_range(&tikv_client::pd_http::KeyRange::new(start, end), region_limit),
-    )?;
+    let region_infos =
+        tidb_store_driver_txn::cluster_http::block_on_pd_http(pd_cli.get_regions_by_key_range(
+            &tikv_client::pd_http::KeyRange::new(start, end),
+            region_limit,
+        ))?;
     if region_infos.regions.len() != region_limit as usize {
         return Err("less than 3 regions".to_owned());
     }
@@ -314,7 +351,11 @@ fn human_size(mut size: f64) -> String {
         size /= 1000.0;
         i += 1;
     }
-    format!("{}{}", tidb_goruntime::go_strconv::format_float(size, b'g', 4, 64), ABBRS[i])
+    format!(
+        "{}{}",
+        tidb_goruntime::go_strconv::format_float(size, b'g', 4, 64),
+        ABBRS[i]
+    )
 }
 
 /// Go `adjustConcurrency`.
@@ -366,15 +407,14 @@ mod tests {
         assert!(!err.to_string().contains("because TiKV disk is full"));
         assert!(!err.to_string().contains("hit TiKV disk full"));
         assert!(job.is_pausing_or_paused_by_system_for_kv_disk_full());
-        assert!(
-            job.pause_reason
-                .as_ref()
-                .unwrap()
-                .read()
-                .message
-                .to_string()
-                .contains("TiFlash disk full")
-        );
+        assert!(job
+            .pause_reason
+            .as_ref()
+            .unwrap()
+            .read()
+            .message
+            .to_string()
+            .contains("TiFlash disk full"));
         assert!(job.resume_reason.is_none());
     }
 
@@ -384,7 +424,10 @@ mod tests {
         GetJobByID(Result<i64, tidb_ddl_systable::SystemTableManagerError>),
         GetCpuCount(tidb_dxf_storage::Result<isize>),
         GetTaskByID(tidb_dxf_storage::Result<tidb_dxf::TaskState>),
-        ModifyTaskByID(Vec<(tidb_dxf::ModificationType, i64)>, tidb_dxf_storage::Result<()>),
+        ModifyTaskByID(
+            Vec<(tidb_dxf::ModificationType, i64)>,
+            tidb_dxf_storage::Result<()>,
+        ),
     }
 
     /// Go `ddlmock.MockManager` and `mock.MockManager` under one controller:
@@ -396,16 +439,25 @@ mod tests {
     }
     impl Script {
         fn next(&self) -> Call {
-            self.calls.lock().unwrap().pop_front().expect("unexpected call")
+            self.calls
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected call")
         }
         fn satisfied(&self) -> bool {
             self.calls.lock().unwrap().is_empty()
         }
     }
     impl tidb_ddl_systable::Manager for Script {
-        fn get_job_by_id(&self, job_id: i64) -> Result<tidb_model::JobW, tidb_ddl_systable::SystemTableManagerError> {
+        fn get_job_by_id(
+            &self,
+            job_id: i64,
+        ) -> Result<tidb_model::JobW, tidb_ddl_systable::SystemTableManagerError> {
             assert_eq!(job_id, 1);
-            let Call::GetJobByID(result) = self.next() else { panic!("expected GetJobByID") };
+            let Call::GetJobByID(result) = self.next() else {
+                panic!("expected GetJobByID")
+            };
             result.map(|i| {
                 let (concurrency, batch_size, speed) = self.jobs[i as usize];
                 let meta = tidb_model::DDLReorgMeta::default();
@@ -414,40 +466,78 @@ mod tests {
                 meta.set_max_write_speed(speed);
                 let mut job = Job::default();
                 job.reorg_meta = Some(GoShared::new(meta));
-                tidb_model::JobW { job: Some(GoShared::new(job)), bytes: Default::default() }
+                tidb_model::JobW {
+                    job: Some(GoShared::new(job)),
+                    bytes: Default::default(),
+                }
             })
         }
-        fn get_job_bytes_by_id_with_se(&self, _: &tidb_ddl_systable::DdlSession, _: i64) -> Result<Vec<u8>, tidb_ddl_systable::SystemTableManagerError> {
+        fn get_job_bytes_by_id_with_se(
+            &self,
+            _: &tidb_ddl_systable::DdlSession,
+            _: i64,
+        ) -> Result<Vec<u8>, tidb_ddl_systable::SystemTableManagerError> {
             unreachable!()
         }
         fn get_mdl_ver(&self, _: i64) -> Result<i64, tidb_ddl_systable::SystemTableManagerError> {
             unreachable!()
         }
-        fn get_min_job_id(&self, _: i64) -> Result<i64, tidb_ddl_systable::SystemTableManagerError> {
+        fn get_min_job_id(
+            &self,
+            _: i64,
+        ) -> Result<i64, tidb_ddl_systable::SystemTableManagerError> {
             unreachable!()
         }
-        fn has_flashback_cluster_job(&self, _: i64) -> Result<bool, tidb_ddl_systable::SystemTableManagerError> {
+        fn has_flashback_cluster_job(
+            &self,
+            _: i64,
+        ) -> Result<bool, tidb_ddl_systable::SystemTableManagerError> {
             unreachable!()
         }
     }
     impl tidb_dxf_storage::Manager for Script {
-        fn get_cpu_count_of_node(&self, _: &tidb_gocontext::Context) -> tidb_dxf_storage::Result<isize> {
-            let Call::GetCpuCount(result) = self.next() else { panic!("expected GetCPUCountOfNode") };
+        fn get_cpu_count_of_node(
+            &self,
+            _: &tidb_gocontext::Context,
+        ) -> tidb_dxf_storage::Result<isize> {
+            let Call::GetCpuCount(result) = self.next() else {
+                panic!("expected GetCPUCountOfNode")
+            };
             result
         }
-        fn get_task_by_id(&self, _: &tidb_gocontext::Context, task_id: i64) -> tidb_dxf_storage::Result<tidb_dxf::Task> {
+        fn get_task_by_id(
+            &self,
+            _: &tidb_gocontext::Context,
+            task_id: i64,
+        ) -> tidb_dxf_storage::Result<tidb_dxf::Task> {
             assert_eq!(task_id, 1);
-            let Call::GetTaskByID(result) = self.next() else { panic!("expected GetTaskByID") };
+            let Call::GetTaskByID(result) = self.next() else {
+                panic!("expected GetTaskByID")
+            };
             result.map(|state| tidb_dxf::Task {
-                base: tidb_dxf::TaskBase { state, ..Default::default() },
+                base: tidb_dxf::TaskBase {
+                    state,
+                    ..Default::default()
+                },
                 ..Default::default()
             })
         }
-        fn modify_task_by_id(&self, _: &tidb_gocontext::Context, task_id: i64, param: &tidb_dxf::ModifyParam) -> tidb_dxf_storage::Result<()> {
+        fn modify_task_by_id(
+            &self,
+            _: &tidb_gocontext::Context,
+            task_id: i64,
+            param: &tidb_dxf::ModifyParam,
+        ) -> tidb_dxf_storage::Result<()> {
             assert_eq!(task_id, 1);
-            let Call::ModifyTaskByID(expected, result) = self.next() else { panic!("expected ModifyTaskByID") };
+            let Call::ModifyTaskByID(expected, result) = self.next() else {
+                panic!("expected ModifyTaskByID")
+            };
             assert_eq!(param.prev_state, tidb_dxf::TASK_STATE_RUNNING);
-            let got: Vec<_> = param.modifications.iter().map(|m| (m.tp.clone(), m.to)).collect();
+            let got: Vec<_> = param
+                .modifications
+                .iter()
+                .map(|m| (m.tp.clone(), m.to))
+                .collect();
             assert_eq!(got, expected);
             result
         }
@@ -471,43 +561,94 @@ mod tests {
             ]
         };
         let run = |calls: Vec<Call>, close_done: bool| {
-            let script = Script { calls: std::sync::Mutex::new(calls.into()), jobs: jobs.clone() };
+            let script = Script {
+                calls: std::sync::Mutex::new(calls.into()),
+                jobs: jobs.clone(),
+            };
             let (done_tx, done) = crossbeam_channel::bounded::<()>(0);
             if close_done {
                 drop(done_tx);
             } else {
                 std::mem::forget(done_tx);
             }
-            modify_task_param_loop(&tidb_gocontext::Context::background(), &script, &script, &done, 1, 1, 1, 2, 3);
+            modify_task_param_loop(
+                &tidb_gocontext::Context::background(),
+                &script,
+                &script,
+                &done,
+                1,
+                1,
+                1,
+                2,
+                3,
+            );
             assert!(script.satisfied());
         };
         // return on done
         run(vec![], true);
         // retry on get job error; return on job not found
-        run(vec![GetJobByID(Err(Sql("some error".to_owned()))), GetJobByID(Err(NotFound))], false);
+        run(
+            vec![
+                GetJobByID(Err(Sql("some error".to_owned()))),
+                GetJobByID(Err(NotFound)),
+            ],
+            false,
+        );
         // adjust concurrency failed, retry
-        run(vec![GetJobByID(Ok(0)), GetCpuCount(Err(err())), GetJobByID(Err(NotFound))], false);
+        run(
+            vec![
+                GetJobByID(Ok(0)),
+                GetCpuCount(Err(err())),
+                GetJobByID(Err(NotFound)),
+            ],
+            false,
+        );
         // nothing modified, retry
-        run(vec![GetJobByID(Ok(0)), GetCpuCount(Ok(123)), GetJobByID(Err(NotFound))], false);
+        run(
+            vec![
+                GetJobByID(Ok(0)),
+                GetCpuCount(Ok(123)),
+                GetJobByID(Err(NotFound)),
+            ],
+            false,
+        );
         // detect modify, but the task has done
-        run(vec![GetJobByID(Ok(1)), GetCpuCount(Ok(123)), GetTaskByID(Err(TaskNotFound))], false);
+        run(
+            vec![
+                GetJobByID(Ok(1)),
+                GetCpuCount(Ok(123)),
+                GetTaskByID(Err(TaskNotFound)),
+            ],
+            false,
+        );
         // detect modify, fail to get task, after retry, found task state is un-modifiable
         run(
             vec![
-                GetJobByID(Ok(1)), GetCpuCount(Ok(123)), GetTaskByID(Err(err())),
-                GetJobByID(Ok(1)), GetCpuCount(Ok(123)), GetTaskByID(Ok(tidb_dxf::TASK_STATE_CANCELLING)),
-                GetJobByID(Ok(1)), GetCpuCount(Ok(123)), GetTaskByID(Err(TaskNotFound)),
+                GetJobByID(Ok(1)),
+                GetCpuCount(Ok(123)),
+                GetTaskByID(Err(err())),
+                GetJobByID(Ok(1)),
+                GetCpuCount(Ok(123)),
+                GetTaskByID(Ok(tidb_dxf::TASK_STATE_CANCELLING)),
+                GetJobByID(Ok(1)),
+                GetCpuCount(Ok(123)),
+                GetTaskByID(Err(TaskNotFound)),
             ],
             false,
         );
         // detect modify, success after retry, and we update internal variable to avoid modify twice
         run(
             vec![
-                GetJobByID(Ok(1)), GetCpuCount(Ok(123)), GetTaskByID(Ok(tidb_dxf::TASK_STATE_RUNNING)),
+                GetJobByID(Ok(1)),
+                GetCpuCount(Ok(123)),
+                GetTaskByID(Ok(tidb_dxf::TASK_STATE_RUNNING)),
                 ModifyTaskByID(modify(4, 5, 6), Err(err())),
-                GetJobByID(Ok(1)), GetCpuCount(Ok(123)), GetTaskByID(Ok(tidb_dxf::TASK_STATE_RUNNING)),
+                GetJobByID(Ok(1)),
+                GetCpuCount(Ok(123)),
+                GetTaskByID(Ok(tidb_dxf::TASK_STATE_RUNNING)),
                 ModifyTaskByID(modify(4, 5, 6), Ok(())),
-                GetJobByID(Ok(1)), GetCpuCount(Ok(123)),
+                GetJobByID(Ok(1)),
+                GetCpuCount(Ok(123)),
                 GetJobByID(Err(NotFound)),
             ],
             false,
@@ -515,12 +656,18 @@ mod tests {
         // modify twice, both success
         run(
             vec![
-                GetJobByID(Ok(1)), GetCpuCount(Ok(123)), GetTaskByID(Ok(tidb_dxf::TASK_STATE_RUNNING)),
+                GetJobByID(Ok(1)),
+                GetCpuCount(Ok(123)),
+                GetTaskByID(Ok(tidb_dxf::TASK_STATE_RUNNING)),
                 ModifyTaskByID(modify(4, 5, 6), Ok(())),
-                GetJobByID(Ok(1)), GetCpuCount(Ok(123)),
-                GetJobByID(Ok(2)), GetCpuCount(Ok(123)), GetTaskByID(Ok(tidb_dxf::TASK_STATE_RUNNING)),
+                GetJobByID(Ok(1)),
+                GetCpuCount(Ok(123)),
+                GetJobByID(Ok(2)),
+                GetCpuCount(Ok(123)),
+                GetTaskByID(Ok(tidb_dxf::TASK_STATE_RUNNING)),
                 ModifyTaskByID(modify(7, 8, 9), Ok(())),
-                GetJobByID(Ok(2)), GetCpuCount(Ok(123)),
+                GetJobByID(Ok(2)),
+                GetCpuCount(Ok(123)),
                 GetJobByID(Err(NotFound)),
             ],
             false,
@@ -574,7 +721,6 @@ impl Default for TaskKeyBuilder {
     fn default() -> Self {
         Self::new()
     }
-
 }
 impl TaskKeyBuilder {
     /// Go `NewTaskKeyBuilder`.
@@ -646,7 +792,10 @@ mod pd_retry_tests {
             pd_errs::ERR_CLIENT_TSO_STREAM_CLOSED.error(),
         ] {
             assert!(super::is_retryable_error(&error, false), "{error}");
-            assert!(super::is_retryable_error(&Wrapped(error.clone()), false), "{error}");
+            assert!(
+                super::is_retryable_error(&Wrapped(error.clone()), false),
+                "{error}"
+            );
         }
         let unrelated = pd_errs::ERR_CLIENT_PROTO_UNMARSHAL.error();
         assert!(!super::is_retryable_error(&unrelated, false), "{unrelated}");
@@ -673,12 +822,20 @@ mod ingest_retry_tests {
             let wrapped = tidb_terror::annotate(Arc::new(error.clone()), "wrapped");
             assert!(super::is_retryable_error(&wrapped, false), "{error}");
             let job_error = tidb_ddl_build::plan_error::DdlPlanError::Source(error.clone());
-            assert!(crate::real_tikv_ddl::is_retryable_job_error(&job_error, 0, limit), "{error}");
-            assert!(!crate::real_tikv_ddl::is_retryable_job_error(&job_error, limit - 1, limit), "{error}");
+            assert!(
+                crate::real_tikv_ddl::is_retryable_job_error(&job_error, 0, limit),
+                "{error}"
+            );
+            assert!(
+                !crate::real_tikv_ddl::is_retryable_job_error(&job_error, limit - 1, limit),
+                "{error}"
+            );
         }
         let disk_full = errdef::ERR_KV_DISK_FULL.gen_with_stack("store disk full");
         assert!(!super::is_retryable_error(&disk_full, false));
         let job_error = tidb_ddl_build::plan_error::DdlPlanError::Source(disk_full);
-        assert!(!crate::real_tikv_ddl::is_retryable_job_error(&job_error, 0, limit));
+        assert!(!crate::real_tikv_ddl::is_retryable_job_error(
+            &job_error, 0, limit
+        ));
     }
 }

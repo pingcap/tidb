@@ -128,7 +128,10 @@ impl HypoIndexes {
             .iter_deref()
             .map(|column| {
                 let column = column.read();
-                (column.name.lowercase().to_owned(), (column.id, column.offset))
+                (
+                    column.name.lowercase().to_owned(),
+                    (column.id, column.offset),
+                )
             })
             .collect();
         let mut hypo_table: Option<tidb_model::TableInfo> = None;
@@ -146,7 +149,10 @@ impl HypoIndexes {
                     column.id = hypo_table.max_column_id;
                     column.offset = hypo_table.columns.len() as i64;
                     column.state = tidb_model::SchemaState::PUBLIC;
-                    columns_by_name.insert(column.name.lowercase().to_owned(), (column.id, column.offset));
+                    columns_by_name.insert(
+                        column.name.lowercase().to_owned(),
+                        (column.id, column.offset),
+                    );
                     hypo_table.columns.push_go(column);
                 }
                 index = index.clone_like_go();
@@ -190,7 +196,13 @@ impl HypoIndexes {
         }
         self.allocated_ids += 1;
         index.id = -self.allocated_ids;
-        indexes.insert(name, HypoIndexInfo { index, hidden_columns });
+        indexes.insert(
+            name,
+            HypoIndexInfo {
+                index,
+                hidden_columns,
+            },
+        );
         Ok(())
     }
 

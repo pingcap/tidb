@@ -121,11 +121,17 @@ impl RecordSet {
         };
         match &self.executor {
             Some(executor) => alloc
-                .alloc(executor.ret_field_types(), executor.init_cap(), executor.max_chunk_size())
+                .alloc(
+                    executor.ret_field_types(),
+                    executor.init_cap(),
+                    executor.max_chunk_size(),
+                )
                 .into_pooled_chunk(),
             None => {
                 let types: Vec<_> = self.columns.iter().map(|(_, ty)| ty.clone()).collect();
-                alloc.alloc(&types, self.init_cap, self.max_chunk_size).into_pooled_chunk()
+                alloc
+                    .alloc(&types, self.init_cap, self.max_chunk_size)
+                    .into_pooled_chunk()
             }
         }
     }
@@ -146,8 +152,7 @@ impl RecordSet {
         self.memory.check()?;
         let executor = self.executor.as_mut().ok_or_else(|| {
             DriverError::Mysql(crate::MysqlError::from_terror(
-                &tidb_exeerrors::ERR_QUERY_INTERRUPTED
-                    .gen_with_stack_by_args(&[]),
+                &tidb_exeerrors::ERR_QUERY_INTERRUPTED.gen_with_stack_by_args(&[]),
             ))
         })?;
         executor.next(req)?;

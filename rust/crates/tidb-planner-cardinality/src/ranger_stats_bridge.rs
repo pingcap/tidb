@@ -22,8 +22,8 @@ use tidb_datatype::Datum;
 use crate::pseudo::{
     pseudo_row_count_by_index_ranges as estimate_pseudo_index_ranges,
     pseudo_row_count_by_scalar_ranges, pseudo_row_count_by_signed_int_ranges,
-    pseudo_row_count_by_unsigned_int_ranges, Range, PseudoBoundKind, ScalarRange,
-    SignedIntRange, UnsignedIntRange,
+    pseudo_row_count_by_unsigned_int_ranges, PseudoBoundKind, Range, ScalarRange, SignedIntRange,
+    UnsignedIntRange,
 };
 
 fn bound_kind(datum: &Datum) -> PseudoBoundKind {
@@ -51,7 +51,10 @@ fn datum_to_scalar(datum: &Datum) -> Option<f64> {
 /// Go `getPseudoRowCountByIndexRanges` (`cardinality/pseudo.go:173`,
 /// unexported) over this port's range model.
 #[must_use]
-pub fn get_pseudo_row_count_by_index_ranges(ranges: &tidb_ranger::types::Ranges, table_row_count: f64) -> f64 {
+pub fn get_pseudo_row_count_by_index_ranges(
+    ranges: &tidb_ranger::types::Ranges,
+    table_row_count: f64,
+) -> f64 {
     pseudo_count_by_index_ranges(ranges, table_row_count, None)
 }
 

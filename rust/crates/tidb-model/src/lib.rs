@@ -72,8 +72,9 @@ pub use go_any::{
     GoEqualityProjection, GoJsonContext, GoJsonProjection, GoJsonReference,
     GoJsonReferenceIdentity, GoJsonValue, GoTypeIdentity, GoTypeKind,
 };
-pub use go_runtime::{GoNullClonePolicy, GoPointerAny, GoShared, GoSharedPointerSlice, GoTime, GoTimeLocation};
-use tidb_goruntime::go_runtime::GoSharedSlice;
+pub use go_runtime::{
+    GoNullClonePolicy, GoPointerAny, GoShared, GoSharedPointerSlice, GoTime, GoTimeLocation,
+};
 pub use index::{
     field_type_to_inverted_index_info, find_index_by_columns,
     find_index_by_columns_for_foreign_key, find_index_info_by_id, gen_unique_changing_index_name,
@@ -90,48 +91,52 @@ pub use job::{
 pub use job_args::{
     fill_roll_back_args_for_add_column, fill_rollback_args_for_add_partition,
     get_add_check_constraint_args, get_add_foreign_key_args, get_alter_index_visibility_args,
-    get_alter_sequence_args, get_alter_table_affinity_args, get_alter_table_affinity_policy_args, get_alter_table_attributes_args,
-    get_alter_table_mode_args, get_alter_table_partition_args, get_alter_table_placement_args,
-    get_alter_table_set_region_split_policy_args, get_alter_ttl_info_args,
-    get_batch_create_table_args, get_check_constraint_args, get_create_schema_args,
-    get_create_table_args, get_repair_table_args, get_drop_foreign_key_args, get_drop_index_args, get_drop_schema_args,
-    get_drop_table_args, get_exchange_table_partition_args, get_finished_drop_schema_args,
-    get_finished_drop_table_args, get_finished_modify_column_args, get_finished_modify_index_args,
-    get_finished_table_partition_args, get_finished_truncate_table_args, get_lock_tables_args,
-    get_modify_column_args, get_modify_index_args, get_modify_schema_args,
+    get_alter_materialized_view_attributes_args, get_alter_materialized_view_log_purge_args,
+    get_alter_materialized_view_refresh_args, get_alter_sequence_args,
+    get_alter_table_affinity_args, get_alter_table_affinity_policy_args,
+    get_alter_table_attributes_args, get_alter_table_mode_args, get_alter_table_partition_args,
+    get_alter_table_placement_args, get_alter_table_set_region_split_policy_args,
+    get_alter_ttl_info_args, get_batch_create_table_args, get_check_constraint_args,
+    get_create_materialized_view_args, get_create_materialized_view_log_args,
+    get_create_schema_args, get_create_table_args, get_drop_foreign_key_args, get_drop_index_args,
+    get_drop_schema_args, get_drop_table_args, get_exchange_table_partition_args,
+    get_finished_drop_schema_args, get_finished_drop_table_args, get_finished_modify_column_args,
+    get_finished_modify_index_args, get_finished_table_partition_args,
+    get_finished_truncate_table_args, get_flashback_cluster_args, get_lock_tables_args,
+    get_masking_policy_args, get_modify_column_args, get_modify_index_args, get_modify_schema_args,
     get_modify_table_auto_id_cache_args, get_modify_table_charset_and_collate_args,
     get_modify_table_comment_args, get_modify_table_engine_attribute_args,
-    get_masking_policy_args, get_placement_policy_args, get_rebase_auto_id_args, get_refresh_meta_args,
-    get_rename_table_args, get_rename_tables_args, get_resource_group_args,
-    get_set_default_value_args, get_set_tiflash_replica_args, get_shard_row_id_args,
-    get_table_column_args, get_table_partition_args, get_truncate_table_args,
-    get_update_tiflash_replica_status_args, index_arg_columnar_index_type,
-    get_rename_tables_args_from_v_1, AddCheckConstraintArgs, AddForeignKeyArgs,
-    AlterIndexVisibilityArgs, AlterSequenceArgs, AlterTTLInfoArgs, AlterTableAffinityArgs, AlterTableAffinityPolicyArgs,
+    get_placement_policy_args, get_rebase_auto_id_args, get_recover_args,
+    get_refresh_materialized_view_complete_out_of_place_cutover_args, get_refresh_meta_args,
+    get_rename_table_args, get_rename_tables_args, get_rename_tables_args_from_v_1,
+    get_repair_table_args, get_resource_group_args, get_set_default_value_args,
+    get_set_tiflash_replica_args, get_shard_row_id_args, get_table_column_args,
+    get_table_partition_args, get_truncate_table_args, get_update_tiflash_replica_status_args,
+    index_arg_columnar_index_type, AddCheckConstraintArgs, AddForeignKeyArgs,
+    AlterIndexVisibilityArgs, AlterMaterializedViewAttributesArgs,
+    AlterMaterializedViewLogPurgeArgs, AlterMaterializedViewRefreshArgs, AlterSequenceArgs,
+    AlterTTLInfoArgs, AlterTableAffinityArgs, AlterTableAffinityPolicyArgs,
     AlterTableAttributesArgs, AlterTableModeArgs, AlterTablePartitionArgs, AlterTablePlacementArgs,
-    AlterTableSetRegionSplitPolicyArgs, BatchCreateTableArgs, CheckConstraintArgs,
-    CreateSchemaArgs, CreateTableArgs, RepairTableArgs, DropForeignKeyArgs, DropSchemaArgs, DropTableArgs,
-    EmptyArgs, ExchangeTablePartitionArgs, FinishedJobArgs, GoByteSlice, GoField, Ident, IndexArg,
-    IndexArgSplitOpt, IndexOp, JobArgs, JobArgsValue, TiFlashReplicaSpec, LockTablesArgs,
-    ModifyColumnArgs, ModifyIndexArgs, ModifySchemaArgs, ModifyTableAutoIDCacheArgs,
-    ModifyTableCharsetAndCollateArgs, ModifyTableCommentArgs, ModifyTableEngineAttributeArgs,
-    MaskingPolicyArgs, PlacementPolicyArgs, RebaseAutoIDArgs, RecoverArgs, RecoverSchemaInfo, RecoverTableInfo,
-    AutoIdGroup, get_recover_args, get_flashback_cluster_args, FlashbackClusterArgs, KeyRange, RefreshMetaArgs, RenameTableArgs, RenameTablesArgs,
-    ResourceGroupArgs, SetDefaultValueArgs, SetTiFlashReplicaArgs, ShardRowIDArgs, TableColumnArgs,
-    TableIDIndexID, TablePartitionArgs, TruncateTableArgs, UpdateTiFlashReplicaStatusArgs,
-    get_alter_materialized_view_attributes_args, get_alter_materialized_view_log_purge_args,
-    get_alter_materialized_view_refresh_args, get_create_materialized_view_args,
-    get_create_materialized_view_log_args, AlterMaterializedViewAttributesArgs,
-    AlterMaterializedViewLogPurgeArgs, AlterMaterializedViewRefreshArgs, CreateMaterializedViewArgs,
-    CreateMaterializedViewLogArgs, MViewRefreshSource, RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
-    get_refresh_materialized_view_complete_out_of_place_cutover_args,
+    AlterTableSetRegionSplitPolicyArgs, AutoIdGroup, BatchCreateTableArgs, CheckConstraintArgs,
+    CreateMaterializedViewArgs, CreateMaterializedViewLogArgs, CreateSchemaArgs, CreateTableArgs,
+    DropForeignKeyArgs, DropSchemaArgs, DropTableArgs, EmptyArgs, ExchangeTablePartitionArgs,
+    FinishedJobArgs, FlashbackClusterArgs, GoByteSlice, GoField, Ident, IndexArg, IndexArgSplitOpt,
+    IndexOp, JobArgs, JobArgsValue, KeyRange, LockTablesArgs, MViewRefreshSource,
+    MaskingPolicyArgs, ModifyColumnArgs, ModifyIndexArgs, ModifySchemaArgs,
+    ModifyTableAutoIDCacheArgs, ModifyTableCharsetAndCollateArgs, ModifyTableCommentArgs,
+    ModifyTableEngineAttributeArgs, PlacementPolicyArgs, RebaseAutoIDArgs, RecoverArgs,
+    RecoverSchemaInfo, RecoverTableInfo, RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
+    RefreshMetaArgs, RenameTableArgs, RenameTablesArgs, RepairTableArgs, ResourceGroupArgs,
+    SetDefaultValueArgs, SetTiFlashReplicaArgs, ShardRowIDArgs, TableColumnArgs, TableIDIndexID,
+    TablePartitionArgs, TiFlashReplicaSpec, TruncateTableArgs, UpdateTiFlashReplicaStatusArgs,
 };
 pub use job_enums::{
     get_job_ver_in_use, modify_type_to_string, set_job_ver_in_use, str_to_job_state, JobState,
     JobVersion,
 };
 pub use masking_policy::{
-    clone_masking_policy_info, MaskingPolicyAlterAction, MaskingPolicyInfo, MaskingPolicyStatus, MaskingPolicyType,
+    clone_masking_policy_info, MaskingPolicyAlterAction, MaskingPolicyInfo, MaskingPolicyStatus,
+    MaskingPolicyType,
 };
 pub use partition::{PartitionDefinition, PartitionInfo, PartitionState, UpdateIndexInfo};
 pub use placement::{PlacementSettings, PolicyInfo, PolicyRefInfo};
@@ -155,3 +160,4 @@ pub use table::{
 };
 pub use table_info::{TableInfo, TABLE_INFO_VERSION5};
 pub use table_mode::{AlterTableModeTarget, TableMode};
+use tidb_goruntime::go_runtime::GoSharedSlice;

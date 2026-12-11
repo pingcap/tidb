@@ -19,8 +19,8 @@ use tidb_datatype::{FieldType, SessionTimeZone};
 
 use crate::distsql_runtime::SelectResultMetadata;
 use crate::select_response::SelectResponseIter;
-use tidb_kv::QueryResponseError;
 use crate::WarningCollector;
+use tidb_kv::QueryResponseError;
 
 /// Pull-based raw response owner: Go's `kv.Response` (`tidb_kv::Response`)
 /// with what DistSQL's `selectResult` reads off the coprocessor iterator
@@ -30,7 +30,6 @@ pub trait QueryResponse: tidb_kv::Response {}
 /// Every `kv.Response`: the optional hooks distsql reads (Go's type
 /// assertions on `kv.Response`, e.g. `copr.CopInfo`) are the kv trait's own.
 impl<R: tidb_kv::Response + ?Sized> QueryResponse for R {}
-
 
 /// Go-shaped DistSQL result that owns one raw response until conversion or
 /// close.
@@ -81,7 +80,9 @@ impl<R: QueryResponse> QuerySelectResult<R> {
     #[must_use]
     pub(super) fn with_raw_runtime_stats(
         mut self,
-        source: Option<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+        source: Option<
+            std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
+        >,
         root_plan_id: i64,
     ) -> Self {
         self.raw_runtime_stats = source.map(|source| RawRuntimeStats {
@@ -100,7 +101,11 @@ impl<R: QueryResponse> QuerySelectResult<R> {
         let Some(raw) = &mut self.raw_runtime_stats else {
             return;
         };
-        if let Some(coll) = raw.source.runtime_stats_coll().filter(|_| raw.root_plan_id > 0) {
+        if let Some(coll) = raw
+            .source
+            .runtime_stats_coll()
+            .filter(|_| raw.root_plan_id > 0)
+        {
             coll.record_cop_stats(
                 raw.root_plan_id,
                 store_type,
@@ -127,7 +132,9 @@ impl<R: QueryResponse> QuerySelectResult<R> {
     /// attached to the subset for Select consumption and is deliberately not
     /// reinterpreted by raw callers.
     pub fn next_raw(&mut self) -> Result<Option<Vec<u8>>, QueryResponseError> {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/distsql/mockNextRawError").is_some_and(|val| val.bool()) {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/distsql/mockNextRawError")
+            .is_some_and(|val| val.bool())
+        {
             return Err(QueryResponseError::Source("mockNextRawError".to_owned()));
         }
         if self.closed {
@@ -205,7 +212,11 @@ impl<R: QueryResponse> QuerySelectResult<R> {
         // Go `selectResult.close`: one logical Analyze request's scan-byte
         // estimate, from its merged raw scan details.
         if let Some(raw) = &self.raw_runtime_stats {
-            if let Some(coll) = raw.source.runtime_stats_coll().filter(|_| raw.root_plan_id > 0) {
+            if let Some(coll) = raw
+                .source
+                .runtime_stats_coll()
+                .filter(|_| raw.root_plan_id > 0)
+            {
                 if let Some(scan_bytes) = tidb_execdetails::runtime_stats::estimate_scan_bytes(
                     raw.scan_detail.total_keys,
                     raw.scan_detail.processed_keys,

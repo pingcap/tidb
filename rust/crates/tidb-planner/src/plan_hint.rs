@@ -20,9 +20,9 @@ use std::collections::HashSet;
 use tidb_ast::{Hint, HintKind, HintTable, LeadingElement};
 use tidb_hint::{generate_qb_name, remove_duplicated_hints, NodeType};
 
+use tidb_kv::store_type::StoreType;
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
-use tidb_kv::store_type::StoreType;
 
 /// Table identity the physical plan does not carry itself.
 pub trait HintCatalog {
@@ -162,7 +162,9 @@ fn flatten<'a>(
             // Only a CTE executed in TiDB is flattened separately.
             let id_for_storage = cte.cte.read().unwrap().id_for_storage;
             if store == Store::TiDb
-                && !ctes.iter().any(|seen| seen.cte.read().unwrap().id_for_storage == id_for_storage)
+                && !ctes
+                    .iter()
+                    .any(|seen| seen.cte.read().unwrap().id_for_storage == id_for_storage)
             {
                 ctes.push(cte);
             }
@@ -253,14 +255,16 @@ impl HintContext<'_> {
         match scan {
             PhysicalPlan::TableScan(scan) => Some(ScanNames {
                 db: scan.db_name.clone(),
-                table: self.table_display_name(scan.physical_table_id, scan.table_as_name.as_deref())?,
+                table: self
+                    .table_display_name(scan.physical_table_id, scan.table_as_name.as_deref())?,
                 keep_order: scan.keep_order,
                 index_name: None,
                 table_id: scan.physical_table_id,
             }),
             PhysicalPlan::IndexScan(scan) => Some(ScanNames {
                 db: scan.db_name.clone(),
-                table: self.table_display_name(scan.physical_table_id, scan.table_as_name.as_deref())?,
+                table: self
+                    .table_display_name(scan.physical_table_id, scan.table_as_name.as_deref())?,
                 keep_order: scan.keep_order,
                 index_name: Some(scan.index_name.clone()),
                 table_id: scan.physical_table_id,
@@ -464,7 +468,10 @@ impl HintContext<'_> {
                     name,
                     plan.query_block_offset(),
                     true,
-                    &[&children[join.inner_child_idx], &children[1 - join.inner_child_idx]],
+                    &[
+                        &children[join.inner_child_idx],
+                        &children[1 - join.inner_child_idx],
+                    ],
                 ) {
                     res.push(join_hint);
                 }
@@ -518,7 +525,8 @@ impl HintContext<'_> {
         if parent_qb_offset == -1 {
             return None;
         }
-        let (tables, hint_qb_name) = self.gen_hint_tables_for_join_nodes(children, parent_qb_offset);
+        let (tables, hint_qb_name) =
+            self.gen_hint_tables_for_join_nodes(children, parent_qb_offset);
         let first = tables.iter().flatten().next()?.clone();
         if only_first_table && tables.first().is_none_or(Option::is_none) {
             return None;
@@ -647,11 +655,7 @@ impl HintContext<'_> {
     }
 
     /// Go `genJoinOrderHintFromRootPhysicalJoin`.
-    fn gen_join_order_hint(
-        &self,
-        plan: &PhysicalPlan,
-        visited: &mut HashSet<i32>,
-    ) -> Option<Hint> {
+    fn gen_join_order_hint(&self, plan: &PhysicalPlan, visited: &mut HashSet<i32>) -> Option<Hint> {
         if visited.contains(&plan.id()) {
             return None;
         }

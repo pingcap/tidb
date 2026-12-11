@@ -4,8 +4,8 @@
 //! into region tasks, the table scan operator reads each task's rows, the
 //! index ingest operator encodes them (`writeChunk`) into the engines'
 //! writers, and the result sink imports the engines as their quota fills.
-use super::*;
 use super::ingest::{expected_ingest_worker_cnt, PipelineError};
+use super::*;
 use operator::{
     compose, AsyncOperator, AsyncPipeline, Context, Operator, OperatorError, SimpleDataChannel,
     TunableOperator, WithSink, WithSource,
@@ -95,7 +95,11 @@ pub struct TableScanTask {
 impl TaskMayPanic<OperatorError> for TableScanTask {
     /// Go `TableScanTask.RecoverArgs`.
     fn recover_args(&self) -> (String, String, Option<OperatorError>) {
-        (LBL_ADD_INDEX.to_owned(), "TableScanTask".to_owned(), Some(reorg_panic()))
+        (
+            LBL_ADD_INDEX.to_owned(),
+            "TableScanTask".to_owned(),
+            Some(reorg_panic()),
+        )
     }
 }
 
@@ -114,7 +118,11 @@ pub struct IndexRecordChunk {
 impl TaskMayPanic<OperatorError> for IndexRecordChunk {
     /// Go `IndexRecordChunk.RecoverArgs`.
     fn recover_args(&self) -> (String, String, Option<OperatorError>) {
-        (LBL_ADD_INDEX.to_owned(), "IndexRecordChunk".to_owned(), Some(reorg_panic()))
+        (
+            LBL_ADD_INDEX.to_owned(),
+            "IndexRecordChunk".to_owned(),
+            Some(reorg_panic()),
+        )
     }
 }
 
@@ -129,7 +137,11 @@ pub struct IndexWriteResult {
 
 impl TaskMayPanic<OperatorError> for IndexWriteResult {
     fn recover_args(&self) -> (String, String, Option<OperatorError>) {
-        (LBL_ADD_INDEX.to_owned(), "IndexWriteResult".to_owned(), Some(reorg_panic()))
+        (
+            LBL_ADD_INDEX.to_owned(),
+            "IndexWriteResult".to_owned(),
+            Some(reorg_panic()),
+        )
     }
 }
 
@@ -187,7 +199,11 @@ impl TableScanTaskSource {
 
 /// Go `TableScanTaskSource.adjustStartKey`: skip the ranges the checkpoint
 /// manager says are processed.
-fn adjust_start_key(cp_op: Option<&Arc<dyn BackendCtx>>, start: &[u8], end: &[u8]) -> (Vec<u8>, bool) {
+fn adjust_start_key(
+    cp_op: Option<&Arc<dyn BackendCtx>>,
+    start: &[u8],
+    end: &[u8],
+) -> (Vec<u8>, bool) {
     let Some(cp_op) = cp_op else {
         return (start.to_vec(), false);
     };
@@ -199,7 +215,10 @@ fn adjust_start_key(cp_op: Option<&Arc<dyn BackendCtx>>, start: &[u8], end: &[u8
         tidb_logutil::bg_logger().error(
             "invalid checkpoint key",
             &[
-                tidb_log::Field::new("last_process_key", tidb_log::Value::Str(hex_string(&cp_key))),
+                tidb_log::Field::new(
+                    "last_process_key",
+                    tidb_log::Value::Str(hex_string(&cp_key)),
+                ),
                 tidb_log::Field::new("start", tidb_log::Value::Str(hex_string(start))),
                 tidb_log::Field::new("end", tidb_log::Value::Str(hex_string(end))),
             ],
@@ -267,9 +286,16 @@ fn get_batch_table_scan_task(
         .into_iter()
         .map(|(start, end)| TableScanTask {
             id: task_id_alloc.alloc(),
-            start: if start.is_empty() { prefix.clone() } else { start },
+            start: if start.is_empty() {
+                prefix.clone()
+            } else {
+                start
+            },
             end: if end.is_empty() {
-                tidb_kv::Key::from_bytes(prefix.clone()).prefix_next().as_bytes().to_vec()
+                tidb_kv::Key::from_bytes(prefix.clone())
+                    .prefix_next()
+                    .as_bytes()
+                    .to_vec()
             } else {
                 end
             },
@@ -288,7 +314,12 @@ impl Operator for TableScanTaskSource {
     /// Go `TableScanTaskSource.Open`.
     fn open(&self) -> Result<(), OperatorError> {
         let ctx = Arc::clone(&self.ctx);
-        let sink = self.sink.lock().unwrap().clone().expect("TableScanTaskSource sink is required");
+        let sink = self
+            .sink
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("TableScanTaskSource sink is required");
         let region_store = self.region_store.clone();
         let physical_id = self.physical_id;
         let (start_key, end_key) = (self.start_key.clone(), self.end_key.clone());
@@ -361,12 +392,18 @@ impl TableScanOperator {
                         hint_batch_size,
                         total_count: Arc::clone(&total_count),
                         collector: Arc::clone(&collector),
-                    }) as Box<dyn Worker<TableScanTask, IndexRecordChunk, OperatorError>>)
+                    })
+                        as Box<
+                            dyn Worker<TableScanTask, IndexRecordChunk, OperatorError>,
+                        >)
                 },
                 Vec::new(),
             )
         };
-        Self { inner: AsyncOperator::new(ctx, pool), total_count }
+        Self {
+            inner: AsyncOperator::new(ctx, pool),
+            total_count,
+        }
     }
 
     /// Go `TunableOperator.GetWorkerPoolSize`.
@@ -403,7 +440,10 @@ impl Operator for TableScanOperator {
         let result = self.inner.close();
         tidb_logutil::bg_logger().info(
             "table scan operator total count",
-            &[tidb_log::Field::new("count", tidb_log::Value::I64(self.total_count.load(Ordering::SeqCst)))],
+            &[tidb_log::Field::new(
+                "count",
+                tidb_log::Value::I64(self.total_count.load(Ordering::SeqCst)),
+            )],
         );
         result
     }
@@ -430,16 +470,21 @@ struct TableScanWorker<S: StoreClient> {
     collector: Arc<dyn Collector>,
 }
 
-impl<S: StoreClient + 'static> Worker<TableScanTask, IndexRecordChunk, OperatorError> for TableScanWorker<S> {
+impl<S: StoreClient + 'static> Worker<TableScanTask, IndexRecordChunk, OperatorError>
+    for TableScanWorker<S>
+{
     /// Go `tableScanWorker.HandleTask`.
     fn handle_task(
         &mut self,
         task: TableScanTask,
         sender: &mut dyn FnMut(IndexRecordChunk),
     ) -> Result<(), OperatorError> {
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/injectPanicForTableScan", |_| {
-            panic!("mock panic");
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/ddl/injectPanicForTableScan",
+            |_| {
+                panic!("mock panic");
+            },
+        );
         crate::job_ctx::attach_top_profiling_info(
             self.scan.reorg.job_id,
             &self.scan.reorg.query.to_utf8_lossy_go(),
@@ -448,7 +493,11 @@ impl<S: StoreClient + 'static> Worker<TableScanTask, IndexRecordChunk, OperatorE
             // Go `sessPool.Get()`: each worker scans on a pooled internal
             // session, so the session manager lists its snapshot among the
             // internal sessions' start timestamps.
-            self.se = self.scan.backfiller.session_pool().and_then(|pool| pool.open_sql_session().ok());
+            self.se = self
+                .scan
+                .backfiller
+                .session_pool()
+                .and_then(|pool| pool.open_sql_session().ok());
         }
         self.scan_records(task, sender)
     }
@@ -464,10 +513,14 @@ impl<S: StoreClient + 'static> TableScanWorker<S> {
     /// Go `tableScanWorker.getChunk`'s capacity: the job's current batch
     /// size, which `TaskMetaModified` updates in place.
     fn batch_size(&self) -> usize {
-        self.reorg_meta.as_ref().map_or(self.hint_batch_size, |meta| {
-            meta.read().get_batch_size(crate::index::reorg_defaults()).max(1) as usize
-        })
-        .max(1)
+        self.reorg_meta
+            .as_ref()
+            .map_or(self.hint_batch_size, |meta| {
+                meta.read()
+                    .get_batch_size(crate::index::reorg_defaults())
+                    .max(1) as usize
+            })
+            .max(1)
     }
 
     /// Go `tableScanWorker.scanRecords` in `wrapInBeginRollback`: the task's
@@ -481,10 +534,19 @@ impl<S: StoreClient + 'static> TableScanWorker<S> {
     ) -> Result<(), OperatorError> {
         tidb_logutil::bg_logger().info(
             "start a table scan task",
-            &[tidb_log::Field::new("id", tidb_log::Value::I64(task.id as i64))],
+            &[tidb_log::Field::new(
+                "id",
+                tidb_log::Value::I64(task.id as i64),
+            )],
         );
-        let mut enable_streaming = self.reorg_meta.as_ref().is_some_and(|meta| meta.read().use_cloud_storage);
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/checkEnableStreaming", &mut enable_streaming);
+        let mut enable_streaming = self
+            .reorg_meta
+            .as_ref()
+            .is_some_and(|meta| meta.read().use_cloud_storage);
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/checkEnableStreaming",
+            &mut enable_streaming,
+        );
         let cp_op = self.cp_op.clone();
         let total_count = Arc::clone(&self.total_count);
         let mut send_result = |chunk: IndexRecordChunk| {
@@ -497,11 +559,12 @@ impl<S: StoreClient + 'static> TableScanWorker<S> {
         };
         let mut start_ts = match self.se.as_ref() {
             Some(se) => {
-                se.begin(&tidb_sqlexec::BackgroundContext).map_err(|error| {
-                    operator_error(PipelineError::Sql(LockSqlError::from(
-                        tidb_ddl_build::session_pool::session_error(error),
-                    )))
-                })?;
+                se.begin(&tidb_sqlexec::BackgroundContext)
+                    .map_err(|error| {
+                        operator_error(PipelineError::Sql(LockSqlError::from(
+                            tidb_ddl_build::session_pool::session_error(error),
+                        )))
+                    })?;
                 // Go `txn, err := se.Txn(); startTS := txn.StartTS()`.
                 match se.txn() {
                     Ok(Some(txn)) => Some(txn.start_ts()),
@@ -522,7 +585,10 @@ impl<S: StoreClient + 'static> TableScanWorker<S> {
             None => None,
         };
         if let Some(start_ts) = start_ts.as_mut() {
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/wrapInBeginRollbackStartTS", start_ts);
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/wrapInBeginRollbackStartTS",
+                start_ts,
+            );
         }
         let batch_size = self.batch_size();
         let mut results = Vec::new();
@@ -537,14 +603,19 @@ impl<S: StoreClient + 'static> TableScanWorker<S> {
             start_ts,
             |_, snapshot, buffer, _| {
                 let result = (|| {
-                    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockScanRecordError").is_some() {
-                        return Err(operator_error(PipelineError::Ingest(tidb_ddl_ingest::Error::Other(
-                            "mock scan record error".into(),
-                        ))));
+                    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockScanRecordError")
+                        .is_some()
+                    {
+                        return Err(operator_error(PipelineError::Ingest(
+                            tidb_ddl_ingest::Error::Other("mock scan record error".into()),
+                        )));
                     }
                     if let Some(meta) = &reorg_meta {
                         // Go passes the worker's `*model.DDLReorgMeta`.
-                        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/scanRecordExec", &mut meta.clone());
+                        tidb_failpoint::inject_call(
+                            "github.com/pingcap/tidb/pkg/ddl/scanRecordExec",
+                            &mut meta.clone(),
+                        );
                     }
                     if let Some(cp_op) = &cp_op {
                         cp_op.add_chunk(task.id, task.end.clone());
@@ -554,19 +625,29 @@ impl<S: StoreClient + 'static> TableScanWorker<S> {
                         if let Some(error) = ctx.err() {
                             return Err(error);
                         }
-                        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeGetChunk", &mut ());
+                        tidb_failpoint::inject_call(
+                            "github.com/pingcap/tidb/pkg/ddl/beforeGetChunk",
+                            &mut (),
+                        );
                         let work = AddIndexReorgWork::Ingest {
                             physical_id: scan.physical_id,
                             start: &start,
                             end: &task.end,
                             batch_size,
                         };
-                        let fetched = scan.backfiller.reorg_add_index(&scan.reorg, work, snapshot.clone(), buffer);
-                        if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockScanRecordPartialError") {
+                        let fetched = scan.backfiller.reorg_add_index(
+                            &scan.reorg,
+                            work,
+                            snapshot.clone(),
+                            buffer,
+                        );
+                        if let Some(value) = tidb_failpoint::eval(
+                            "github.com/pingcap/tidb/pkg/ddl/mockScanRecordPartialError",
+                        ) {
                             if value.bool() {
-                                return Err(operator_error(PipelineError::Ingest(tidb_ddl_ingest::Error::Other(
-                                    "mock partial scan error".into(),
-                                ))));
+                                return Err(operator_error(PipelineError::Ingest(
+                                    tidb_ddl_ingest::Error::Other("mock partial scan error".into()),
+                                )));
                             }
                         }
                         let rows = match fetched {
@@ -574,7 +655,9 @@ impl<S: StoreClient + 'static> TableScanWorker<S> {
                             Err(error) => return Err(operator_error(PipelineError::Sql(error))),
                             Ok(_) => {
                                 return Err(operator_error(PipelineError::Storage(
-                                    ClusterDdlError::backfill_message("ingest scan answered something else"),
+                                    ClusterDdlError::backfill_message(
+                                        "ingest scan answered something else",
+                                    ),
                                 )));
                             }
                         };
@@ -606,7 +689,10 @@ impl<S: StoreClient + 'static> TableScanWorker<S> {
                 Ok((result, Vec::new()))
             },
         );
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/wrapInBeginRollbackAfterFn", &mut ());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/wrapInBeginRollbackAfterFn",
+            &mut (),
+        );
         if let Some(se) = self.se.as_ref() {
             se.rollback();
         }
@@ -653,7 +739,10 @@ impl IndexIngestOperator {
                             Err(error) => {
                                 tidb_logutil::bg_logger().error(
                                     "create index ingest worker failed",
-                                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                                    &[tidb_log::Field::new(
+                                        "error",
+                                        tidb_log::Value::Str(error.to_string()),
+                                    )],
                                 );
                                 ctx.on_error(operator_error(PipelineError::Ingest(error)));
                                 return None;
@@ -673,12 +762,17 @@ impl IndexIngestOperator {
                         writers,
                         encoder,
                         collector: Arc::clone(&collector),
-                    }) as Box<dyn Worker<IndexRecordChunk, IndexWriteResult, OperatorError>>)
+                    })
+                        as Box<
+                            dyn Worker<IndexRecordChunk, IndexWriteResult, OperatorError>,
+                        >)
                 },
                 Vec::new(),
             )
         };
-        Self { inner: AsyncOperator::new(ctx, pool) }
+        Self {
+            inner: AsyncOperator::new(ctx, pool),
+        }
     }
 
     /// Go `TunableOperator.GetWorkerPoolSize`.
@@ -731,21 +825,29 @@ struct IndexIngestWorker<S: StoreClient> {
     collector: Arc<dyn Collector>,
 }
 
-impl<S: StoreClient + 'static> Worker<IndexRecordChunk, IndexWriteResult, OperatorError> for IndexIngestWorker<S> {
+impl<S: StoreClient + 'static> Worker<IndexRecordChunk, IndexWriteResult, OperatorError>
+    for IndexIngestWorker<S>
+{
     /// Go `indexIngestWorker.HandleTask`.
     fn handle_task(
         &mut self,
         chunk: IndexRecordChunk,
         send: &mut dyn FnMut(IndexWriteResult),
     ) -> Result<(), OperatorError> {
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/mockIndexIngestWorkerFault", &mut ());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/mockIndexIngestWorkerFault",
+            &mut (),
+        );
         crate::job_ctx::attach_top_profiling_info(
             self.scan.reorg.job_id,
             &self.scan.reorg.query.to_utf8_lossy_go(),
         );
         let bytes = self.write_chunk(&chunk)?;
         self.collector.processed(bytes, chunk.table_scan_row_count);
-        send(IndexWriteResult { id: chunk.id, row_cnt: chunk.table_scan_row_count as usize });
+        send(IndexWriteResult {
+            id: chunk.id,
+            row_cnt: chunk.table_scan_row_count as usize,
+        });
         Ok(())
     }
 
@@ -783,11 +885,14 @@ impl<S: StoreClient + 'static> IndexIngestWorker<S> {
     /// KVs, each to its index's writer. Answers the bytes written.
     fn write_chunk(&mut self, chunk: &IndexRecordChunk) -> Result<i64, OperatorError> {
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockWriteLocalError").is_some() {
-            return Err(operator_error(PipelineError::Ingest(tidb_ddl_ingest::Error::Other(
-                "mock write local error".into(),
-            ))));
+            return Err(operator_error(PipelineError::Ingest(
+                tidb_ddl_ingest::Error::Other("mock write local error".into()),
+            )));
         }
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/writeLocalExec", &mut chunk.done.clone());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/writeLocalExec",
+            &mut chunk.done.clone(),
+        );
         let Some(rows) = &chunk.chunk else {
             return Ok(0);
         };
@@ -807,10 +912,14 @@ impl<S: StoreClient + 'static> IndexIngestWorker<S> {
                 .iter()
                 .position(|id| *id == entry.index_id)
                 .expect("an entry of a registered index");
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockLocalWriterPanic").is_some() {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockLocalWriterPanic")
+                .is_some()
+            {
                 panic!("mock panic");
             }
-            if let Err(error) = self.writers[position].write_row(&entry.key, &entry.value, &entry.row_id) {
+            if let Err(error) =
+                self.writers[position].write_row(&entry.key, &entry.value, &entry.row_id)
+            {
                 let index = self
                     .scan
                     .reorg
@@ -819,15 +928,20 @@ impl<S: StoreClient + 'static> IndexIngestWorker<S> {
                     .iter_deref()
                     .find(|index| index.read().id == entry.index_id)
                     .expect("an entry of a registered index");
-                let error =
-                    tidb_ddl_ingest::util::try_convert_to_key_exists_err(error, &index.read(), &self.scan.reorg.table);
+                let error = tidb_ddl_ingest::util::try_convert_to_key_exists_err(
+                    error,
+                    &index.read(),
+                    &self.scan.reorg.table,
+                );
                 return Err(operator_error(PipelineError::Ingest(error)));
             }
             kv_bytes += (entry.key.len() + entry.value.len()) as i64;
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockLocalWriterError").is_some() {
-                return Err(operator_error(PipelineError::Ingest(tidb_ddl_ingest::Error::Other(
-                    "mock engine error".into(),
-                ))));
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockLocalWriterError")
+                .is_some()
+            {
+                return Err(operator_error(PipelineError::Ingest(
+                    tidb_ddl_ingest::Error::Other("mock engine error".into()),
+                )));
             }
         }
         Ok(kv_bytes)
@@ -846,8 +960,15 @@ fn external_writer_error(error: tidb_ingestor_simplesst::Error) -> tidb_ddl_inge
 }
 
 impl tidb_ddl_ingest::engine::IngestWriter for ExternalWriter {
-    fn write_row(&mut self, key: &[u8], value: &[u8], _handle: &[u8]) -> tidb_ddl_ingest::Result<()> {
-        self.writer.write_row(&self.ctx, key, value).map_err(external_writer_error)
+    fn write_row(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        _handle: &[u8],
+    ) -> tidb_ddl_ingest::Result<()> {
+        self.writer
+            .write_row(&self.ctx, key, value)
+            .map_err(external_writer_error)
     }
 
     fn written_bytes(&self) -> i64 {
@@ -885,12 +1006,17 @@ impl WriteExternalStoreOperator {
         tikv_codec: Option<tidb_ingestor_simplesst::KeyCodec>,
     ) -> Self {
         let mut on_duplicate_key = tidb_ingestor_engineapi::OnDuplicateKey::Error;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/ignoreReadIndexDupKey", |_| {
-            on_duplicate_key = tidb_ingestor_engineapi::OnDuplicateKey::Ignore;
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/ddl/ignoreReadIndexDupKey",
+            |_| {
+                on_duplicate_key = tidb_ingestor_engineapi::OnDuplicateKey::Ignore;
+            },
+        );
         let total_count = Arc::new(AtomicI64::new(0));
-        let block_size =
-            tidb_ingestor_simplesst::get_adjusted_block_size(memory_quota, tidb_ingestor_simplesst::DEFAULT_BLOCK_SIZE);
+        let block_size = tidb_ingestor_simplesst::get_adjusted_block_size(
+            memory_quota,
+            tidb_ingestor_simplesst::DEFAULT_BLOCK_SIZE,
+        );
         let pool = {
             let ctx = Arc::clone(&ctx);
             let total_count = Arc::clone(&total_count);
@@ -909,8 +1035,15 @@ impl WriteExternalStoreOperator {
                                 .set_group_offset(offset as i64)
                                 .set_on_dup(on_duplicate_key)
                                 .set_tikv_codec(tikv_codec.clone())
-                                .build(Arc::clone(&store), &prefix, &uuid::Uuid::new_v4().to_string());
-                            Box::new(ExternalWriter { writer, ctx: tidb_gocontext::Context::background() })
+                                .build(
+                                    Arc::clone(&store),
+                                    &prefix,
+                                    &uuid::Uuid::new_v4().to_string(),
+                                );
+                            Box::new(ExternalWriter {
+                                writer,
+                                ctx: tidb_gocontext::Context::background(),
+                            })
                                 as Box<dyn tidb_ddl_ingest::engine::IngestWriter>
                         })
                         .collect();
@@ -930,12 +1063,18 @@ impl WriteExternalStoreOperator {
                             collector: Arc::clone(&collector),
                         },
                         total_count: Arc::clone(&total_count),
-                    }) as Box<dyn Worker<IndexRecordChunk, IndexWriteResult, OperatorError>>)
+                    })
+                        as Box<
+                            dyn Worker<IndexRecordChunk, IndexWriteResult, OperatorError>,
+                        >)
                 },
                 Vec::new(),
             )
         };
-        Self { inner: AsyncOperator::new(ctx, pool), total_count }
+        Self {
+            inner: AsyncOperator::new(ctx, pool),
+            total_count,
+        }
     }
 }
 
@@ -946,7 +1085,9 @@ struct CountingWorker<S: StoreClient> {
     total_count: Arc<AtomicI64>,
 }
 
-impl<S: StoreClient + 'static> Worker<IndexRecordChunk, IndexWriteResult, OperatorError> for CountingWorker<S> {
+impl<S: StoreClient + 'static> Worker<IndexRecordChunk, IndexWriteResult, OperatorError>
+    for CountingWorker<S>
+{
     fn handle_task(
         &mut self,
         chunk: IndexRecordChunk,
@@ -985,7 +1126,10 @@ impl Operator for WriteExternalStoreOperator {
         let result = self.inner.close();
         tidb_logutil::bg_logger().info(
             "write external storage operator total count",
-            &[tidb_log::Field::new("count", tidb_log::Value::I64(self.total_count.load(Ordering::SeqCst)))],
+            &[tidb_log::Field::new(
+                "count",
+                tidb_log::Value::I64(self.total_count.load(Ordering::SeqCst)),
+            )],
         );
         result
     }
@@ -1012,7 +1156,12 @@ impl IndexWriteResultSink {
     /// Go `newIndexWriteResultSink`.
     #[must_use]
     pub fn new(ctx: Arc<Context>, backend_ctx: Option<Arc<dyn BackendCtx>>) -> Self {
-        Self { ctx, backend_ctx, source: Mutex::new(None), err_group: Mutex::new(None) }
+        Self {
+            ctx,
+            backend_ctx,
+            source: Mutex::new(None),
+            err_group: Mutex::new(None),
+        }
     }
 }
 
@@ -1056,14 +1205,21 @@ fn collect_result(
 }
 
 /// Go `indexWriteResultSink.flush`.
-fn flush(ctx: &tidb_gocontext::Context, backend_ctx: Option<&Arc<dyn BackendCtx>>) -> Result<(), OperatorError> {
+fn flush(
+    ctx: &tidb_gocontext::Context,
+    backend_ctx: Option<&Arc<dyn BackendCtx>>,
+) -> Result<(), OperatorError> {
     let Some(backend_ctx) = backend_ctx else {
         return Ok(());
     };
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockFlushError").is_some() {
-        return Err(operator_error(PipelineError::Ingest(tidb_ddl_ingest::Error::Other("mock flush error".into()))));
+        return Err(operator_error(PipelineError::Ingest(
+            tidb_ddl_ingest::Error::Other("mock flush error".into()),
+        )));
     }
-    backend_ctx.ingest(ctx).map_err(|error| operator_error(PipelineError::Ingest(error)))
+    backend_ctx
+        .ingest(ctx)
+        .map_err(|error| operator_error(PipelineError::Ingest(error)))
 }
 
 impl WithSource<IndexWriteResult> for IndexWriteResultSink {
@@ -1077,10 +1233,17 @@ impl Operator for IndexWriteResultSink {
     fn open(&self) -> Result<(), OperatorError> {
         let ctx = Arc::clone(&self.ctx);
         let backend_ctx = self.backend_ctx.clone();
-        let source = self.source.lock().unwrap().clone().expect("indexWriteResultSink source is required");
+        let source = self
+            .source
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("indexWriteResultSink source is required");
         let handle = std::thread::Builder::new()
             .name("index-write-result-sink".to_owned())
-            .spawn(tidb_cpuprofile::labels::inherit(move || collect_result(&ctx, backend_ctx.as_ref(), &source)))
+            .spawn(tidb_cpuprofile::labels::inherit(move || {
+                collect_result(&ctx, backend_ctx.as_ref(), &source)
+            }))
             .map_err(|error| OperatorError::new(error.to_string()))?;
         *self.err_group.lock().unwrap() = Some(handle);
         Ok(())
@@ -1113,7 +1276,11 @@ pub struct TempIndexScanTask {
 impl TaskMayPanic<OperatorError> for TempIndexScanTask {
     /// Go `tempIndexScanTask.RecoverArgs`.
     fn recover_args(&self) -> (String, String, Option<OperatorError>) {
-        (LBL_ADD_INDEX.to_owned(), "TempIndexScanTask".to_owned(), Some(reorg_panic()))
+        (
+            LBL_ADD_INDEX.to_owned(),
+            "TempIndexScanTask".to_owned(),
+            Some(reorg_panic()),
+        )
     }
 }
 
@@ -1132,7 +1299,11 @@ pub struct TempIdxResult {
 
 impl TaskMayPanic<OperatorError> for TempIdxResult {
     fn recover_args(&self) -> (String, String, Option<OperatorError>) {
-        (LBL_ADD_INDEX.to_owned(), "tempIdxResult".to_owned(), Some(reorg_panic()))
+        (
+            LBL_ADD_INDEX.to_owned(),
+            "tempIdxResult".to_owned(),
+            Some(reorg_panic()),
+        )
     }
 }
 
@@ -1159,7 +1330,15 @@ impl TempIndexScanTaskSource {
         start_key: Vec<u8>,
         end_key: Vec<u8>,
     ) -> Self {
-        Self { ctx, region_store, physical_id, start_key, end_key, sink: Mutex::new(None), err_group: Mutex::new(None) }
+        Self {
+            ctx,
+            region_store,
+            physical_id,
+            start_key,
+            end_key,
+            sink: Mutex::new(None),
+            err_group: Mutex::new(None),
+        }
     }
 }
 
@@ -1211,9 +1390,16 @@ fn get_batch_temp_index_scan_task(
         .into_iter()
         .map(|(start, end)| TempIndexScanTask {
             id: task_id_alloc.alloc(),
-            start: if start.is_empty() { prefix.clone() } else { start },
+            start: if start.is_empty() {
+                prefix.clone()
+            } else {
+                start
+            },
             end: if end.is_empty() {
-                tidb_kv::Key::from_bytes(prefix.clone()).prefix_next().as_bytes().to_vec()
+                tidb_kv::Key::from_bytes(prefix.clone())
+                    .prefix_next()
+                    .as_bytes()
+                    .to_vec()
             } else {
                 end
             },
@@ -1232,7 +1418,12 @@ impl Operator for TempIndexScanTaskSource {
     /// Go `TempIndexScanTaskSource.Open`.
     fn open(&self) -> Result<(), OperatorError> {
         let ctx = Arc::clone(&self.ctx);
-        let sink = self.sink.lock().unwrap().clone().expect("TempIndexScanTaskSource sink is required");
+        let sink = self
+            .sink
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("TempIndexScanTaskSource sink is required");
         let region_store = self.region_store.clone();
         let physical_id = self.physical_id;
         let (start_key, end_key) = (self.start_key.clone(), self.end_key.clone());
@@ -1240,8 +1431,14 @@ impl Operator for TempIndexScanTaskSource {
             .name("temp-index-scan-task-source".to_owned())
             .spawn(tidb_cpuprofile::labels::inherit(move || {
                 // Go `defer src.sink.Finish()`.
-                let result =
-                    generate_temp_index_tasks(&ctx, &sink, region_store.as_deref(), physical_id, &start_key, &end_key);
+                let result = generate_temp_index_tasks(
+                    &ctx,
+                    &sink,
+                    region_store.as_deref(),
+                    physical_id,
+                    &start_key,
+                    &end_key,
+                );
                 sink.finish();
                 result
             }))
@@ -1310,12 +1507,18 @@ impl MergeTempIndexOperator {
                         merge: Arc::clone(&merge),
                         batch_cnt: batch_size,
                         total_count: Arc::clone(&total_count),
-                    }) as Box<dyn Worker<TempIndexScanTask, TempIdxResult, OperatorError>>)
+                    })
+                        as Box<
+                            dyn Worker<TempIndexScanTask, TempIdxResult, OperatorError>,
+                        >)
                 },
                 Vec::new(),
             )
         };
-        Self { inner: AsyncOperator::new(ctx, pool), total_count }
+        Self {
+            inner: AsyncOperator::new(ctx, pool),
+            total_count,
+        }
     }
 }
 
@@ -1341,7 +1544,10 @@ impl Operator for MergeTempIndexOperator {
         let result = self.inner.close();
         tidb_logutil::bg_logger().info(
             "merge temp index operator total count",
-            &[tidb_log::Field::new("count", tidb_log::Value::I64(self.total_count.load(Ordering::SeqCst)))],
+            &[tidb_log::Field::new(
+                "count",
+                tidb_log::Value::I64(self.total_count.load(Ordering::SeqCst)),
+            )],
         );
         result
     }
@@ -1363,16 +1569,21 @@ struct MergeTempIndexWorker<S: StoreClient> {
     total_count: Arc<AtomicI64>,
 }
 
-impl<S: StoreClient + 'static> Worker<TempIndexScanTask, TempIdxResult, OperatorError> for MergeTempIndexWorker<S> {
+impl<S: StoreClient + 'static> Worker<TempIndexScanTask, TempIdxResult, OperatorError>
+    for MergeTempIndexWorker<S>
+{
     /// Go `mergeTempIndexWorker.HandleTask`.
     fn handle_task(
         &mut self,
         task: TempIndexScanTask,
         sender: &mut dyn FnMut(TempIdxResult),
     ) -> Result<(), OperatorError> {
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/injectPanicForTableScan", |_| {
-            panic!("mock panic");
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/ddl/injectPanicForTableScan",
+            |_| {
+                panic!("mock panic");
+            },
+        );
         let mut start = task.start.clone();
         loop {
             let result = self.handle_one_range(&start, &task.end)?;
@@ -1395,9 +1606,17 @@ impl<S: StoreClient + 'static> MergeTempIndexWorker<S> {
     /// the batch halved on a retryable transaction error
     /// (`merge_temp_index_batch`); a failure is the pipeline's
     /// (`w.ctx.OnError`).
-    fn handle_one_range(&mut self, start: &[u8], end: &[u8]) -> Result<TempIdxResult, OperatorError> {
+    fn handle_one_range(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<TempIdxResult, OperatorError> {
         let merge = &self.merge;
-        let check_owner = || self.ctx.err().map_or(Ok(()), |error| Err(error.to_string()));
+        let check_owner = || {
+            self.ctx
+                .err()
+                .map_or(Ok(()), |error| Err(error.to_string()))
+        };
         let stopped = AtomicBool::new(false);
         let step = super::merge_temp_index_batch(
             &merge.opener,
@@ -1413,9 +1632,20 @@ impl<S: StoreClient + 'static> MergeTempIndexWorker<S> {
             &stopped,
         );
         let error = match step {
-            Ok(BatchStep::Advanced { next_key, done, scanned, added, .. }) => {
+            Ok(BatchStep::Advanced {
+                next_key,
+                done,
+                scanned,
+                added,
+                ..
+            }) => {
                 self.total_count.fetch_add(scanned as i64, Ordering::SeqCst);
-                return Ok(TempIdxResult { scan_count: scanned, add_count: added, next_key, done });
+                return Ok(TempIdxResult {
+                    scan_count: scanned,
+                    add_count: added,
+                    next_key,
+                    done,
+                });
             }
             Ok(BatchStep::Interrupted) => PipelineError::Interrupted,
             Ok(BatchStep::Failed(error)) => PipelineError::Sql(error),
@@ -1439,7 +1669,12 @@ impl TempIndexResultSink {
     /// Go `newTempIndexResultSink`.
     #[must_use]
     pub fn new(ctx: Arc<Context>, collector: Arc<dyn Collector>) -> Self {
-        Self { ctx, collector, source: Mutex::new(None), err_group: Mutex::new(None) }
+        Self {
+            ctx,
+            collector,
+            source: Mutex::new(None),
+            err_group: Mutex::new(None),
+        }
     }
 }
 
@@ -1476,7 +1711,12 @@ impl Operator for TempIndexResultSink {
     fn open(&self) -> Result<(), OperatorError> {
         let ctx = Arc::clone(&self.ctx);
         let collector = Arc::clone(&self.collector);
-        let source = self.source.lock().unwrap().clone().expect("tempIndexResultSink source is required");
+        let source = self
+            .source
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("tempIndexResultSink source is required");
         let handle = std::thread::Builder::new()
             .name("temp-index-result-sink".to_owned())
             .spawn(tidb_cpuprofile::labels::inherit(move || {
@@ -1514,8 +1754,19 @@ pub fn new_merge_temp_index_pipeline<S: StoreClient + 'static>(
     collector: Arc<dyn Collector>,
 ) -> Arc<AsyncPipeline> {
     let physical_id = merge.physical_id;
-    let src_op = Arc::new(TempIndexScanTaskSource::new(Arc::clone(ctx), region_store, physical_id, start_key, end_key));
-    let merge_op = Arc::new(MergeTempIndexOperator::new(Arc::clone(ctx), merge, concurrency, batch_size));
+    let src_op = Arc::new(TempIndexScanTaskSource::new(
+        Arc::clone(ctx),
+        region_store,
+        physical_id,
+        start_key,
+        end_key,
+    ));
+    let merge_op = Arc::new(MergeTempIndexOperator::new(
+        Arc::clone(ctx),
+        merge,
+        concurrency,
+        batch_size,
+    ));
     let sink_op = Arc::new(TempIndexResultSink::new(Arc::clone(ctx), collector));
     compose(src_op.as_ref(), merge_op.as_ref());
     compose(merge_op.as_ref(), sink_op.as_ref());
@@ -1538,11 +1789,19 @@ pub fn new_add_index_ingest_pipeline<S: StoreClient + 'static>(
     concurrency: usize,
     collector: Arc<dyn Collector>,
 ) -> Arc<AsyncPipeline> {
-    let use_cloud_storage = reorg_meta.as_ref().is_some_and(|meta| meta.read().use_cloud_storage);
-    let (reader_cnt, writer_cnt) = expected_ingest_worker_cnt(concurrency, avg_row_size, use_cloud_storage);
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeAddIndexScan", &mut ());
+    let use_cloud_storage = reorg_meta
+        .as_ref()
+        .is_some_and(|meta| meta.read().use_cloud_storage);
+    let (reader_cnt, writer_cnt) =
+        expected_ingest_worker_cnt(concurrency, avg_row_size, use_cloud_storage);
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/ddl/beforeAddIndexScan",
+        &mut (),
+    );
     let hint_batch_size = scan.reorg.batch_size;
-    let mem_cache_size = backend_ctx.get_local_backend().map_or(0, |backend| backend.cfg.local_writer_mem_cache_size);
+    let mem_cache_size = backend_ctx
+        .get_local_backend()
+        .map_or(0, |backend| backend.cfg.local_writer_mem_cache_size);
     let src_op = Arc::new(TableScanTaskSource::new(
         Arc::clone(ctx),
         scan.backfiller.region_store(),
@@ -1568,7 +1827,10 @@ pub fn new_add_index_ingest_pipeline<S: StoreClient + 'static>(
         mem_cache_size,
         collector,
     ));
-    let sink_op = Arc::new(IndexWriteResultSink::new(Arc::clone(ctx), Some(backend_ctx)));
+    let sink_op = Arc::new(IndexWriteResultSink::new(
+        Arc::clone(ctx),
+        Some(backend_ctx),
+    ));
     compose(src_op.as_ref(), scan_op.as_ref());
     compose(scan_op.as_ref(), ingest_op.as_ref());
     compose(ingest_op.as_ref(), sink_op.as_ref());
@@ -1581,7 +1843,9 @@ pub fn new_add_index_ingest_pipeline<S: StoreClient + 'static>(
             tidb_log::Field::new("writer", tidb_log::Value::I64(writer_cnt as i64)),
         ],
     );
-    Arc::new(AsyncPipeline::new(vec![src_op, scan_op, ingest_op, sink_op]))
+    Arc::new(AsyncPipeline::new(vec![
+        src_op, scan_op, ingest_op, sink_op,
+    ]))
 }
 
 /// Go `NewWriteIndexToExternalStoragePipeline`: the source, scan, external
@@ -1605,12 +1869,18 @@ pub fn new_write_index_to_external_storage_pipeline<S: StoreClient + 'static>(
     collector: Arc<dyn Collector>,
     tikv_codec: Option<tidb_ingestor_simplesst::KeyCodec>,
 ) -> Arc<AsyncPipeline> {
-    let use_cloud_storage = reorg_meta.as_ref().is_some_and(|meta| meta.read().use_cloud_storage);
-    let (reader_cnt, writer_cnt) = expected_ingest_worker_cnt(concurrency, avg_row_size, use_cloud_storage);
+    let use_cloud_storage = reorg_meta
+        .as_ref()
+        .is_some_and(|meta| meta.read().use_cloud_storage);
+    let (reader_cnt, writer_cnt) =
+        expected_ingest_worker_cnt(concurrency, avg_row_size, use_cloud_storage);
     let mem_cap = resource.mem.capacity();
-    let mut mem_size_per_index =
-        (mem_cap / (writer_cnt.max(1) * 2 * scan.reorg.index_ids.len().max(1)) as i64).max(0) as u64;
-    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockWriterMemSizeInKB") {
+    let mut mem_size_per_index = (mem_cap
+        / (writer_cnt.max(1) * 2 * scan.reorg.index_ids.len().max(1)) as i64)
+        .max(0) as u64;
+    if let Some(value) =
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockWriterMemSizeInKB")
+    {
         mem_size_per_index = value.int() as u64 * 1024;
     }
     let hint_batch_size = scan.reorg.batch_size;
@@ -1652,7 +1922,10 @@ pub fn new_write_index_to_external_storage_pipeline<S: StoreClient + 'static>(
         &[
             tidb_log::Field::new("taskID", tidb_log::Value::I64(task_id)),
             tidb_log::Field::new("memCap", tidb_log::Value::I64(mem_cap)),
-            tidb_log::Field::new("memSizePerIdx", tidb_log::Value::I64(mem_size_per_index as i64)),
+            tidb_log::Field::new(
+                "memSizePerIdx",
+                tidb_log::Value::I64(mem_size_per_index as i64),
+            ),
             tidb_log::Field::new("avgRowSize", tidb_log::Value::I64(avg_row_size as i64)),
             tidb_log::Field::new("reader", tidb_log::Value::I64(reader_cnt as i64)),
             tidb_log::Field::new("writer", tidb_log::Value::I64(writer_cnt as i64)),

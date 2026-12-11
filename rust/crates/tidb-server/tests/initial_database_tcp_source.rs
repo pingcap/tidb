@@ -33,20 +33,23 @@
 
 #![allow(missing_docs)]
 
-use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use std::collections::HashSet;
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 
 use sha1::{Digest, Sha1};
 use tidb_datatype::Datum;
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
+use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::command::COM_INIT_DB;
 use tidb_server::command::COM_QUERY;
 use tidb_server::command::COM_QUIT;
-use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
-use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
+use tidb_server::{
+    serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionTracker,
+    QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext,
+};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 const CLIENT_CONNECT_WITH_DB: u32 = 1 << 3;
@@ -66,10 +69,7 @@ struct Rows {
 }
 
 impl ResultSetSource for Rows {
-    fn next_batch(
-        &mut self,
-        _max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+    fn next_batch(&mut self, _max_rows: usize) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
         if self.sent {
             return Ok(Vec::new());
         }

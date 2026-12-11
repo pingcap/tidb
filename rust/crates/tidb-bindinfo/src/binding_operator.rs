@@ -107,7 +107,10 @@ pub fn create_binding<S: BindingOperatorSession + ?Sized>(
         // fails the operation with its message (`GetString(2)`).
         let warnings = exec_rows(session, "show warnings", &[])?;
         if let Some(warning) = warnings.first() {
-            let message = warning.get(2).and_then(|datum| datum.sql_string().ok()).unwrap_or_default();
+            let message = warning
+                .get(2)
+                .and_then(|datum| datum.sql_string().ok())
+                .unwrap_or_default();
             return Err(plain_error(&message));
         }
     }

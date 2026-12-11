@@ -51,7 +51,13 @@ mod tests {
             names
         };
         for (name, record_db_label, tables, current_db, want) in [
-            ("record DB label disabled", false, vec!["databaseb"], "DatabaseA", vec![""]),
+            (
+                "record DB label disabled",
+                false,
+                vec!["databaseb"],
+                "DatabaseA",
+                vec![""],
+            ),
             ("empty tables", true, vec![], "DatabaseA", vec!["databasea"]),
             ("empty current DB", true, vec![], "", vec![""]),
             (
@@ -62,7 +68,11 @@ mod tests {
                 vec!["databasea", "databaseb"],
             ),
         ] {
-            assert_eq!(sorted(get_db_names(record_db_label, tables, current_db)), want, "{name}");
+            assert_eq!(
+                sorted(get_db_names(record_db_label, tables, current_db)),
+                want,
+                "{name}"
+            );
         }
     }
 }

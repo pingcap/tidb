@@ -30,7 +30,6 @@ pub use sync_client::SyncTransactionClient;
 pub use sync_snapshot::SyncSnapshot;
 pub use sync_snapshot::SyncSnapshotIterator;
 pub use sync_transaction::{SyncKvSnapshot, SyncTransaction, SyncUnionStore};
-pub use union_store::UnionStore;
 pub use transaction::BinlogExecutor;
 pub use transaction::BinlogWriteResult;
 pub use transaction::CheckLevel;
@@ -51,9 +50,9 @@ pub use transaction::SchemaVersion;
 pub use transaction::SnapshotRequestType;
 pub use transaction::SnapshotResourceGroupTagger;
 pub use transaction::Transaction;
-pub use transaction::TxnInfo;
 pub use transaction::TransactionOptions;
 pub use transaction::TransactionResourceGroupTagger;
+pub use transaction::TxnInfo;
 pub use transaction::COMMIT_MAX_BACKOFF;
 #[doc(hidden)]
 pub use transaction::DEFAULT_LOCK_TTL;
@@ -69,6 +68,7 @@ pub use transaction::PRE_SPLIT_DETECT_THRESHOLD;
 pub use transaction::PRE_SPLIT_SIZE_THRESHOLD;
 #[doc(hidden)]
 pub use transaction::TTL_FACTOR;
+pub use union_store::UnionStore;
 
 #[allow(dead_code)]
 mod art;
@@ -87,6 +87,7 @@ mod rbt;
 pub(crate) mod requests;
 pub use crate::txnkv::txnlock::lock::extract_lock_from_key_error;
 pub use crate::txnkv::txnlock::lock::extract_locks_from_key_error;
+pub use crate::txnkv::txnlock::lock_resolver::TxnStatus;
 pub(crate) use lock::reject_shared_locks;
 pub(crate) use lock::resolve_locks_for_read_with_context_result;
 pub(crate) use lock::resolve_locks_with_context;
@@ -102,7 +103,6 @@ pub use lock::ResolvingLock;
 pub use lock::ResolvingLocksGuard;
 pub use lock::ASYNC_RESOLVE_LOCK_SEMAPHORE_LIMIT;
 pub use lock::RESOLVED_CACHE_SIZE;
-pub use crate::txnkv::txnlock::lock_resolver::TxnStatus;
 #[doc(hidden)]
 pub mod arena;
 mod snapshot;
@@ -110,8 +110,8 @@ mod snapshot_stats;
 mod sync_client;
 mod sync_snapshot;
 mod sync_transaction;
-mod union_store;
 mod txn_file;
+mod union_store;
 pub use txn_file::{
     build_txn_file_max_backoff_ms, close_txn_file_idle_connections, is_request_source_use_txn_file,
     set_build_txn_file_max_backoff_ms,

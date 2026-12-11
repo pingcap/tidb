@@ -20,8 +20,6 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use tidb_terror::{TerrorCode, TerrorError};
 
-use tidb_goruntime::go_runtime::GoSliceElementLayout;
-use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::job::{
     HistoryInfo, InvolvingSchemaInfo, Job, JobMeta, JobPauseReason, JobResumeReason,
     MultiSchemaInfo, PersistedRawJson, SubJob, TimeZoneLocation, TraceInfo,
@@ -33,6 +31,8 @@ use crate::serde_helpers::{
 };
 use crate::serde_shared_slices::SharedObjectSliceSeed;
 use crate::table_info::TableInfo;
+use tidb_goruntime::go_runtime::GoSharedSlice;
+use tidb_goruntime::go_runtime::GoSliceElementLayout;
 
 fn zero_terror_error() -> TerrorError {
     TerrorError::compatible(TerrorCode::new(0), "")
@@ -276,13 +276,19 @@ impl_go_json_merge_object!(TableInfo, destination, map, key, {
     } else if go_json_field_matches(&key, "view") {
         map.next_value_seed(OptionSharedMergeSeed(&mut destination.view))?;
     } else if go_json_field_matches(&key, "materialized_view_base") {
-        map.next_value_seed(OptionSharedMergeSeed(&mut destination.materialized_view_base))?;
+        map.next_value_seed(OptionSharedMergeSeed(
+            &mut destination.materialized_view_base,
+        ))?;
     } else if go_json_field_matches(&key, "materialized_view") {
         map.next_value_seed(OptionSharedMergeSeed(&mut destination.materialized_view))?;
     } else if go_json_field_matches(&key, "materialized_view_shadow") {
-        map.next_value_seed(OptionSharedMergeSeed(&mut destination.materialized_view_shadow))?;
+        map.next_value_seed(OptionSharedMergeSeed(
+            &mut destination.materialized_view_shadow,
+        ))?;
     } else if go_json_field_matches(&key, "materialized_view_log") {
-        map.next_value_seed(OptionSharedMergeSeed(&mut destination.materialized_view_log))?;
+        map.next_value_seed(OptionSharedMergeSeed(
+            &mut destination.materialized_view_log,
+        ))?;
     } else if go_json_field_matches(&key, "sequence") {
         map.next_value_seed(OptionSharedMergeSeed(&mut destination.sequence))?;
     } else if go_json_field_matches(&key, "Lock") {

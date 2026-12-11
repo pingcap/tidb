@@ -17,18 +17,18 @@
 
 use std::collections::BTreeMap;
 
-use tidb_expression_aggregation::{AggFuncDesc, ByItems};
+use tidb_disjointset::SimpleIntSet;
 use tidb_expr::column::Column;
 use tidb_expr::expression::{Expression, ScalarFunction};
 use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::resolve_indices_in_place;
-use tidb_disjointset::SimpleIntSet;
+use tidb_expression_aggregation::{AggFuncDesc, ByItems};
 
+use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_physicalop::{
     BasePhysicalPlan, PhysicalHashJoin, PhysicalIndexJoin, PhysicalMergeJoin, PhysicalPlan,
 };
-use tidb_planner_core_base::LogicalJoinType;
-use tidb_planner_core_base::PlanError;
 
 /// Go `ResolveIndices()` (`base.PhysicalPlan`): bind every operator's
 /// expressions to their children's final schemas, children first. Go's
@@ -564,12 +564,20 @@ impl ResolveIndicesItself for PhysicalPlan {
                     plan.resolve_indices()?;
                 }
                 if let Some(column) = &mut op.extra_handle_col {
-                    let schema = op.table_plan.as_deref().and_then(PhysicalPlan::schema).ok_or_else(|| {
-                        PlanError::internal("IndexLookUpReader table plan has no schema")
-                    })?;
+                    let schema = op
+                        .table_plan
+                        .as_deref()
+                        .and_then(PhysicalPlan::schema)
+                        .ok_or_else(|| {
+                            PlanError::internal("IndexLookUpReader table plan has no schema")
+                        })?;
                     bind_column(column, schema)?;
                 }
-                let scan_schema = op.table_plans().first().and_then(|plan| plan.schema()).cloned();
+                let scan_schema = op
+                    .table_plans()
+                    .first()
+                    .and_then(|plan| plan.schema())
+                    .cloned();
                 for column in &mut op.common_handle_cols {
                     let schema = scan_schema.as_ref().ok_or_else(|| {
                         PlanError::internal("IndexLookUpReader table scan has no schema")
@@ -661,7 +669,11 @@ impl ResolveIndicesItself for PhysicalPlan {
                     let schema = op.base.base.schema().ok_or_else(|| {
                         PlanError::internal("IndexMergeReader has no output schema")
                     })?;
-                    op.handle_cols = Some(handle_cols.resolve_indices(schema).map_err(PlanError::internal)?);
+                    op.handle_cols = Some(
+                        handle_cols
+                            .resolve_indices(schema)
+                            .map_err(PlanError::internal)?,
+                    );
                 }
             }
             Self::Dml(op) => {

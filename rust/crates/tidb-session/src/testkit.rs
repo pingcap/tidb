@@ -24,10 +24,10 @@
 use crate::domain::cluster_session_node::DomainTestSessions as _;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use tidb_datatype::Datum;
-use tidb_terror::MysqlError;
-use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry};
 use crate::{Session, StmtResult};
+use tidb_datatype::Datum;
+use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry};
+use tidb_terror::MysqlError;
 
 mod stepped;
 pub use stepped::SteppedTestKit;
@@ -74,10 +74,17 @@ impl TestKit {
     /// them installed as infosync's (`infosync.SetMockTiFlash`), and
     /// `PollTiFlashInterval` at one second.
     #[must_use]
-    pub fn new_with_tiflash_context() -> (Self, std::sync::Arc<tidb_domain_infosync::tiflash_manager::MockTiFlash>) {
-        tidb_ddl::tiflash_replica_manager::set_poll_tiflash_interval(std::time::Duration::from_millis(1000));
-        tidb_ddl::tiflash_replica_manager::PULL_TIFLASH_PD_TICK.store(60, std::sync::atomic::Ordering::SeqCst);
-        let tiflash = std::sync::Arc::new(tidb_domain_infosync::tiflash_manager::MockTiFlash::new());
+    pub fn new_with_tiflash_context() -> (
+        Self,
+        std::sync::Arc<tidb_domain_infosync::tiflash_manager::MockTiFlash>,
+    ) {
+        tidb_ddl::tiflash_replica_manager::set_poll_tiflash_interval(
+            std::time::Duration::from_millis(1000),
+        );
+        tidb_ddl::tiflash_replica_manager::PULL_TIFLASH_PD_TICK
+            .store(60, std::sync::atomic::Ordering::SeqCst);
+        let tiflash =
+            std::sync::Arc::new(tidb_domain_infosync::tiflash_manager::MockTiFlash::new());
         let tk = Self::new_with_mock_tiflash(2);
         for (store_id, address) in tk.session.mock_tiflash_stores_for_test() {
             tiflash.add_store(store_id, &address);
@@ -99,7 +106,8 @@ impl TestKit {
     /// (`se.SetConnectionID(testKitIDGenerator.Inc())`).
     #[must_use]
     pub fn from_session(mut session: Session) -> Self {
-        static TEST_KIT_ID_GENERATOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static TEST_KIT_ID_GENERATOR: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
         session.set_connection_id(
             TEST_KIT_ID_GENERATOR.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
         );
@@ -137,7 +145,10 @@ impl TestKit {
             }
             return Ok(first.expect("at least one statement"));
         }
-        let result = self.session.run(sql).map_err(|error| error.to_mysql_error());
+        let result = self
+            .session
+            .run(sql)
+            .map_err(|error| error.to_mysql_error());
         self.affected_rows = match &result {
             Ok(StmtResult::Affected(rows)) => *rows,
             _ => 0,
@@ -151,13 +162,23 @@ impl TestKit {
     pub fn prepare_stmt(
         &mut self,
         sql: &str,
-    ) -> (u32, usize, Vec<tidb_executor::adapter::ResultFieldMetadata>, Option<MysqlError>) {
+    ) -> (
+        u32,
+        usize,
+        Vec<tidb_executor::adapter::ResultFieldMetadata>,
+        Option<MysqlError>,
+    ) {
         match self.session.prepare_stmt(sql) {
             Ok(prepared) => {
                 let params = prepared.parameter_count();
                 let fields = prepared.result_fields().to_vec();
                 self.prepared.push(Some(prepared));
-                (u32::try_from(self.prepared.len()).expect("stmt id"), params, fields, None)
+                (
+                    u32::try_from(self.prepared.len()).expect("stmt id"),
+                    params,
+                    fields,
+                    None,
+                )
             }
             Err(error) => (0, 0, Vec::new(), Some(error.to_mysql_error())),
         }
@@ -192,7 +213,10 @@ impl TestKit {
     pub fn prepared_stmt_snapshot_state(
         &self,
         stmt_id: u32,
-    ) -> (Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>, u64) {
+    ) -> (
+        Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+        u64,
+    ) {
         let prepared = self
             .prepared
             .get(stmt_id as usize - 1)
@@ -207,7 +231,10 @@ impl TestKit {
     pub fn prepared_name_snapshot_state(
         &mut self,
         name: &str,
-    ) -> (Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>, u64) {
+    ) -> (
+        Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator>,
+        u64,
+    ) {
         let prepared = self
             .session()
             .prepared_statements
@@ -228,7 +255,11 @@ impl TestKit {
                 *slot = None;
                 None
             }
-            _ => Some(MysqlError::from_parts(8113, *b"HY000", format!("statement not found, id: {stmt_id}"))),
+            _ => Some(MysqlError::from_parts(
+                8113,
+                *b"HY000",
+                format!("statement not found, id: {stmt_id}"),
+            )),
         }
     }
 
@@ -255,14 +286,20 @@ impl TestKit {
     pub fn must_query_args(&mut self, sql: &str, args: &[tidb_param::PreparedValue]) -> TkResult {
         match self.exec_args(sql, args) {
             (rs, None) => rs,
-            (_, Some(error)) => panic!("sql: {sql}, args: {args:?}, error: {}", error.error_string()),
+            (_, Some(error)) => panic!(
+                "sql: {sql}, args: {args:?}, error: {}",
+                error.error_string()
+            ),
         }
     }
 
     /// Go `tk.MustExec(sql, args...)` with arguments.
     pub fn must_exec_args(&mut self, sql: &str, args: &[tidb_param::PreparedValue]) {
         if let (_, Some(error)) = self.exec_args(sql, args) {
-            panic!("sql: {sql}, args: {args:?}, error: {}", error.error_string());
+            panic!(
+                "sql: {sql}, args: {args:?}, error: {}",
+                error.error_string()
+            );
         }
     }
 
@@ -278,7 +315,10 @@ impl TestKit {
 
     /// Go `tk.Exec(sql)` read as `(rs, err)`.
     pub fn exec_rs(&mut self, sql: &str) -> (TkResult, Option<MysqlError>) {
-        let multi = self.session.split_statements(sql, true).is_ok_and(|statements| statements.len() > 1);
+        let multi = self
+            .session
+            .split_statements(sql, true)
+            .is_ok_and(|statements| statements.len() > 1);
         if multi {
             return match self.exec(sql) {
                 Ok(StmtResult::Rows(rows)) => (TkResult::new(sql, &rows), None),
@@ -371,7 +411,9 @@ impl TestKit {
 
     /// Go `dom.StatsHandle().DDL().DDLEventCh()`: the channel a test build's
     /// DDL sends each schema change event to.
-    pub fn stats_ddl_event_ch(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
+    pub fn stats_ddl_event_ch(
+        &self,
+    ) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
         self.session.stats_ddl_event_ch_for_test()
     }
 
@@ -379,20 +421,31 @@ impl TestKit {
     pub fn must_contain_err_msg(&mut self, sql: &str, msg: &str) {
         let error = self.must_exec_to_err(sql);
         let text = error.error_string();
-        assert!(text.contains(msg), "sql: {sql}, {text:?} does not contain {msg:?}");
+        assert!(
+            text.contains(msg),
+            "sql: {sql}, {text:?} does not contain {msg:?}"
+        );
     }
 
     /// Go `tk.MustHavePlan(sql, plan)`: some `explain` row's `id` contains
     /// `plan`.
     pub fn must_have_plan(&mut self, sql: &str, plan: &str) {
         let (has, rs) = self.has_plan(sql, plan);
-        assert!(has, "{sql} doesn't have plan {plan}, full plan {:?}", rs.rows());
+        assert!(
+            has,
+            "{sql} doesn't have plan {plan}, full plan {:?}",
+            rs.rows()
+        );
     }
 
     /// Go `tk.MustNotHavePlan(sql, plan)`.
     pub fn must_not_have_plan(&mut self, sql: &str, plan: &str) {
         let (has, rs) = self.has_plan(sql, plan);
-        assert!(!has, "{sql} shouldn't have plan {plan}, full plan {:?}", rs.rows());
+        assert!(
+            !has,
+            "{sql} shouldn't have plan {plan}, full plan {:?}",
+            rs.rows()
+        );
     }
 
     /// Go `tk.MustIndexLookup(sql)`: the plan reads through an
@@ -416,7 +469,11 @@ impl TestKit {
                 ok = true;
             }
         }
-        assert!(ok, "{sql} does not read partitions {partitions}: {:?}", rs.rows);
+        assert!(
+            ok,
+            "{sql} does not read partitions {partitions}: {:?}",
+            rs.rows
+        );
         self.must_query(sql)
     }
 
@@ -425,7 +482,11 @@ impl TestKit {
     pub fn must_point_get(&mut self, sql: &str) -> TkResult {
         let rs = self.must_query(&format!("explain {sql}"));
         assert_eq!(rs.rows.len(), 1, "{sql}: {:?}", rs.rows);
-        assert!(rs.rows[0][0].contains("Point_Get"), "plan {}", rs.rows[0][0]);
+        assert!(
+            rs.rows[0][0].contains("Point_Get"),
+            "plan {}",
+            rs.rows[0][0]
+        );
         self.must_query(sql)
     }
 
@@ -505,7 +566,10 @@ impl TestKit {
 
     /// Go `domain.GetDomain(tk.Session()).DDLExecutor().UpdateTableReplicaInfo`.
     /// Go `dom.StatsHandle().GetPhysicalTableStats(id, tblInfo)`.
-    pub fn stats_table_for_test(&self, physical_id: i64) -> Option<std::sync::Arc<tidb_stats::Table>> {
+    pub fn stats_table_for_test(
+        &self,
+        physical_id: i64,
+    ) -> Option<std::sync::Arc<tidb_stats::Table>> {
         self.session.stats_table_for_test(physical_id)
     }
 
@@ -605,7 +669,11 @@ impl TkResult {
     /// Go `var r [][]any`: a result no query has filled yet (`r == nil`).
     #[must_use]
     pub fn nil() -> Self {
-        Self { sql: String::new(), rows: Vec::new(), fields: Vec::new() }
+        Self {
+            sql: String::new(),
+            rows: Vec::new(),
+            fields: Vec::new(),
+        }
     }
 
     /// Go `r == nil` for a [`TkResult::nil`] not yet assigned.
@@ -650,7 +718,10 @@ impl TkResult {
     #[track_caller]
     pub fn check_contain(&self, expected: &str) {
         assert!(
-            self.rows.iter().flatten().any(|cell| cell.contains(expected)),
+            self.rows
+                .iter()
+                .flatten()
+                .any(|cell| cell.contains(expected)),
             "sql: {}, {:?} not found in {:?}",
             self.sql,
             expected,
@@ -662,7 +733,11 @@ impl TkResult {
     #[track_caller]
     pub fn check_not_contain(&self, unexpected: &str) {
         assert!(
-            !self.rows.iter().flatten().any(|cell| cell.contains(unexpected)),
+            !self
+                .rows
+                .iter()
+                .flatten()
+                .any(|cell| cell.contains(unexpected)),
             "sql: {}, {:?} found in {:?}",
             self.sql,
             unexpected,
@@ -695,11 +770,12 @@ pub fn set_tiflash_replica(tk: &TestKit, db: &str, table: &str) {
     let TableEntry::Kv(tbl) = tk.get_table_by_name(db, table) else {
         panic!("{db}.{table} is not a storage-backed table");
     };
-    tbl.meta().write().tiflash_replica = Some(tidb_model::GoShared::new(tidb_model::TiFlashReplicaInfo {
-        count: 1,
-        available: true,
-        ..Default::default()
-    }));
+    tbl.meta().write().tiflash_replica =
+        Some(tidb_model::GoShared::new(tidb_model::TiFlashReplicaInfo {
+            count: 1,
+            available: true,
+            ..Default::default()
+        }));
 }
 
 /// Go `testfailpoint.Enable(t, name, actions)`: the failpoint is removed
@@ -913,7 +989,8 @@ pub fn ensure_stats_fixtures_unzipped(dir: &std::path::Path) {
 /// A stats dump from `tests/integrationtest/s/`, unpacked from `s.zip` first
 /// (the directory is git-ignored, so a fresh worktree has only the zip).
 pub fn integrationtest_stats_fixture(name: &str) -> std::path::PathBuf {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/integrationtest");
+    let dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/integrationtest");
     ensure_stats_fixtures_unzipped(&dir);
     dir.join("s").join(name)
 }

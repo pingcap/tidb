@@ -139,7 +139,9 @@ fn extract<'a>(
 
 /// Go `AccessPath.GetCol2LenFromAccessConds`: a table path's access columns
 /// at full length, an index path's at their index prefix lengths.
-pub(crate) fn get_col2_len_from_access_conds(path: &tidb_planner_util::path::AccessPath) -> Col2Len {
+pub(crate) fn get_col2_len_from_access_conds(
+    path: &tidb_planner_util::path::AccessPath,
+) -> Col2Len {
     if path.is_table_path() {
         return Col2Len::from_pairs(path.access_conds.iter().flat_map(|condition| {
             tidb_expr::simple_expr::extract_columns(condition)
@@ -283,7 +285,11 @@ fn compare_risk(left: &CandidateMetrics, right: &CandidateMetrics) -> i8 {
 /// The estimate of an index without statistics is unreliable, but it still
 /// scales with the number of ranges: a single-column IN list of 900 values
 /// is estimated to read 90% of the table. See pingcap/tidb#72561.
-pub(crate) fn is_broad_index_lookup(c: &CandidateMetrics, table_rows: f64, range_max_count: i64) -> bool {
+pub(crate) fn is_broad_index_lookup(
+    c: &CandidateMetrics,
+    table_rows: f64,
+    range_max_count: i64,
+) -> bool {
     if c.table_path || c.single_scan {
         return false;
     }
@@ -297,7 +303,11 @@ pub(crate) fn is_broad_index_lookup(c: &CandidateMetrics, table_rows: f64, range
 /// Go `canPseudoWinnerPrune`: false when the winner is a broad index lookup
 /// relative to the table path loser, so both paths are left for cost
 /// comparison.
-fn can_pseudo_winner_prune(winner: &CandidateMetrics, loser: &CandidateMetrics, range_max_count: i64) -> bool {
+fn can_pseudo_winner_prune(
+    winner: &CandidateMetrics,
+    loser: &CandidateMetrics,
+    range_max_count: i64,
+) -> bool {
     !loser.table_path || !is_broad_index_lookup(winner, loser.count_after_access, range_max_count)
 }
 
@@ -328,7 +338,8 @@ fn compare_eq_or_in(left: &CandidateMetrics, right: &CandidateMetrics, range_max
         return 0;
     }
     let too_many = |candidate: &CandidateMetrics| {
-        range_max_count > 0 && i64::try_from(candidate.range_count).unwrap_or(i64::MAX) > range_max_count
+        range_max_count > 0
+            && i64::try_from(candidate.range_count).unwrap_or(i64::MAX) > range_max_count
     };
     if left.eq_or_in_count > right.eq_or_in_count {
         return if too_many(left) { 0 } else { 1 };
@@ -420,7 +431,9 @@ pub fn compare_candidates(
         // Go reads the fix control's threshold here.
         tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_45132);
     }
-    if let Some((left_count, right_count)) = ratio_counts.filter(|_| row_count_ratio_threshold > 0.0) {
+    if let Some((left_count, right_count)) =
+        ratio_counts.filter(|_| row_count_ratio_threshold > 0.0)
+    {
         if left_count / right_count > row_count_ratio_threshold && risk <= 0 {
             return result(-1, true);
         }
@@ -479,7 +492,8 @@ pub fn insert_skyline_candidate<T>(
         // `idx_missing_stats` removes full scan paths later, so a broad
         // index lookup must not set it, even if it won against another index.
         let winner = if result.ordering == 1 { left } else { right };
-        missing_stats |= result.winner_is_pseudo && !is_broad_index_lookup(winner, table_row_count, range_max_count);
+        missing_stats |= result.winner_is_pseudo
+            && !is_broad_index_lookup(winner, table_row_count, range_max_count);
         used_ratio |= result.used_row_count_ratio;
         if result.ordering > 0 {
             return (false, missing_stats, used_ratio);
@@ -505,12 +519,28 @@ mod skyline_tests {
             ("at threshold", 1000, 1000, 1, 3, 2, 1),
             ("above threshold", 1000, 1001, 1, 3, 2, 0),
             ("both above threshold", 1000, 1001, 1002, 3, 2, 0),
-            ("only weaker candidate above threshold", 1000, 1, 1001, 3, 2, 1),
+            (
+                "only weaker candidate above threshold",
+                1000,
+                1,
+                1001,
+                3,
+                2,
+                1,
+            ),
             ("equal predicate counts", 1000, 1001, 1, 2, 2, 0),
             ("single range", 1, 1, 1, 3, 2, 1),
         ] {
-            let mut lhs = CandidateMetrics { range_count: lhs_ranges, eq_or_in_count: lhs_count, ..Default::default() };
-            let rhs = CandidateMetrics { range_count: rhs_ranges, eq_or_in_count: rhs_count, ..Default::default() };
+            let mut lhs = CandidateMetrics {
+                range_count: lhs_ranges,
+                eq_or_in_count: lhs_count,
+                ..Default::default()
+            };
+            let rhs = CandidateMetrics {
+                range_count: rhs_ranges,
+                eq_or_in_count: rhs_count,
+                ..Default::default()
+            };
             assert_eq!(compare_eq_or_in(&lhs, &rhs, threshold), want, "{name}");
             assert_eq!(compare_eq_or_in(&rhs, &lhs, threshold), -want, "{name}");
             // IndexMerge's predicate counts remain incomparable, even with the
@@ -524,7 +554,11 @@ mod skyline_tests {
     /// Go master `TestRangeCount`'s `testRangeCountSkyline` (#70768).
     #[test]
     fn range_count_skyline() {
-        let candidate = |id: i64, eq_count: usize, range_count: usize, max_count: f64, pseudo: bool| CandidateMetrics {
+        let candidate = |id: i64,
+                         eq_count: usize,
+                         range_count: usize,
+                         max_count: f64,
+                         pseudo: bool| CandidateMetrics {
             access_columns: tidb_planner_util::column_length::Col2Len::from_pairs([(id, -1)]),
             single_scan: true,
             eq_or_in_count: eq_count,
@@ -535,21 +569,40 @@ mod skyline_tests {
             ..Default::default()
         };
         for pseudo in [false, true] {
-            let (lhs, rhs) = (candidate(1, 3, 1001, 10.0, pseudo), candidate(2, 2, 1, 20.0, pseudo));
+            let (lhs, rhs) = (
+                candidate(1, 3, 1001, 10.0, pseudo),
+                candidate(2, 2, 1, 20.0, pseudo),
+            );
             for (threshold, want) in [(0, 1), (1001, 1), (1000, 0)] {
-                let result = compare_candidates(&lhs, &rhs, pseudo, 0.0, 1000.0, threshold).ordering;
+                let result =
+                    compare_candidates(&lhs, &rhs, pseudo, 0.0, 1000.0, threshold).ordering;
                 assert_eq!(result, want, "pseudo={pseudo} threshold={threshold}");
-                let result = compare_candidates(&rhs, &lhs, pseudo, 0.0, 1000.0, threshold).ordering;
-                assert_eq!(result, -want, "reversed: pseudo={pseudo} threshold={threshold}");
+                let result =
+                    compare_candidates(&rhs, &lhs, pseudo, 0.0, 1000.0, threshold).ordering;
+                assert_eq!(
+                    result, -want,
+                    "reversed: pseudo={pseudo} threshold={threshold}"
+                );
             }
         }
         // "Missing statistics and equality/IN counts cannot break the tie
         // between incomparable access conditions, regardless of the
         // range-count threshold."
-        let (lhs, rhs) = (candidate(1, 3, 1001, 10.0, true), candidate(2, 2, 1, 10.0, false));
+        let (lhs, rhs) = (
+            candidate(1, 3, 1001, 10.0, true),
+            candidate(2, 2, 1, 10.0, false),
+        );
         for threshold in [0, 1001, 1000] {
-            assert_eq!(compare_candidates(&lhs, &rhs, false, 0.0, 1000.0, threshold).ordering, 0, "{threshold}");
-            assert_eq!(compare_candidates(&rhs, &lhs, false, 0.0, 1000.0, threshold).ordering, 0, "{threshold}");
+            assert_eq!(
+                compare_candidates(&lhs, &rhs, false, 0.0, 1000.0, threshold).ordering,
+                0,
+                "{threshold}"
+            );
+            assert_eq!(
+                compare_candidates(&rhs, &lhs, false, 0.0, 1000.0, threshold).ordering,
+                0,
+                "{threshold}"
+            );
         }
     }
 
@@ -560,7 +613,10 @@ mod skyline_tests {
     #[test]
     fn missing_stats_index_vs_full_scan() {
         let idx = CandidateMetrics {
-            access_columns: tidb_planner_util::column_length::Col2Len::from_pairs([(1, -1), (2, -1)]),
+            access_columns: tidb_planner_util::column_length::Col2Len::from_pairs([
+                (1, -1),
+                (2, -1),
+            ]),
             eq_or_in_count: 2,
             range_count: 1,
             count_after_access: 10.0,
@@ -577,18 +633,31 @@ mod skyline_tests {
         let result = compare_candidates(&idx, &tbl, false, 0.0, 1000.0, 0);
         assert_eq!(result.ordering, 1);
         assert!(result.winner_is_pseudo);
-        assert_eq!(compare_candidates(&tbl, &idx, false, 0.0, 1000.0, 0).ordering, -1);
+        assert_eq!(
+            compare_candidates(&tbl, &idx, false, 0.0, 1000.0, 0).ordering,
+            -1
+        );
 
         // A non-covering missing-statistics index estimated to read most of
         // the table must not prune the full table scan (pingcap/tidb#72561).
-        let mut broad = CandidateMetrics { range_count: 900, count_after_access: 900.0, ..idx.clone() };
+        let mut broad = CandidateMetrics {
+            range_count: 900,
+            count_after_access: 900.0,
+            ..idx.clone()
+        };
         let result = compare_candidates(&broad, &tbl, false, 0.0, 1000.0, 0);
         assert_eq!(result.ordering, 0);
         assert!(!result.winner_is_pseudo);
-        assert_eq!(compare_candidates(&tbl, &broad, false, 0.0, 1000.0, 0).ordering, 0);
+        assert_eq!(
+            compare_candidates(&tbl, &broad, false, 0.0, 1000.0, 0).ordering,
+            0
+        );
         // The threshold is the default selectivity (0.8) of the table.
         broad.count_after_access = 800.0;
-        assert_eq!(compare_candidates(&broad, &tbl, false, 0.0, 1000.0, 0).ordering, 0);
+        assert_eq!(
+            compare_candidates(&broad, &tbl, false, 0.0, 1000.0, 0).ordering,
+            0
+        );
         broad.count_after_access = 799.0;
         let result = compare_candidates(&broad, &tbl, false, 0.0, 1000.0, 0);
         assert_eq!(result.ordering, 1);
@@ -620,22 +689,17 @@ mod skyline_tests {
 
     #[test]
     fn index_facts_keep_full_key_filters_and_dnf_equality_counts() {
-        use tidb_planner_util::path::AccessPath;
         use tidb_datatype::{Datum, FieldType, FieldTypeCode};
         use tidb_expr::{
             column::Column, constant::Constant, expression::Expression,
             scalar_function::ScalarFunction,
         };
+        use tidb_planner_util::path::AccessPath;
         let ty = FieldType::new(FieldTypeCode::LongLong);
         let a = Column::new(1, ty.clone());
         let c = Column::new(3, ty.clone());
         let func = |name: &str, args| {
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                name,
-                ty.clone(),
-                args,
-            ).unwrap()
+            tidb_expr::new_function_base(&tidb_exprctx::NoColumns, name, ty.clone(), args).unwrap()
         };
         let eq = |column: &Column| {
             func(
@@ -653,9 +717,7 @@ mod skyline_tests {
         });
         let source = tidb_planner_core_operator_logicalop::DataSource::default();
         let mut path = AccessPath {
-            row_estimate: Some(tidb_stats::RowEstimate::new(
-                100.0, 20.0, 200.0,
-            )),
+            row_estimate: Some(tidb_stats::RowEstimate::new(100.0, 20.0, 200.0)),
             // The unresolved middle key cannot erase a later index filter.
             full_idx_cols: Some(vec![Some((a.clone(), -1)), None, Some((c.clone(), 4))]),
             idx_cols: vec![(a.clone(), -1)],
@@ -875,8 +937,18 @@ pub(super) fn build_pruned_range_access_path(
     pruned.count_after_index = Some(if pruned.index_filters.is_empty() {
         count_after_access
     } else {
-        (count_after_access * crate::access_path::ordinary::filter_selectivity(ds, &pruned.index_filters, &derivation))
-            .max(ds.base.base.stats_info().map_or(0.0, |stats| stats.row_count()))
+        (count_after_access
+            * crate::access_path::ordinary::filter_selectivity(
+                ds,
+                &pruned.index_filters,
+                &derivation,
+            ))
+        .max(
+            ds.base
+                .base
+                .stats_info()
+                .map_or(0.0, |stats| stats.row_count()),
+        )
     });
     Ok(Some(pruned))
 }
@@ -947,7 +1019,8 @@ pub(super) fn append_pruned_range_candidates(
                     continue;
                 }
             };
-            let Some(pruned) = pruned.filter(|pruned| pruned.ranges.len() < path.ranges.len()) else {
+            let Some(pruned) = pruned.filter(|pruned| pruned.ranges.len() < path.ranges.len())
+            else {
                 continue;
             };
             // Safeguard: the dropped columns may be selective, and the cost
@@ -972,7 +1045,10 @@ pub(super) fn append_pruned_range_candidates(
 /// Go `ConstCols[i]`: the ranger's value or `markConstCol`'s mark.
 fn const_col(path: &tidb_planner_util::path::AccessPath, i: usize) -> bool {
     path.const_cols.get(i).copied().unwrap_or(false)
-        || path.idx_cols.get(i).is_some_and(|(column, _)| path.const_col_ids.contains(&column.unique_id))
+        || path
+            .idx_cols
+            .get(i)
+            .is_some_and(|(column, _)| path.const_col_ids.contains(&column.unique_id))
 }
 
 /// Go `rangesCoverAllIndexColumns`: whether every range of `path` fixes all
@@ -982,7 +1058,9 @@ fn ranges_cover_all_index_columns(
     index: &tidb_model::GoShared<tidb_model::IndexInfo>,
 ) -> bool {
     let columns = index.read().columns.len();
-    path.ranges.iter().all(|range| range.low_val.len() == columns)
+    path.ranges
+        .iter()
+        .all(|range| range.low_val.len() == columns)
 }
 
 /// Go `indexHasAnalyzedStats`: the row estimates that decide between the
@@ -992,10 +1070,20 @@ fn index_has_analyzed_stats(
     ds: &tidb_planner_core_operator_logicalop::DataSource,
     index: &tidb_model::GoShared<tidb_model::IndexInfo>,
 ) -> bool {
-    let Some(table) = ds.statistic_table.as_ref().filter(|table| !table.hist_coll.pseudo) else {
+    let Some(table) = ds
+        .statistic_table
+        .as_ref()
+        .filter(|table| !table.hist_coll.pseudo)
+    else {
         return false;
     };
-    table.hist_coll.get_index(index.read().id).is_some_and(|stats| {
-        stats.read().unwrap_or_else(std::sync::PoisonError::into_inner).is_analyzed()
-    })
+    table
+        .hist_coll
+        .get_index(index.read().id)
+        .is_some_and(|stats| {
+            stats
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_analyzed()
+        })
 }

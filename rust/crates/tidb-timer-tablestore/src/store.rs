@@ -29,10 +29,11 @@ use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 use tidb_timeutil::{parse_time_zone, system_location, TimeZone};
 
+use crate::notifier::new_etcd_timer_watch_event_notifier;
+use tidb_pd_client::EtcdClient;
 use tidb_timer::error::{Result, TimerError};
 use tidb_timer::go_time::GoTime;
 use tidb_timer::mem_store::new_mem_timer_watch_event_notifier;
-use crate::notifier::new_etcd_timer_watch_event_notifier;
 use tidb_timer::store::{
     Cond, Context, TimerCond, TimerStore, TimerStoreCore, TimerUpdate, TimerWatchEventNotifier,
     WatchTimerChan, WatchTimerEventType,
@@ -41,7 +42,6 @@ use tidb_timer::timer::{
     create_sched_event_policy, validate_time_zone, SchedEventStatus, SchedPolicyType, TimerRecord,
     TimerSpec,
 };
-use tidb_pd_client::EtcdClient;
 
 use super::sql::{
     build_delete_timer_sql, build_insert_timer_sql, build_select_timer_sql, build_update_timer_sql,
@@ -281,11 +281,7 @@ pub struct TableTimerStoreCore<C: SessionContext + ?Sized + 'static = dyn Sessio
 
 impl<C: SessionContext + ?Sized + 'static> TableTimerStoreCore<C> {
     /// The core behind [`new_table_timer_store`].
-    pub fn new(
-        pool: Arc<dyn tidb_syssession::Pool<C>>,
-        db_name: &str,
-        tbl_name: &str,
-    ) -> Self {
+    pub fn new(pool: Arc<dyn tidb_syssession::Pool<C>>, db_name: &str, tbl_name: &str) -> Self {
         Self::with_notifier(
             pool,
             db_name,
@@ -314,7 +310,10 @@ impl<C: SessionContext + ?Sized + 'static> TableTimerStoreCore<C> {
     /// Go's `defer` for the time-zone restore becomes [`RestoreGuard`], whose
     /// `Drop` runs on the normal path, on the error path, and while a panic
     /// unwinds — the three cases the upstream test exercises.
-    pub fn with_session(&self, callback: &mut dyn FnMut(&SysSession<C>) -> Result<()>) -> Result<()> {
+    pub fn with_session(
+        &self,
+        callback: &mut dyn FnMut(&SysSession<C>) -> Result<()>,
+    ) -> Result<()> {
         let result = self.pool.with_session(&mut |se| {
             // rollback first to terminate unexpected transactions
             execute_sql(se, "ROLLBACK", &[])?;
@@ -346,10 +345,7 @@ impl<C: SessionContext + ?Sized + 'static> TableTimerStoreCore<C> {
     }
 
     /// Go `(*tableTimerStoreCore).withSctx`.
-    pub fn with_sctx(
-        &self,
-        callback: &mut dyn FnMut(&C) -> Result<()>,
-    ) -> Result<()> {
+    pub fn with_sctx(&self, callback: &mut dyn FnMut(&C) -> Result<()>) -> Result<()> {
         self.with_session(&mut |se| se.with_session_context(|context| callback(context)))
     }
 
@@ -369,11 +365,7 @@ impl<C: SessionContext + ?Sized + 'static> TableTimerStoreCore<C> {
     }
 
     /// Go `(*tableTimerStoreCore).listWithSctx`.
-    fn list_with_sctx(
-        &self,
-        sctx: &C,
-        cond: Option<&dyn Cond>,
-    ) -> Result<Vec<TimerRecord>> {
+    fn list_with_sctx(&self, sctx: &C, cond: Option<&dyn Cond>) -> Result<Vec<TimerRecord>> {
         // Enable index merge is used to make sure filtering timers with tags
         // quickly. Currently, we are using multi-value index to index tags for
         // timers which requires index merge enabled.
@@ -388,11 +380,7 @@ impl<C: SessionContext + ?Sized + 'static> TableTimerStoreCore<C> {
         result
     }
 
-    fn list_with_sctx_inner(
-        &self,
-        sctx: &C,
-        cond: Option<&dyn Cond>,
-    ) -> Result<Vec<TimerRecord>> {
+    fn list_with_sctx_inner(&self, sctx: &C, cond: Option<&dyn Cond>) -> Result<Vec<TimerRecord>> {
         let se_tz = sctx.location();
         let (sql, args) = build_select_timer_sql(&self.db_name, &self.tbl_name, cond)?;
         let exec = sctx.sql_executor();

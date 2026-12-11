@@ -1318,7 +1318,10 @@ fn update_table_info_swaps_one_table_and_keeps_the_pinned_version() {
         let ids = tidb_table::table_from_meta::LocalTableAutoIds::default();
         let built = tidb_table::table_from_meta::cluster_table(
             &info,
-            &tidb_table::table_from_meta::AutoIdSource::In { db_id: 1, ids: &ids },
+            &tidb_table::table_from_meta::AutoIdSource::In {
+                db_id: 1,
+                ids: &ids,
+            },
         )
         .unwrap();
         Arc::new(TableEntry::Kv(Arc::new(built)))
@@ -1337,17 +1340,34 @@ fn update_table_info_swaps_one_table_and_keeps_the_pinned_version() {
     };
     assert_eq!(revision(&schema), 1);
     assert!(schema.update_table_info("testDB", "t", revised(2)));
-    assert_eq!(revision(&schema), 2, "the swapped table is what the image reads");
-    assert_eq!(schema.schema_meta_version(), version, "the pinned schema version stays");
-    assert_eq!(schema.schema_version(), metadata, "the plan cache's image identity stays");
-    assert!(!schema.update_table_info("missing", "t", revised(3)), "no such database");
+    assert_eq!(
+        revision(&schema),
+        2,
+        "the swapped table is what the image reads"
+    );
+    assert_eq!(
+        schema.schema_meta_version(),
+        version,
+        "the pinned schema version stays"
+    );
+    assert_eq!(
+        schema.schema_version(),
+        metadata,
+        "the plan cache's image identity stays"
+    );
+    assert!(
+        !schema.update_table_info("missing", "t", revised(3)),
+        "no such database"
+    );
 }
 
 fn affinity_table(id: i64, name: &str) -> GoShared<TableInfo> {
     GoShared::new(TableInfo {
         id,
         name: tidb_ast::CiString::new(name),
-        affinity: tidb_model::new_table_affinity_info_with_level("table").unwrap().map(GoShared::new),
+        affinity: tidb_model::new_table_affinity_info_with_level("table")
+            .unwrap()
+            .map(GoShared::new),
         ..TableInfo::default()
     })
 }
@@ -1368,7 +1388,11 @@ fn test_special_attribute_groups_by_database() {
     for (db_index, db) in ["a", "z"].into_iter().enumerate() {
         for i in 0..3 {
             let id = db_index as i64 * 10 + i + 1;
-            data.indexes.write().unwrap().table_info_resident.set((db.to_owned(), id), 1, Some(affinity_table(id, "t")));
+            data.indexes.write().unwrap().table_info_resident.set(
+                (db.to_owned(), id),
+                1,
+                Some(affinity_table(id, "t")),
+            );
         }
     }
     let results = affinity_lists(&data, 1);
@@ -1388,17 +1412,38 @@ fn test_special_attribute_cross_database_rename() {
         let data = Arc::new(Data::new());
         {
             let mut indexes = data.indexes.write().unwrap();
-            indexes.table_info_resident.set((from.to_owned(), 100), 1, Some(affinity_table(100, "t1")));
-            indexes.table_info_resident.set((from.to_owned(), 100), 2, None);
-            indexes.table_info_resident.set((to.to_owned(), 100), 2, Some(affinity_table(100, "t1")));
+            indexes.table_info_resident.set(
+                (from.to_owned(), 100),
+                1,
+                Some(affinity_table(100, "t1")),
+            );
+            indexes
+                .table_info_resident
+                .set((from.to_owned(), 100), 2, None);
+            indexes.table_info_resident.set(
+                (to.to_owned(), 100),
+                2,
+                Some(affinity_table(100, "t1")),
+            );
         }
-        assert_eq!(affinity_lists(&data, 1), [(from.to_owned(), vec![100])], "{from} to {to}");
-        assert_eq!(affinity_lists(&data, 2), [(to.to_owned(), vec![100])], "{from} to {to}");
+        assert_eq!(
+            affinity_lists(&data, 1),
+            [(from.to_owned(), vec![100])],
+            "{from} to {to}"
+        );
+        assert_eq!(
+            affinity_lists(&data, 2),
+            [(to.to_owned(), vec![100])],
+            "{from} to {to}"
+        );
     }
 }
 
 fn names(item: &TableItem) -> (String, String) {
-    (item.db_name.original().to_owned(), item.table_name.original().to_owned())
+    (
+        item.db_name.original().to_owned(),
+        item.table_name.original().to_owned(),
+    )
 }
 
 fn item_of(db: &str, info: &GoShared<TableInfo>, version: i64) -> TableItem {
@@ -1414,7 +1459,13 @@ fn item_of(db: &str, info: &GoShared<TableInfo>, version: i64) -> TableItem {
 
 /// Go `applyTruncateTableOrPartition` for V2 at the `Data` level: the old
 /// table's records are removed and the new table's added at `version`.
-fn truncate(data: &Data, db: &str, old: &GoShared<TableInfo>, new: &GoShared<TableInfo>, version: i64) {
+fn truncate(
+    data: &Data,
+    db: &str,
+    old: &GoShared<TableInfo>,
+    new: &GoShared<TableInfo>,
+    version: i64,
+) {
     data.remove(&item_of(db, old, version), version);
     data.add_table_info(item_of(db, new, version), new.clone());
 }
@@ -1447,13 +1498,24 @@ fn test_gc_old_version_truncate_and_resident() {
 
     // A historical reader's by-ID lookup reports its TS and survives GC at
     // its own version.
-    let old = InfoSchemaV2::new(Arc::clone(&data), Arc::clone(&is.loader), truncated[0].1, 200);
+    let old = InfoSchemaV2::new(
+        Arc::clone(&data),
+        Arc::clone(&is.loader),
+        truncated[0].1,
+        200,
+    );
     data.recent_min_ts.store(u64::MAX, Ordering::SeqCst);
     let expected = Some(("testDB".to_owned(), "t1".to_owned()));
-    assert_eq!(old.table_item_by_id(truncated[0].0).as_ref().map(names), expected);
+    assert_eq!(
+        old.table_item_by_id(truncated[0].0).as_ref().map(names),
+        expected
+    );
     assert_eq!(data.recent_min_ts.load(Ordering::SeqCst), 200);
     data.gc_old_version(truncated[0].1);
-    assert_eq!(old.table_item_by_id(truncated[0].0).as_ref().map(names), expected);
+    assert_eq!(
+        old.table_item_by_id(truncated[0].0).as_ref().map(names),
+        expected
+    );
 
     // GC past every truncate keeps only the latest table, in the table
     // cache too.
@@ -1464,12 +1526,21 @@ fn test_gc_old_version_truncate_and_resident() {
     assert_eq!(data.indexes.read().unwrap().by_name.0.len(), 1);
     assert_eq!(data.indexes.read().unwrap().by_id.0.len(), 1);
     for (table_id, schema_version) in &truncated {
-        assert!(!data.table_cache.contains(&TableCacheKey { table_id: *table_id, schema_version: *schema_version }));
+        assert!(!data.table_cache.contains(&TableCacheKey {
+            table_id: *table_id,
+            schema_version: *schema_version
+        }));
     }
     let cur_id = cur.info.read().id;
-    assert!(data.table_cache.contains(&TableCacheKey { table_id: cur_id, schema_version: ver }));
+    assert!(data.table_cache.contains(&TableCacheKey {
+        table_id: cur_id,
+        schema_version: ver
+    }));
     is.schema_meta_version = cut;
-    assert_eq!(is.table_item_by_name("testDB", "t1").unwrap().table_id, cur_id);
+    assert_eq!(
+        is.table_item_by_name("testDB", "t1").unwrap().table_id,
+        cur_id
+    );
 
     // 2. Special-attribute tables write resident tombstones; GC reclaims them.
     ver = cut + 1;
@@ -1487,7 +1558,10 @@ fn test_gc_old_version_truncate_and_resident() {
     let cut = ver + 1;
     data.gc_old_version(cut);
     assert_eq!(resident_len(), 1);
-    assert_eq!(affinity_lists(&data, cut), [("testdb".to_owned(), vec![sp.read().id])]);
+    assert_eq!(
+        affinity_lists(&data, cut),
+        [("testdb".to_owned(), vec![sp.read().id])]
+    );
 
     // 3. A rename's by-name tombstone must not take the table's by-ID record.
     ver = cut + 1;
@@ -1501,8 +1575,16 @@ fn test_gc_old_version_truncate_and_resident() {
     let cut = ver + 1;
     data.gc_old_version(cut);
     is.schema_meta_version = cut;
-    assert_eq!(is.table_item_by_id(cur_id).unwrap().table_name.original(), "t1_renamed");
-    assert_eq!(is.table_item_by_name("testDB", "t1_renamed").unwrap().table_id, cur_id);
+    assert_eq!(
+        is.table_item_by_id(cur_id).unwrap().table_name.original(),
+        "t1_renamed"
+    );
+    assert_eq!(
+        is.table_item_by_name("testDB", "t1_renamed")
+            .unwrap()
+            .table_id,
+        cur_id
+    );
     assert!(is.table_item_by_name("testDB", "t1").is_none());
 
     // 4. The batch boundary: a tombstone pivot stays while an older record
@@ -1532,8 +1614,12 @@ fn test_gc_old_version_truncate_and_resident() {
     let gc_runs = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let worker = {
-        let (data, cur_ver, done, gc_runs) =
-            (Arc::clone(&data), Arc::clone(&cur_ver), Arc::clone(&done), Arc::clone(&gc_runs));
+        let (data, cur_ver, done, gc_runs) = (
+            Arc::clone(&data),
+            Arc::clone(&cur_ver),
+            Arc::clone(&done),
+            Arc::clone(&gc_runs),
+        );
         std::thread::spawn(move || {
             data.gc_old_version(cur_ver.load(Ordering::SeqCst));
             gc_runs.fetch_add(1, Ordering::SeqCst);
@@ -1597,17 +1683,34 @@ fn test_gc_old_version_truncate_and_resident() {
     assert_eq!(pid2tid_len(), 6);
 
     // Partition lookups report the reader's TS, so its history survives GC.
-    let old_part = InfoSchemaV2::new(Arc::clone(&data), Arc::clone(&is.loader), part_create_ver, 100);
+    let old_part = InfoSchemaV2::new(
+        Arc::clone(&data),
+        Arc::clone(&is.loader),
+        part_create_ver,
+        100,
+    );
     data.recent_min_ts.store(u64::MAX, Ordering::SeqCst);
     assert_eq!(old_part.table_id_by_partition_id(5001), Some(400));
     assert_eq!(data.recent_min_ts.load(Ordering::SeqCst), 100);
     data.recent_min_ts.store(u64::MAX, Ordering::SeqCst);
     let part_names = Some(("tempdb".to_owned(), "t_part".to_owned()));
-    assert_eq!(old_part.table_item_by_partition_id(5002).as_ref().map(names), part_names);
+    assert_eq!(
+        old_part
+            .table_item_by_partition_id(5002)
+            .as_ref()
+            .map(names),
+        part_names
+    );
     assert_eq!(data.recent_min_ts.load(Ordering::SeqCst), 100);
     data.gc_old_version(part_create_ver);
     assert_eq!(old_part.table_id_by_partition_id(5001), Some(400));
-    assert_eq!(old_part.table_item_by_partition_id(5002).as_ref().map(names), part_names);
+    assert_eq!(
+        old_part
+            .table_item_by_partition_id(5002)
+            .as_ref()
+            .map(names),
+        part_names
+    );
     data.gc_old_version(ver + 1);
     assert_eq!(pid2tid_len(), 2);
     is.schema_meta_version = ver + 1;
@@ -1638,12 +1741,24 @@ fn test_gc_old_version_truncate_and_resident() {
         }
     }
     let mut batch_sizes = Vec::new();
-    drain.indexes.read().unwrap().pid2tid.gc_visit_old_keys(3, GC_BATCH_SIZE, |batch| {
-        batch_sizes.push(batch.len());
-        true
-    });
+    drain
+        .indexes
+        .read()
+        .unwrap()
+        .pid2tid
+        .gc_visit_old_keys(3, GC_BATCH_SIZE, |batch| {
+            batch_sizes.push(batch.len());
+            true
+        });
     let obsolete = obsolete as usize;
-    assert_eq!(batch_sizes, [GC_BATCH_SIZE, GC_BATCH_SIZE, obsolete * 2 - 2 * GC_BATCH_SIZE]);
+    assert_eq!(
+        batch_sizes,
+        [
+            GC_BATCH_SIZE,
+            GC_BATCH_SIZE,
+            obsolete * 2 - 2 * GC_BATCH_SIZE
+        ]
+    );
     assert_eq!(drain.gc_old_version_all(3).0, obsolete * 2);
     assert_eq!(drain.indexes.read().unwrap().pid2tid.0.len(), 0);
 }

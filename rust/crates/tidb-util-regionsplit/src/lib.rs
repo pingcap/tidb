@@ -82,13 +82,13 @@ pub fn convert_value_to_column_type(
     let Ok(val_str) = value.sql_string() else {
         return Err(MysqlError::from_sql_error(reported));
     };
-    Err(MysqlError::from_terror(&tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack(
-        format!(
+    Err(MysqlError::from_terror(
+        &tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack(format!(
             "Incorrect value: '{}' for column '{}'",
             val_str.chars().take(128).collect::<String>(),
             col.name.original().chars().take(192).collect::<String>()
-        ),
-    )))
+        )),
+    ))
 }
 
 /// Go `Datum.GetInt64` / `GetUint64`: an integer datum's 64 bits.
@@ -127,7 +127,10 @@ fn calculate_int_bound_value(
                 format!("lower value {lower_bits} should less than the upper value {upper_bits}"),
             ));
         }
-        (lower_bits as i64, ((upper_bits - lower_bits) / num as u64) as i64)
+        (
+            lower_bits as i64,
+            ((upper_bits - lower_bits) / num as u64) as i64,
+        )
     } else {
         let (lower_record_id, upper_record_id) = (lower_bits as i64, upper_bits as i64);
         if upper_record_id <= lower_record_id {
@@ -136,7 +139,10 @@ fn calculate_int_bound_value(
                 format!("lower value {lower_record_id} should less than the upper value {upper_record_id}"),
             ));
         }
-        (lower_record_id, (upper_record_id.wrapping_sub(lower_record_id) as u64 / num as u64) as i64)
+        (
+            lower_record_id,
+            (upper_record_id.wrapping_sub(lower_record_id) as u64 / num as u64) as i64,
+        )
     };
     if step < MIN_REGION_STEP_VALUE {
         return Err(split_range_err(
@@ -243,7 +249,10 @@ pub fn get_split_table_keys(
         let mut record_id = low;
         for _ in 1..num {
             record_id = record_id.wrapping_add(step);
-            keys.push(encode_record_key(&record_prefix, &RecordHandle::Int(record_id)));
+            keys.push(encode_record_key(
+                &record_prefix,
+                &RecordHandle::Int(record_id),
+            ));
         }
         return Ok(keys);
     }
@@ -305,7 +314,12 @@ pub fn get_split_index_keys(
     split_range_error: &TerrorError,
 ) -> Result<Vec<Vec<u8>>, MysqlError> {
     let mut new_keys = keys;
-    get_split_idx_physical_start_and_other_idx_keys(tb_info, &index_info.read(), physical_id, &mut new_keys);
+    get_split_idx_physical_start_and_other_idx_keys(
+        tb_info,
+        &index_info.read(),
+        physical_id,
+        &mut new_keys,
+    );
     let table = tidb_table::table_from_meta::table_from_meta(
         tb_info,
         &tidb_table::table_from_meta::AutoIdSource::Unavailable,

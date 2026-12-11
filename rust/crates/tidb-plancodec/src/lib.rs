@@ -1292,7 +1292,10 @@ mod tests {
     #[test]
     fn calc_found_rows_plan_id_matches_go_master() {
         assert_eq!(type_string_to_physical_id(TYPE_MVIEW_DELTA_MERGE), 65);
-        assert_eq!(type_string_to_physical_id(TYPE_MVIEW_COMPLETE_DELTA_APPLY), 66);
+        assert_eq!(
+            type_string_to_physical_id(TYPE_MVIEW_COMPLETE_DELTA_APPLY),
+            66
+        );
         assert_eq!(type_string_to_physical_id(TYPE_CALC_FOUND_ROWS), 67);
         assert_eq!(physical_id_to_type_string(67), "CalcFoundRows");
     }
@@ -1382,7 +1385,11 @@ mod tests {
         let data: Vec<u8> = (0..=255).collect();
         let encoded = compress(&data);
         for width in [63, 64, 65, 127, 128, 129, 255, 256, 257] {
-            let wrapped = encoded.as_bytes().chunks(width).collect::<Vec<_>>().join(&b'\n');
+            let wrapped = encoded
+                .as_bytes()
+                .chunks(width)
+                .collect::<Vec<_>>()
+                .join(&b'\n');
             assert_eq!(decompress(&wrapped).unwrap(), data);
         }
         for breaks in 0..8 {

@@ -15,11 +15,11 @@
 //! Behavioral tests retained from Go.
 
 use crate::support::testkit::TestKit;
-use tidb_datatype::{Datum, FieldTypeCode, FieldTypeFlags};
 use tidb_charset::Charset;
+use tidb_datatype::{Datum, FieldTypeCode, FieldTypeFlags};
 use tidb_infoschema::TableEntry;
-use tidb_table::tables::TableCommon;
 use tidb_session::StmtResult;
+use tidb_table::tables::TableCommon;
 
 /// Go `external.GetTableByName(t, tk, db, table).Meta()`: the storage-backed
 /// table as the domain's current schema holds it.
@@ -31,7 +31,12 @@ fn kv_table(tk: &TestKit, database: &str, name: &str) -> TableCommon {
 }
 
 /// One column of [`kv_table`], Go `tbl.Meta().Columns[i]`.
-fn column(tk: &TestKit, database: &str, table_name: &str, name: &str) -> tidb_table::column::Column {
+fn column(
+    tk: &TestKit,
+    database: &str,
+    table_name: &str,
+    name: &str,
+) -> tidb_table::column::Column {
     kv_table(tk, database, table_name)
         .columns()
         .iter()
@@ -94,7 +99,10 @@ fn create_table_if_not_exists_like_suppresses_and_copies() {
     let source = column(&tk, "test", "ct1", "a");
     let copy = column(&tk, "test", "ct3", "a");
     assert_eq!(source.read().field_type.code(), FieldTypeCode::LongLong);
-    assert_eq!(copy.read().field_type.code(), source.read().field_type.code());
+    assert_eq!(
+        copy.read().field_type.code(),
+        source.read().field_type.code()
+    );
 }
 
 // --- TestCreateTableWithKeyWord (pkg/ddl/db_integration_test.go:87) ---
@@ -159,7 +167,8 @@ fn unique_key_null_value_unique_index_allows_multiple_nulls() {
     tk.must_exec("insert into t values(1, NULL)");
     tk.must_exec("insert into t values(2, NULL)");
     tk.must_exec("alter table t add unique index b(b)");
-    tk.must_query("select count(*) from t use index(b)").check(["2"]);
+    tk.must_query("select count(*) from t use index(b)")
+        .check(["2"]);
     tk.must_exec("admin check table t");
     tk.must_exec("admin check index t b");
 }
@@ -179,7 +188,8 @@ fn unique_key_null_value_cluster_index_unique_index_allows_nulls() {
     tk.must_exec("insert into t values ('1', 1, NULL)");
     tk.must_exec("insert into t values ('2', 2, NULL)");
     tk.must_exec("alter table t add unique index c(c)");
-    tk.must_query("select count(*) from t use index(c)").check(["2"]);
+    tk.must_query("select count(*) from t use index(c)")
+        .check(["2"]);
     tk.must_exec("admin check table t");
     tk.must_exec("admin check index t c");
 }
@@ -206,7 +216,10 @@ fn modify_column_after_add_index_widens_varchar_key() {
 fn issue_2293_invalid_string_default_for_int_rejected_1067() {
     let mut tk = TestKit::new();
     tk.must_exec("create table t_issue_2293 (a int)");
-    let error = tk.must_get_err_code("alter table t_issue_2293 add b int not null default 'a'", 1067);
+    let error = tk.must_get_err_code(
+        "alter table t_issue_2293 add b int not null default 'a'",
+        1067,
+    );
     assert_eq!(error.message, "Invalid default value for 'b'");
     tk.must_exec("insert into t_issue_2293 value(1)");
     tk.must_query("select * from t_issue_2293").check(["1"]);
@@ -222,15 +235,27 @@ fn issue_2293_invalid_string_default_for_int_rejected_1067() {
 fn issue_19229_enum_set_bad_values_truncate_1265() {
     let mut tk = TestKit::new();
     tk.must_exec("CREATE TABLE enumt (type enum('a', 'b') )");
-    for sql in ["insert into enumt values('xxx')", "insert into enumt values(-1)"] {
+    for sql in [
+        "insert into enumt values('xxx')",
+        "insert into enumt values(-1)",
+    ] {
         let error = tk.must_get_err_code(sql, 1265);
-        assert_eq!(error.message, "Data truncated for column 'type' at row 1", "{sql}");
+        assert_eq!(
+            error.message, "Data truncated for column 'type' at row 1",
+            "{sql}"
+        );
     }
     tk.must_exec("drop table enumt");
     tk.must_exec("CREATE TABLE sett (type set('a', 'b') )");
-    for sql in ["insert into sett values('xxx')", "insert into sett values(-1)"] {
+    for sql in [
+        "insert into sett values('xxx')",
+        "insert into sett values(-1)",
+    ] {
         let error = tk.must_get_err_code(sql, 1265);
-        assert_eq!(error.message, "Data truncated for column 'type' at row 1", "{sql}");
+        assert_eq!(
+            error.message, "Data truncated for column 'type' at row 1",
+            "{sql}"
+        );
     }
     tk.must_exec("drop table sett");
 }
@@ -400,11 +425,13 @@ fn issue_5092_add_drop_column_positions_and_guards() {
         "alter table t_issue_5092 add column b1 int default 22 after b, add column c1 int default 33 after c",
     );
     tk.must_exec("insert into t_issue_5092 value ()");
-    tk.must_query("select * from t_issue_5092").check(["1 2 22 3 33"]);
+    tk.must_query("select * from t_issue_5092")
+        .check(["1 2 22 3 33"]);
     tk.must_exec(
         "alter table t_issue_5092 add column d int default 4 after c1, add column aa int default 0 first",
     );
-    tk.must_query("select * from t_issue_5092").check(["0 1 2 22 3 33 4"]);
+    tk.must_query("select * from t_issue_5092")
+        .check(["0 1 2 22 3 33 4"]);
     tk.must_exec("drop table t_issue_5092");
 
     // The drop guards.
@@ -412,10 +439,16 @@ fn issue_5092_add_drop_column_positions_and_guards() {
     tk.must_exec("alter table t_issue_5092 add column (b int, c int)");
     tk.must_exec("alter table t_issue_5092 drop column b, drop column c");
     // Go: both original columns are already absent.
-    tk.must_get_err_code("alter table t_issue_5092 drop column c, drop column c", 1091);
+    tk.must_get_err_code(
+        "alter table t_issue_5092 drop column c, drop column c",
+        1091,
+    );
     tk.must_exec("alter table t_issue_5092 drop column if exists b,drop column if exists c");
     // Go: ErrCantDropFieldOrKey (1091).
-    tk.must_get_err_code("alter table t_issue_5092 drop column g, drop column d", 1091);
+    tk.must_get_err_code(
+        "alter table t_issue_5092 drop column g, drop column d",
+        1091,
+    );
     tk.must_exec("drop table t_issue_5092");
 
     // Dropping every column through a mixed IF EXISTS list is
@@ -442,7 +475,9 @@ fn table_ddl_with_time_type_too_big_precision_1426() {
     fn too_big_precision(tk: &mut TestKit, sql: &str) {
         let error = tk.must_get_err_code(sql, 1426);
         assert!(
-            error.message.starts_with("Too-big precision 7 specified for '")
+            error
+                .message
+                .starts_with("Too-big precision 7 specified for '")
                 && error.message.ends_with("'. Maximum is 6."),
             "{sql}: {}",
             error.message
@@ -530,7 +565,8 @@ fn index_on_multiple_generated_column_base() {
     tk.must_exec("create table t (a int, b int as (a + 1), c int as (b + 1))");
     tk.must_exec("insert into t (a) values (1)");
     tk.must_exec("create index idx on t (c)");
-    tk.must_query("select * from t where c > 1").check(["1 2 3"]);
+    tk.must_query("select * from t where c > 1")
+        .check(["1 2 3"]);
     check_same_rows(
         &mut tk,
         "select * from t use index(idx) where c > 1",
@@ -548,7 +584,8 @@ fn index_on_multiple_generated_column1_three_level_chain() {
     tk.must_exec("create table t (a int, b int as (a + 1), c int as (b + 1), d int as (c + 1))");
     tk.must_exec("insert into t (a) values (1)");
     tk.must_exec("alter table t add index idx (d)");
-    tk.must_query("select * from t where d > 2").check(["1 2 3 4"]);
+    tk.must_query("select * from t where d > 2")
+        .check(["1 2 3 4"]);
     check_same_rows(
         &mut tk,
         "select * from t use index(idx) where d > 2",
@@ -634,7 +671,8 @@ fn index_on_multiple_generated_column5_virtual_alter_add_index() {
     tk.must_exec("insert into t(a) values(1)");
     tk.must_exec("alter table t add column(d bigint as (c+1) virtual)");
     tk.must_exec("alter table t add index idx_d(d)");
-    tk.must_query("select * from t where d > 2").check(["1 2 3 4"]);
+    tk.must_query("select * from t where d > 2")
+        .check(["1 2 3 4"]);
     check_same_rows(
         &mut tk,
         "select * from t use index(idx_d) where d > 2",
@@ -667,7 +705,10 @@ fn case_insensitive_charset_and_collate_stored_lowercase() {
     let table = kv_table(&tk, "test", "t5");
     let first = column(&tk, "test", "t5", "a");
     assert_eq!(first.read().field_type.charset_name(), "utf8mb4");
-    assert_eq!(first.read().field_type.collation_name(), "utf8mb4_general_ci");
+    assert_eq!(
+        first.read().field_type.collation_name(),
+        "utf8mb4_general_ci"
+    );
     assert_eq!(table.name(), "t5");
 }
 
@@ -683,7 +724,10 @@ fn zero_fill_create_table_flags() {
     let year_col = column(&tk, "test", "abc", "y");
     assert_eq!(year_col.read().field_type.code(), FieldTypeCode::Year);
     assert!(
-        year_col.read().field_type.has_flag(FieldTypeFlags::UNSIGNED),
+        year_col
+            .read()
+            .field_type
+            .has_flag(FieldTypeFlags::UNSIGNED),
         "y year is unsigned"
     );
     let z_col = column(&tk, "test", "abc", "z");
@@ -705,7 +749,8 @@ fn bit_default_value_roundtrip() {
     let mut tk = TestKit::new();
     tk.must_exec("create table t_bit (c1 bit(10) default 250, c2 int)");
     tk.must_exec("insert into t_bit set c2=1");
-    tk.must_query("select bin(c1),c2 from t_bit").check(["11111010 1"]);
+    tk.must_query("select bin(c1),c2 from t_bit")
+        .check(["11111010 1"]);
     tk.must_exec("drop table t_bit");
 
     tk.must_exec("create table t_bit (a int)");
@@ -728,10 +773,13 @@ fn bit_default_value_roundtrip() {
     // A bare `bit` column accepts an explicit NULL.
     tk.must_exec("create table t_bit (a bit)");
     tk.must_exec("insert into t_bit values (null)");
-    tk.must_query("select count(*) from t_bit where a is null").check(["1"]);
+    tk.must_query("select count(*) from t_bit where a is null")
+        .check(["1"]);
 
     // The all-types spellings Go creates at the end of the test.
-    tk.must_exec("create table testalltypes1 (field_1 bit default 1, field_2 tinyint null default null)");
+    tk.must_exec(
+        "create table testalltypes1 (field_1 bit default 1, field_2 tinyint null default null)",
+    );
     tk.must_exec(
         "create table testalltypes2 (field_1 bit null default null, \
          field_2 tinyint null default null, field_3 tinyint unsigned null default null, \
@@ -784,11 +832,15 @@ fn modify_column_option_charset_and_references_match_go() {
         "create table t1 (b char(1) default null) engine=InnoDB default charset=utf8mb4 collate=utf8mb4_general_ci",
     );
     // Go accepts MODIFY CHARACTER SET/COLLATE.
-    tk.must_exec("alter table t1 modify column b char(1) character set utf8mb4 collate utf8mb4_general_ci");
+    tk.must_exec(
+        "alter table t1 modify column b char(1) character set utf8mb4 collate utf8mb4_general_ci",
+    );
 
     tk.must_exec("create table t2 (b char(1) collate utf8mb4_general_ci)");
     // Go accepts MODIFY CHARACTER SET/COLLATE after an explicit COLLATE.
-    tk.must_exec("alter table t2 modify b char(1) character set utf8mb4 collate utf8mb4_general_ci");
+    tk.must_exec(
+        "alter table t2 modify b char(1) character set utf8mb4 collate utf8mb4_general_ci",
+    );
 
     tk.must_exec("create table t3 (a int)");
     tk.must_exec("create table t4 (c int)");
@@ -809,8 +861,17 @@ fn alter_table_collate_refusal_names_the_collations_like_go() {
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a varchar(10)) charset gbk");
     let error = tk.must_get_err_code("alter table t collate gbk_bin", 8200);
-    assert_eq!(error.message, "Unsupported modify change collate from gbk_chinese_ci to gbk_bin");
-    assert_eq!(column(&tk, "test", "t", "a").read().field_type.collation_name(), "gbk_chinese_ci");
+    assert_eq!(
+        error.message,
+        "Unsupported modify change collate from gbk_chinese_ci to gbk_bin"
+    );
+    assert_eq!(
+        column(&tk, "test", "t", "a")
+            .read()
+            .field_type
+            .collation_name(),
+        "gbk_chinese_ci"
+    );
 }
 
 /// Go master `TestCheckConvertToCharacter` (`ddl/column_modify.test`,
@@ -871,15 +932,27 @@ fn changing_table_charset_matches_go_validation_and_conversion() {
     tk.must_exec("alter table t charset utf8mb4");
     let table = kv_table(&tk, "test", "t");
     assert_eq!(table.charset().charset, Charset::Utf8Mb4);
-    assert_eq!(table.charset().collation, Charset::Utf8Mb4.default_collation());
-    assert_eq!(column(&tk, "test", "t", "a").read().field_type.charset(), Charset::Latin1);
+    assert_eq!(
+        table.charset().collation,
+        Charset::Utf8Mb4.default_collation()
+    );
+    assert_eq!(
+        column(&tk, "test", "t", "a").read().field_type.charset(),
+        Charset::Latin1
+    );
 
     tk.must_exec("create table utf8_table(a varchar(10)) charset utf8");
     // Go converts table and columns to utf8mb4.
     tk.must_exec("alter table utf8_table convert to charset utf8mb4");
     let table = kv_table(&tk, "test", "utf8_table");
     assert_eq!(table.charset().charset, Charset::Utf8Mb4);
-    assert_eq!(column(&tk, "test", "utf8_table", "a").read().field_type.charset(), Charset::Utf8Mb4);
+    assert_eq!(
+        column(&tk, "test", "utf8_table", "a")
+            .read()
+            .field_type
+            .charset(),
+        Charset::Utf8Mb4
+    );
 
     tk.must_exec("create table ascii_table(a varchar(10) character set ascii) charset utf8mb4");
     tk.must_get_err_code("alter table ascii_table convert to charset utf8mb4", 8200);

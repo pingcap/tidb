@@ -26,11 +26,11 @@
 
 use std::sync::Arc;
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_util::ColumnSwapHelper;
 use tidb_datatype::FieldType;
+use tidb_driver_error::ExecError;
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::schema::Schema;
 
 const INVALID_INLINE_PROJECTION: &str =
@@ -113,8 +113,9 @@ pub struct LimitExec {
     /// Go `adaptiveLimitController`: the Limit owns the statement-local
     /// controller lifecycle. Reaching LIMIT or EOF stops admission; Open
     /// resets it after all prior workers have exited.
-    adaptive_limit_controller:
-        Option<Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>>,
+    adaptive_limit_controller: Option<
+        Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>,
+    >,
 }
 
 impl LimitExec {
@@ -233,7 +234,9 @@ impl LimitExec {
     /// Sets Go `adaptiveLimitController`.
     pub(crate) fn set_adaptive_limit_controller(
         &mut self,
-        controller: Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>,
+        controller: Arc<
+            tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController,
+        >,
     ) {
         self.adaptive_limit_controller = Some(controller);
     }

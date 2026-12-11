@@ -20,7 +20,6 @@ use std::fmt;
 use std::rc::Rc;
 
 use tidb_ast::IndexType;
-use tidb_parser_format::{RestoreCtx, RestoreFlags, RestoreWriter};
 use tidb_datatype::{FieldType, UNSPECIFIED_LENGTH};
 use tidb_goruntime::GoString;
 use tidb_model::column::ColumnInfo;
@@ -29,11 +28,12 @@ use tidb_model::table_info::TableInfo;
 use tidb_mysql::types::{
     AutoIncrementFlag, MultipleKeyFlag, NotNullFlag, PriKeyFlag, UniqueKeyFlag,
 };
+use tidb_parser_format::{RestoreCtx, RestoreFlags, RestoreWriter};
 
 use crate::lattice::{
     equality_singleton, map_lattice, maybe_singleton_interface, maybe_singleton_string, singleton,
-    wrap_map_key_error, Bool, Equality, IncompatibleError, Int64, Lattice, LatticeMap, MapIterAction,
-    MapLattice, Tuple, Value,
+    wrap_map_key_error, Bool, Equality, IncompatibleError, Int64, Lattice, LatticeMap,
+    MapIterAction, MapLattice, Tuple, Value,
 };
 use crate::typ::{Typ, ERR_MSG_AUTO_TYPE_WITHOUT_KEY};
 

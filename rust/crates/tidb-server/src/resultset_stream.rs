@@ -20,18 +20,18 @@
 
 use std::borrow::Cow;
 
+use crate::resultset::encode_eof_packet;
+use crate::resultset::EofPacket;
+use crate::resultset::ResultSetOptions;
+use tidb_datatype::{Datum, MyDecimal};
 use tidb_format_textrow::result_encoder::{
     is_string_column_type, ResultEncoder, UTF8MB4_DEFAULT_COLLATION_ID,
 };
 use tidb_format_textrow::{append_datum_text_owned, OwnedDatumText, TextColumn, TextFormatError};
+use tidb_server_internal_column::ColumnInfo;
 use tidb_server_internal_dump::append_length_encoded_bytes;
 use tidb_server_internal_dump::append_length_encoded_int;
-use crate::resultset::encode_eof_packet;
-use tidb_server_internal_column::ColumnInfo;
-use crate::resultset::EofPacket;
-use crate::resultset::ResultSetOptions;
 use tidb_server_internal_dump::NULL_MARKER;
-use tidb_datatype::{Datum, MyDecimal};
 
 /// Lifecycle of an incremental result-set payload stream.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -619,7 +619,10 @@ impl TextRowWriter<'_> {
     }
 
     /// Appends one source-shaped scalar in the advertised column order.
-    pub fn append(&mut self, value: tidb_format_textrow::TextScalar<'_>) -> Result<(), ResultSetStreamError> {
+    pub fn append(
+        &mut self,
+        value: tidb_format_textrow::TextScalar<'_>,
+    ) -> Result<(), ResultSetStreamError> {
         let Some(column) = self.stream.columns.get(self.next_column) else {
             return Err(ResultSetStreamError::RowColumnCount {
                 row: self.row_index,
@@ -640,8 +643,7 @@ impl TextRowWriter<'_> {
             // string-like type family. Keep unsupported/typed columns on the
             // checked scalar matrix so a raw byte cannot hide `invalid type`.
             if is_string_column_type(column.type_code) {
-                let encoded =
-                    encode_cell(column, bytes, self.stream.options.result_encoder);
+                let encoded = encode_cell(column, bytes, self.stream.options.result_encoder);
                 append_length_encoded_bytes(&mut self.payload, Some(&encoded));
                 self.next_column += 1;
                 return Ok(());
@@ -651,12 +653,14 @@ impl TextRowWriter<'_> {
         let prefix_start = self.payload.len();
         self.payload.push(0);
         let value_start = self.payload.len();
-        let rendered = tidb_format_textrow::append_text_value(&mut self.payload, text_column, value)
-            .map_err(|error| ResultSetStreamError::TextFormat {
-                row: self.row_index,
-                column: self.next_column,
-                error,
-            })?;
+        let rendered =
+            tidb_format_textrow::append_text_value(&mut self.payload, text_column, value).map_err(
+                |error| ResultSetStreamError::TextFormat {
+                    row: self.row_index,
+                    column: self.next_column,
+                    error,
+                },
+            )?;
         if rendered {
             finish_cell_prefix(&mut self.payload, prefix_start, value_start);
         } else {

@@ -15,17 +15,19 @@
 //! Go `pkg/ddl/executor.go`'s session-interruption and cancellation
 //! helpers, and its TiFlash replica admission.
 
-use tidb_terror::TerrorError;
 use tidb_dbterror as dbterror;
 use tidb_exeerrors as exeerrors;
 use tidb_sqlkiller::{KillSignal, SqlKiller};
+use tidb_terror::TerrorError;
 
 /// Go `isSystemSchemaInNextGen`: NextGen refuses DDL that removes the
 /// `mysql` or `sys` schema, identified by name (a Classic-bootstrapped
 /// keyspace keeps ordinary IDs for them).
 #[must_use]
 pub fn is_system_schema_in_next_gen(schema_name: &str) -> bool {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/skipCheckReservedSchemaObjInNextGen").is_some() {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/skipCheckReservedSchemaObjInNextGen")
+        .is_some()
+    {
         return false;
     }
     tidb_config_kerneltype::is_next_gen()
@@ -36,7 +38,9 @@ pub fn is_system_schema_in_next_gen(schema_name: &str) -> bool {
 /// identify a built-in `mysql` table, independently of its ID.
 #[must_use]
 pub fn is_system_table_in_next_gen(schema: &str, table: &str) -> bool {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/skipCheckReservedSchemaObjInNextGen").is_some() {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/skipCheckReservedSchemaObjInNextGen")
+        .is_some()
+    {
         return false;
     }
     tidb_config_kerneltype::is_next_gen() && tidb_metadef::is_builtin_system_table(schema, table)
@@ -56,9 +60,12 @@ pub fn is_session_done(killer: &SqlKiller) -> (bool, u32) {
     if killed {
         return (true, KillSignal::QueryInterrupted.raw());
     }
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/BatchAddTiFlashSendDone", |val| {
-        done = val.bool();
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/ddl/BatchAddTiFlashSendDone",
+        |val| {
+            done = val.bool();
+        },
+    );
     (done, 0)
 }
 
@@ -72,8 +79,7 @@ pub fn convert_kill_flag(killed: u32) -> Result<(), TerrorError> {
     if killed == 0 {
         return Ok(());
     }
-    Err(exeerrors::ERR_QUERY_INTERRUPTED
-        .gen_with_stack(exeerrors::ERR_QUERY_INTERRUPTED.message()))
+    Err(exeerrors::ERR_QUERY_INTERRUPTED.gen_with_stack(exeerrors::ERR_QUERY_INTERRUPTED.message()))
 }
 
 /// Reports whether a failed system DDL cancellation should be retried.
@@ -95,8 +101,8 @@ pub fn is_table_tiflash_supported(
     db_name: &str,
     table: &tidb_model::table_info::TableInfo,
 ) -> Result<(), tidb_terror::MysqlError> {
-    use tidb_terror::MysqlError;
     use tidb_hack::GoToLower;
+    use tidb_terror::MysqlError;
     if tidb_metadef::db::is_mem_or_sys_db(&db_name.go_to_lower()) {
         return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_TI_FLASH_OPERATION_FOR_SYS_OR_MEM_TABLE
@@ -121,7 +127,10 @@ pub fn is_table_tiflash_supported(
         let column = column.read();
         let charset = column.field_type.charset_name();
         if !tidb_charset::TIFLASH_SUPPORTED_CHARSETS.contains(&charset) {
-            return Err(MysqlError::from_terror(&tidb_dbterror::ERR_UNSUPPORTED_TI_FLASH_OPERATION_FOR_UNSUPPORTED_CHARSET_TABLE.gen_with_stack_by_args(&[charset.into()])));
+            return Err(MysqlError::from_terror(
+                &tidb_dbterror::ERR_UNSUPPORTED_TI_FLASH_OPERATION_FOR_UNSUPPORTED_CHARSET_TABLE
+                    .gen_with_stack_by_args(&[charset.into()]),
+            ));
         }
     }
     Ok(())

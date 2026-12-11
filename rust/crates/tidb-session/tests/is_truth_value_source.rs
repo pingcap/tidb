@@ -19,7 +19,10 @@ fn truth_value_predicates() {
         "Int(0)|Int(1)|Int(0)"
     );
     assert_eq!(
-        rows(&mut session, "select 1 is unknown, null is unknown, null is not unknown"),
+        rows(
+            &mut session,
+            "select 1 is unknown, null is unknown, null is not unknown"
+        ),
         "Int(0)|Int(1)|Int(0)"
     );
     assert_eq!(

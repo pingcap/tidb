@@ -36,8 +36,13 @@ pub fn get_storage(
     send_creds: bool,
 ) -> Result<(tidb_proto::backup::StorageBackend, crate::metautil::Storage), String> {
     let u = tidb_objstore::parse_backend(storage_name, Some(backend_options))?;
-    let opts = tidb_objstore::storeapi::Options { no_credentials: no_creds, send_credentials: send_creds, ..Default::default() };
-    let s = tidb_objstore::new(ctx, &u, Some(&opts)).map_err(|e| format!("create storage failed: {e}"))?;
+    let opts = tidb_objstore::storeapi::Options {
+        no_credentials: no_creds,
+        send_credentials: send_creds,
+        ..Default::default()
+    };
+    let s = tidb_objstore::new(ctx, &u, Some(&opts))
+        .map_err(|e| format!("create storage failed: {e}"))?;
     Ok((u, s))
 }
 
@@ -46,7 +51,10 @@ pub fn get_storage(
 ///
 /// # Errors
 /// The content cannot be decrypted.
-pub fn decrypt_full_backup_meta_if_needed(meta_data: &[u8], cipher: &CipherInfo) -> Result<Vec<u8>, String> {
+pub fn decrypt_full_backup_meta_if_needed(
+    meta_data: &[u8],
+    cipher: &CipherInfo,
+) -> Result<Vec<u8>, String> {
     if cipher.cipher_type == tidb_proto::encryptionpb::EncryptionMethod::Plaintext as i32
         || cipher.cipher_type == tidb_proto::encryptionpb::EncryptionMethod::Unknown as i32
     {
@@ -56,7 +64,8 @@ pub fn decrypt_full_backup_meta_if_needed(meta_data: &[u8], cipher: &CipherInfo)
         return Err("decrypt failed with wrong key: truncated backupmeta IV".into());
     }
     let (iv, content) = meta_data.split_at(16);
-    crate::utils::decrypt(content, Some(cipher), iv).map_err(|err| format!("decrypt failed with wrong key: {err}"))
+    crate::utils::decrypt(content, Some(cipher), iv)
+        .map_err(|err| format!("decrypt failed with wrong key: {err}"))
 }
 
 /// Go `task.ReadBackupMeta` for `SHOW BACKUP METADATA`'s task config
@@ -68,12 +77,22 @@ pub fn read_backup_meta(
     cipher: &CipherInfo,
 ) -> Result<crate::metautil::MetaReader, String> {
     let ctx = tidb_gocontext::Context::background();
-    let (_, storage) = get_storage(&ctx, storage, &tidb_objstore::BackendOptions::default(), false, false)?;
+    let (_, storage) = get_storage(
+        &ctx,
+        storage,
+        &tidb_objstore::BackendOptions::default(),
+        false,
+        false,
+    )?;
     let data = storage
         .read_file(&ctx, crate::metautil::META_FILE)
         .map_err(|err| format!("load backupmeta failed: {err}"))?;
     let data = decrypt_full_backup_meta_if_needed(&data, cipher)?;
     let meta = BackupMeta::decode(data.as_slice())
         .map_err(|err| format!("parse backupmeta failed because of wrong aes cipher: {err}"))?;
-    Ok(crate::metautil::MetaReader::new(meta, storage, cipher.clone()))
+    Ok(crate::metautil::MetaReader::new(
+        meta,
+        storage,
+        cipher.clone(),
+    ))
 }

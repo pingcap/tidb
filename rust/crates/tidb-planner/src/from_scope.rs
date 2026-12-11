@@ -18,11 +18,11 @@
 
 use tidb_datatype::{Datum, FieldType};
 use tidb_driver_error::DriverError;
-use tidb_expr::expression::Expression;
 use tidb_expr::column_resolver::ColumnResolver;
-use tidb_infoschema::{split_table_path, TableEntry};
+use tidb_expr::expression::Expression;
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
+use tidb_infoschema::{split_table_path, TableEntry};
 
 /// The joined `FROM` scope: every table's columns concatenated left to right,
 /// which is the row layout [`JoinExec`] produces.
@@ -330,7 +330,6 @@ impl ColumnResolver for ScopeResolver<'_> {
     fn orig_name(&self, path: &[String]) -> Option<String> {
         Self::orig_name(self, path)
     }
-
 }
 
 /// The table a single-table `UPDATE`/`DELETE` targets.

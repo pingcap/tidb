@@ -577,9 +577,19 @@ mod tests {
             (8 * 3600 + 30 * 60 + 45, "+08:30:45"),
             (-(6 * 3600 + 15 * 60 + 45), "-06:15:45"),
         ] {
-            assert_eq!(zone_name(&TimeZone::Fixed { name: String::new(), offset_secs }), expected);
+            assert_eq!(
+                zone_name(&TimeZone::Fixed {
+                    name: String::new(),
+                    offset_secs
+                }),
+                expected
+            );
             // Go: an unnamed zone's name parses back to its offset.
-            assert_eq!(zone(&parse_time_zone(expected).unwrap()).1, i64::from(offset_secs), "{expected}");
+            assert_eq!(
+                zone(&parse_time_zone(expected).unwrap()).1,
+                i64::from(offset_secs),
+                "{expected}"
+            );
         }
         assert_eq!(
             zone_name(&TimeZone::Fixed {

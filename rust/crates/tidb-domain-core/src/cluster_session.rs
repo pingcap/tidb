@@ -34,11 +34,11 @@
 //! rather than making the table silently disappear.
 
 use std::sync::Arc;
-use tidb_stats_handle_syncload::stats_watch::{StatsSnapshot, TableStatsState};
 use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry, ViewDef};
 #[cfg(test)]
 use tidb_model::GoShared;
 use tidb_model::{SchemaState, TableInfo};
+use tidb_stats_handle_syncload::stats_watch::{StatsSnapshot, TableStatsState};
 
 /// Go `mysql.PriKeyFlag`: what marks the column `PKIsHandle` points at.
 #[cfg(test)]
@@ -80,16 +80,20 @@ pub fn cluster_session_catalog(
     stats: &StatsSnapshot,
     auto_ids: &dyn TableAutoIds,
 ) -> ClusterSessionCatalog {
-    cluster_session_catalog_with_templates(loaded, Some(snapshot_statistics_view(stats)), auto_ids, None, None)
+    cluster_session_catalog_with_templates(
+        loaded,
+        Some(snapshot_statistics_view(stats)),
+        auto_ids,
+        None,
+        None,
+    )
 }
 
 /// A statistics view over one fixed snapshot, for a catalog built outside a
 /// running node (boot, tests): the planner reads it exactly as it reads the
 /// node's live statistics.
 #[must_use]
-pub fn snapshot_statistics_view(
-    stats: &StatsSnapshot,
-) -> Arc<tidb_stats_handle::StatisticsView> {
+pub fn snapshot_statistics_view(stats: &StatsSnapshot) -> Arc<tidb_stats_handle::StatisticsView> {
     Arc::new(tidb_stats_handle::StatisticsView::new(Arc::new(
         SnapshotStatisticsSource(stats.clone()),
     )))
@@ -124,7 +128,14 @@ pub fn cluster_session_catalog_with_templates(
     // its cached tables as plain tables.
     cached_table_session: Option<&CachedTableSessionFactory>,
 ) -> ClusterSessionCatalog {
-    build_cluster_session_catalog(loaded, statistics, auto_ids, previous, cached_table_session, false)
+    build_cluster_session_catalog(
+        loaded,
+        statistics,
+        auto_ids,
+        previous,
+        cached_table_session,
+        false,
+    )
 }
 
 /// Go `Builder.WithCrossKS(true)`: build stored system tables without virtual tables.
@@ -150,7 +161,10 @@ pub fn table_from_meta(
     auto_ids: &dyn TableAutoIds,
     cached_table_session: Option<&CachedTableSessionFactory>,
 ) -> Result<tidb_table::tables::TableCommon, String> {
-    let auto = AutoIdSource::In { db_id, ids: auto_ids };
+    let auto = AutoIdSource::In {
+        db_id,
+        ids: auto_ids,
+    };
     prepare_cached_table(cluster_table(table, &auto)?, cached_table_session)
 }
 
@@ -164,7 +178,9 @@ fn prepare_cached_table(
         match cached_table_session {
             Some(factory) => {
                 let exec = factory().map_err(|error| format!("cached table session: {error}"))?;
-                cached.init(Box::new(tidb_table::tables::state_remote::StateRemoteHandle::new(exec)));
+                cached.init(Box::new(
+                    tidb_table::tables::state_remote::StateRemoteHandle::new(exec),
+                ));
             }
             None => kv_table.clear_cached_table(),
         }
@@ -191,8 +207,15 @@ fn build_cluster_session_catalog(
         };
     }
     let mut catalog = if cross_ks {
-        SessionExtendedInfoSchema::init_with_db_infos_for_cross_ks(Vec::new(), Vec::new(), Vec::new(), loaded.schema_meta_version())
-    } else {tidb_infoschema_perfschema::catalog()};
+        SessionExtendedInfoSchema::init_with_db_infos_for_cross_ks(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            loaded.schema_meta_version(),
+        )
+    } else {
+        tidb_infoschema_perfschema::catalog()
+    };
     catalog.set_schema_meta_version(loaded.schema_meta_version());
     catalog.inherit_masking_policy_cache(loaded);
     catalog.inherit_loader_state(loaded);
@@ -230,58 +253,69 @@ fn build_cluster_session_catalog(
         // Go `Builder.createSchemaTablesForDB`: the schema holds its
         // `DBInfo` -- charset, collation, placement and all.
         let templates = previous.and_then(|previous| previous.built_table_templates(&schema));
-        let auto = AutoIdSource::In { db_id, ids: auto_ids };
-        catalog.load_stored_schema_tables_from_handles(database.clone(), templates.as_ref(), |source| {
-            let table = source.read();
-            if table.is_view() {
-                let name = table.name.original();
-                return match cluster_view(&table) {
-                    Ok(view) => Some(TableEntry::View(view)),
+        let auto = AutoIdSource::In {
+            db_id,
+            ids: auto_ids,
+        };
+        catalog.load_stored_schema_tables_from_handles(
+            database.clone(),
+            templates.as_ref(),
+            |source| {
+                let table = source.read();
+                if table.is_view() {
+                    let name = table.name.original();
+                    return match cluster_view(&table) {
+                        Ok(view) => Some(TableEntry::View(view)),
+                        Err(reason) => {
+                            skipped.push(SkippedTable {
+                                name: format!("{schema}.{name}"),
+                                reason,
+                            });
+                            None
+                        }
+                    };
+                }
+                if table.is_sequence() {
+                    // Go loads every PUBLIC sequence into the infoschema
+                    // (`infoschema.loadSequence`); SHOW TABLES lists it and
+                    // NEXTVAL/LASTVAL/SETVAL resolve against it. Skipping it here
+                    // is what made `SELECT nextval(...)` answer 1146 on this tier.
+                    return match auto_ids.sequence_allocator_for(db_id, &table) {
+                        Some(sequence) => Some(TableEntry::Sequence(sequence)),
+                        None => {
+                            skipped.push(SkippedTable {
+                                name: format!("{schema}.{}", table.name.original()),
+                                reason: "it is a sequence and this tier has no sequence counter"
+                                    .to_owned(),
+                            });
+                            None
+                        }
+                    };
+                }
+                drop(table);
+                let built = cluster_table_from_shared_meta(source, &auto)
+                    .and_then(|table| prepare_cached_table(table, cached_table_session));
+                match built {
+                    Ok(kv_table) => Some(TableEntry::Kv(Arc::new(kv_table))),
                     Err(reason) => {
-                        skipped.push(SkippedTable { name: format!("{schema}.{name}"), reason });
-                        None
-                    }
-                };
-            }
-            if table.is_sequence() {
-                // Go loads every PUBLIC sequence into the infoschema
-                // (`infoschema.loadSequence`); SHOW TABLES lists it and
-                // NEXTVAL/LASTVAL/SETVAL resolve against it. Skipping it here
-                // is what made `SELECT nextval(...)` answer 1146 on this tier.
-                return match auto_ids.sequence_allocator_for(db_id, &table) {
-                    Some(sequence) => Some(TableEntry::Sequence(sequence)),
-                    None => {
+                        let table = source.read();
+                        // A table a DDL job holds in an intermediate state (DROP's
+                        // write-only / delete-only, CREATE's delete-only before
+                        // its foreign keys go public) is not a port gap: Go loads
+                        // it too and refuses every statement on it with
+                        // `ErrTableNotExists` (`tryLockMDLAndUpdateSchemaIfNecessary`).
+                        if table.state == tidb_model::SchemaState::PUBLIC {
+                            report_unbuildable_table(&schema, &table, &reason);
+                        }
                         skipped.push(SkippedTable {
                             name: format!("{schema}.{}", table.name.original()),
-                            reason: "it is a sequence and this tier has no sequence counter".to_owned(),
+                            reason,
                         });
                         None
                     }
-                };
-            }
-            drop(table);
-            let built = cluster_table_from_shared_meta(source, &auto)
-                .and_then(|table| prepare_cached_table(table, cached_table_session));
-            match built {
-                Ok(kv_table) => Some(TableEntry::Kv(Arc::new(kv_table))),
-                Err(reason) => {
-                    let table = source.read();
-                    // A table a DDL job holds in an intermediate state (DROP's
-                    // write-only / delete-only, CREATE's delete-only before
-                    // its foreign keys go public) is not a port gap: Go loads
-                    // it too and refuses every statement on it with
-                    // `ErrTableNotExists` (`tryLockMDLAndUpdateSchemaIfNecessary`).
-                    if table.state == tidb_model::SchemaState::PUBLIC {
-                        report_unbuildable_table(&schema, &table, &reason);
-                    }
-                    skipped.push(SkippedTable {
-                        name: format!("{schema}.{}", table.name.original()),
-                        reason,
-                    });
-                    None
                 }
-            }
-        });
+            },
+        );
     }
     if cross_ks || !loaded.uses_infoschema_v2() || loaded.schema_ts() == 0 {
         catalog.prepare_v1_table_id_lookup(previous);
@@ -332,22 +366,22 @@ fn cluster_view(table: &TableInfo) -> Result<ViewDef, String> {
 
 #[cfg(test)]
 mod tests {
-use super::*;
-use std::sync::Mutex;
-use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
-use tidb_table::table_from_meta::kv_index;
+    use super::*;
+    use std::sync::Mutex;
+    use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
+    use tidb_table::table_from_meta::kv_index;
 
     use std::collections::BTreeMap;
     use tidb_ast::CiString;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
-    use tidb_store_driver_txn::cluster_storage::MutationBuffer;
     use tidb_kv::storage::StorageError;
+    use tidb_kv::Key;
     use tidb_model::column::ColumnInfo;
     use tidb_model::db::DBInfo;
     use tidb_model::index::{IndexColumn, IndexInfo};
+    use tidb_store_driver_txn::cluster_storage::MutationBuffer;
     use tidb_table::table_from_meta::LocalTableAutoIds;
-    use tidb_kv::Key;
 
     /// A snapshot with fixed contents: the cluster as this test's statements
     /// see it. Nothing a statement writes may appear in here, because a staged
@@ -387,16 +421,15 @@ use tidb_table::table_from_meta::kv_index;
         column
     }
 
-    fn cluster_storage() -> (
-        ClusterTableStorage,
-        MutationBuffer,
-        Arc<FixedSnapshot>,
-    ) {
+    fn cluster_storage() -> (ClusterTableStorage, MutationBuffer, Arc<FixedSnapshot>) {
         let snapshot = Arc::new(FixedSnapshot::default());
         let buffer = MutationBuffer::new();
         let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&snapshot) as _;
         (
-            tidb_store_driver_txn::cluster_storage::ClusterTableStorage::new(buffer.clone(), handle),
+            tidb_store_driver_txn::cluster_storage::ClusterTableStorage::new(
+                buffer.clone(),
+                handle,
+            ),
             buffer,
             snapshot,
         )
@@ -639,7 +672,8 @@ use tidb_table::table_from_meta::kv_index;
         });
         let source = loaded.table_info_by_id(400).unwrap();
         let ids = LocalTableAutoIds::default();
-        let catalog = cluster_session_catalog_with_templates(&loaded, None, &ids, None, None).catalog;
+        let catalog =
+            cluster_session_catalog_with_templates(&loaded, None, &ids, None, None).catalog;
         let runtime = catalog.table_by_id(400).unwrap().1;
         assert!(runtime.meta().ptr_eq(&source));
         assert_eq!(runtime.pk_handle_offset(), Some(0));
@@ -699,14 +733,16 @@ use tidb_table::table_from_meta::kv_index;
     fn incremental_reload_reuses_only_unchanged_table_sources() {
         use tidb_model::go_runtime::GoSharedPointerSlice;
 
-        let table = |id, name| GoShared::new(TableInfo {
-            id,
-            name: CiString::new(name),
-            columns: vec![column(1, 0, "id", true)].into(),
-            pk_is_handle: true,
-            state: SchemaState::PUBLIC,
-            ..TableInfo::default()
-        });
+        let table = |id, name| {
+            GoShared::new(TableInfo {
+                id,
+                name: CiString::new(name),
+                columns: vec![column(1, 0, "id", true)].into(),
+                pk_is_handle: true,
+                state: SchemaState::PUBLIC,
+                ..TableInfo::default()
+            })
+        };
         let unchanged = table(401, "unchanged");
         let source = table(402, "changed");
         let catalog = |version, changed| {
@@ -726,16 +762,26 @@ use tidb_table::table_from_meta::kv_index;
             )
         };
         let ids = LocalTableAutoIds::default();
-        let old =
-            cluster_session_catalog_with_templates(&catalog(1, source.clone()), None, &ids, None, None)
-                .catalog;
+        let old = cluster_session_catalog_with_templates(
+            &catalog(1, source.clone()),
+            None,
+            &ids,
+            None,
+            None,
+        )
+        .catalog;
 
         let updated = source.clone_rust_value();
         updated.write().columns =
             vec![column(1, 0, "id", true), column(2, 1, "extra", false)].into();
-        let new =
-            cluster_session_catalog_with_templates(&catalog(2, updated), None, &ids, Some(&old), None)
-                .catalog;
+        let new = cluster_session_catalog_with_templates(
+            &catalog(2, updated),
+            None,
+            &ids,
+            Some(&old),
+            None,
+        )
+        .catalog;
         assert!(Arc::ptr_eq(
             old.table_by_id(401).unwrap().1,
             new.table_by_id(401).unwrap().1
@@ -824,10 +870,15 @@ use tidb_table::table_from_meta::kv_index;
             .collect();
         assert_eq!(stored, [5]);
         assert!(
-            image.stored_schemas().iter().all(|info| info.read().id & (1 << 62) == 0),
+            image
+                .stored_schemas()
+                .iter()
+                .all(|info| info.read().id & (1 << 62) == 0),
             "memory schemas are not stored ones"
         );
-        let (schema, table) = image.table_info_by_name("APP", "pub").expect("the public table");
+        let (schema, table) = image
+            .table_info_by_name("APP", "pub")
+            .expect("the public table");
         assert_eq!((schema.read().id, table.read().id), (5, 401));
         let (_, adding) = image
             .table_info_by_name("app", "adding")
@@ -972,7 +1023,11 @@ use tidb_table::table_from_meta::kv_index;
             let mut loaded = cluster_table(&table, &AutoIdSource::Unavailable)
                 .expect("a reorganizing table loads");
             let handle = loaded
-                .insert_row(&mut storage.clone(), &[Datum::Int(3)], &tidb_exprctx::NoColumns)
+                .insert_row(
+                    &mut storage.clone(),
+                    &[Datum::Int(3)],
+                    &tidb_exprctx::NoColumns,
+                )
                 .expect("the insert succeeds");
             let key = |id: i64, physical: i64| {
                 tidb_tablecodec::table_key::encode_row_key(
@@ -981,11 +1036,15 @@ use tidb_table::table_from_meta::kv_index;
                 )
             };
             assert!(
-                loaded.stored_raw_value(&mut storage.clone(), &key(3, main)).is_some(),
+                loaded
+                    .stored_raw_value(&mut storage.clone(), &key(3, main))
+                    .is_some(),
                 "{state:?} main"
             );
             assert!(
-                loaded.stored_raw_value(&mut storage.clone(), &key(3, copy)).is_some(),
+                loaded
+                    .stored_raw_value(&mut storage.clone(), &key(3, copy))
+                    .is_some(),
                 "{state:?} copy"
             );
             // A clustered key change within the partition: the copy moves to
@@ -995,11 +1054,15 @@ use tidb_table::table_from_meta::kv_index;
                 .update_row_with_context(&mut storage.clone(), &handle, &[Datum::Int(5)], &ctx)
                 .expect("the update succeeds");
             assert!(
-                loaded.stored_raw_value(&mut storage.clone(), &key(3, copy)).is_none(),
+                loaded
+                    .stored_raw_value(&mut storage.clone(), &key(3, copy))
+                    .is_none(),
                 "{state:?} old copy"
             );
             assert!(
-                loaded.stored_raw_value(&mut storage.clone(), &key(5, copy)).is_some(),
+                loaded
+                    .stored_raw_value(&mut storage.clone(), &key(5, copy))
+                    .is_some(),
                 "{state:?} new copy"
             );
             let moved = tidb_table::tables::TableHandle::Int(5);
@@ -1007,11 +1070,15 @@ use tidb_table::table_from_meta::kv_index;
                 .delete_row_with_context(&mut storage.clone(), &moved, &ctx)
                 .expect("the delete succeeds");
             assert!(
-                loaded.stored_raw_value(&mut storage.clone(), &key(5, main)).is_none(),
+                loaded
+                    .stored_raw_value(&mut storage.clone(), &key(5, main))
+                    .is_none(),
                 "{state:?} main"
             );
             assert!(
-                loaded.stored_raw_value(&mut storage.clone(), &key(5, copy)).is_none(),
+                loaded
+                    .stored_raw_value(&mut storage.clone(), &key(5, copy))
+                    .is_none(),
                 "{state:?} copy"
             );
         }
@@ -1078,8 +1145,7 @@ use tidb_table::table_from_meta::kv_index;
             partition: Some(GoShared::new(partition)),
             ..TableInfo::default()
         };
-        let loaded =
-            cluster_table(&table, &AutoIdSource::Unavailable).expect("the table loads");
+        let loaded = cluster_table(&table, &AutoIdSource::Unavailable).expect("the table loads");
         assert!(
             loaded.partition().is_none(),
             "disabled partitioning must not route"
@@ -1167,8 +1233,8 @@ use tidb_table::table_from_meta::kv_index;
             partition: Some(GoShared::new(partition)),
             ..TableInfo::default()
         };
-        let loaded = cluster_table(&table, &AutoIdSource::Unavailable)
-            .expect("a LIST COLUMNS table loads");
+        let loaded =
+            cluster_table(&table, &AutoIdSource::Unavailable).expect("a LIST COLUMNS table loads");
         let spec = loaded.partition().expect("the routing spec came back");
         assert_eq!(loaded.record_physical_ids(), vec![801, 802]);
         let tidb_table::partition_routing::PartitionKind::ListColumns {
@@ -1244,7 +1310,7 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
         tidb_infoschema::cluster_catalog::ClusterCatalogError,
     > {
         use tidb_infoschema::cluster_catalog::{
-            ClusterCatalogError, normalize_diff_loaded_table_info, with_meta_reader,
+            normalize_diff_loaded_table_info, with_meta_reader, ClusterCatalogError,
         };
         let mut snapshot = self
             .transactions
@@ -1282,7 +1348,10 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
                 .ok_or_else(|| {
                     ClusterCatalogError::Decode("sequence allocator unavailable".into())
                 })?;
-            (tidb_model::GoShared::new(info), TableEntry::Sequence(sequence))
+            (
+                tidb_model::GoShared::new(info),
+                TableEntry::Sequence(sequence),
+            )
         } else {
             let table = tidb_table::table_from_meta::table_from_owned_meta(
                 info,
@@ -1316,7 +1385,7 @@ impl tidb_infoschema::infoschema_v2::TableLoader for InfoSchemaV2TableLoader {
         Vec<tidb_model::GoShared<TableInfo>>,
         tidb_infoschema::cluster_catalog::ClusterCatalogError,
     > {
-        use tidb_infoschema::cluster_catalog::{ClusterCatalogError, list_tables_v2};
+        use tidb_infoschema::cluster_catalog::{list_tables_v2, ClusterCatalogError};
         let mut snapshot = self
             .transactions
             .open_snapshot_at(ts, "default")

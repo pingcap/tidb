@@ -22,11 +22,11 @@
 use std::collections::HashSet;
 
 use tidb_ast::{CheckConstraintDefinition, CiString, ColumnOption, Expr};
-use tidb_parser_format::RestoreFlags;
 use tidb_datatype::FieldTypeFlags;
 use tidb_hack::GoCaseCompare;
 use tidb_model::table::ConstraintInfo;
 use tidb_model::{ColumnInfo, SchemaState};
+use tidb_parser_format::RestoreFlags;
 
 use tidb_hack::GoToLower;
 
@@ -78,7 +78,10 @@ pub fn uses_column(info: &ConstraintInfo, column_name: &str) -> bool {
 
 /// Go `ErrCantDropColWithCheckConstraint` (3959).
 #[must_use]
-pub fn err_cant_drop_col_with_check_constraint(constraint_name: &str, column_name: &str) -> CheckConstraintError {
+pub fn err_cant_drop_col_with_check_constraint(
+    constraint_name: &str,
+    column_name: &str,
+) -> CheckConstraintError {
     CheckConstraintError::new(
         &tidb_dbterror::ERR_CANT_DROP_COL_WITH_CHECK_CONSTRAINT,
         format!(
@@ -297,7 +300,10 @@ pub fn build_constraint_infos(
             expr_string: check
                 .definition
                 .expression
-                .restore_with_flags_and_string_charset(flags, context.get_expr_ctx().get_charset_info().0),
+                .restore_with_flags_and_string_charset(
+                    flags,
+                    context.get_expr_ctx().get_charset_info().0,
+                ),
             state,
         });
     }

@@ -2,7 +2,7 @@
 
 //! Go `builtin_op_vec.go`: logical, unary, and NULL/truth predicates.
 
-use super::{Kernel, ScalarFunction, vec_eval};
+use super::{vec_eval, Kernel, ScalarFunction};
 use crate::{Columns, EvalError};
 use tidb_ast::{BinaryOp, UnaryOp};
 use tidb_chunk::{chunk::Chunk, column::Column};
@@ -153,7 +153,12 @@ pub(super) fn predicate(
                     *mask = ((1_u16 << group.len()) - 1) as u8;
                 }
             }),
-            Kernel::Truth { negate, keep_null, falsity, .. } => {
+            Kernel::Truth {
+                negate,
+                keep_null,
+                falsity,
+                ..
+            } => {
                 let invert = negate ^ falsity;
                 result.with_fixed_cells_mut(|cells, bitmap| {
                     for (group, mask) in cells.chunks_mut(8).zip(bitmap) {
@@ -516,8 +521,8 @@ fn project_negation<const WIDTH: usize>(
 #[cfg(test)]
 mod tests {
     use crate::{
-        NoColumns, column::Column as ExpressionColumn, evaluator::EvaluatorSuite,
-        expression::Expression, new_function::new_function_base,
+        column::Column as ExpressionColumn, evaluator::EvaluatorSuite, expression::Expression,
+        new_function::new_function_base, NoColumns,
     };
     use tidb_chunk::chunk::Chunk;
     use tidb_datatype::{FieldType, FieldTypeCode, MyDecimal};

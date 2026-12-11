@@ -32,5 +32,8 @@ fn union_source_insert_and_for_update_read() {
     assert_eq!(rows(&mut session, "select a from dst order by a"), "1;2;3");
 
     // FOR UPDATE parses and reads normally.
-    assert_eq!(rows(&mut session, "select a from dst where a = 1 for update"), "1");
+    assert_eq!(
+        rows(&mut session, "select a from dst where a = 1 for update"),
+        "1"
+    );
 }

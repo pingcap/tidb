@@ -27,7 +27,9 @@ use std::time::Duration;
 
 use tidb_domain_serverinfo::serverinfo::{KEY_OP_DEFAULT_RETRY_CNT, KEY_OP_DEFAULT_TIMEOUT};
 use tidb_domain_serverinfo::serverinfo_syncer::EtcdOps;
-use tidb_domain_serverinfo::status_endpoint_claim::{ObservedStatusEndpointClaim, StatusEndpointClaimCreate};
+use tidb_domain_serverinfo::status_endpoint_claim::{
+    ObservedStatusEndpointClaim, StatusEndpointClaimCreate,
+};
 use tidb_pd_client::EtcdClient;
 use tidb_schemaver::etcd_syncer::{EtcdWatchOps, WatchStream};
 use tidb_schemaver::{SharedRecv, WatchEvent};
@@ -99,11 +101,21 @@ impl EtcdOps for EtcdClientOps {
     fn get_key_lease(&self, key: &str) -> Result<Option<i64>, String> {
         self.client
             .get_prefix_metadata(key.as_bytes())
-            .map(|entries| entries.into_iter().find(|entry| entry.key == key.as_bytes()).map(|entry| entry.lease))
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .find(|entry| entry.key == key.as_bytes())
+                    .map(|entry| entry.lease)
+            })
             .map_err(|error| error.to_string())
     }
 
-    fn scan(&self, from: &[u8], to: &[u8], limit: usize) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool), String> {
+    fn scan(
+        &self,
+        from: &[u8],
+        to: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool), String> {
         self.client
             .scan(from, to, i64::try_from(limit).unwrap_or(i64::MAX))
             .map_err(|error| error.to_string())

@@ -28,9 +28,9 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{compose_cnf_condition, compose_dnf_condition};
 
+use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
 use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_core_base::PlanError;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PredicateType {
@@ -606,7 +606,11 @@ pub fn apply_predicate_simplification(
         .map(|predicate| remove_redundant_or(ctx, predicate))
         .collect();
     predicates = prune_empty_or_branches(ctx, predicates);
-    tidb_planner_core_constraint::delete_true_exprs(ctx.use_plan_cache, ctx.eval_context, predicates)
+    tidb_planner_core_constraint::delete_true_exprs(
+        ctx.use_plan_cache,
+        ctx.eval_context,
+        predicates,
+    )
 }
 
 /// Go `applyPredicateSimplificationForJoin`.
@@ -670,7 +674,9 @@ pub fn apply_predicate_simplification_for_join(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RulePredicateSimplifier;
 
-impl tidb_planner_core_operator_logicalop::plan_context::PredicateSimplifier for RulePredicateSimplifier {
+impl tidb_planner_core_operator_logicalop::plan_context::PredicateSimplifier
+    for RulePredicateSimplifier
+{
     fn apply_predicate_simplification(
         &self,
         ctx: &RuleContext<'_>,
@@ -773,7 +779,8 @@ mod tests {
             name,
             FieldType::new(FieldTypeCode::Tiny),
             args,
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     struct WarningContext {
@@ -841,7 +848,10 @@ mod tests {
             .with_charset_name("utf8mb4")
             .with_collation_name("utf8mb4_general_ci");
         let col = Expression::Column(Column::new(1, string_type.clone()));
-        let a = Expression::Constant(Constant::new(Datum::new_string_datum("a"), string_type.clone()));
+        let a = Expression::Constant(Constant::new(
+            Datum::new_string_datum("a"),
+            string_type.clone(),
+        ));
         let explicit_b = Constant::new(
             Datum::new_string_datum("b"),
             string_type.with_collation_name("utf8mb4_bin"),

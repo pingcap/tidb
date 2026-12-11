@@ -17,14 +17,16 @@
 pub mod prune;
 pub mod pruners;
 
+use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::{
     BaseLogicalPlan, DataSource, LogicalPartitionUnionAll, LogicalPlan, LogicalTableDual,
     LogicalUnionScan,
 };
-use tidb_planner_core_base::PlanError;
 
-use tidb_planner_core_operator_logicalop::plan_context::{conds_to_table_dual, LogicalOptRule, RuleContext};
 use crate::rule_predicate_simplification::apply_predicate_simplification;
+use tidb_planner_core_operator_logicalop::plan_context::{
+    conds_to_table_dual, LogicalOptRule, RuleContext,
+};
 
 // Go `resolveOptimizeHint` keeps a hint for a partition when one of its
 // partitions satisfies `p.String() == partitionName.String()`: the names as
@@ -134,7 +136,10 @@ pub fn resolve_index_hints_for_partition(
     // paths, which still hold the TiKV table path the hints resolve against.
     ctx.access_path_resolver.filter_path_by_isolation_read(
         &mut paths,
-        &source.table_info.as_ref().map_or_else(String::new, |info| info.read().name.original().to_owned()),
+        &source
+            .table_info
+            .as_ref()
+            .map_or_else(String::new, |info| info.read().name.original().to_owned()),
         &source.db_name,
         ctx.isolation_read_engines,
         ctx.tiflash_engine_removed_due_to_strict_sql_mode,
@@ -223,7 +228,6 @@ fn unknown_hint_partitions(
         .collect()
 }
 
-
 fn make_children(
     ctx: &RuleContext<'_>,
     source: DataSource,
@@ -275,11 +279,13 @@ fn make_children(
         }
         1 => children.pop().expect("one partition child"),
         _ => {
-            let mut union = LogicalPartitionUnionAll::new(tidb_planner_core_operator_logicalop::BaseLogicalPlan::new(
-                ctx.allocator,
-                LogicalPartitionUnionAll::TYPE,
-                query_block_offset,
-            ));
+            let mut union = LogicalPartitionUnionAll::new(
+                tidb_planner_core_operator_logicalop::BaseLogicalPlan::new(
+                    ctx.allocator,
+                    LogicalPartitionUnionAll::TYPE,
+                    query_block_offset,
+                ),
+            );
             union.union_all.base.base.set_schema(schema);
             union.union_all.base.set_children(children);
             LogicalPlan::PartitionUnionAll(union)
@@ -467,5 +473,4 @@ mod tests {
         resolve_storage_hints_for_partition(&ctx, &mut child, "p1");
         assert_eq!(child.prefer_store_type, PREFER_TIFLASH);
     }
-
 }

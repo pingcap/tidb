@@ -16,8 +16,7 @@ use super::config::{
 use super::context::Context;
 use super::global_controller::{SelectType, BIG_REQUEST_THRESHOLD};
 use super::group_controller::{
-    init_counter_notify, init_metrics, new_group_cost_controller,
-    GroupCostController,
+    init_counter_notify, init_metrics, new_group_cost_controller, GroupCostController,
 };
 use super::limiter::{is_throttled_error, NotifyMsg, TokenBucketReconfigureArgs};
 use super::model::{
@@ -1313,13 +1312,8 @@ async fn source_go_resource_group_controller_group_controller_test_TestAcquireTo
     cfg.wait_retry_times = 3;
     let wait_retry_interval = cfg.wait_retry_interval;
     let (update_ch, _update_rx) = mpsc::channel::<Arc<GroupCostController>>(1);
-    let gc = new_group_cost_controller(
-        Arc::new(group),
-        Arc::new(cfg),
-        notify_ch,
-        update_ch,
-    )
-    .unwrap();
+    let gc =
+        new_group_cost_controller(Arc::new(group), Arc::new(cfg), notify_ch, update_ch).unwrap();
 
     // A zero fill rate fails every reservation with an infinite wait, the
     // scenario of https://github.com/tikv/pd/issues/10251.

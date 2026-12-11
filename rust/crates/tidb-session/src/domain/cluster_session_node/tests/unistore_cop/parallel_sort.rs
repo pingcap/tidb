@@ -34,16 +34,31 @@ fn test_issue_55344() {
     );
 
     // Should not be panic.
-    q(&mut tk, "SELECT t0.c0 FROM t0 WHERE 0 ORDER BY -646041453 ASC;");
+    q(
+        &mut tk,
+        "SELECT t0.c0 FROM t0 WHERE 0 ORDER BY -646041453 ASC;",
+    );
 
     // Test correctness.
-    exec_all(&mut tk, &["drop table if exists t1;", "CREATE TABLE t1(c int);"]);
+    exec_all(
+        &mut tk,
+        &["drop table if exists t1;", "CREATE TABLE t1(c int);"],
+    );
     let mut rand = tidb_go_rand::Rand::new(55344);
     let mut inserted_values: Vec<i64> = (0..1000).map(|_| rand.intn(10000)).collect();
-    let values: Vec<String> = inserted_values.iter().map(|value| format!("({value})")).collect();
-    exec_all(&mut tk, &[&format!("INSERT INTO t1 values {};", values.join(", "))]);
+    let values: Vec<String> = inserted_values
+        .iter()
+        .map(|value| format!("({value})"))
+        .collect();
+    exec_all(
+        &mut tk,
+        &[&format!("INSERT INTO t1 values {};", values.join(", "))],
+    );
     inserted_values.sort_unstable();
-    let expected: Vec<Vec<String>> = inserted_values.iter().map(|value| vec![value.to_string()]).collect();
+    let expected: Vec<Vec<String>> = inserted_values
+        .iter()
+        .map(|value| vec![value.to_string()])
+        .collect();
 
     for sql in [
         "select c from t1 order by c, -646041453;",

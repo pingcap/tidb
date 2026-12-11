@@ -22,9 +22,9 @@ use smallvec::SmallVec;
 
 use crate::mysql_time::{get_timezone_parts, TimezoneParts};
 use crate::{
-    check_fsp, core_time_from_datetime, get_frac_index, parse_frac, Converted,
-    CoreTime, FieldTypeCode, ScalarConversionError, ScalarConversionEvent, Time,
-    TimeConversionError, TimeError, TimeType, TimestampInterval,
+    check_fsp, core_time_from_datetime, get_frac_index, parse_frac, Converted, CoreTime,
+    FieldTypeCode, ScalarConversionError, ScalarConversionEvent, Time, TimeConversionError,
+    TimeError, TimeType, TimestampInterval,
 };
 
 /// Result metadata emitted while parsing a temporal literal.
@@ -1457,7 +1457,9 @@ mod tests {
         assert!(parse_duration_value("second", "1.2").unwrap().truncated);
         assert!(!parse_duration_value("SECOND", "1.2").unwrap().truncated);
         assert_eq!(
-            extract_duration_value("ſECOND", "1.2").unwrap().nanoseconds(),
+            extract_duration_value("ſECOND", "1.2")
+                .unwrap()
+                .nanoseconds(),
             1_200_000_000,
         );
     }

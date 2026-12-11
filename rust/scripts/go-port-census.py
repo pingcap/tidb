@@ -240,8 +240,11 @@ def main():
             return text[start:i - 1]
 
         def fields(rel, header):
+            # A field is `name:` at the struct's own indent. The type may start
+            # on the next line (rustfmt wraps long ones), so nothing is required
+            # after the colon except that it is not a path's `::`.
             body = block(read(rel), header)
-            return len(re.findall(r"(?m)^    (?:pub(?:\([a-z]+\))? )?[a-z_][a-z0-9_]*: ", body))
+            return len(re.findall(r"(?m)^    (?:pub(?:\([a-z]+\))? )?[a-z_][a-z0-9_]*:(?!:)", body))
 
         stmt_context = "crates/tidb-sessionctx/src/stmt_context.rs"
         stmt_ctx_build = "crates/tidb-executor/src/stmt_ctx_build.rs"

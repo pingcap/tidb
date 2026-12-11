@@ -38,9 +38,13 @@ fn run_test(cases: &[(&str, bool, &str)]) {
             assert!(parsed.is_err(), "source SQL unexpectedly parsed: {sql}");
             continue;
         }
-        let restored = parsed.unwrap_or_else(|error| panic!("{sql}: {error:?}")).restore();
+        let restored = parsed
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+            .restore();
         assert_eq!(&restored, restore, "source SQL: {sql}");
-        let again = parse(&restored).unwrap_or_else(|error| panic!("{restored}: {error:?}")).restore();
+        let again = parse(&restored)
+            .unwrap_or_else(|error| panic!("{restored}: {error:?}"))
+            .restore();
         assert_eq!(&again, restore, "restored SQL: {restored}");
         assert_full_visitor_traversal(sql);
     }
@@ -171,13 +175,17 @@ fn refresh_materialized_view_statements() {
         ("cancel materialized view log purge job 1", true, "CANCEL MATERIALIZED VIEW LOG PURGE JOB 1"),
     ]);
 
-    let Stmt::Admin(admin) = parse("REFRESH MATERIALIZED VIEW mv COMPLETE DELTA APPLY").unwrap() else {
+    let Stmt::Admin(admin) = parse("REFRESH MATERIALIZED VIEW mv COMPLETE DELTA APPLY").unwrap()
+    else {
         panic!("admin statement");
     };
     let AdminStmt::RefreshMaterializedView(refresh) = admin.into_inner() else {
         panic!("refresh statement");
     };
-    assert_eq!(refresh.mode, RefreshMaterializedViewMode::CompleteDeltaApply);
+    assert_eq!(
+        refresh.mode,
+        RefreshMaterializedViewMode::CompleteDeltaApply
+    );
 
     let Stmt::Admin(admin) = parse("CANCEL MATERIALIZED VIEW REFRESH JOB 42").unwrap() else {
         panic!("admin statement");
@@ -185,24 +193,29 @@ fn refresh_materialized_view_statements() {
     let AdminStmt::CancelMaterializedViewJob(cancel) = admin.into_inner() else {
         panic!("cancel statement");
     };
-    assert_eq!((cancel.tp, cancel.job_id), (CancelMaterializedViewJobType::Refresh, 42));
+    assert_eq!(
+        (cancel.tp, cancel.job_id),
+        (CancelMaterializedViewJobType::Refresh, 42)
+    );
 
     // Go's restore cases. A FAST refresh carries no complete type here, and a
     // COMPLETE one without its mode cannot be built.
     let view_name = vec!["test".to_owned(), "mv".to_owned()];
-    let implement = AdminStmt::RefreshMaterializedViewImplement(Box::new(RefreshMaterializedViewImplementStmt {
-        refresh_stmt: RefreshMaterializedViewStmt {
-            view_name: view_name.clone(),
-            with_async_mode: false,
-            mode: RefreshMaterializedViewMode::Fast,
-            observe_type: RefreshMaterializedViewObserveType::None,
-            as_of: None,
+    let implement = AdminStmt::RefreshMaterializedViewImplement(Box::new(
+        RefreshMaterializedViewImplementStmt {
+            refresh_stmt: RefreshMaterializedViewStmt {
+                view_name: view_name.clone(),
+                with_async_mode: false,
+                mode: RefreshMaterializedViewMode::Fast,
+                observe_type: RefreshMaterializedViewObserveType::None,
+                as_of: None,
+            },
+            last_successful_refresh_read_tso: 4242,
+            target_refresh_read_tso: 5252,
+            mlog_retained_lower_tso: 3131,
+            registered_mlog_ids: vec![1234],
         },
-        last_successful_refresh_read_tso: 4242,
-        target_refresh_read_tso: 5252,
-        mlog_retained_lower_tso: 3131,
-        registered_mlog_ids: vec![1234],
-    }));
+    ));
     assert_eq!(
         Stmt::Admin(tidb_ast::NodeBox::new(implement)).restore(),
         "IMPLEMENT FOR REFRESH MATERIALIZED VIEW `test`.`mv` FAST USING TIMESTAMP 4242 UP TO TIMESTAMP 5252 MLOG RETAINED LOWER TIMESTAMP 3131"
@@ -260,7 +273,10 @@ fn materialized_view_create_option_order_and_purge_syntax() {
 /// (`SHOW TABLES FROM 'test'` parses on this branch), and so do these.
 #[test]
 fn show_database_name_opt_is_the_branchs_shared_one() {
-    for sql in ["show materialized views from 'test'", "show materialized view logs from 'test'"] {
+    for sql in [
+        "show materialized views from 'test'",
+        "show materialized view logs from 'test'",
+    ] {
         assert!(parse(sql).is_ok(), "{sql}");
     }
 }
@@ -341,15 +357,36 @@ fn materialized_view_syntax_errors_answer_go_masters_text() {
 #[test]
 fn explain_and_frame_bound_syntax_errors_answer_go_masters_text() {
     for (sql, go) in [
-        ("EXPLAIN SHOW TABLES", "line 1 column 12 near \"SHOW TABLES\" "),
-        ("EXPLAIN SET @a = 1", "line 1 column 11 near \"SET @a = 1\" "),
-        ("EXPLAIN ANALYZE SHOW TABLES", "line 1 column 20 near \"SHOW TABLES\" "),
-        ("EXPLAIN LOAD DATA INFILE 'x' INTO TABLE t", "line 1 column 12 near \"LOAD DATA INFILE 'x' INTO TABLE t\" "),
+        (
+            "EXPLAIN SHOW TABLES",
+            "line 1 column 12 near \"SHOW TABLES\" ",
+        ),
+        (
+            "EXPLAIN SET @a = 1",
+            "line 1 column 11 near \"SET @a = 1\" ",
+        ),
+        (
+            "EXPLAIN ANALYZE SHOW TABLES",
+            "line 1 column 20 near \"SHOW TABLES\" ",
+        ),
+        (
+            "EXPLAIN LOAD DATA INFILE 'x' INTO TABLE t",
+            "line 1 column 12 near \"LOAD DATA INFILE 'x' INTO TABLE t\" ",
+        ),
         ("EXPLAIN CALL p()", "line 1 column 12 near \"CALL p()\" "),
-        ("EXPLAIN FORMAT='plan_tree' ANALYZE SELECT 1", "line 1 column 34 near \"ANALYZE SELECT 1\" "),
+        (
+            "EXPLAIN FORMAT='plan_tree' ANALYZE SELECT 1",
+            "line 1 column 34 near \"ANALYZE SELECT 1\" ",
+        ),
         // This repository's Go parser (`parseAdminShow`, probed directly).
-        ("ADMIN SHOW TELEMETRY", "line 1 column 5 near \"ADMIN SHOW TELEMETRY\" "),
-        ("ADMIN SHOW NEXT_ROW_ID", "line 1 column 5 near \"ADMIN SHOW NEXT_ROW_ID\" "),
+        (
+            "ADMIN SHOW TELEMETRY",
+            "line 1 column 5 near \"ADMIN SHOW TELEMETRY\" ",
+        ),
+        (
+            "ADMIN SHOW NEXT_ROW_ID",
+            "line 1 column 5 near \"ADMIN SHOW NEXT_ROW_ID\" ",
+        ),
         ("ADMIN SHOW ALL JOBS", "line 1 column 14 near \"ALL JOBS\" "),
         (
             "select sum(a) over (order by a rows between 1+0 preceding and current row) from t",
@@ -363,9 +400,15 @@ fn explain_and_frame_bound_syntax_errors_answer_go_masters_text() {
         let error = parse(sql).expect_err(sql);
         assert_eq!(error.compatibility_message(sql), go, "{sql}");
     }
-    assert!(parse("select sum(a) over (order by a rows between 1 preceding and current row) from t").is_ok());
+    assert!(parse(
+        "select sum(a) over (order by a rows between 1 preceding and current row) from t"
+    )
+    .is_ok());
     assert!(parse("select sum(a) over (order by a range between interval 1 day preceding and current row) from t").is_ok());
-    assert!(parse("select sum(a) over (order by a rows between ? preceding and current row) from t").is_ok());
+    assert!(parse(
+        "select sum(a) over (order by a rows between ? preceding and current row) from t"
+    )
+    .is_ok());
 }
 
 /// Go master `parser_test.go`'s `MAX_COUNT` / `MIN_COUNT` rows of
@@ -376,11 +419,27 @@ fn max_count_and_min_count_aggregates() {
     run_test(&[
         ("select max_count(c1,c2) from t;", false, ""),
         ("select max_count(distinct c1) from t;", false, ""),
-        ("select max_count(c2) from t;", true, "SELECT MAX_COUNT(`c2`) FROM `t`"),
-        ("select max_count(all c1) from t;", true, "SELECT MAX_COUNT(`c1`) FROM `t`"),
+        (
+            "select max_count(c2) from t;",
+            true,
+            "SELECT MAX_COUNT(`c2`) FROM `t`",
+        ),
+        (
+            "select max_count(all c1) from t;",
+            true,
+            "SELECT MAX_COUNT(`c1`) FROM `t`",
+        ),
         ("select min_count(c1,c2) from t;", false, ""),
         ("select min_count(distinct c1) from t;", false, ""),
-        ("select min_count(c2) from t;", true, "SELECT MIN_COUNT(`c2`) FROM `t`"),
-        ("select min_count(all c1) from t;", true, "SELECT MIN_COUNT(`c1`) FROM `t`"),
+        (
+            "select min_count(c2) from t;",
+            true,
+            "SELECT MIN_COUNT(`c2`) FROM `t`",
+        ),
+        (
+            "select min_count(all c1) from t;",
+            true,
+            "SELECT MIN_COUNT(`c1`) FROM `t`",
+        ),
     ]);
 }

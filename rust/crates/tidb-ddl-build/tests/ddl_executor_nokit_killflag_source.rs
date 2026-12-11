@@ -20,7 +20,9 @@ use tidb_jemalloc as _;
 use tidb_dbterror as dbterror;
 use tidb_sqlkiller::{KillSignal, SqlKiller};
 
-use tidb_ddl_build::ddl_executor::{convert_kill_flag, is_retryable_ddl_cancel_err, is_session_done};
+use tidb_ddl_build::ddl_executor::{
+    convert_kill_flag, is_retryable_ddl_cancel_err, is_session_done,
+};
 
 /// The expressible INPUT half of
 /// TestIsSessionDoneHandlesWrappedQueryInterrupted
@@ -76,11 +78,9 @@ fn convert_kill_flag_maps_one_to_query_interrupted() {
 #[test]
 fn is_retryable_ddl_cancel_err_classifies_only_transient_failures() {
     let finished = &*dbterror::ERR_CANCEL_FINISHED_DDL_JOB;
-    let finished_wrapped = dbterror::ERR_CANCEL_FINISHED_DDL_JOB
-        .gen_with_stack("cancel finished");
+    let finished_wrapped = dbterror::ERR_CANCEL_FINISHED_DDL_JOB.gen_with_stack("cancel finished");
     let cannot_cancel = &*dbterror::ERR_CANNOT_CANCEL_DDL_JOB;
-    let cannot_cancel_wrapped = dbterror::ERR_CANNOT_CANCEL_DDL_JOB
-        .gen_with_stack("cannot cancel");
+    let cannot_cancel_wrapped = dbterror::ERR_CANNOT_CANCEL_DDL_JOB.gen_with_stack("cannot cancel");
     let not_found = &*dbterror::ERR_DDL_JOB_NOT_FOUND;
     let not_found_wrapped = dbterror::ERR_DDL_JOB_NOT_FOUND.gen_with_stack("not found");
 

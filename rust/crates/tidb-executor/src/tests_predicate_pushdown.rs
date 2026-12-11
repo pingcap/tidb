@@ -49,7 +49,8 @@ pub(crate) mod fixtures {
             name,
             FieldType::new(FieldTypeCode::LongLong),
             args,
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     /// `column OP literal` (or `literal OP column`), `name` one of `eq`,
@@ -118,7 +119,8 @@ mod tests {
                         long(),
                     )),
                 ],
-            ).unwrap()
+            )
+            .unwrap()
         };
         let mut blacklist = tidb_expr::infer_pushdown::ExprPushDownBlacklist::new();
         blacklist.insert(
@@ -237,15 +239,24 @@ mod tests {
             else {
                 panic!("no field");
             };
-            let Ok(mut condition) = tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver)
+            let Ok(mut condition) =
+                tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver)
             else {
                 continue;
             };
             tidb_expr::scalar_function::into_coprocessor_form(&mut condition);
-            if !tidb_expr::infer_pushdown::can_exprs_push_down_tikv(std::slice::from_ref(&condition)) {
+            if !tidb_expr::infer_pushdown::can_exprs_push_down_tikv(std::slice::from_ref(
+                &condition,
+            )) {
                 continue;
             }
-            if tidb_executor_internal_exec::predicate_pushdown::condition_to_pb(&condition, Some(&context), &tidb_datatype::SessionTimeZone::utc()).is_none() {
+            if tidb_executor_internal_exec::predicate_pushdown::condition_to_pb(
+                &condition,
+                Some(&context),
+                &tidb_datatype::SessionTimeZone::utc(),
+            )
+            .is_none()
+            {
                 refused.push(*sql);
             }
         }
@@ -294,8 +305,8 @@ mod tests {
             else {
                 panic!("no field");
             };
-            let mut condition =
-                tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver).expect("rewrites");
+            let mut condition = tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver)
+                .expect("rewrites");
             tidb_expr::scalar_function::into_coprocessor_form(&mut condition);
             let zone = tidb_datatype::SessionTimeZone::utc();
             assert!(
@@ -317,5 +328,4 @@ mod tests {
             );
         }
     }
-
 }

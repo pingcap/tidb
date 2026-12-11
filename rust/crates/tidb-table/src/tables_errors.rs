@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `table/tables.ErrInconsistentRowValue` (`pkg/table/tables/mutation_checker.go:39`).
 pub static ERR_INCONSISTENT_ROW_VALUE: LazyLock<TerrorError> =
@@ -72,9 +72,7 @@ mod go_class_code_tests {
             "tables::ERR_INCONSISTENT_INDEXED_VALUE"
         );
         assert_eq!(
-            super::ERR_INCONSISTENT_INDEXED_VALUE
-                .code()
-                .value(),
+            super::ERR_INCONSISTENT_INDEXED_VALUE.code().value(),
             errcode::ErrInconsistentIndexedValue as isize,
             "tables::ERR_INCONSISTENT_INDEXED_VALUE"
         );

@@ -18,12 +18,15 @@ use std::cell::RefCell;
 
 use super::*;
 use crate::column::Column;
-use tidb_exprctx::context::NoColumns;
 use crate::expression::Expression;
 use crate::scalar_function::ScalarFunction;
 use tidb_ast::CiString;
-use tidb_datatype::{BinaryJSON, Decimal, FieldType, FieldTypeCode as C, FieldTypeFlags, MySqlDuration, MysqlEnum, Time, TimeType};
 use tidb_charset::Collation;
+use tidb_datatype::{
+    BinaryJSON, Decimal, FieldType, FieldTypeCode as C, FieldTypeFlags, MySqlDuration, MysqlEnum,
+    Time, TimeType,
+};
+use tidb_exprctx::context::NoColumns;
 
 /// A [`Columns`] stub that records warnings exactly like Go's
 /// `StmtCtx.GetWarnings()`. Default trait methods answer every other session
@@ -164,7 +167,11 @@ fn test_arithmetic_plus() {
     let cols = ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
     let lhs = const_typed(Datum::Int(12), int_ft());
     let rhs = const_typed(Datum::Int(1), int_ft());
-    let sf = crate::new_function::new_function_base(&crate::NoColumns, "plus", int_ft(), vec![lhs, rhs]).unwrap().into_scalar_function().unwrap();
+    let sf =
+        crate::new_function::new_function_base(&crate::NoColumns, "plus", int_ft(), vec![lhs, rhs])
+            .unwrap()
+            .into_scalar_function()
+            .unwrap();
     assert_eq!(
         sf.eval(&cols, tidb_chunk::row::Row::empty()).unwrap(),
         Datum::Int(13)
@@ -180,7 +187,10 @@ fn test_arithmetic_plus() {
                 const_typed(real(a), real_ft()),
                 const_typed(real(b), real_ft()),
             ],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         sf.eval(&cols, tidb_chunk::row::Row::empty())
     };
     fn real(v: f64) -> Datum {
@@ -200,7 +210,10 @@ fn test_arithmetic_plus() {
                 const_typed(null_real[0].clone(), FieldType::new(C::Null)),
                 const_typed(real(-0.11101), real_ft()),
             ],
-        ).unwrap().into_scalar_function().unwrap()
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap()
         .eval(&cols, tidb_chunk::row::Row::empty())
         .unwrap(),
         Datum::Null
@@ -214,7 +227,10 @@ fn test_arithmetic_plus() {
                 const_typed(Datum::Null, FieldType::new(C::Null)),
                 const_typed(Datum::Null, FieldType::new(C::Null)),
             ],
-        ).unwrap().into_scalar_function().unwrap()
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap()
         .eval(&cols, tidb_chunk::row::Row::empty())
         .unwrap(),
         Datum::Null
@@ -240,7 +256,10 @@ fn test_arithmetic_plus() {
             const_typed(Datum::BinaryLiteral(hex.clone()), literal_ft()),
             const_typed(Datum::Int(1), int_ft()),
         ],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     assert_eq!(
         sf.eval(&cols, tidb_chunk::row::Row::empty()).unwrap(),
         Datum::Int(9007199254740993)
@@ -258,7 +277,10 @@ fn test_arithmetic_plus() {
             const_typed(Datum::BinaryLiteral(bit), literal_ft()),
             const_typed(Datum::Int(1), int_ft()),
         ],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     assert_eq!(
         sf.eval(&cols, tidb_chunk::row::Row::empty()).unwrap(),
         Datum::Int(4)
@@ -292,7 +314,10 @@ fn test_decimal_err_overflow() {
                 const_typed(Datum::Decimal(big.clone()), dec_ft()),
                 const_typed(Datum::Decimal(b.clone()), dec_ft()),
             ],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         let error = sf
             .eval(&cols, tidb_chunk::row::Row::empty())
             .expect_err("decimal arithmetic must overflow");
@@ -333,7 +358,10 @@ fn test_arithmetic_overflow_error_message_with_column_name() {
             Expression::Column(column),
             const_typed(Datum::Int(-1), int_ft()),
         ],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[int_ft()], 1);
     chunk.append_datum(0, &Datum::Int(i64::MIN));
 
@@ -362,7 +390,10 @@ fn test_arithmetic_overflow_error_message_with_column_name() {
         "plus",
         int_ft(),
         vec![Expression::Column(left), Expression::Column(right)],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     let multiply = crate::new_function::new_function_base(
         &crate::NoColumns,
         "mul",
@@ -371,7 +402,10 @@ fn test_arithmetic_overflow_error_message_with_column_name() {
             Expression::ScalarFunction(add),
             const_typed(Datum::Int(i64::MAX), int_ft()),
         ],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[int_ft(), int_ft()], 1);
     chunk.append_datum(0, &Datum::Int(2));
     chunk.append_datum(1, &Datum::Int(1));
@@ -401,7 +435,10 @@ fn test_real_arithmetic_overflow_error_message() {
             const_typed(Datum::Real(1e300), real_ft()),
             const_typed(Datum::Real(1e300), real_ft()),
         ],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     let chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
     let error = function
         .eval(&NoColumns, chunk.get_row(0))
@@ -449,7 +486,10 @@ fn test_vectorized_builtin_arithmetic_func() {
                 const_typed(l.clone(), num_ft(&l)),
                 const_typed(r.clone(), num_ft(&r)),
             ],
-        ).unwrap().into_scalar_function().unwrap()
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap()
         .eval(&zoned, tidb_chunk::row::Row::empty())
     };
     let eval_unsigned_decimal_rhs = |name: &str, l: Datum, r: Decimal| {
@@ -461,7 +501,10 @@ fn test_vectorized_builtin_arithmetic_func() {
                 const_typed(l, dec_ft()),
                 const_typed(Datum::Decimal(r), unsigned_dec()),
             ],
-        ).unwrap().into_scalar_function().unwrap()
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap()
         .eval(&zoned, tidb_chunk::row::Row::empty())
     };
 
@@ -545,7 +588,10 @@ fn test_cast_functions_char_and_binary() {
     let ctx = WarningCtx::default();
     let out = cast_eval(
         "cast",
-        const_typed(Datum::new_string_datum(you_world.to_string()), source.clone()),
+        const_typed(
+            Datum::new_string_datum(you_world.to_string()),
+            source.clone(),
+        ),
         char5.clone(),
         &ctx,
     )
@@ -581,7 +627,10 @@ fn test_cast_functions_char_and_binary() {
     let ctx = WarningCtx::default();
     let out = cast_eval(
         "cast",
-        const_typed(Datum::new_string_datum(you_world.to_string()), source.clone()),
+        const_typed(
+            Datum::new_string_datum(you_world.to_string()),
+            source.clone(),
+        ),
         bin5.clone(),
         &ctx,
     )
@@ -632,13 +681,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
 
     // '18446744073709551616' as unsigned → u64::MAX + ErrTruncatedWrongVal.
     let ctx = WarningCtx::default();
-    let out = cast_eval(
-        "cast",
-        string_const(long),
-        int_binary_target(true),
-        &ctx,
-    )
-    .unwrap();
+    let out = cast_eval("cast", string_const(long), int_binary_target(true), &ctx).unwrap();
     assert_eq!(out, Datum::UInt(u64::MAX));
     assert_eq!(
         *ctx.0.borrow(),
@@ -647,13 +690,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
 
     // '-1' as unsigned → low bits wrap; Go ALSO warns ErrCastNegIntAsUnsigned.
     let ctx = WarningCtx::default();
-    let out = cast_eval(
-        "cast",
-        string_const("-1"),
-        int_binary_target(true),
-        &ctx,
-    )
-    .unwrap();
+    let out = cast_eval("cast", string_const("-1"), int_binary_target(true), &ctx).unwrap();
     assert_eq!(out, Datum::UInt(u64::MAX));
     assert_eq!(
         *ctx.0.borrow(),
@@ -686,13 +723,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
     // and 1, each warning truncation.
     for (input, want) in [("125e342.83", 125u64), ("1e9223372036854775807", 1)] {
         let ctx = WarningCtx::default();
-        let out = cast_eval(
-            "cast",
-            string_const(input),
-            int_binary_target(true),
-            &ctx,
-        )
-        .unwrap();
+        let out = cast_eval("cast", string_const(input), int_binary_target(true), &ctx).unwrap();
         assert_eq!(out, Datum::UInt(want), "{input}");
         assert_eq!(
             *ctx.0.borrow(),
@@ -705,13 +736,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
 
     // as signed: complement semantics carry Go's own errno identities.
     let ctx = WarningCtx::default();
-    let out = cast_eval(
-        "cast",
-        string_const(long),
-        int_binary_target(false),
-        &ctx,
-    )
-    .unwrap();
+    let out = cast_eval("cast", string_const(long), int_binary_target(false), &ctx).unwrap();
     assert_eq!(out, Datum::Int(-1));
     assert_eq!(
         *ctx.0.borrow(),
@@ -719,13 +744,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
     );
 
     let ctx = WarningCtx::default();
-    let out = cast_eval(
-        "cast",
-        string_const(near),
-        int_binary_target(false),
-        &ctx,
-    )
-    .unwrap();
+    let out = cast_eval("cast", string_const(near), int_binary_target(false), &ctx).unwrap();
     assert_eq!(out, Datum::Int(-2));
     assert_eq!(
         *ctx.0.borrow(),
@@ -739,13 +758,7 @@ fn test_cast_functions_string_to_unsigned_and_signed() {
     // '125e342.83' / '1e9223372036854775807' as signed → prefix digits only.
     for (input, want) in [("125e342.83", 125i64), ("1e9223372036854775807", 1)] {
         let ctx = WarningCtx::default();
-        let out = cast_eval(
-            "cast",
-            string_const(input),
-            int_binary_target(false),
-            &ctx,
-        )
-        .unwrap();
+        let out = cast_eval("cast", string_const(input), int_binary_target(false), &ctx).unwrap();
         assert_eq!(out, Datum::Int(want), "{input}");
         assert_eq!(
             *ctx.0.borrow(),
@@ -776,13 +789,7 @@ fn int_binary_target(unsigned: bool) -> FieldType {
 #[test]
 fn test_cast_functions_neg_int_as_unsigned_warns_8031() {
     let ctx = WarningCtx::default();
-    let out = cast_eval(
-        "cast",
-        string_const("-1"),
-        int_binary_target(true),
-        &ctx,
-    )
-    .unwrap();
+    let out = cast_eval("cast", string_const("-1"), int_binary_target(true), &ctx).unwrap();
     assert_eq!(out, Datum::UInt(u64::MAX));
     assert_eq!(
         *ctx.0.borrow(),
@@ -836,13 +843,7 @@ fn test_cast_functions_uint_to_wide_decimal() {
     };
     let mut rt = int_ft();
     rt.add_flags(FieldTypeFlags::BINARY | FieldTypeFlags::UNSIGNED);
-    let out = cast_eval(
-        "cast",
-        const_typed(Datum::UInt(u64::MAX), rt),
-        target,
-        &ctx,
-    )
-    .unwrap();
+    let out = cast_eval("cast", const_typed(Datum::UInt(u64::MAX), rt), target, &ctx).unwrap();
     assert_eq!(
         out,
         Datum::Decimal(Decimal::from_literal("18446744073709551615"))
@@ -882,13 +883,7 @@ fn test_cast_functions_int_as_char_zero_width() {
     let mut target = FieldType::new(C::String);
     target.set_charset_name("utf8");
     target.set_flen(0);
-    let out = cast_eval(
-        "cast",
-        const_typed(Datum::Int(1234), source),
-        target,
-        &ctx,
-    )
-    .unwrap();
+    let out = cast_eval("cast", const_typed(Datum::Int(1234), source), target, &ctx).unwrap();
     assert_eq!(text(&out), "");
 }
 
@@ -1122,7 +1117,9 @@ fn cast_decimal_as_real_propagates_child_metadata() {
     source_type.set_flen(5);
     source_type.set_decimal(2);
     let source = const_typed(Datum::Decimal(Decimal::from_literal("0.99")), source_type);
-    let wrapped = crate::wrap_cast::wrap_with_cast_as_real(&crate::builtin::UnfoldedBuildContext, source).unwrap();
+    let wrapped =
+        crate::wrap_cast::wrap_with_cast_as_real(&crate::builtin::UnfoldedBuildContext, source)
+            .unwrap();
     let Expression::ScalarFunction(function) = wrapped else {
         panic!("expected a cast scalar function")
     };
@@ -1431,13 +1428,7 @@ fn test_cast_func_sig_as_duration() {
 fn test_cast_func_sig_null_and_hybrid() {
     // NULL passes through the string cast still NULL.
     let ctx = WarningCtx::default();
-    let out = cast_eval(
-        "cast",
-        const_typed(Datum::Null, real_ft()),
-        str_ft(),
-        &ctx,
-    )
-    .unwrap();
+    let out = cast_eval("cast", const_typed(Datum::Null, real_ft()), str_ft(), &ctx).unwrap();
     assert!(out.is_null());
 
     // Hybrid ENUM constant rides the string-as-int signature to its numeric
@@ -1517,23 +1508,27 @@ fn wrap_and_eval(expr: Expression, ctx: &WarningCtx) -> (i64, f64, Decimal, Stri
         wrap_with_cast_as_decimal, wrap_with_cast_as_int, wrap_with_cast_as_real,
         wrap_with_cast_as_string,
     };
-    let int_expr = wrap_with_cast_as_int(&crate::builtin::UnfoldedBuildContext, expr.clone(), None).unwrap();
+    let int_expr =
+        wrap_with_cast_as_int(&crate::builtin::UnfoldedBuildContext, expr.clone(), None).unwrap();
     let int_res = match int_expr.eval(ctx, tidb_chunk::row::Row::empty()).unwrap() {
         Datum::Int(v) => v,
         Datum::UInt(v) => v as i64,
         other => panic!("int wrap: {other:?}"),
     };
-    let real_expr = wrap_with_cast_as_real(&crate::builtin::UnfoldedBuildContext, expr.clone()).unwrap();
+    let real_expr =
+        wrap_with_cast_as_real(&crate::builtin::UnfoldedBuildContext, expr.clone()).unwrap();
     let real_res = match real_expr.eval(ctx, tidb_chunk::row::Row::empty()).unwrap() {
         Datum::Real(v) => v,
         other => panic!("real wrap: {other:?}"),
     };
-    let dec_expr = wrap_with_cast_as_decimal(&crate::builtin::UnfoldedBuildContext, expr.clone()).unwrap();
+    let dec_expr =
+        wrap_with_cast_as_decimal(&crate::builtin::UnfoldedBuildContext, expr.clone()).unwrap();
     let dec_res = match dec_expr.eval(ctx, tidb_chunk::row::Row::empty()).unwrap() {
         Datum::Decimal(v) => v,
         other => panic!("dec wrap: {other:?}"),
     };
-    let str_expr = wrap_with_cast_as_string(&crate::builtin::UnfoldedBuildContext, expr.clone()).unwrap();
+    let str_expr =
+        wrap_with_cast_as_string(&crate::builtin::UnfoldedBuildContext, expr.clone()).unwrap();
     let str_res = match str_expr.eval(ctx, tidb_chunk::row::Row::empty()).unwrap() {
         Datum::String(v) => v.as_utf8().expect("utf8").to_owned(),
         other => panic!("str wrap: {other:?}"),
@@ -1587,7 +1582,9 @@ fn test_wrap_with_cast_as_types_classes_numeric_rows() {
 #[test]
 fn test_wrap_with_cast_as_types_classes_real_to_decimal_keeps_fraction() {
     let expr = const_typed(Datum::Real(123.555), real_ft());
-    let wrapped = crate::wrap_cast::wrap_with_cast_as_decimal(&crate::builtin::UnfoldedBuildContext, expr).unwrap();
+    let wrapped =
+        crate::wrap_cast::wrap_with_cast_as_decimal(&crate::builtin::UnfoldedBuildContext, expr)
+            .unwrap();
     let value = wrapped
         .eval(&WarningCtx::default(), tidb_chunk::row::Row::empty())
         .unwrap();
@@ -1612,7 +1609,8 @@ fn test_wrap_with_cast_as_types_classes_enum_row() {
         Datum::Enum(MysqlEnum::new("a", 123), Collation::Utf8Mb4Bin),
         enum_type,
     );
-    let wrapped = wrap_with_cast_as_int(&crate::builtin::UnfoldedBuildContext, enum_value, None).unwrap();
+    let wrapped =
+        wrap_with_cast_as_int(&crate::builtin::UnfoldedBuildContext, enum_value, None).unwrap();
     assert_eq!(
         wrapped
             .eval(&WarningCtx::default(), tidb_chunk::row::Row::empty())
@@ -1639,7 +1637,14 @@ fn test_wrap_with_cast_as_string_binary_literal_warns_invalid_utf8() {
     );
     let target = FieldType::new(C::VarString);
     let ctx = WarningCtx::default();
-    let wrapped = crate::builtin_cast::build_cast_function_with_check(&crate::builtin::UnfoldedBuildContext, invalid, target, false, false).unwrap();
+    let wrapped = crate::builtin_cast::build_cast_function_with_check(
+        &crate::builtin::UnfoldedBuildContext,
+        invalid,
+        target,
+        false,
+        false,
+    )
+    .unwrap();
     let out = wrapped
         .eval(&ctx, tidb_chunk::row::Row::empty())
         .expect("CAST AS CHAR warns rather than errors");
@@ -1653,9 +1658,14 @@ fn test_wrap_with_cast_as_string_binary_literal_warns_invalid_utf8() {
         source,
     );
     let ctx = WarningCtx::default();
-    let wrapped =
-        crate::builtin_cast::build_cast_function_with_check(&crate::builtin::UnfoldedBuildContext, valid, FieldType::new(C::VarString), false, false)
-            .unwrap();
+    let wrapped = crate::builtin_cast::build_cast_function_with_check(
+        &crate::builtin::UnfoldedBuildContext,
+        valid,
+        FieldType::new(C::VarString),
+        false,
+        false,
+    )
+    .unwrap();
     let out = wrapped
         .eval(&ctx, tidb_chunk::row::Row::empty())
         .expect("valid binary string");
@@ -1704,7 +1714,9 @@ fn test_wrap_with_cast_as_types_classes_unsigned_extras() {
     let unsigned = |v: u64| const_typed(Datum::UInt(v), unsigned_col_ft.clone());
 
     // Unsigned int as string prints the plain magnitude.
-    let str_expr = wrap_with_cast_as_string(&crate::builtin::UnfoldedBuildContext, unsigned(u64::MAX)).unwrap();
+    let str_expr =
+        wrap_with_cast_as_string(&crate::builtin::UnfoldedBuildContext, unsigned(u64::MAX))
+            .unwrap();
     assert_eq!(
         str_expr
             .eval(&ctx, tidb_chunk::row::Row::empty())
@@ -1712,7 +1724,8 @@ fn test_wrap_with_cast_as_types_classes_unsigned_extras() {
             .label(),
         "STR:18446744073709551615"
     );
-    let str_expr = wrap_with_cast_as_string(&crate::builtin::UnfoldedBuildContext, unsigned(1234)).unwrap();
+    let str_expr =
+        wrap_with_cast_as_string(&crate::builtin::UnfoldedBuildContext, unsigned(1234)).unwrap();
     assert_eq!(
         str_expr
             .eval(&ctx, tidb_chunk::row::Row::empty())
@@ -1722,7 +1735,8 @@ fn test_wrap_with_cast_as_types_classes_unsigned_extras() {
     );
 
     // Unsigned int as decimal keeps the full range.
-    let dec_expr = wrap_with_cast_as_decimal(&crate::builtin::UnfoldedBuildContext, unsigned(1234)).unwrap();
+    let dec_expr =
+        wrap_with_cast_as_decimal(&crate::builtin::UnfoldedBuildContext, unsigned(1234)).unwrap();
     assert_eq!(
         dec_expr.eval(&ctx, tidb_chunk::row::Row::empty()).unwrap(),
         Datum::Decimal(Decimal::from_int(1234))
@@ -1738,7 +1752,12 @@ fn test_wrap_with_cast_as_types_classes_uint_as_time() {
     unsigned_col_ft.add_flags(FieldTypeFlags::UNSIGNED);
     unsigned_col_ft.set_flen(20);
     let expr = const_typed(Datum::UInt(20201010101010), unsigned_col_ft);
-    let wrapped = wrap_with_cast_as_time(&crate::builtin::UnfoldedBuildContext, expr, FieldType::new(C::Datetime)).unwrap();
+    let wrapped = wrap_with_cast_as_time(
+        &crate::builtin::UnfoldedBuildContext,
+        expr,
+        FieldType::new(C::Datetime),
+    )
+    .unwrap();
     match wrapped.eval(&ctx, tidb_chunk::row::Row::empty()).unwrap() {
         Datum::Time(time) => {
             assert_eq!(time.kind(), TimeType::DateTime);
@@ -1798,7 +1817,9 @@ fn test_wrap_with_cast_as_time() {
         ),
     ];
     for (expr, target, want) in cases {
-        let wrapped = wrap_with_cast_as_time(&crate::builtin::UnfoldedBuildContext, expr, target.clone()).unwrap();
+        let wrapped =
+            wrap_with_cast_as_time(&crate::builtin::UnfoldedBuildContext, expr, target.clone())
+                .unwrap();
         match wrapped.eval(&ctx, tidb_chunk::row::Row::empty()).unwrap() {
             Datum::Time(time) => {
                 assert_eq!(time.kind(), want.kind(), "target {:?}", target.code());
@@ -1858,7 +1879,8 @@ fn test_wrap_with_cast_as_duration() {
         ),
     ];
     for (expr, expect) in cases {
-        let wrapped = wrap_with_cast_as_duration(&crate::builtin::UnfoldedBuildContext, expr).unwrap();
+        let wrapped =
+            wrap_with_cast_as_duration(&crate::builtin::UnfoldedBuildContext, expr).unwrap();
         match wrapped.eval(&ctx, tidb_chunk::row::Row::empty()).unwrap() {
             Datum::Duration(got) => {
                 assert_eq!(norm_dur(&got.to_string()), norm_dur(&expect.to_string()))
@@ -1919,7 +1941,8 @@ fn test_wrap_with_cast_as_string() {
     ] {
         let ctx = WarningCtx::default();
         let expr = const_typed(datum.clone(), int_ft_collation_bin(code));
-        let wrapped = wrap_with_cast_as_string(&crate::builtin::UnfoldedBuildContext, expr).unwrap();
+        let wrapped =
+            wrap_with_cast_as_string(&crate::builtin::UnfoldedBuildContext, expr).unwrap();
         let out = wrapped.eval(&ctx, tidb_chunk::row::Row::empty()).unwrap();
         assert_eq!(text(&out), want, "{datum:?}");
     }
@@ -1930,7 +1953,8 @@ fn test_wrap_with_cast_as_string() {
         Datum::Enum(MysqlEnum::new("a", 0), Collation::Utf8Mb4Bin),
         FieldType::new(C::Enum),
     );
-    let wrapped = wrap_with_cast_as_string(&crate::builtin::UnfoldedBuildContext, enum_expr).unwrap();
+    let wrapped =
+        wrap_with_cast_as_string(&crate::builtin::UnfoldedBuildContext, enum_expr).unwrap();
     if let Expression::ScalarFunction(sf) = &wrapped {
         assert_ne!(sf.func_name.lowercase(), "to_binary");
     }
@@ -1954,7 +1978,8 @@ fn test_wrap_with_cast_as_json_passes_json_columns_through() {
         .unwrap()
         .set_flag(FieldTypeFlags::NOT_NULL);
     let original = Expression::Column(json_col.clone());
-    let wrapped = wrap_with_cast_as_json(&crate::builtin::UnfoldedBuildContext, original.clone()).unwrap();
+    let wrapped =
+        wrap_with_cast_as_json(&crate::builtin::UnfoldedBuildContext, original.clone()).unwrap();
     match wrapped {
         Expression::Column(col) => assert_eq!(col.unique_id, json_col.unique_id),
         other => panic!("expected pass-through column, got {other:?}"),
@@ -2134,8 +2159,11 @@ fn test_cast_const_as_decimal_field_type() {
         "complete Go TestCastConstAsDecimalFieldType table"
     );
     for (index, (input, want_flen, want_decimal)) in cases.into_iter().enumerate() {
-        let wrapped = crate::wrap_cast::wrap_with_cast_as_decimal(&crate::builtin::UnfoldedBuildContext, input)
-            .expect("constant decimal wrapper builds");
+        let wrapped = crate::wrap_cast::wrap_with_cast_as_decimal(
+            &crate::builtin::UnfoldedBuildContext,
+            input,
+        )
+        .expect("constant decimal wrapper builds");
         let result_type = wrapped.static_type().expect("wrapper result type");
         assert_eq!(result_type.flen(), want_flen, "case {index} flen");
         assert_eq!(result_type.decimal(), want_decimal, "case {index} decimal");
@@ -2284,8 +2312,14 @@ fn test_cast_as_char_field_type() {
         target.set_flen(-1);
         target.set_charset_name("utf8mb4");
         target.set_collation_name("utf8mb4_bin");
-        let wrapped = crate::builtin_cast::build_cast_function_with_check(&crate::builtin::UnfoldedBuildContext, input, target, false, false)
-            .expect("cast-as-char wrapper builds");
+        let wrapped = crate::builtin_cast::build_cast_function_with_check(
+            &crate::builtin::UnfoldedBuildContext,
+            input,
+            target,
+            false,
+            false,
+        )
+        .expect("cast-as-char wrapper builds");
         assert_eq!(
             wrapped.static_type().expect("wrapper result type").flen(),
             want_flen,
@@ -2302,9 +2336,16 @@ fn test_cast_string_as_decimal_sig_with_unsigned_flag_in_union() {
     target.set_decimal(0);
     target.add_flags(FieldTypeFlags::UNSIGNED);
     for (text, want) in [("1", "1"), ("-1", "0")] {
-        let source = const_typed(Datum::new_string_datum(text.to_owned()), source_type.clone());
-        let wrapped = crate::wrap_cast::build_cast_function_4_union(&crate::builtin::UnfoldedBuildContext, source, target.clone())
-            .expect("string UNION decimal cast builds");
+        let source = const_typed(
+            Datum::new_string_datum(text.to_owned()),
+            source_type.clone(),
+        );
+        let wrapped = crate::wrap_cast::build_cast_function_4_union(
+            &crate::builtin::UnfoldedBuildContext,
+            source,
+            target.clone(),
+        )
+        .expect("string UNION decimal cast builds");
         let ctx = WarningCtx::default();
         assert_eq!(
             wrapped.eval(&ctx, tidb_chunk::row::Row::empty()).unwrap(),
@@ -2332,7 +2373,10 @@ fn json_numeric_batch_arithmetic_uses_json_source_not_serialized_document() {
             "bitand",
             uint_ft(),
             vec![arg, const_typed(Datum::Int(3), int_ft())],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         let result = function.eval(&ctx, tidb_chunk::row::Row::empty()).unwrap();
         assert_eq!(text(&result), expected.to_string(), "{input}");
         assert!(ctx.0.borrow().is_empty(), "{:?}", ctx.0.borrow());
@@ -2351,7 +2395,10 @@ fn json_numeric_batch_scalar_and_vector_casts_share_warnings_and_nulls() {
         let field = FieldType::new(C::Json);
         let mut col = Column::new(1, field.clone());
         col.index = 0;
-        let expression = Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(Expression::Column(col), target));
+        let expression = Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(
+            Expression::Column(col),
+            target,
+        ));
         let mut input = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[field], 2);
         input.append_datum(0, &Datum::Json(BinaryJSON::parse("\"3.5tail\"").unwrap()));
         input.append_null(0);
@@ -2371,10 +2418,7 @@ fn json_numeric_batch_scalar_and_vector_casts_share_warnings_and_nulls() {
             assert_eq!(text(&values[1]), expected, "{name}/{vectorized}");
             let warnings = ctx.0.borrow();
             assert_eq!(warnings.len(), 1, "{name}/{vectorized}: {warnings:?}");
-            assert_eq!(
-                warnings[0].0,
-                if name == "decimal" { 1265 } else { 1292 }
-            );
+            assert_eq!(warnings[0].0, if name == "decimal" { 1265 } else { 1292 });
         }
     }
 }

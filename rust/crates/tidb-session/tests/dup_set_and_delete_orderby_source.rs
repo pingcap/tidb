@@ -8,7 +8,9 @@ use tidb_session::Session;
 use crate::support::integer_rows as rows;
 
 fn setup(session: &mut Session) {
-    session.run("create table t (a int primary key, b int)").unwrap();
+    session
+        .run("create table t (a int primary key, b int)")
+        .unwrap();
     session.run("insert into t values (1, 1)").unwrap();
 }
 
@@ -17,7 +19,10 @@ fn duplicate_set_last_win_and_order_by_without_limit() {
     // Duplicate SET: last wins, no 1110 (TiDB accepts).
     let mut session = Session::new();
     setup(&mut session);
-    let changed = match session.run("update t set b = 5, b = 6 where a = 1").unwrap() {
+    let changed = match session
+        .run("update t set b = 5, b = 6 where a = 1")
+        .unwrap()
+    {
         tidb_session::StmtResult::Affected(count) => count,
         other => panic!("expected affected, got {other:?}"),
     };

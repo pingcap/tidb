@@ -11,7 +11,9 @@ fn setup(session: &mut Session) {
     session.run("create table u (a int primary key)").unwrap();
     session.run("create table s (grp int, x int)").unwrap();
     session.run("insert into u values (1), (2)").unwrap();
-    session.run("insert into s values (1, 10), (1, 10), (2, 20)").unwrap();
+    session
+        .run("insert into s values (1, 10), (1, 10), (2, 20)")
+        .unwrap();
 }
 
 #[test]
@@ -20,11 +22,17 @@ fn correlated_in_and_not_in() {
     setup(&mut session);
 
     assert_eq!(
-        rows(&mut session, "select a from u where a in (select grp from s) order by a"),
+        rows(
+            &mut session,
+            "select a from u where a in (select grp from s) order by a"
+        ),
         "i:1;i:2"
     );
     assert_eq!(
-        rows(&mut session, "select a from u where a not in (select grp from s) order by a"),
+        rows(
+            &mut session,
+            "select a from u where a not in (select grp from s) order by a"
+        ),
         ""
     );
 }

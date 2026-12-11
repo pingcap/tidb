@@ -14,7 +14,9 @@ fn setup(session: &mut Session) {
         )
         .unwrap();
     session.run("insert into p values (1), (2)").unwrap();
-    session.run("insert into c values (1, 1), (2, 1), (3, 2)").unwrap();
+    session
+        .run("insert into c values (1, 1), (2, 1), (3, 2)")
+        .unwrap();
 }
 
 #[test]
@@ -25,5 +27,8 @@ fn parent_delete_cascades_to_children() {
     session.run("delete from p where id = 1").unwrap();
 
     // Children 1 and 2 cascade away; child 3 (parent 2) survives.
-    assert_eq!(rows(&mut session, "select id, pid from c order by id"), "i:3|i:2");
+    assert_eq!(
+        rows(&mut session, "select id, pid from c order by id"),
+        "i:3|i:2"
+    );
 }

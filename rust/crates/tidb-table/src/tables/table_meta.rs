@@ -25,11 +25,11 @@
 //! operations that read and write these -- encode, decode, index maintenance,
 //! scan -- stay in the parent module.
 
-use tidb_datatype::UNSPECIFIED_LENGTH;
-use tidb_tablecodec::table_key::RecordHandle;
-use tidb_datatype::{ConversionFlags, Datum, FieldType, SessionTimeZone};
 use tidb_charset::Charset;
 use tidb_charset::Collation;
+use tidb_datatype::UNSPECIFIED_LENGTH;
+use tidb_datatype::{ConversionFlags, Datum, FieldType, SessionTimeZone};
+use tidb_tablecodec::table_key::RecordHandle;
 
 /// The statement-owned facts needed while stored row bytes become Datums.
 ///
@@ -82,7 +82,6 @@ impl PreparedPointGetDecodeContext {
 }
 
 impl RowDecodeContext {
-
     /// A SELECT/read-operator context. Go's SELECT arm always tolerates a
     /// zero-in-date and treats truncation as a warning.
     #[must_use]
@@ -184,7 +183,6 @@ impl RowDecodeContext {
     pub fn expression(&self) -> &dyn tidb_tblctx::MutateContext {
         self.expression.as_ref()
     }
-
 }
 
 /// Go `kv.Handle`: the row identifier a record key encodes.
@@ -429,7 +427,9 @@ impl crate::column::Column {
         )
         .and_then(|converted| match converted.error {
             None => Ok(converted.value),
-            Some(error) => Err(tidb_datatype::DatumValueError::Comparison(error.message().to_owned())),
+            Some(error) => Err(tidb_datatype::DatumValueError::Comparison(
+                error.message().to_owned(),
+            )),
         })
     }
 
@@ -518,5 +518,3 @@ fn go_json_string_round_trip(value: Datum) -> Datum {
         other => other,
     }
 }
-
-

@@ -21,11 +21,13 @@ mod advisory_get_lock_integration_source;
 mod aggregation_arithmetic_cast_source;
 mod benchmark_source;
 mod binary_string_signature;
+mod builtin_convert_charset_source;
 mod builtin_info_json_math_source;
 mod builtin_math_misc_op_source;
 mod builtin_string_time_source;
 mod builtin_time_calendars_source;
 mod builtin_vectorized_time_infra_source;
+mod cast_class_source;
 mod collation_compare;
 mod compare;
 mod compare_control_source;
@@ -33,7 +35,6 @@ mod compare_time_builtin_rows_source;
 mod constant_test_go_tables_source;
 mod context_override_values_source;
 mod control;
-mod builtin_convert_charset_source;
 mod convert_using_signature_source;
 mod crypto_encryption_source;
 mod datetime;
@@ -41,14 +42,12 @@ mod etint_argument;
 mod etstring_argument;
 mod evaluator_binop;
 mod evaluator_go_tables_source;
-mod expression_null_const_source;
 mod expr_to_pb_push_down_source;
 mod expr_to_pb_source;
-pub(crate) mod pb_code_matrix_source;
+mod expression_null_const_source;
 mod expression_with_null_source;
 mod filter_extract_dnf_source;
 mod find_in_set_lookup_source;
-mod cast_class_source;
 mod function_class_source;
 mod function_traits_source;
 mod go_arithmetic_values;
@@ -58,19 +57,20 @@ mod go_time_values;
 mod hash_group_key_codec_matrix_source;
 mod helper_current_timestamp_source;
 mod ilike_info_cast_source;
-mod info_metadata_source;
 mod in_func_decimal_collation_source;
+mod info_metadata_source;
 mod json_merge_patch_integration_source;
 mod math;
 mod operand_dispatch;
+pub(crate) mod pb_code_matrix_source;
 mod regexp_like;
 mod regexp_vec_cache_source;
 mod scalar_function_semantics_source;
 mod setvar_getvar_values_getparam_source;
 mod timestamp_weight_string_class_source;
 mod util_filter_condition_source;
-mod vectorizable_and_chunk_eval_source;
 mod vector_float32_class_kernels_source;
+mod vectorizable_and_chunk_eval_source;
 
 /// The type Go `datumsToConstants` (`evaluator_test.go:79`) gives a datum
 /// through `kindToFieldType` (`:33`). It starts as Go's zero `FieldType` --
@@ -134,9 +134,13 @@ pub(crate) fn from_unixtime(vals: &[Datum], cols: &dyn Columns) -> Result<Datum,
     if let Datum::Int(_) = &vals[0] {
         let mut tp = kind_to_field_type(&vals[0]);
         tp.set_decimal(0);
-        args[0] = crate::expression::Expression::Constant(crate::constant::Constant::new(vals[0].clone(), tp));
+        args[0] = crate::expression::Expression::Constant(crate::constant::Constant::new(
+            vals[0].clone(),
+            tp,
+        ));
     }
-    eval_builtin_func_over("from_unixtime", args, cols).expect("the class accepts the argument count")
+    eval_builtin_func_over("from_unixtime", args, cols)
+        .expect("the class accepts the argument count")
 }
 
 /// The door Go's builtin tests use: `funcs[name].getFunction(ctx,
@@ -175,7 +179,11 @@ pub(crate) fn eval_builtin_func_over(
 }
 
 /// [`eval_builtin_func`] for an argument count the class accepts.
-pub(crate) fn builtin_in(name: &str, vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn builtin_in(
+    name: &str,
+    vals: &[Datum],
+    cols: &dyn Columns,
+) -> Result<Datum, EvalError> {
     eval_builtin_func(name, vals, cols).expect("the class accepts the argument count")
 }
 
@@ -375,10 +383,13 @@ fn ord_source_vectors_preserve_utf8_and_binary_bytes() {
         Datum::Int(0xe4)
     );
     assert_eq!(
-        builtin("ord", &[Datum::new_collation_string_datum(
-            vec![0xe4, 0xbd, 0xa0],
-            tidb_charset::Collation::Binary,
-        )])
+        builtin(
+            "ord",
+            &[Datum::new_collation_string_datum(
+                vec![0xe4, 0xbd, 0xa0],
+                tidb_charset::Collation::Binary,
+            )]
+        )
         .unwrap(),
         Datum::Int(0xe4)
     );
@@ -1183,22 +1194,35 @@ fn strcmp_source_vectors_preserve_coercion_and_nulls() {
         assert_eq!(e(expr), want, "{expr}");
     }
     assert_eq!(
-        builtin("strcmp", &[Datum::new_bytes_datum(vec![0xff]), Datum::new_bytes_datum(vec![0x00]),]).unwrap(),
+        builtin(
+            "strcmp",
+            &[
+                Datum::new_bytes_datum(vec![0xff]),
+                Datum::new_bytes_datum(vec![0x00]),
+            ]
+        )
+        .unwrap(),
         Datum::Int(1)
     );
     assert_eq!(
-        builtin("strcmp", &[
-            Datum::new_bytes_datum(b"a".to_vec()),
-            Datum::new_bytes_datum(b"a ".to_vec()),
-        ])
+        builtin(
+            "strcmp",
+            &[
+                Datum::new_bytes_datum(b"a".to_vec()),
+                Datum::new_bytes_datum(b"a ".to_vec()),
+            ]
+        )
         .unwrap(),
         Datum::Int(-1)
     );
     assert_eq!(
-        builtin("strcmp", &[
-            Datum::new_string_datum("a ".to_string()),
-            Datum::new_bytes_datum(b"a".to_vec()),
-        ])
+        builtin(
+            "strcmp",
+            &[
+                Datum::new_string_datum("a ".to_string()),
+                Datum::new_bytes_datum(b"a".to_vec()),
+            ]
+        )
         .unwrap(),
         Datum::Int(1)
     );
@@ -1463,7 +1487,12 @@ fn trim_source_vectors_preserve_direction_and_whole_remstr() {
     let repeated = b"aba".repeat(43);
     let value = [repeated.as_slice(), b"ba\xffab", &repeated].concat();
     assert_eq!(
-        string_fn::trim_value(Some(value), Some(b"aba".to_vec()), TrimDirection::Both, true),
+        string_fn::trim_value(
+            Some(value),
+            Some(b"aba".to_vec()),
+            TrimDirection::Both,
+            true
+        ),
         Datum::new_bytes_datum(b"ba\xffab")
     );
     assert_eq!(
@@ -1601,9 +1630,8 @@ fn scalar_slices_retain_wide_binary_results_and_use_the_return_collation() {
     chunk.append_null(0);
     chunk.make_ref(0, 1);
 
-    let binary_string = |bytes: &[u8]| {
-        Datum::new_collation_string_datum(bytes, tidb_charset::Collation::Binary)
-    };
+    let binary_string =
+        |bytes: &[u8]| Datum::new_collation_string_datum(bytes, tidb_charset::Collation::Binary);
     for (name, tail, expected) in [
         ("left", vec![integer(2)], binary_string(b"\xff\x80")),
         ("right", vec![integer(2)], binary_string(b"z\xff")),
@@ -1645,7 +1673,11 @@ fn scalar_slices_retain_wide_binary_results_and_use_the_return_collation() {
             vec![integer(width as i64)],
             input.len() - width..input.len(),
         ),
-        ("substring", vec![integer(2), integer(width as i64)], 1..1 + width),
+        (
+            "substring",
+            vec![integer(2), integer(width as i64)],
+            1..1 + width,
+        ),
         ("substring_index", vec![delimiter, integer(2)], 0..3 + width),
     ] {
         let mut args = vec![column.clone()];
@@ -1654,7 +1686,11 @@ fn scalar_slices_retain_wide_binary_results_and_use_the_return_collation() {
             crate::new_function::new_function_base(&crate::NoColumns, name, field.clone(), args)
                 .unwrap();
         let result = expr.eval(&crate::NoColumns, chunk.get_row(0)).unwrap();
-        assert_eq!(result.go_bytes().as_ptr(), base.wrapping_add(range.start), "{name}");
+        assert_eq!(
+            result.go_bytes().as_ptr(),
+            base.wrapping_add(range.start),
+            "{name}"
+        );
         snapshots.push((result, range));
     }
     chunk.reset();
@@ -1686,7 +1722,11 @@ fn concat_source_vectors_preserve_scalar_and_binary_coercion() {
         assert_eq!(e(expr), want, "{expr}");
     }
     assert_eq!(
-        string_fn::concat(&[Datum::new_bytes_datum(vec![0xff]), Datum::new_string_datum("a")]).unwrap(),
+        string_fn::concat(&[
+            Datum::new_bytes_datum(vec![0xff]),
+            Datum::new_string_datum("a")
+        ])
+        .unwrap(),
         Datum::new_string_datum(vec![0xff, b'a'])
     );
     assert!(string_fn::concat(&[]).is_err());
@@ -2485,7 +2525,8 @@ fn weight_string_and_load_file_source_vectors() {
     let SelectField::Expr { expr, .. } = &select.fields[0] else {
         panic!("no expr")
     };
-    let rewritten = crate::column_resolver::rewrite_expr_resolved(expr, &GeneralCi).expect("rewrite");
+    let rewritten =
+        crate::column_resolver::rewrite_expr_resolved(expr, &GeneralCi).expect("rewrite");
     let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
     chunk.set_num_virtual_rows(1);
     assert_eq!(
@@ -2693,9 +2734,20 @@ fn test_soundex() {
     // A Latin-1 string is classified byte by byte with MySQL 8.0.46's latin1
     // table (strings/ctype-latin1.cc). A letter is kept as it is and has
     // code '0'; any other byte is skipped, so "abc" gives A120.
-    let latin1_letter = |b: u8| matches!(b, 0x83 | 0x8A | 0x8C | 0x8E | 0x9A | 0x9C | 0x9E | 0x9F) || (b >= 0xC0 && b != 0xD7 && b != 0xF7);
+    let latin1_letter = |b: u8| {
+        matches!(b, 0x83 | 0x8A | 0x8C | 0x8E | 0x9A | 0x9C | 0x9E | 0x9F)
+            || (b >= 0xC0 && b != 0xD7 && b != 0xF7)
+    };
     for b in 0x80..=0xFFu8 {
-        let expect = if latin1_letter(b) { vec![b, b'1', b'2', b'0'] } else { b"A120".to_vec() };
-        assert_eq!(soundex(&[b, b'a', b'b', b'c'], SoundexMode::Latin1), expect, "latin1 byte {b:#x}");
+        let expect = if latin1_letter(b) {
+            vec![b, b'1', b'2', b'0']
+        } else {
+            b"A120".to_vec()
+        };
+        assert_eq!(
+            soundex(&[b, b'a', b'b', b'c'], SoundexMode::Latin1),
+            expect,
+            "latin1 byte {b:#x}"
+        );
     }
 }

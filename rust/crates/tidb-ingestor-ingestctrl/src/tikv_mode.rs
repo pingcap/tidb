@@ -40,17 +40,25 @@ impl Switcher {
     /// Go `switchTiKVMode`. A store that misses the switch is fine, since it
     /// is run periodically, so failures are only logged.
     fn switch_tikv_mode(&self, ctx: &Context, mode: sst::SwitchMode, ranges: &[sst::Range]) {
-        let mode_field = || tidb_log::Field::new("mode", tidb_log::Value::Str(mode.as_str_name().to_owned()));
+        let mode_field =
+            || tidb_log::Field::new("mode", tidb_log::Value::Str(mode.as_str_name().to_owned()));
         tidb_log::info("switch tikv mode", &[mode_field()]);
         let _ = for_all_stores(ctx, self.client.as_ref(), STORE_STATE_OFFLINE, &|address| {
-            let request = sst::SwitchModeRequest { mode: mode as i32, ranges: ranges.to_vec() };
+            let request = sst::SwitchModeRequest {
+                mode: mode as i32,
+                ranges: ranges.to_vec(),
+            };
             let result = self.client.switch_mode(address, request);
             let tikv = tidb_log::Field::new("tikv", tidb_log::Value::Str(address.to_owned()));
             match &result {
                 Ok(()) => tidb_log::info("switch mode completed", &[mode_field(), tikv]),
                 Err(e) => tidb_log::warn(
                     "switch mode failed",
-                    &[mode_field(), tikv, tidb_log::Field::new("error", tidb_log::Value::Str(e.to_string()))],
+                    &[
+                        mode_field(),
+                        tikv,
+                        tidb_log::Field::new("error", tidb_log::Value::Str(e.to_string())),
+                    ],
                 ),
             }
             result
@@ -93,7 +101,9 @@ pub fn for_all_stores(
             .collect();
         let mut first = Ok(());
         for handle in handles {
-            let result = handle.join().unwrap_or_else(|_| Err(crate::Error::Other("switch mode panicked".into())));
+            let result = handle
+                .join()
+                .unwrap_or_else(|_| Err(crate::Error::Other("switch mode panicked".into())));
             if first.is_ok() {
                 first = result;
             }
@@ -119,7 +129,8 @@ pub fn switch_mode_periodically(
         while !ctx.sleep(interval) {
             switcher.to_import_mode(&ctx, &ranges);
         }
-        let (recover_ctx, _cancel) = Context::with_timeout(&Context::background(), Duration::from_secs(5));
+        let (recover_ctx, _cancel) =
+            Context::with_timeout(&Context::background(), Duration::from_secs(5));
         switcher.to_normal_mode(&recover_ctx, &ranges);
     })
 }
@@ -142,7 +153,11 @@ mod tests {
         fn write(&self, _: u64, _: Vec<sst::WriteRequest>) -> crate::Result<sst::WriteResponse> {
             unreachable!()
         }
-        fn multi_ingest(&self, _: u64, _: sst::MultiIngestRequest) -> crate::Result<sst::IngestResponse> {
+        fn multi_ingest(
+            &self,
+            _: u64,
+            _: sst::MultiIngestRequest,
+        ) -> crate::Result<sst::IngestResponse> {
             unreachable!()
         }
         fn ingest(&self, _: u64, _: sst::IngestRequest) -> crate::Result<sst::IngestResponse> {
@@ -163,10 +178,18 @@ mod tests {
             key.to_vec()
         }
         fn get_stores(&self) -> crate::Result<Vec<(String, i64)>> {
-            Ok(vec![("up:20160".into(), 0), ("offline:20160".into(), 1), ("tombstone:20160".into(), 2)])
+            Ok(vec![
+                ("up:20160".into(), 0),
+                ("offline:20160".into(), 1),
+                ("tombstone:20160".into(), 2),
+            ])
         }
         fn switch_mode(&self, address: &str, request: sst::SwitchModeRequest) -> crate::Result<()> {
-            self.switched.lock().unwrap().push((address.to_owned(), request.mode, request.ranges.len()));
+            self.switched.lock().unwrap().push((
+                address.to_owned(),
+                request.mode,
+                request.ranges.len(),
+            ));
             if address.starts_with("offline") {
                 return Err(crate::Error::Other("unreachable store".into()));
             }
@@ -191,7 +214,13 @@ mod tests {
         let client = Arc::new(Stores::default());
         let switcher = new_tikv_mode_switcher(client.clone());
         switcher.to_import_mode(&Context::background(), &[]);
-        switcher.to_normal_mode(&Context::background(), &[sst::Range { start: b"a".to_vec(), end: b"b".to_vec() }]);
+        switcher.to_normal_mode(
+            &Context::background(),
+            &[sst::Range {
+                start: b"a".to_vec(),
+                end: b"b".to_vec(),
+            }],
+        );
         let mut got = client.switched.lock().unwrap().clone();
         got.sort();
         assert_eq!(

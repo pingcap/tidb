@@ -342,7 +342,10 @@ pub(crate) fn linux_virtual_memory(
     Ok(VirtualMemory {
         total,
         available,
-        used: total.wrapping_sub(free).wrapping_sub(buffers).wrapping_sub(cached),
+        used: total
+            .wrapping_sub(free)
+            .wrapping_sub(buffers)
+            .wrapping_sub(cached),
     })
 }
 

@@ -22,7 +22,10 @@ fn self_referencing_check_blocks_every_value() {
     setup(&mut session);
 
     // NULL passes (CHECK UNKNOWN = pass).
-    assert_eq!(try_sql(&mut session, "insert into t values (null)"), "affected 1");
+    assert_eq!(
+        try_sql(&mut session, "insert into t values (null)"),
+        "affected 1"
+    );
 
     // Every value >= 0 violates `a < a * 0` (i.e. `a < 0`); -1 would pass.
     for value in ["0", "1", "5"] {

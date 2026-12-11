@@ -14,24 +14,23 @@
 
 //! Index-key and index-value half of Go `pkg/tablecodec/tablecodec.go`.
 
-use std::collections::{BTreeMap, HashSet};
 use std::borrow::{Borrow, Cow};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use tidb_datatype::{
-    is_bin_collation, Datum, FieldType, FieldTypeCode, SessionTimeZone, StringDatum, UNSPECIFIED_LENGTH,
+    is_bin_collation, Datum, FieldType, FieldTypeCode, SessionTimeZone, StringDatum,
+    UNSPECIFIED_LENGTH,
 };
 use tidb_kv::{CommonHandle, Handle, IntHandle, PartitionHandle};
 
-use crate::table_row::{decode_column_value, TableRowError};
 use crate::table_key::{append_index_key_prefix, encode_index_seek_key};
-use crate::table_key::{
-    MAX_OLD_ENCODE_VALUE_LEN, TEMP_INDEX_PREFIX, UNCOMMITTED_INDEX_KV_FLAG,
-};
+use crate::table_key::{MAX_OLD_ENCODE_VALUE_LEN, TEMP_INDEX_PREFIX, UNCOMMITTED_INDEX_KV_FLAG};
+use crate::table_row::{decode_column_value, TableRowError};
 use tidb_codec::{
     cut_one, decode_int, decode_one, encode_bytes, encode_int, encode_uvarint, encode_varint,
-    encoded_bytes_len, skip_bytes, split_cut_bytes,
-    CodecError, Encoder, BYTES_FLAG, INT_FLAG, UVARINT_FLAG, VARINT_FLAG,
+    encoded_bytes_len, skip_bytes, split_cut_bytes, CodecError, Encoder, BYTES_FLAG, INT_FLAG,
+    UVARINT_FLAG, VARINT_FLAG,
 };
 use tidb_rowcodec::{
     decode_raw_uint, decode_row_to_old_bytes, decode_row_to_old_bytes_in_order,
@@ -241,9 +240,13 @@ pub fn decode_index_values_from_columns(
     key: &[u8],
     value: &[u8],
 ) -> Result<Vec<Datum>, TableIndexError> {
-    map_index_values(use_new_collation, columns, key, value, |encoded, field_type| {
-        Ok(decode_column_value(encoded, field_type, timezone)?)
-    })
+    map_index_values(
+        use_new_collation,
+        columns,
+        key,
+        value,
+        |encoded, field_type| Ok(decode_column_value(encoded, field_type, timezone)?),
+    )
 }
 
 /// Renders an index entry using column metadata in index key order.
@@ -255,14 +258,20 @@ pub fn render_index_values_from_columns(
     key: &[u8],
     value: &[u8],
 ) -> Result<Vec<Vec<u8>>, TableIndexError> {
-    map_index_values(use_new_collation, columns, key, value, |encoded, field_type| {
-        let datum = decode_column_value(encoded, field_type, timezone)?;
-        let mut rendered = datum.sql_bytes().unwrap_or_else(|_| encoded.to_vec());
-        if field_type.is_binary_string() || field_type.code() == FieldTypeCode::Bit {
-            rendered = format_non_ascii_printable_to_hex(&rendered);
-        }
-        Ok(rendered)
-    })
+    map_index_values(
+        use_new_collation,
+        columns,
+        key,
+        value,
+        |encoded, field_type| {
+            let datum = decode_column_value(encoded, field_type, timezone)?;
+            let mut rendered = datum.sql_bytes().unwrap_or_else(|_| encoded.to_vec());
+            if field_type.is_binary_string() || field_type.code() == FieldTypeCode::Bit {
+                rendered = format_non_ascii_printable_to_hex(&rendered);
+            }
+            Ok(rendered)
+        },
+    )
 }
 
 fn map_index_values<T>(
@@ -383,7 +392,10 @@ pub fn cut_index_key(key: &[u8], length: usize) -> Result<(Vec<Vec<u8>>, &[u8]),
 }
 
 /// Borrows the encoded index columns and the remaining handle suffix.
-pub fn cut_index_key_refs(key: &[u8], length: usize) -> Result<(Vec<&[u8]>, &[u8]), TableIndexError> {
+pub fn cut_index_key_refs(
+    key: &[u8],
+    length: usize,
+) -> Result<(Vec<&[u8]>, &[u8]), TableIndexError> {
     cut_index_key_with(key, length, length, std::convert::identity)
 }
 
@@ -655,7 +667,11 @@ fn split_index_value_ref(value: &[u8]) -> IndexValueSegmentsRef<'_> {
         };
     }
 
-    let header_len = if index_value_version(value) == 0 { 1 } else { 3 };
+    let header_len = if index_value_version(value) == 0 {
+        1
+    } else {
+        3
+    };
     split_extensible_index_value(value, header_len)
 }
 
@@ -736,7 +752,9 @@ pub fn index_kv_is_unique(value: &[u8]) -> bool {
     }
     let version = index_value_version(value);
     if version == 1 {
-        split_extensible_index_value(value, 3).common_handle.is_some()
+        split_extensible_index_value(value, 3)
+            .common_handle
+            .is_some()
     } else {
         let segments = split_extensible_index_value(value, 1);
         segments.int_handle.is_some() || segments.common_handle.is_some()
@@ -796,14 +814,22 @@ pub fn clone_datum_by_prefix_len(value: &Datum, length: i64, column_type: &Field
 }
 
 /// Borrows an unchanged value and copies only the indexed portion when cut.
-pub fn datum_with_prefix_len<'a>(value: &'a Datum, length: i64, column_type: &FieldType) -> Cow<'a, Datum> {
+pub fn datum_with_prefix_len<'a>(
+    value: &'a Datum,
+    length: i64,
+    column_type: &FieldType,
+) -> Cow<'a, Datum> {
     match datum_prefix_bound(value, length, column_type) {
         Some((end, by_bytes)) => Cow::Owned(copy_datum_prefix(value, end, by_bytes, column_type)),
         None => Cow::Borrowed(value),
     }
 }
 
-fn datum_prefix_bound(value: &Datum, length: i64, column_type: &FieldType) -> Option<(usize, bool)> {
+fn datum_prefix_bound(
+    value: &Datum,
+    length: i64,
+    column_type: &FieldType,
+) -> Option<(usize, bool)> {
     if length == UNSPECIFIED_LENGTH {
         return None;
     }
@@ -854,8 +880,10 @@ pub fn reach_prefix_len(value: &Datum, length: i64, column_type: &FieldType) -> 
     let length = usize::try_from(length).unwrap_or(usize::MAX);
     match column_type.charset_name() {
         "binary" | "ascii" => bytes.len() == length,
-        _ => bytes.len() <= length.saturating_mul(4)
-            && rune_prefix_end(bytes, length) == Some(bytes.len()),
+        _ => {
+            bytes.len() <= length.saturating_mul(4)
+                && rune_prefix_end(bytes, length) == Some(bytes.len())
+        }
     }
 }
 
@@ -958,18 +986,25 @@ pub fn encode_truncated_index_key_refs<'a>(
     let distinct = index.unique && indexed_values.clone().all(|value| !value.is_null());
     let suffix = handle.filter(|_| !distinct);
     let suffix_len = suffix.map_or(0, |handle| {
-        let partition_len = if index.global_index_version >= 1 { ID_LEN + 1 } else { 0 };
+        let partition_len = if index.global_index_version >= 1 {
+            ID_LEN + 1
+        } else {
+            0
+        };
         let handle_len = match inner_handle(handle) {
             Handle::Common(value) => value.encoded().len(),
             _ => ID_LEN + 1,
         };
         partition_len + handle_len
     });
-    let values_len = tidb_codec::pre_realloc_size_for_refs(indexed_values.clone(), true).unwrap_or(0);
+    let values_len =
+        tidb_codec::pre_realloc_size_for_refs(indexed_values.clone(), true).unwrap_or(0);
     let mut key = Vec::with_capacity(INDEX_VALUES_OFFSET + values_len + suffix_len);
     append_index_key_prefix(&mut key, physical_table_id, index.id);
     match timezone {
-        Some(timezone) => encoder.append_key_refs_in_timezone(timezone, &mut key, indexed_values)?,
+        Some(timezone) => {
+            encoder.append_key_refs_in_timezone(timezone, &mut key, indexed_values)?
+        }
         None => encoder.append_key_refs_in_timezone(&chrono::Utc, &mut key, indexed_values)?,
     }
     if let Some(handle) = suffix {
@@ -1429,7 +1464,9 @@ fn decode_restored_values_v5(
                     .ok_or(TableIndexError::Invalid("invalid restored padding"))
             };
             let cut = match results[index] {
-                Cow::Borrowed([BYTES_FLAG, encoded @ ..]) if field_type.code().is_type_varchar() => {
+                Cow::Borrowed([BYTES_FLAG, encoded @ ..])
+                    if field_type.code().is_type_varchar() =>
+                {
                     Some(encoded)
                 }
                 _ => None,
@@ -1438,7 +1475,8 @@ fn decode_restored_values_v5(
                 let (prefix, tail) = split_cut_bytes(encoded).map_err(TableRowError::Codec)?;
                 let padding = padding()?;
                 if padding != 0 {
-                    results[index] = Cow::Owned(encode_cut_bytes_with_spaces(prefix, tail, padding));
+                    results[index] =
+                        Cow::Owned(encode_cut_bytes_with_spaces(prefix, tail, padding));
                 }
                 continue;
             }
@@ -1483,7 +1521,14 @@ pub fn decode_index_kv(
     if value.len() <= MAX_OLD_ENCODE_VALUE_LEN && handle_status == HandleStatus::NotNeeded {
         return cut_index_key(key, columns_len).map(|(values, _)| values);
     }
-    let results = decode_index_kv_refs(use_new_collation, key, value, columns_len, handle_status, columns)?;
+    let results = decode_index_kv_refs(
+        use_new_collation,
+        key,
+        value,
+        columns_len,
+        handle_status,
+        columns,
+    )?;
     Ok(results.into_iter().map(Cow::into_owned).collect())
 }
 

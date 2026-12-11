@@ -34,7 +34,6 @@ pub use checker::Checker;
 pub use manager::{ExitSignal, Manager, MANUAL_SOURCE, MAX_WAIT_DURATION};
 pub use record::{null_time, QuarantineRecord, Record};
 
-
 /// Go `*rmclient.ResourceGroupsController`'s `GetResourceGroup`.
 pub trait ResourceGroupsController: Send + Sync {
     /// The group's meta, `None` when it does not exist.
@@ -64,7 +63,9 @@ pub trait SqlSession {
     fn get_sql_executor(&self) -> std::sync::Arc<dyn tidb_sqlexec::SqlExecutor>;
 
     /// Go `GetRestrictedSQLExecutor()`.
-    fn get_restricted_sql_executor(&self) -> std::sync::Arc<dyn tidb_sqlexec::RestrictedSqlExecutor>;
+    fn get_restricted_sql_executor(
+        &self,
+    ) -> std::sync::Arc<dyn tidb_sqlexec::RestrictedSqlExecutor>;
 }
 
 /// Go `util.SessionPool`: `body` runs on a session got from the pool, which
@@ -83,7 +84,11 @@ pub trait InfoCache: Send + Sync {
 
     /// Go `is.TableByName(ctx, schema, table)`'s meta, `None` when the
     /// table or the schema is missing.
-    fn table_by_name(&self, schema: &str, table: &str) -> Option<tidb_model::GoShared<tidb_model::TableInfo>>;
+    fn table_by_name(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Option<tidb_model::GoShared<tidb_model::TableInfo>>;
 }
 
 /// Go `ddl.DDL.OwnerManager().IsOwner()`.

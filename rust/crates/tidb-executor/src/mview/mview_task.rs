@@ -22,17 +22,17 @@
 //! running statement and every later one on that session until the task
 //! drops them -- the same reach a canceled context has.
 
-use super::mview_refresh::MviewRefreshExec as _;
 use super::mlog_purge::MlogPurgeExec as _;
-use super::mview_compare::MviewCompareExec as _;
 use super::mv_refresh_observability::MvRefreshObservabilityExec as _;
+use super::mview_compare::MviewCompareExec as _;
+use super::mview_refresh::MviewRefreshExec as _;
 use super::mview_show::MviewShowExec as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::sessionctx::StmtOutput;
 use tidb_ast::{CancelMaterializedViewJobStmt, CancelMaterializedViewJobType};
 use tidb_driver_error::DriverError;
-use crate::sessionctx::StmtOutput;
 use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 
@@ -46,7 +46,6 @@ const MV_TASK_HIST_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// Go master `errMVTaskCanceledManually`.
 pub const ERR_MV_TASK_CANCELED_MANUALLY: &str = "materialized view task canceled manually";
-
 
 /// Go master `getMVTaskMonitorPollInterval` / `getMVTaskHistHeartbeatInterval`:
 /// the interval, or the failpoint's milliseconds.
@@ -86,7 +85,11 @@ impl MvTaskCancelController {
     /// Go master `newMVTaskCancelController(parent)`.
     pub fn new(parent: &tidb_gocontext::Context) -> Self {
         let (ctx, cancel) = tidb_gocontext::Context::with_cancel(parent);
-        Self { ctx, cancel, state: Mutex::default() }
+        Self {
+            ctx,
+            cancel,
+            state: Mutex::default(),
+        }
     }
 
     /// Go master `context()`: the task's context (`kctx`).
@@ -98,7 +101,10 @@ impl MvTaskCancelController {
     /// runs under the controller's context).
     pub fn watch<S: MvSession>(&self, session: &S) -> Arc<tidb_sqlkiller::StatementCancellation> {
         let handle = Arc::new(session.begin_query_cancellation());
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.manual {
             handle.cancel();
         }
@@ -123,7 +129,10 @@ impl MvTaskCancelController {
 
     /// Go master `requestManualCancelByRequester`.
     fn request_manual_cancel_by_requester(&self, requester: &str) {
-        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.manual = true;
         if state.requester.is_empty() && !requester.is_empty() {
             state.requester = requester.to_owned();
@@ -138,16 +147,25 @@ impl MvTaskCancelController {
     /// Go master `normalizeTaskFailure`: a manually canceled task fails with
     /// `errMVTaskCanceledManually` and records who canceled it.
     pub fn normalize_task_failure(&self, error: DriverError) -> (Option<String>, DriverError) {
-        let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !state.manual {
             return (None, error);
         }
-        (Some(format_mv_manual_cancel_failure_reason(&state.requester)), plain(ERR_MV_TASK_CANCELED_MANUALLY))
+        (
+            Some(format_mv_manual_cancel_failure_reason(&state.requester)),
+            plain(ERR_MV_TASK_CANCELED_MANUALLY),
+        )
     }
 
     /// Go master `isManualCancelRequested`.
     pub fn is_manual_cancel_requested(&self) -> bool {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).manual
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .manual
     }
 }
 
@@ -184,7 +202,11 @@ fn format_mv_manual_cancel_requester(user: Option<(&str, &str)>) -> String {
     if username.is_empty() && hostname.is_empty() {
         return String::new();
     }
-    format!("'{}'@'{}'", username.replace('\'', "''"), hostname.replace('\'', "''"))
+    format!(
+        "'{}'@'{}'",
+        username.replace('\'', "''"),
+        hostname.replace('\'', "''")
+    )
 }
 
 /// Go master `mvTaskCancelPoller`.
@@ -230,8 +252,14 @@ pub fn start_mv_task_monitor<S: MvSession + Send + 'static>(
     let done = std::thread::Builder::new()
         .name(monitor_name.clone())
         .spawn(move || {
-            let poll_interval = interval("github.com/pingcap/tidb/pkg/executor/mockMVTaskMonitorPollInterval", MV_TASK_MONITOR_POLL_INTERVAL);
-            let heartbeat_interval = interval("github.com/pingcap/tidb/pkg/executor/mockMVTaskHistHeartbeatInterval", MV_TASK_HIST_HEARTBEAT_INTERVAL);
+            let poll_interval = interval(
+                "github.com/pingcap/tidb/pkg/executor/mockMVTaskMonitorPollInterval",
+                MV_TASK_MONITOR_POLL_INTERVAL,
+            );
+            let heartbeat_interval = interval(
+                "github.com/pingcap/tidb/pkg/executor/mockMVTaskHistHeartbeatInterval",
+                MV_TASK_HIST_HEARTBEAT_INTERVAL,
+            );
             let mut next_heartbeat_at = Instant::now() + heartbeat_interval;
             loop {
                 if let Some(writer) = &heartbeat_writer {
@@ -239,25 +267,45 @@ pub fn start_mv_task_monitor<S: MvSession + Send + 'static>(
                         let written = writer(&mut session);
                         next_heartbeat_at = Instant::now() + heartbeat_interval;
                         if let Err(error) = written {
-                            if !matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                            if !matches!(
+                                stopped.try_recv(),
+                                Err(std::sync::mpsc::TryRecvError::Empty)
+                            ) {
                                 return;
                             }
-                            warn("materialized view task heartbeat failed", &monitor_name, &error);
+                            warn(
+                                "materialized view task heartbeat failed",
+                                &monitor_name,
+                                &error,
+                            );
                         }
                     }
                 }
                 let polled = poller(&mut session);
-                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/mvTaskMonitorPolled", &mut monitor_name.clone());
+                tidb_failpoint::inject_call(
+                    "github.com/pingcap/tidb/pkg/executor/mvTaskMonitorPolled",
+                    &mut monitor_name.clone(),
+                );
                 match polled {
                     Err(error) => {
-                        if !matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                        if !matches!(
+                            stopped.try_recv(),
+                            Err(std::sync::mpsc::TryRecvError::Empty)
+                        ) {
                             return;
                         }
-                        warn("materialized view task monitor cancel poll failed", &monitor_name, &error);
+                        warn(
+                            "materialized view task monitor cancel poll failed",
+                            &monitor_name,
+                            &error,
+                        );
                     }
                     Ok((true, requester)) => {
                         controller.request_manual_cancel_by_requester(&requester);
-                        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/mvTaskCancelWatcherRequested", &mut monitor_name.clone());
+                        tidb_failpoint::inject_call(
+                            "github.com/pingcap/tidb/pkg/executor/mvTaskCancelWatcherRequested",
+                            &mut monitor_name.clone(),
+                        );
                         return;
                     }
                     Ok((false, _)) => {}
@@ -269,7 +317,10 @@ pub fn start_mv_task_monitor<S: MvSession + Send + 'static>(
             }
         })
         .map_err(|error| plain(error.to_string()))?;
-    Ok(MvTaskMonitor { stop: Some(stop), done: Some(done) })
+    Ok(MvTaskMonitor {
+        stop: Some(stop),
+        done: Some(done),
+    })
 }
 
 fn warn(msg: &str, monitor: &str, error: &DriverError) {
@@ -290,25 +341,44 @@ pub fn read_hist_cancel_request<S: MvSession>(
     object_id: i64,
     missing_table: &str,
 ) -> Result<(bool, String), DriverError> {
-    let rows = sys_sql(session, sql, &[SqlArg::Unsigned(job_id), SqlArg::Signed(object_id)])
-        .map_err(|error| if is_table_not_exists(&error) { plain(missing_table) } else { error })?;
+    let rows = sys_sql(
+        session,
+        sql,
+        &[SqlArg::Unsigned(job_id), SqlArg::Signed(object_id)],
+    )
+    .map_err(|error| {
+        if is_table_not_exists(&error) {
+            plain(missing_table)
+        } else {
+            error
+        }
+    })?;
     let Some(row) = rows.first() else {
         return Ok((false, String::new()));
     };
     if row.first().is_none_or(tidb_datatype::Datum::is_null) {
         return Ok((false, String::new()));
     }
-    Ok((true, row.get(1).filter(|datum| !datum.is_null()).map(datum_text).unwrap_or_default()))
+    Ok((
+        true,
+        row.get(1)
+            .filter(|datum| !datum.is_null())
+            .map(datum_text)
+            .unwrap_or_default(),
+    ))
 }
-
 
 /// Go master `cancelMaterializedViewJobUserError`.
 fn cancel_materialized_view_job_user_error(stmt: &CancelMaterializedViewJobStmt) -> DriverError {
     match stmt.tp {
-        CancelMaterializedViewJobType::Refresh => plain(format!("cannot cancel materialized view refresh job {}", stmt.job_id)),
-        CancelMaterializedViewJobType::LogPurge => {
-            plain(format!("cannot cancel materialized view log purge job {}", stmt.job_id))
-        }
+        CancelMaterializedViewJobType::Refresh => plain(format!(
+            "cannot cancel materialized view refresh job {}",
+            stmt.job_id
+        )),
+        CancelMaterializedViewJobType::LogPurge => plain(format!(
+            "cannot cancel materialized view log purge job {}",
+            stmt.job_id
+        )),
     }
 }
 
@@ -323,7 +393,11 @@ pub trait MviewTaskExec: MvSession {
         let mut sys = self.open_refresh_system_session()?;
         self.check_cancel_materialized_view_job_privilege(&mut sys, stmt)?;
         let job_id = u64::try_from(stmt.job_id).unwrap_or_default();
-        let requester_arg = if requester.is_empty() { SqlArg::Null } else { SqlArg::String(requester.as_bytes()) };
+        let requester_arg = if requester.is_empty() {
+            SqlArg::Null
+        } else {
+            SqlArg::String(requester.as_bytes())
+        };
         let sql = match stmt.tp {
             // Go master `requestRefreshHistCancel`.
             CancelMaterializedViewJobType::Refresh => "UPDATE mysql.tidb_mview_refresh_hist\nSET CANCEL_REQUEST_TIME = NOW(6),\n\tCANCEL_REQUESTED_BY = %?\nWHERE REFRESH_JOB_ID = %?\n  AND REFRESH_STATUS = 'running'\n  AND CANCEL_REQUEST_TIME IS NULL",
@@ -344,7 +418,10 @@ pub trait MviewTaskExec: MvSession {
         sys: &mut Self,
         stmt: &CancelMaterializedViewJobStmt,
     ) -> Result<(), DriverError> {
-        let Some((user, host)) = self.current_identity().map(|(user, host)| (user.to_owned(), host.to_owned())) else {
+        let Some((user, host)) = self
+            .current_identity()
+            .map(|(user, host)| (user.to_owned(), host.to_owned()))
+        else {
             return Ok(());
         };
         let catalog = self.refresh_latest_info_schema();
@@ -359,8 +436,13 @@ pub trait MviewTaskExec: MvSession {
                 "required system table mysql.tidb_mlog_purge_hist does not exist",
             ),
         };
-        let rows = sys_sql(sys, sql, &[SqlArg::Unsigned(job_id)])
-            .map_err(|error| if is_table_not_exists(&error) { plain(missing) } else { error })?;
+        let rows = sys_sql(sys, sql, &[SqlArg::Unsigned(job_id)]).map_err(|error| {
+            if is_table_not_exists(&error) {
+                plain(missing)
+            } else {
+                error
+            }
+        })?;
         let Some(id) = rows.first().and_then(|row| row.first()).and_then(datum_i64) else {
             return Err(cancel_materialized_view_job_user_error(stmt));
         };
@@ -382,27 +464,37 @@ pub trait MviewTaskExec: MvSession {
             }
             CancelMaterializedViewJobType::LogPurge => {
                 let Some(table) = table else {
-                    return Err(plain(format!("cannot resolve materialized view log {id} for cancel job {job_id}")));
+                    return Err(plain(format!(
+                        "cannot resolve materialized view log {id} for cancel job {job_id}"
+                    )));
                 };
                 if table.read().materialized_view_log.is_none() {
                     return Err(plain(format!("table {id} is not a materialized view log")));
                 }
                 let Some(schema) = catalog.schema_name_by_table_id(id) else {
-                    return Err(plain(format!("cannot resolve schema for materialized view log {id}")));
+                    return Err(plain(format!(
+                        "cannot resolve schema for materialized view log {id}"
+                    )));
                 };
                 let name = table.read().name.lowercase().to_owned();
                 (schema, name)
             }
         };
-        if self.has_table_privilege(&tidb_hack::go_to_lower(&schema), &name, tidb_mysql::OperateViewPriv) {
+        if self.has_table_privilege(
+            &tidb_hack::go_to_lower(&schema),
+            &name,
+            tidb_mysql::OperateViewPriv,
+        ) {
             return Ok(());
         }
-        Err(DriverError::Mysql(MysqlError::from_terror(&tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
-            "OPERATE VIEW".into(),
-            user.into(),
-            host.into(),
-            name.into(),
-        ]))))
+        Err(DriverError::Mysql(MysqlError::from_terror(
+            &tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
+                "OPERATE VIEW".into(),
+                user.into(),
+                host.into(),
+                name.into(),
+            ]),
+        )))
     }
 }
 

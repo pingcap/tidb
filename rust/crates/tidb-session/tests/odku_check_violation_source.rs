@@ -26,7 +26,9 @@ fn odku_update_branch_violation_fails_the_statement() {
         .run("insert into t values (1, 99) on duplicate key update b = -1")
         .expect_err("the update branch's violation must fail the statement");
     assert!(
-        error.to_string().contains("Check constraint 't_chk_1' is violated."),
+        error
+            .to_string()
+            .contains("Check constraint 't_chk_1' is violated."),
         "{error}"
     );
 

@@ -47,7 +47,8 @@ impl PooledSql {
         self.0
             .with_session(|session| {
                 session.with_session_context(|context| {
-                    run(context).map_err(|error| tidb_syssession::SysSessionError::new(error.to_string()))
+                    run(context)
+                        .map_err(|error| tidb_syssession::SysSessionError::new(error.to_string()))
                 })
             })
             .map_err(|error| Box::new(error) as tidb_sqlexec::SqlExecError)
@@ -70,7 +71,10 @@ impl tidb_sqlexec::SqlExecutor for PooledSql {
         sql: &str,
         arguments: &[tidb_sqlescape::SqlArg<'_>],
     ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
-        self.with_context(|sctx| sctx.sql_executor().execute_internal(context, sql, arguments))
+        self.with_context(|sctx| {
+            sctx.sql_executor()
+                .execute_internal(context, sql, arguments)
+        })
     }
 
     fn execute_stmt(
@@ -90,7 +94,10 @@ impl tidb_sqlexec::RestrictedSqlExecutor for PooledSql {
         sql: &str,
         arguments: &[tidb_sqlescape::SqlArg<'_>],
     ) -> tidb_sqlexec::Result<tidb_ast::Stmt> {
-        self.with_context(|sctx| sctx.restricted_sql_executor().parse_with_params(context, sql, arguments))
+        self.with_context(|sctx| {
+            sctx.restricted_sql_executor()
+                .parse_with_params(context, sql, arguments)
+        })
     }
 
     fn exec_restricted_stmt(
@@ -98,8 +105,14 @@ impl tidb_sqlexec::RestrictedSqlExecutor for PooledSql {
         context: &dyn tidb_sqlexec::ExecutionContext,
         statement: &tidb_ast::Stmt,
         options: &[tidb_sqlexec::OptionFuncAlias],
-    ) -> tidb_sqlexec::Result<(Vec<Vec<tidb_datatype::Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
-        self.with_context(|sctx| sctx.restricted_sql_executor().exec_restricted_stmt(context, statement, options))
+    ) -> tidb_sqlexec::Result<(
+        Vec<Vec<tidb_datatype::Datum>>,
+        Vec<tidb_resolve::ResultFieldRef>,
+    )> {
+        self.with_context(|sctx| {
+            sctx.restricted_sql_executor()
+                .exec_restricted_stmt(context, statement, options)
+        })
     }
 
     fn exec_restricted_sql(
@@ -108,8 +121,14 @@ impl tidb_sqlexec::RestrictedSqlExecutor for PooledSql {
         options: &[tidb_sqlexec::OptionFuncAlias],
         sql: &str,
         arguments: &[tidb_sqlescape::SqlArg<'_>],
-    ) -> tidb_sqlexec::Result<(Vec<Vec<tidb_datatype::Datum>>, Vec<tidb_resolve::ResultFieldRef>)> {
-        self.with_context(|sctx| sctx.restricted_sql_executor().exec_restricted_sql(context, options, sql, arguments))
+    ) -> tidb_sqlexec::Result<(
+        Vec<Vec<tidb_datatype::Datum>>,
+        Vec<tidb_resolve::ResultFieldRef>,
+    )> {
+        self.with_context(|sctx| {
+            sctx.restricted_sql_executor()
+                .exec_restricted_sql(context, options, sql, arguments)
+        })
     }
 }
 
@@ -127,12 +146,19 @@ impl DumpFileStorage for GcStorage {
     fn walk_dir(&self, sub_dir: &str) -> Result<Vec<String>, PlanReplayerError> {
         // Go `gcDumpFilesByPath`: `WalkDir` with `SubDir`, every file name.
         let mut names = Vec::new();
-        let option = tidb_objstore::storeapi::WalkOption { sub_dir: sub_dir.to_owned(), ..Default::default() };
+        let option = tidb_objstore::storeapi::WalkOption {
+            sub_dir: sub_dir.to_owned(),
+            ..Default::default()
+        };
         Self::storage()?
-            .walk_dir(&tidb_gocontext::Context::background(), Some(&option), &mut |name, _| {
-                names.push(name.to_owned());
-                Ok(())
-            })
+            .walk_dir(
+                &tidb_gocontext::Context::background(),
+                Some(&option),
+                &mut |name, _| {
+                    names.push(name.to_owned());
+                    Ok(())
+                },
+            )
             .map_err(|error| PlanReplayerError::Other(error.to_string()))?;
         Ok(names)
     }
@@ -155,10 +181,14 @@ impl PlanReplayerDumper for SharedDumper {
         is_capture: bool,
         is_continues_capture: bool,
     ) -> Result<String, PlanReplayerError> {
-        self.0.generate_plan_replayer_file(is_capture, is_continues_capture)
+        self.0
+            .generate_plan_replayer_file(is_capture, is_continues_capture)
     }
 
-    fn dump_plan_replayer_info(&self, task: &PlanReplayerDumpTask) -> Result<(), PlanReplayerError> {
+    fn dump_plan_replayer_info(
+        &self,
+        task: &PlanReplayerDumpTask,
+    ) -> Result<(), PlanReplayerError> {
         self.0.dump_plan_replayer_info(task)
     }
 }
@@ -176,7 +206,10 @@ impl PlanReplayerRuntime {
     /// `SetupDumpFileGCChecker` + `DumpFileGcCheckerLoop`.
     pub(super) fn start(domain: &Arc<Domain>, dumper: SharedDumper) -> Self {
         let sql = PooledSql(domain.advanced_sys_session_pool());
-        let handle = Arc::new(PlanReplayerHandle::new(PlanReplayerTaskCollectorHandle::new(sql.clone()), 16));
+        let handle = Arc::new(PlanReplayerHandle::new(
+            PlanReplayerTaskCollectorHandle::new(sql.clone()),
+            16,
+        ));
         let stop = Arc::new(UsageWorkerStop {
             stopped: Mutex::new(false),
             wake: std::sync::Condvar::new(),
@@ -193,7 +226,10 @@ impl PlanReplayerRuntime {
                             if let Err(error) = handle.collector.collect_plan_replayer_task() {
                                 tidb_logutil::bg_logger().warn(
                                     "plan replayer handle collect tasks failed",
-                                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                                    &[tidb_log::Field::new(
+                                        "error",
+                                        tidb_log::Value::Str(error.to_string()),
+                                    )],
                                 );
                             }
                         }
@@ -210,12 +246,19 @@ impl PlanReplayerRuntime {
             for index in 0..workers {
                 let receiver = Arc::clone(&receiver);
                 let stop = Arc::clone(&stop);
-                let worker =
-                    PlanReplayerTaskDumpWorker::new(sql.clone(), dumper.clone(), handle.dump_handle.get_task_status());
+                let worker = PlanReplayerTaskDumpWorker::new(
+                    sql.clone(),
+                    dumper.clone(),
+                    handle.dump_handle.get_task_status(),
+                );
                 threads.push(
                     tidb_worker_stack::sql_worker_thread(format!("plan-replayer-dump-{index}"))
                         .spawn(move || loop {
-                            if *stop.stopped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+                            if *stop
+                                .stopped
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            {
                                 return;
                             }
                             let task = receiver
@@ -237,7 +280,9 @@ impl PlanReplayerRuntime {
         // Go "dumpFileGcChecker": GC every lease over the three dump dirs.
         {
             // Go `vardef.GetPlanReplayerGCLease()`, which `NewDomain` receives.
-            let lease = Duration::from_nanos(u64::try_from(tidb_vardef::get_plan_replayer_gc_lease()).unwrap_or(0));
+            let lease = Duration::from_nanos(
+                u64::try_from(tidb_vardef::get_plan_replayer_gc_lease()).unwrap_or(0),
+            );
             let instance_id = domain
                 .server_info()
                 .map(|syncer| syncer.get_local_server_info().static_info.id)
@@ -250,7 +295,10 @@ impl PlanReplayerRuntime {
                     tidb_domain::extract::get_extract_task_dir_name().to_owned(),
                 ],
             );
-            checker.setup_sctx(GcStatusHook { sctx: sql, task_status: handle.dump_handle.get_task_status() });
+            checker.setup_sctx(GcStatusHook {
+                sctx: sql,
+                task_status: handle.dump_handle.get_task_status(),
+            });
             let stop = Arc::clone(&stop);
             let storage = GcStorage;
             if !lease.is_zero() {
@@ -258,21 +306,36 @@ impl PlanReplayerRuntime {
                     tidb_worker_stack::sql_worker_thread("dump-file-gc")
                         .spawn(move || {
                             while !stop.wait(lease) {
-                                let retention = chrono::Duration::nanoseconds(tidb_vardef::plan_replayer_file_retention_time());
-                                checker.gc_dump_files(&storage, chrono::Utc::now(), retention, chrono::Duration::days(7));
+                                let retention = chrono::Duration::nanoseconds(
+                                    tidb_vardef::plan_replayer_file_retention_time(),
+                                );
+                                checker.gc_dump_files(
+                                    &storage,
+                                    chrono::Utc::now(),
+                                    retention,
+                                    chrono::Duration::days(7),
+                                );
                             }
                         })
                         .expect("dump file gc checker spawns"),
                 );
             }
         }
-        Self { handle, stop, threads }
+        Self {
+            handle,
+            stop,
+            threads,
+        }
     }
 }
 
 impl Drop for PlanReplayerRuntime {
     fn drop(&mut self) {
-        *self.stop.stopped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        *self
+            .stop
+            .stopped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         self.stop.wake.notify_all();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
@@ -283,18 +346,28 @@ impl Drop for PlanReplayerRuntime {
 impl Domain {
     /// Go `StartPlanReplayerHandle` (and the dump-file GC loop) with the
     /// session layer's dumper; a second call keeps the first runtime.
-    pub fn start_plan_replayer_handle(self: &Arc<Self>, dumper: Arc<dyn PlanReplayerDumper + Send + Sync>) {
-        let _ = self.plan_replayer.get_or_init(|| PlanReplayerRuntime::start(self, SharedDumper(dumper)));
+    pub fn start_plan_replayer_handle(
+        self: &Arc<Self>,
+        dumper: Arc<dyn PlanReplayerDumper + Send + Sync>,
+    ) {
+        let _ = self
+            .plan_replayer
+            .get_or_init(|| PlanReplayerRuntime::start(self, SharedDumper(dumper)));
     }
 
     /// Go `GetPlanReplayerHandle()`, absent until started.
     pub fn plan_replayer_handle(&self) -> Option<Arc<PlanReplayerHandle<PooledSql>>> {
-        self.plan_replayer.get().map(|runtime| Arc::clone(&runtime.handle))
+        self.plan_replayer
+            .get()
+            .map(|runtime| Arc::clone(&runtime.handle))
     }
 
     /// Go `SetupExtractHandle` setups extract handler; a second call keeps
     /// the first handle.
-    pub fn setup_extract_handle(&self, sctx: Box<dyn tidb_domain::extract::ExtractSessionContext + Send>) {
+    pub fn setup_extract_handle(
+        &self,
+        sctx: Box<dyn tidb_domain::extract::ExtractSessionContext + Send>,
+    ) {
         let _ = self
             .extract_task_handle
             .get_or_init(|| Arc::new(tidb_domain::extract::ExtractHandle::new(sctx)));

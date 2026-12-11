@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `AnalyzeIndexExec`'s TiDB half: `updateIndexResult`, which merges each
 //! store response of an `AnalyzeIndexReq` into the running histogram,
 //! CMSketch, TopN and FMSketch, and the normalization that ends
@@ -23,7 +22,10 @@ use tidb_charset::Collation;
 use tidb_datatype::DatumValueError;
 
 use crate::histogram::merge_histograms;
-use crate::{merge_topn_and_update_cmsketch, CmsSketch, FmSketch, Histogram, MergeError, TopN, MAX_SKETCH_SIZE};
+use crate::{
+    merge_topn_and_update_cmsketch, CmsSketch, FmSketch, Histogram, MergeError, TopN,
+    MAX_SKETCH_SIZE,
+};
 
 /// Go's default `AnalyzeOptCMSketchDepth` / `AnalyzeOptCMSketchWidth`.
 pub const DEFAULT_INDEX_CMS_DEPTH: u32 = 5;
@@ -68,7 +70,13 @@ impl AnalyzeIndexResult {
     /// the requested dimensions and a TopN only when `need_cms` (the
     /// distribution request, not the NULL-count one), and an FMSketch.
     #[must_use]
-    pub fn new(need_cms: bool, cms_depth: u32, cms_width: u32, num_buckets: usize, num_topn: u32) -> Self {
+    pub fn new(
+        need_cms: bool,
+        cms_depth: u32,
+        cms_width: u32,
+        num_buckets: usize,
+        num_topn: u32,
+    ) -> Self {
         Self {
             statistics: AnalyzeIndexStatistics {
                 histogram: Histogram::default(),
@@ -94,13 +102,17 @@ impl AnalyzeIndexResult {
     ) -> Result<(), AnalyzeIndexMergeError> {
         let statistics = &mut self.statistics;
         let current = std::mem::take(&mut statistics.histogram);
-        statistics.histogram = merge_histograms(current, histogram, self.num_buckets, 2, Collation::Binary)
-            .map_err(AnalyzeIndexMergeError::Histogram)?;
-        if let (Some(cms), Some(topn), Some((response_cms, response_topn))) =
-            (statistics.cms.as_mut(), statistics.topn.as_mut(), cms_and_topn)
-        {
+        statistics.histogram =
+            merge_histograms(current, histogram, self.num_buckets, 2, Collation::Binary)
+                .map_err(AnalyzeIndexMergeError::Histogram)?;
+        if let (Some(cms), Some(topn), Some((response_cms, response_topn))) = (
+            statistics.cms.as_mut(),
+            statistics.topn.as_mut(),
+            cms_and_topn,
+        ) {
             if let Some(response_cms) = response_cms {
-                cms.merge(&response_cms).map_err(AnalyzeIndexMergeError::Cms)?;
+                cms.merge(&response_cms)
+                    .map_err(AnalyzeIndexMergeError::Cms)?;
             }
             let response_topn = response_topn.unwrap_or_else(|| TopN::new(0));
             merge_topn_and_update_cmsketch(topn, &response_topn, cms, self.num_topn);
@@ -117,9 +129,14 @@ impl AnalyzeIndexResult {
     #[inline]
     pub fn finish(mut self) -> Result<AnalyzeIndexStatistics, AnalyzeIndexMergeError> {
         let statistics = &mut self.statistics;
-        if let Some(topn) = statistics.topn.as_ref().filter(|topn| topn.total_count() > 0) {
+        if let Some(topn) = statistics
+            .topn
+            .as_ref()
+            .filter(|topn| topn.total_count() > 0)
+        {
             // The accumulator's merge keeps its owned TopN in byte order.
-            statistics.histogram
+            statistics
+                .histogram
                 .remove_index_topn(topn.entries())
                 .map_err(AnalyzeIndexMergeError::Histogram)?;
         }
@@ -140,23 +157,40 @@ mod tests {
     use crate::{hash_bytes, sort_topn_meta, SortedHistogramBuilder, TopNEntry};
 
     fn encoded(value: i64) -> Vec<u8> {
-        Encoder::new(false).encode_key(&[Datum::Int(value)]).expect("datum encodes")
+        Encoder::new(false)
+            .encode_key(&[Datum::Int(value)])
+            .expect("datum encodes")
     }
 
     /// One store's `AnalyzeIndexResp` for a region holding `values` in key
     /// order, as Go unistore's `analyzeIndexProcessor` builds it.
-    fn region(values: &[i64], num_buckets: i64, num_topn: usize) -> (Histogram, Option<(Option<CmsSketch>, Option<TopN>)>, Option<FmSketch>) {
-        let mut builder = SortedHistogramBuilder::new(num_buckets, 0, &FieldType::new(FieldTypeCode::Blob), 2);
+    fn region(
+        values: &[i64],
+        num_buckets: i64,
+        num_topn: usize,
+    ) -> (
+        Histogram,
+        Option<(Option<CmsSketch>, Option<TopN>)>,
+        Option<FmSketch>,
+    ) {
+        let mut builder =
+            SortedHistogramBuilder::new(num_buckets, 0, &FieldType::new(FieldTypeCode::Blob), 2);
         let mut cms = CmsSketch::new(DEFAULT_INDEX_CMS_DEPTH, DEFAULT_INDEX_CMS_WIDTH);
         let mut fm_sketch = FmSketch::new(MAX_SKETCH_SIZE);
         let mut runs: Vec<TopNEntry> = Vec::new();
         for &value in values {
             let bytes = encoded(value);
             cms.insert_bytes(&bytes);
-            crate::insert_encoded_value(&mut fm_sketch, &tidb_codec::encode_value(&[Datum::Bytes(bytes.clone())]).unwrap());
+            crate::insert_encoded_value(
+                &mut fm_sketch,
+                &tidb_codec::encode_value(&[Datum::Bytes(bytes.clone())]).unwrap(),
+            );
             match runs.last_mut() {
                 Some(last) if last.encoded == bytes => last.count += 1,
-                _ => runs.push(TopNEntry { encoded: bytes.clone(), count: 1 }),
+                _ => runs.push(TopNEntry {
+                    encoded: bytes.clone(),
+                    count: 1,
+                }),
             }
             builder.iterate(Datum::Bytes(bytes)).unwrap();
         }
@@ -168,7 +202,11 @@ mod tests {
             topn.append(&entry.encoded, entry.count);
         }
         topn.sort();
-        (builder.histogram().clone(), Some((Some(cms), Some(topn))), Some(fm_sketch))
+        (
+            builder.histogram().clone(),
+            Some((Some(cms), Some(topn))),
+            Some(fm_sketch),
+        )
     }
 
     /// Go `updateIndexResult` merges only each region's retained TopN: the
@@ -176,7 +214,8 @@ mod tests {
     /// TopN keeps the right region's exact count rather than three.
     #[test]
     fn regional_responses_merge_before_final_topn_removal() {
-        let mut result = AnalyzeIndexResult::new(true, DEFAULT_INDEX_CMS_DEPTH, DEFAULT_INDEX_CMS_WIDTH, 2, 1);
+        let mut result =
+            AnalyzeIndexResult::new(true, DEFAULT_INDEX_CMS_DEPTH, DEFAULT_INDEX_CMS_WIDTH, 2, 1);
         for values in [&[1, 2][..], &[2, 2][..]] {
             let (histogram, cms_and_topn, fm_sketch) = region(values, 2, 1);
             result.update(histogram, cms_and_topn, fm_sketch).unwrap();

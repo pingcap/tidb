@@ -41,8 +41,8 @@ use crate::expr_collation::{
 };
 use crate::expression::Expression;
 use crate::EvalError;
-use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
+use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
 
 const CHARSET_UTF8: &str = "utf8";
 const CHARSET_UTF8MB4: &str = "utf8mb4";
@@ -169,7 +169,9 @@ pub(crate) fn info_metadata_value(name: &str, arg: &Expression) -> Option<Datum>
 /// a literal is ASCII unless it is a string holding a byte >= 0x80.
 pub fn init_constant_repertoire(c: &mut crate::constant::Constant) {
     c.collation.set_repertoire(Repertoire::ASCII);
-    if c.ret_type.as_ref().is_some_and(|tp| tp.eval_type() == EvalType::String)
+    if c.ret_type
+        .as_ref()
+        .is_some_and(|tp| tp.eval_type() == EvalType::String)
         && c.value.go_bytes().iter().any(|b| *b >= 0x80)
     {
         c.collation.set_repertoire(Repertoire::UNICODE);
@@ -531,7 +533,13 @@ pub fn derive_collation_with_connection(
     ret_type: EvalType,
     connection: (&str, &str),
 ) -> Result<ExprCollation, EvalError> {
-    let string_if = |string: bool| if string { EvalType::String } else { EvalType::Int };
+    let string_if = |string: bool| {
+        if string {
+            EvalType::String
+        } else {
+            EvalType::Int
+        }
+    };
     let arg_tps: Vec<EvalType> = match func_name {
         // `fieldFunctionClass` declares `ETString` only when `isAllString`.
         "field" => {
@@ -635,8 +643,7 @@ pub(crate) fn derive_collation_with_arg_tps(
                 connection,
             )
         }
-        "locate" | "instr" | "position" | "regexp_substr" if args.len() >= 2 =>
-        {
+        "locate" | "instr" | "position" | "regexp_substr" if args.len() >= 2 => {
             check_and_derive_collation_from_exprs_with_connection(
                 func_name,
                 ret_type,
@@ -748,8 +755,7 @@ pub(crate) fn derive_collation_with_arg_tps(
             collation: COLLATION_UTF8MB4.to_owned(),
         }),
         // Pure-ASCII producers: the connection charset with ASCII repertoire.
-        "format" | "space" | "to_base64" | "uuid" | "hex" | "md5" | "sha" | "sha2"
-        | "sm3" => {
+        "format" | "space" | "to_base64" | "uuid" | "hex" | "md5" | "sha" | "sha2" | "sm3" => {
             let (chs, coll) = connection;
             Ok(ExprCollation {
                 coer: Coercibility::COERCIBLE,

@@ -15,13 +15,16 @@
 //! Go `NewDistAggFunc` and its per-group update/partial-result lifecycle.
 //! This is the mock coprocessor evaluator, distinct from executor/aggfuncs.
 
-use tidb_datatype::RuntimeCollator;
 use super::{names, AggFuncDesc, AggFunctionMode, BaseFuncDesc};
+use tidb_charset::Collation;
+use tidb_chunk::row::Row;
+use tidb_datatype::RuntimeCollator;
+use tidb_datatype::{
+    ConversionContext, ConversionLocation, Datum, Decimal, DecimalCodecWarning, EvalType,
+    FieldType, FieldTypeCode, SessionTimeZone,
+};
 use tidb_exprctx::Columns;
 use tidb_exprctx::EvalError;
-use tidb_chunk::row::Row;
-use tidb_datatype::{ConversionContext, ConversionLocation, Datum, Decimal, DecimalCodecWarning, EvalType, FieldType, FieldTypeCode, SessionTimeZone};
-use tidb_charset::Collation;
 use tidb_proto::tipb;
 
 /// A decoded distributed aggregate. The descriptor retains typed arguments and
@@ -328,14 +331,19 @@ impl DistAggregator {
         match err {
             Ok(()) => {}
             Err(tidb_codec::CodecError::DecimalTruncated) => ctx
-                .handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack_by_args(&[]))
+                .handle_truncate_error(
+                    tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack_by_args(&[]),
+                )
                 .map_err(|error| format!("encode group key failed: {error:?}"))?,
             Err(error) => return Err(format!("encode group key failed: {error:?}")),
         }
         let functions = &self.functions;
         let groups = &mut self.groups;
         let index = *self.group_indices.entry(key).or_insert_with(|| {
-            groups.push((keys, functions.iter().map(DistAggregate::create_state).collect()));
+            groups.push((
+                keys,
+                functions.iter().map(DistAggregate::create_state).collect(),
+            ));
             groups.len() - 1
         });
         for (function, value) in self.functions.iter().zip(self.groups[index].1.iter_mut()) {
@@ -415,7 +423,9 @@ fn calculate_sum(
         if let Some(error) = error {
             return Err(EvalError::Conversion(match error {
                 DecimalCodecWarning::Overflow => tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
-                DecimalCodecWarning::Truncated => tidb_datatype::types_errors::ERR_TRUNCATED.clone(),
+                DecimalCodecWarning::Truncated => {
+                    tidb_datatype::types_errors::ERR_TRUNCATED.clone()
+                }
             })
             .into());
         }

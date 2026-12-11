@@ -83,7 +83,11 @@ mod tests {
     use super::*;
     use tidb_session_cursor::{CursorTracker, State};
 
-    fn process(cur_txn_start_ts: u64, ddl: bool, tracker: Option<CursorTracker>) -> Arc<ProcessInfo> {
+    fn process(
+        cur_txn_start_ts: u64,
+        ddl: bool,
+        tracker: Option<CursorTracker>,
+    ) -> Arc<ProcessInfo> {
         Arc::new(ProcessInfo {
             cur_txn_start_ts,
             is_ddl_job_in_queue: ddl,
@@ -140,9 +144,14 @@ mod tests {
         let third = tikv_client::oracle::compose_ts(1_700_000_060_000, 0);
         let cache = RecentMinTs(std::sync::atomic::AtomicU64::new(0));
         let inner = tidb_kv::InnerTxnStartTsBox::new();
-        let report = |version: u64, active: Vec<u64>| min_start_ts(&[], &[], active, version, 86_400, &cache, &inner);
+        let report = |version: u64, active: Vec<u64>| {
+            min_start_ts(&[], &[], active, version, 86_400, &cache, &inner)
+        };
         // `oracle.GoTimeToTS(now)`: the logical bits are gone.
-        assert_eq!(report(first, Vec::new()), tikv_client::oracle::compose_ts(1_700_000_000_000, 0));
+        assert_eq!(
+            report(first, Vec::new()),
+            tikv_client::oracle::compose_ts(1_700_000_000_000, 0)
+        );
         assert_eq!(report(second, Vec::new()), first);
         // An older transaction is the minimum.
         let transaction = second - (1_000 << 18);
@@ -158,10 +167,7 @@ mod tests {
     fn test_ddl_session_and_its_cursors_do_not_block_min_start_ts() {
         let tracker = CursorTracker::new();
         tracker.new_cursor(State { start_ts: 5 });
-        let pl = vec![
-            process(10, true, Some(tracker)),
-            process(30, false, None),
-        ];
+        let pl = vec![process(10, true, Some(tracker)), process(30, false, None)];
         assert_eq!(process_list_min_start_ts_candidates(&pl), vec![30]);
     }
 }

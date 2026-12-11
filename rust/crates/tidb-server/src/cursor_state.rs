@@ -27,8 +27,8 @@ use tidb_memory::{
 
 use crate::connection_writers::{write_eof_or_ok, write_packet_to, ConnectionPacketOutput};
 use crate::mysql_connection::MysqlConnectionError;
-use tidb_session::domain::resultset_source::ResultSetSource;
 use crate::sql_node::{CursorMaterializationAuthority, QueryResult};
+use tidb_session::domain::resultset_source::ResultSetSource;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 pub(crate) struct CursorState {
@@ -47,7 +47,10 @@ pub(crate) struct CursorState {
 }
 
 pub(crate) enum CursorFetchError {
-    Protocol { message: String, sequence: u8 },
+    Protocol {
+        message: String,
+        sequence: u8,
+    },
     /// Go `iter.Error()`: the detached executor failed while a lazy cursor
     /// fetched, answered with the error's own code.
     Execution {
@@ -119,7 +122,11 @@ impl LazyCursorState {
             .map_err(SqlQueryError::from)?;
         let field_types = source.field_types().to_vec();
         let max_chunk_size = max_chunk_size.max(1);
-        let chk = Chunk::new(&field_types, capacity.max(1).min(max_chunk_size), max_chunk_size);
+        let chk = Chunk::new(
+            &field_types,
+            capacity.max(1).min(max_chunk_size),
+            max_chunk_size,
+        );
         Ok(Self {
             source,
             columns,
@@ -171,10 +178,13 @@ impl LazyCursorState {
         open: crate::resultset::ResultSetOptions,
         exhausted: crate::resultset::ResultSetOptions,
     ) -> Result<bool, CursorFetchError> {
-        let protocol = |message: String, sequence: u8| CursorFetchError::Protocol { message, sequence };
-        let mut stream =
-            crate::prepared_statement::BinaryResultSetStream::new(self.columns.clone(), open.clone())
-                .map_err(|error| protocol(error.to_string(), 1))?;
+        let protocol =
+            |message: String, sequence: u8| CursorFetchError::Protocol { message, sequence };
+        let mut stream = crate::prepared_statement::BinaryResultSetStream::new(
+            self.columns.clone(),
+            open.clone(),
+        )
+        .map_err(|error| protocol(error.to_string(), 1))?;
         let _ = stream
             .metadata_packets()
             .map_err(|error| protocol(error.to_string(), 1))?;
@@ -333,7 +343,9 @@ impl CursorState {
                 self.rows
                     .add(std::mem::replace(chunk, next))
                     .map_err(cursor_disk_error)?;
-                self.memory.check().map_err(|stop| cursor_exec_error(stop.into()))?;
+                self.memory
+                    .check()
+                    .map_err(|stop| cursor_exec_error(stop.into()))?;
                 continue;
             }
             let batch = result
@@ -360,7 +372,9 @@ impl CursorState {
             }
             self.total_rows = self.total_rows.saturating_add(chunk.num_rows());
             self.rows.add(chunk).map_err(cursor_disk_error)?;
-            self.memory.check().map_err(|stop| cursor_exec_error(stop.into()))?;
+            self.memory
+                .check()
+                .map_err(|stop| cursor_exec_error(stop.into()))?;
         }
         self.columns = result
             .source()
@@ -396,12 +410,14 @@ impl CursorState {
         row_count: usize,
         options: crate::resultset::ResultSetOptions,
     ) -> Result<(), CursorFetchError> {
-        let mut stream =
-            crate::prepared_statement::BinaryResultSetStream::new(self.columns.clone(), options.clone())
-                .map_err(|error| CursorFetchError::Protocol {
-                    message: error.to_string(),
-                    sequence: 1,
-                })?;
+        let mut stream = crate::prepared_statement::BinaryResultSetStream::new(
+            self.columns.clone(),
+            options.clone(),
+        )
+        .map_err(|error| CursorFetchError::Protocol {
+            message: error.to_string(),
+            sequence: 1,
+        })?;
         let _ = stream
             .metadata_packets()
             .map_err(|error| CursorFetchError::Protocol {
@@ -494,8 +510,8 @@ mod tests {
 
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_executor::StatementMemory;
-    use tidb_vardef::OomAction;
     use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
+    use tidb_vardef::OomAction;
 
     use super::*;
     use crate::pipeline_session::select_fields;
@@ -524,7 +540,10 @@ mod tests {
                 .collect())
         }
 
-        fn fields(&mut self) -> Result<Vec<tidb_executor::adapter::ResultFieldMetadata>, tidb_terror::MysqlError> {
+        fn fields(
+            &mut self,
+        ) -> Result<Vec<tidb_executor::adapter::ResultFieldMetadata>, tidb_terror::MysqlError>
+        {
             Ok(self.fields.clone())
         }
 

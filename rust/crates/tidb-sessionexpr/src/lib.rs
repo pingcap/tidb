@@ -117,18 +117,18 @@ use std::any::Any;
 use std::sync::{Arc, Weak};
 
 use chrono::{DateTime, Utc};
-use tidb_datatype::{str_to_float, ConversionContext, ConversionFlags, ConversionLocation, Datum};
 use tidb_context::ConversionWarningAppender;
+use tidb_context::{PlanCacheTracker, SqlWarn, WarnAppender, WarnErr, WarnHandler};
+use tidb_datatype::{str_to_float, ConversionContext, ConversionFlags, ConversionLocation, Datum};
 use tidb_errctx::{
     new_context_with_levels, Context as ErrCtxContext, LevelMap, SharedError,
     WarnAppender as ErrCtxWarnAppender,
 };
-use tidb_terror::TerrorError;
+use tidb_mathutil::MysqlRng;
 use tidb_mysql::consts::SqlMode;
 use tidb_mysql::privilege::PrivilegeType;
 use tidb_parser::auth::{RoleIdentity, UserIdentity};
-use tidb_context::{PlanCacheTracker, SqlWarn, WarnAppender, WarnErr, WarnHandler};
-use tidb_mathutil::MysqlRng;
+use tidb_terror::TerrorError;
 use tidb_timeutil::{zone_name, TimeZone};
 use tidb_vardef::defaults::DEF_BLOCK_ENCRYPTION_MODE;
 
@@ -287,7 +287,8 @@ pub trait PrivilegeManager: Send + Sync {
 #[must_use]
 pub fn get_time_from_ts(ts: u64) -> DateTime<Utc> {
     #[allow(clippy::cast_possible_wrap)]
-    DateTime::from_timestamp_millis(tikv_client::oracle::extract_physical(ts)).unwrap_or_else(Utc::now)
+    DateTime::from_timestamp_millis(tikv_client::oracle::extract_physical(ts))
+        .unwrap_or_else(Utc::now)
 }
 
 /// The single sink Go reaches by handing the statement context's warning
@@ -558,13 +559,15 @@ impl EvalContext {
         column: &str,
         privilege: PrivilegeType,
     ) -> bool {
-        SessionPrivilegeChecker(Arc::clone(&self.sctx)).request_verification(db, table, column, privilege)
+        SessionPrivilegeChecker(Arc::clone(&self.sctx))
+            .request_verification(db, table, column, privilege)
     }
 
     /// Go `RequestDynamicVerification`, for a DYNAMIC privilege.
     #[must_use]
     pub fn request_dynamic_verification(&self, priv_name: &str, grantable: bool) -> bool {
-        SessionPrivilegeChecker(Arc::clone(&self.sctx)).request_dynamic_verification(priv_name, grantable)
+        SessionPrivilegeChecker(Arc::clone(&self.sctx))
+            .request_dynamic_verification(priv_name, grantable)
     }
 
     /// Go `GetParamValue`.
@@ -930,10 +933,11 @@ pub fn get_stmt_timestamp(sctx: &Arc<dyn SessionContext>) -> Result<DateTime<Utc
             ConversionLocation::named(zone_name(&vars.location())),
             &tidb_context::IGNORE_CONVERSION_WARNINGS,
         );
-        let truncated = tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.gen_with_stack(format!(
-            "Truncated incorrect DOUBLE value: '{}'",
-            tidb_datatype::float_warning_input(&timestamp_str)
-        ));
+        let truncated = tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
+            .gen_with_stack(format!(
+                "Truncated incorrect DOUBLE value: '{}'",
+                tidb_datatype::float_warning_input(&timestamp_str)
+            ));
         if let Some(err) = type_ctx.handle_truncate(Some(truncated)) {
             return Err(EvalCtxError::new(err.to_string()));
         }
@@ -961,25 +965,31 @@ pub fn optional_prop_provider<C: PropSessionContext + ?Sized + 'static>(
     let sctx = Arc::clone(sctx);
     Some(match key {
         OptionalEvalPropKey::CurrentUser => Arc::new(current_user_prop(sctx)),
-        OptionalEvalPropKey::SessionVars => {
-            Arc::new(new_session_vars_provider(Arc::new(SessionVarsProviderAdapter(sctx))))
-        }
-        OptionalEvalPropKey::SessionContext => Arc::new(SessionContextPropProvider::from_context(Arc::new(
-            SessionContextProviderAdapter(sctx),
+        OptionalEvalPropKey::SessionVars => Arc::new(new_session_vars_provider(Arc::new(
+            SessionVarsProviderAdapter(sctx),
         ))),
+        OptionalEvalPropKey::SessionContext => Arc::new(SessionContextPropProvider::from_context(
+            Arc::new(SessionContextProviderAdapter(sctx)),
+        )),
         OptionalEvalPropKey::InfoSchema => Arc::new(info_schema_prop(sctx)),
-        OptionalEvalPropKey::KvStore => Arc::new(KvStorePropProvider::new(move || sctx.get_store())),
+        OptionalEvalPropKey::KvStore => {
+            Arc::new(KvStorePropProvider::new(move || sctx.get_store()))
+        }
         OptionalEvalPropKey::SqlExecutor => Arc::new(sql_executor_prop(sctx)),
         OptionalEvalPropKey::SequenceOperator => Arc::new(sequence_operator_prop(sctx)),
-        OptionalEvalPropKey::AdvisoryLock => {
-            Arc::new(AdvisoryLockPropProvider::new(sctx.get_advisory_lock_context()))
+        OptionalEvalPropKey::AdvisoryLock => Arc::new(AdvisoryLockPropProvider::new(
+            sctx.get_advisory_lock_context(),
+        )),
+        OptionalEvalPropKey::DdlOwnerInfo => {
+            Arc::new(DdlOwnerInfoProvider::new(move || sctx.is_ddl_owner()))
         }
-        OptionalEvalPropKey::DdlOwnerInfo => Arc::new(DdlOwnerInfoProvider::new(move || sctx.is_ddl_owner())),
         // Go hands the `EvalContext` itself, whose `RequestVerification` is
         // this checker's.
-        OptionalEvalPropKey::PrivilegeChecker => Arc::new(PrivilegeCheckerProvider::new(move || {
-            Arc::new(SessionPrivilegeChecker(Arc::clone(&sctx))) as Arc<dyn PrivilegeChecker>
-        })),
+        OptionalEvalPropKey::PrivilegeChecker => {
+            Arc::new(PrivilegeCheckerProvider::new(move || {
+                Arc::new(SessionPrivilegeChecker(Arc::clone(&sctx))) as Arc<dyn PrivilegeChecker>
+            }))
+        }
     })
 }
 
@@ -989,23 +999,41 @@ pub fn optional_prop_provider<C: PropSessionContext + ?Sized + 'static>(
 pub struct SessionPrivilegeChecker<C: ?Sized>(pub Arc<C>);
 
 impl<C: PropSessionContext + ?Sized + 'static> PrivilegeChecker for SessionPrivilegeChecker<C> {
-    fn request_verification(&self, db: &str, table: &str, column: &str, privilege: PrivilegeType) -> bool {
+    fn request_verification(
+        &self,
+        db: &str,
+        table: &str,
+        column: &str,
+        privilege: PrivilegeType,
+    ) -> bool {
         let Some(checker) = self.0.get_privilege_manager() else {
             return true;
         };
-        checker.request_verification(&self.0.get_prop_session_vars().active_roles(), db, table, column, privilege)
+        checker.request_verification(
+            &self.0.get_prop_session_vars().active_roles(),
+            db,
+            table,
+            column,
+            privilege,
+        )
     }
 
     fn request_dynamic_verification(&self, priv_name: &str, grantable: bool) -> bool {
         let Some(checker) = self.0.get_privilege_manager() else {
             return true;
         };
-        checker.request_dynamic_verification(&self.0.get_prop_session_vars().active_roles(), priv_name, grantable)
+        checker.request_dynamic_verification(
+            &self.0.get_prop_session_vars().active_roles(),
+            priv_name,
+            grantable,
+        )
     }
 }
 
 /// Go `currentUserProp`.
-fn current_user_prop<C: PropSessionContext + ?Sized + 'static>(sctx: Arc<C>) -> CurrentUserPropProvider {
+fn current_user_prop<C: PropSessionContext + ?Sized + 'static>(
+    sctx: Arc<C>,
+) -> CurrentUserPropProvider {
     CurrentUserPropProvider::new(move || {
         let vars = sctx.get_prop_session_vars();
         (vars.user(), vars.active_roles())
@@ -1013,7 +1041,9 @@ fn current_user_prop<C: PropSessionContext + ?Sized + 'static>(sctx: Arc<C>) -> 
 }
 
 /// Go `infoSchemaProp`.
-fn info_schema_prop<C: PropSessionContext + ?Sized + 'static>(sctx: Arc<C>) -> InfoSchemaPropProvider {
+fn info_schema_prop<C: PropSessionContext + ?Sized + 'static>(
+    sctx: Arc<C>,
+) -> InfoSchemaPropProvider {
     InfoSchemaPropProvider::new(move |is_domain| {
         if is_domain {
             sctx.get_latest_info_schema()
@@ -1024,7 +1054,9 @@ fn info_schema_prop<C: PropSessionContext + ?Sized + 'static>(sctx: Arc<C>) -> I
 }
 
 /// Go `sqlExecutorProp`.
-fn sql_executor_prop<C: PropSessionContext + ?Sized + 'static>(sctx: Arc<C>) -> SqlExecutorPropProvider {
+fn sql_executor_prop<C: PropSessionContext + ?Sized + 'static>(
+    sctx: Arc<C>,
+) -> SqlExecutorPropProvider {
     SqlExecutorPropProvider::new(move || Ok(sctx.get_restricted_sql_executor()))
 }
 
@@ -1038,7 +1070,9 @@ pub struct SessionSequenceOperator<C: ?Sized> {
 
 /// A sequence error as the table raised it, its code kept.
 fn sequence_error(error: tidb_terror::TerrorError) -> ExprOptError {
-    ExprOptError::from_eval(tidb_exprctx::EvalError::Sequence(tidb_exprctx::SequenceEvalError::Raised(error)))
+    ExprOptError::from_eval(tidb_exprctx::EvalError::Sequence(
+        tidb_exprctx::SequenceEvalError::Raised(error),
+    ))
 }
 
 impl<C: PropSessionContext + ?Sized + 'static> SequenceOperator for SessionSequenceOperator<C> {
@@ -1048,12 +1082,16 @@ impl<C: PropSessionContext + ?Sized + 'static> SequenceOperator for SessionSeque
 
     fn get_sequence_next_val(&self) -> Result<i64, ExprOptError> {
         self.check_read_only()?;
-        self.tbl.get_sequence_next_val(&self.sctx, &self.db, &self.name).map_err(sequence_error)
+        self.tbl
+            .get_sequence_next_val(&self.sctx, &self.db, &self.name)
+            .map_err(sequence_error)
     }
 
     fn set_sequence_val(&self, new_val: i64) -> Result<(i64, bool), ExprOptError> {
         self.check_read_only()?;
-        self.tbl.set_sequence_val(&self.sctx, new_val, &self.db, &self.name).map_err(sequence_error)
+        self.tbl
+            .set_sequence_val(&self.sctx, new_val, &self.db, &self.name)
+            .map_err(sequence_error)
     }
 }
 
@@ -1061,14 +1099,21 @@ impl<C: PropSessionContext + ?Sized + 'static> SessionSequenceOperator<C> {
     /// Go `sequenceOperator.checkReadOnly` (bf712cf67f6): a sequence write
     /// rechecks its database's latest read-only flag.
     fn check_read_only(&self) -> Result<(), ExprOptError> {
-        self.sctx.check_sequence_read_only(&self.db).map_err(sequence_error)?;
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/expression/sessionexpr/afterSequenceReadOnlyCheck", &mut ());
+        self.sctx
+            .check_sequence_read_only(&self.db)
+            .map_err(sequence_error)?;
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/expression/sessionexpr/afterSequenceReadOnlyCheck",
+            &mut (),
+        );
         Ok(())
     }
 }
 
 /// Go `sequenceOperatorProp`.
-fn sequence_operator_prop<C: PropSessionContext + ?Sized + 'static>(sctx: Arc<C>) -> SequenceOperatorProvider {
+fn sequence_operator_prop<C: PropSessionContext + ?Sized + 'static>(
+    sctx: Arc<C>,
+) -> SequenceOperatorProvider {
     SequenceOperatorProvider::new(move |db, name| {
         let sequence = sctx.get_sequence_by_name(db, name)?;
         Ok(Arc::new(SessionSequenceOperator {
@@ -1085,7 +1130,9 @@ fn sequence_operator_prop<C: PropSessionContext + ?Sized + 'static>(sctx: Arc<C>
 /// named adapter for the same hand-off.
 struct SessionVarsProviderAdapter<C: ?Sized>(Arc<C>);
 
-impl<C: PropSessionContext + ?Sized + 'static> SessionVarsProvider for SessionVarsProviderAdapter<C> {
+impl<C: PropSessionContext + ?Sized + 'static> SessionVarsProvider
+    for SessionVarsProviderAdapter<C>
+{
     fn get_session_vars(&self) -> Arc<dyn ExproptSessionVars> {
         self.0.get_prop_session_vars()
     }
@@ -1096,7 +1143,9 @@ impl<C: PropSessionContext + ?Sized + 'static> SessionVarsProvider for SessionVa
 /// adapter exposes exactly that view without introducing a crate dependency.
 struct SessionContextProviderAdapter<C: ?Sized>(Arc<C>);
 
-impl<C: PropSessionContext + ?Sized + 'static> ExproptSessionContext for SessionContextProviderAdapter<C> {
+impl<C: PropSessionContext + ?Sized + 'static> ExproptSessionContext
+    for SessionContextProviderAdapter<C>
+{
     fn get_trace_ctx(&self) -> Option<Arc<dyn Any + Send + Sync>> {
         self.0.get_trace_ctx()
     }
@@ -1116,14 +1165,12 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
     use std::sync::Mutex;
 
+    use tidb_context::{gen_context_id, StaticWarnHandler, WARN_LEVEL_NOTE, WARN_LEVEL_WARNING};
     use tidb_datatype::STRICT_FLAGS;
     use tidb_errctx::{ErrGroup, Level};
-    use tidb_terror::TerrorCode;
     use tidb_mysql::consts::{get_sql_mode, ModeNoZeroDate, ModeStrictTransTables};
     use tidb_mysql::privilege::{CreatePriv, SuperPriv};
-    use tidb_context::{
-        gen_context_id, StaticWarnHandler, WARN_LEVEL_NOTE, WARN_LEVEL_WARNING,
-    };
+    use tidb_terror::TerrorCode;
     use tidb_vardef::defaults::DEF_TIMESTAMP;
 
     use tidb_expropt::{
@@ -1131,8 +1178,8 @@ mod tests {
         KvStorePropReader, PrivilegeCheckerPropReader, SequenceOperatorPropReader,
         SessionContextPropReader, SessionVarsPropReader, SqlExecutorPropReader,
     };
-    use tidb_variable::vars::SessionVars;
     use tidb_variable::user_vars::UserVars;
+    use tidb_variable::vars::SessionVars;
 
     /// Go `require.Same` on two interface values: the same allocation, even
     /// when the two handles have different trait-object types.
@@ -1502,7 +1549,11 @@ mod tests {
     }
 
     impl AdvisoryLockContext for MockSession {
-        fn get_advisory_lock(&self, name: &str, _timeout: i64) -> Result<(), tidb_expropt::GetAdvisoryLockError> {
+        fn get_advisory_lock(
+            &self,
+            name: &str,
+            _timeout: i64,
+        ) -> Result<(), tidb_expropt::GetAdvisoryLockError> {
             self.advisory_locks.lock().unwrap().push(name.to_owned());
             Ok(())
         }

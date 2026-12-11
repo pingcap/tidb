@@ -33,8 +33,8 @@ use std::sync::Arc;
 pub use collector::{CollectResult, Collector, MAX_CONFLICT_ROW_FILE_SIZE};
 pub use deleter::{Deleter, BUFFERED_KEY_COUNT_LIMIT, BUFFERED_KEY_SIZE_LIMIT};
 pub use handler::{
-    recv, BaseHandler, ConflictKVHandler, EncodedRowHandler, LazyRefreshedSnapshot, PairReceiver, TrafficRecorder,
-    BUFFERED_HANDLE_LIMIT,
+    recv, BaseHandler, ConflictKVHandler, EncodedRowHandler, LazyRefreshedSnapshot, PairReceiver,
+    TrafficRecorder, BUFFERED_HANDLE_LIMIT,
 };
 pub use row_handle::{BoundedKeySet, KeyFilter};
 

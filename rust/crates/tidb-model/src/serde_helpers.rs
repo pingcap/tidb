@@ -27,8 +27,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 use crate::go_runtime::{go_64_slice_decode_capacity, GoShared, GoSharedPointerSlice};
-use tidb_goruntime::go_runtime::GoSliceElementLayout;
 use tidb_goruntime::go_runtime::GoSharedSlice;
+use tidb_goruntime::go_runtime::GoSliceElementLayout;
 
 /// An owned Go slice of non-pointer values with nil/allocation identity.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,7 +60,9 @@ impl<T> GoValueSlice<T> {
 
     /// Go `cap`: retained backing slots, including unused capacity.
     #[must_use]
-    pub fn capacity(&self) -> usize { self.0.as_ref().map_or(0, Vec::capacity) }
+    pub fn capacity(&self) -> usize {
+        self.0.as_ref().map_or(0, Vec::capacity)
+    }
 
     /// Clears elements without changing nil versus allocated-empty identity.
     pub fn clear(&mut self) {
@@ -1192,7 +1194,9 @@ impl<'de> DeserializeSeed<'de> for SharedStringSliceSeed<'_> {
         D: Deserializer<'de>,
     {
         crate::serde_shared_slices::SharedScalarSliceSeed::new(
-            self.0, 16, GoSliceElementLayout::PointerBearing,
+            self.0,
+            16,
+            GoSliceElementLayout::PointerBearing,
         )
         .deserialize(deserializer)
     }

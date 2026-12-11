@@ -39,7 +39,10 @@ fn test_predicate_pushdown_suite_nested_in_non_null_keys() {
     let sql = "select count(*) from t o where o.id between 3 and 8 and (o.id in (select i.id from t i where i.id in (select t_id from a)) or o.id in (select i.id from t i where i.id in (select t_id from b)))";
     tk.must_query(sql).check(["4"]);
     let plan = plan_text(&mut tk, sql);
-    assert!(!plan.contains("FullScan"), "the COUNT query must also restrict the nested IN inputs:\n{plan}");
+    assert!(
+        !plan.contains("FullScan"),
+        "the COUNT query must also restrict the nested IN inputs:\n{plan}"
+    );
 }
 
 /// Go `TestPredicatePushdownSuite/scalar_in_null_semantics` (a1d6054838a):
@@ -125,8 +128,13 @@ fn test_predicate_pushdown_suite_scalar_in_null_semantics() {
         tk.must_exec("use test");
         let got = tk.must_query(sql);
         assert_eq!(
-            got.rows().iter().map(|row| row.join(" ")).collect::<Vec<_>>(),
-            rows.iter().map(|row| (*row).to_string()).collect::<Vec<_>>(),
+            got.rows()
+                .iter()
+                .map(|row| row.join(" "))
+                .collect::<Vec<_>>(),
+            rows.iter()
+                .map(|row| (*row).to_string())
+                .collect::<Vec<_>>(),
             "{name}"
         );
     }

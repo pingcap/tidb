@@ -19,8 +19,8 @@
 mod tests {
     use crate::connection_writers::{write_query_error, ConnectionPacketOutput};
     use crate::mysql_connection::MysqlConnectionError;
-    use tidb_ddl::real_tikv_ddl::ClusterDdlError;
     use tidb_ddl::real_tikv_ddl::cluster_ddl_error;
+    use tidb_ddl::real_tikv_ddl::ClusterDdlError;
     use tidb_store_driver_error::sql_query_error::lock_sql_error;
 
     #[derive(Default)]
@@ -58,10 +58,11 @@ mod tests {
 
     #[test]
     fn commit_backoff_error_is_coded_on_the_wire() {
-        let driver_error = tidb_store_driver_error::pessimistic_lock_error::backoff_exhausted_to_sql_error(
-            tikv_client::retry::BO_STALE_CMD.terminal_error,
-            "staleCommand backoffer exhausted",
-        );
+        let driver_error =
+            tidb_store_driver_error::pessimistic_lock_error::backoff_exhausted_to_sql_error(
+                tikv_client::retry::BO_STALE_CMD.terminal_error,
+                "staleCommand backoffer exhausted",
+            );
         let query_error = lock_sql_error(&driver_error);
         let mut output = RecordingPacketOutput::default();
         write_query_error(&mut output, &query_error, true)
@@ -75,5 +76,4 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&packet[9..]).contains("TiKV server reports stale command"));
     }
-
 }

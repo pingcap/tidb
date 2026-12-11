@@ -9,7 +9,9 @@ use super::*;
 fn test_lock_table_read_only() {
     let previous = tidb_config::config_tree::config::get_global_config();
     tidb_config::config_tree::config::update_global(|config| config.enable_table_lock = true);
-    let (stack, _users) = cop_backed_stack_with_config(|config| config.schema_lease = std::time::Duration::from_millis(600));
+    let (stack, _users) = cop_backed_stack_with_config(|config| {
+        config.schema_lease = std::time::Duration::from_millis(600)
+    });
     let mut first = stack.factory.open_session(session_context(2150)).unwrap();
     let mut second = stack.factory.open_session(session_context(2151)).unwrap();
     rows(&mut first, "use test");
@@ -63,7 +65,11 @@ fn test_lock_table_read_only() {
     for sql in ["alter table t2 read only", "alter table t2 read write"] {
         rows(&mut first, sql);
         assert!(displayed(rows(&mut first, "show warnings")).is_empty());
-        let (_, table) = stack.factory.catalog_snapshot().table_info_by_name("test", "t2").unwrap();
+        let (_, table) = stack
+            .factory
+            .catalog_snapshot()
+            .table_info_by_name("test", "t2")
+            .unwrap();
         assert!(table.read().lock.is_none());
     }
     rows(&mut first, "insert into t2 values(1)");

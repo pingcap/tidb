@@ -100,27 +100,33 @@ impl Handle {
     fn analyze_based_on_statement_stats(
         &self,
         info_schema: &SessionExtendedInfoSchema,
-    ) -> Option<(HashMap<i64, TableReadCostMetrics>, NaiveDateTime, NaiveDateTime)> {
+    ) -> Option<(
+        HashMap<i64, TableReadCostMetrics>,
+        NaiveDateTime,
+        NaiveDateTime,
+    )> {
         let end_time = Local::now().naive_local();
         let start_time = end_time - Days::new(7);
         let mut result = None;
         let outcome = self.sys_session_pool.with_session(&mut |session| {
             // Go's deferred Put/Destroy reads the function's `err`: only the
             // snapshot lookups and the history query assign it.
-            let start_snapshot_id = find_closest_snapshot_id_by_time(session, start_time).map_err(|error| {
-                verbose_warn(
-                    "Failed to query HIST_SNAPSHOTS table to find start snapshot id",
-                    &[error_field(&error)],
-                );
-                error
-            })?;
-            let end_snapshot_id = find_closest_snapshot_id_by_time(session, end_time).map_err(|error| {
-                verbose_warn(
-                    "Failed to query HIST_SNAPSHOTS table to find end snapshot id",
-                    &[error_field(&error)],
-                );
-                error
-            })?;
+            let start_snapshot_id =
+                find_closest_snapshot_id_by_time(session, start_time).map_err(|error| {
+                    verbose_warn(
+                        "Failed to query HIST_SNAPSHOTS table to find start snapshot id",
+                        &[error_field(&error)],
+                    );
+                    error
+                })?;
+            let end_snapshot_id =
+                find_closest_snapshot_id_by_time(session, end_time).map_err(|error| {
+                    verbose_warn(
+                        "Failed to query HIST_SNAPSHOTS table to find end snapshot id",
+                        &[error_field(&error)],
+                    );
+                    error
+                })?;
             let sql = tidb_sqlescape::escape_sql_text(
                 WORKLOAD_QUERY_TEMPLATE,
                 &[
@@ -138,7 +144,10 @@ impl Handle {
                 error.to_string()
             })?;
             let rows = session.exec_restricted_sql(&sql, &[]).map_err(|error| {
-                verbose_warn("Failed to query CLUSTER_TIDB_STATEMENTS_STATS table", &[error_field(&error)]);
+                verbose_warn(
+                    "Failed to query CLUSTER_TIDB_STATEMENTS_STATS table",
+                    &[error_field(&error)],
+                );
                 error
             })?;
             let mut table_id_to_metrics = HashMap::new();
@@ -146,24 +155,31 @@ impl Handle {
                 if row.iter().take(4).any(Datum::is_null) || row.len() < 4 {
                     continue;
                 }
-                let binary_plan = String::from_utf8_lossy(row[2].as_raw_bytes().unwrap_or_default()).into_owned();
+                let binary_plan =
+                    String::from_utf8_lossy(row[2].as_raw_bytes().unwrap_or_default()).into_owned();
                 let read_frequency = row[3].get_int64();
-                let current_record_metrics = match extract_scan_and_memory_from_binary_plan(&binary_plan) {
-                    Ok(metrics) => metrics,
-                    Err(error) => {
-                        verbose_warn(
-                            "failed to abstract scan and memory from binary plan",
-                            &[
-                                Field::new(
-                                    "digest",
-                                    Value::Str(String::from_utf8_lossy(row[0].as_raw_bytes().unwrap_or_default()).into_owned()),
-                                ),
-                                error_field(&error),
-                            ],
-                        );
-                        continue;
-                    }
-                };
+                let current_record_metrics =
+                    match extract_scan_and_memory_from_binary_plan(&binary_plan) {
+                        Ok(metrics) => metrics,
+                        Err(error) => {
+                            verbose_warn(
+                                "failed to abstract scan and memory from binary plan",
+                                &[
+                                    Field::new(
+                                        "digest",
+                                        Value::Str(
+                                            String::from_utf8_lossy(
+                                                row[0].as_raw_bytes().unwrap_or_default(),
+                                            )
+                                            .into_owned(),
+                                        ),
+                                    ),
+                                    error_field(&error),
+                                ],
+                            );
+                            continue;
+                        }
+                    };
                 accumulate_metrics_group_by_table_id(
                     current_record_metrics,
                     read_frequency,
@@ -273,14 +289,20 @@ impl Handle {
             Ok(())
         });
         if let Err(error) = outcome {
-            warn("get system session failed when saving table cost metrics", &[error_field(&error)]);
+            warn(
+                "get system session failed when saving table cost metrics",
+                &[error_field(&error)],
+            );
         }
     }
 }
 
 /// Go `findClosestSnapshotIDByTime`. The query is Go's text: the schema and
 /// table are `%?` string arguments and `END_TIME != NULL` never holds.
-fn find_closest_snapshot_id_by_time(session: &dyn Session, time: NaiveDateTime) -> Result<u64, String> {
+fn find_closest_snapshot_id_by_time(
+    session: &dyn Session,
+    time: NaiveDateTime,
+) -> Result<u64, String> {
     let earliest = time - Days::new(DEF_SNAPSHOT_INTERVAL * 2);
     let sql = tidb_sqlescape::escape_sql_text(
         "select SNAPSHOT_ID from %?.%? where BEGIN_TIME > %? and END_TIME != NULL order by (%? - BEGIN_TIME) asc limit 1",
@@ -304,9 +326,13 @@ fn find_closest_snapshot_id_by_time(session: &dyn Session, time: NaiveDateTime) 
 /// Go `extractScanAndMemoryFromBinaryPlan`: one metric per scan operator of
 /// the plan. Go seeds the list with one nil entry (`make(..., 1)`), kept here
 /// as `None`.
-fn extract_scan_and_memory_from_binary_plan(binary_plan: &str) -> Result<Vec<Option<TableReadCostMetrics>>, String> {
-    let proto_bytes = tidb_plancodec::decompress(binary_plan.as_bytes()).map_err(|error| error.to_string())?;
-    let explain_data = ExplainData::decode(proto_bytes.as_slice()).map_err(|error| error.to_string())?;
+fn extract_scan_and_memory_from_binary_plan(
+    binary_plan: &str,
+) -> Result<Vec<Option<TableReadCostMetrics>>, String> {
+    let proto_bytes =
+        tidb_plancodec::decompress(binary_plan.as_bytes()).map_err(|error| error.to_string())?;
+    let explain_data =
+        ExplainData::decode(proto_bytes.as_slice()).map_err(|error| error.to_string())?;
     if explain_data.discarded_due_to_too_long {
         return Err("plan is too long, discarded it, failed to convert to ExplainData".to_owned());
     }
@@ -339,7 +365,8 @@ pub fn accumulate_metrics_group_by_table_id(
     info_schema: &SessionExtendedInfoSchema,
 ) {
     for operator_extract_metric in current_record_metrics {
-        let mut metric = operator_extract_metric.expect("invalid memory address or nil pointer dereference");
+        let mut metric =
+            operator_extract_metric.expect("invalid memory address or nil pointer dereference");
         let Some((_, table)) =
             info_schema.table_info_by_name(metric.db_name.original(), metric.table_name.original())
         else {
@@ -347,7 +374,10 @@ pub fn accumulate_metrics_group_by_table_id(
                 "failed to find the table id by table name and db name",
                 &[
                     Field::new("db_name", Value::Str(metric.db_name.original().to_owned())),
-                    Field::new("table_name", Value::Str(metric.table_name.original().to_owned())),
+                    Field::new(
+                        "table_name",
+                        Value::Str(metric.table_name.original().to_owned()),
+                    ),
                 ],
             );
             continue;
@@ -361,9 +391,14 @@ pub fn accumulate_metrics_group_by_table_id(
                 previous_metrics.insert(table_id, metric);
             }
             Some(previous) => {
-                previous.table_scan_time = previous.table_scan_time.wrapping_add(metric.table_scan_time);
-                previous.table_mem_usage = previous.table_mem_usage.wrapping_add(metric.table_mem_usage);
-                previous.read_frequency = previous.read_frequency.wrapping_add(metric.read_frequency);
+                previous.table_scan_time = previous
+                    .table_scan_time
+                    .wrapping_add(metric.table_scan_time);
+                previous.table_mem_usage = previous
+                    .table_mem_usage
+                    .wrapping_add(metric.table_mem_usage);
+                previous.read_frequency =
+                    previous.read_frequency.wrapping_add(metric.read_frequency);
             }
         }
     }
@@ -378,8 +413,12 @@ fn extract_metrics_from_operator_tree(
     match operator_type {
         "IndexLookUp" | "IndexReader" => {
             let mem_usage = op.memory_bytes;
-            let scan_time = extract_scan_time_from_execution_info(op)
-                .map_err(|_| format!("failed to extract scan time from execution info, operator name: {}", op.name))?;
+            let scan_time = extract_scan_time_from_execution_info(op).map_err(|_| {
+                format!(
+                    "failed to extract scan time from execution info, operator name: {}",
+                    op.name
+                )
+            })?;
             let (db_name, table_name) = extract_table_name_from_index_scan(op);
             if db_name.is_empty() || table_name.is_empty() {
                 return Err(format!(
@@ -387,7 +426,12 @@ fn extract_metrics_from_operator_tree(
                     op.name
                 ));
             }
-            operator_metrics.push(Some(scan_metric(&db_name, &table_name, scan_time, mem_usage)));
+            operator_metrics.push(Some(scan_metric(
+                &db_name,
+                &table_name,
+                scan_time,
+                mem_usage,
+            )));
         }
         "PointGet" | "BatchPointGet" => {
             let Some(access_object) = op.access_objects.first() else {
@@ -409,14 +453,23 @@ fn extract_metrics_from_operator_tree(
                     op.name
                 )
             })?;
-            operator_metrics.push(Some(scan_metric(&db_name, &table_name, scan_time, DEFAULT_POINT_GET_MEM_USAGE)));
+            operator_metrics.push(Some(scan_metric(
+                &db_name,
+                &table_name,
+                scan_time,
+                DEFAULT_POINT_GET_MEM_USAGE,
+            )));
         }
         "TableReader" => {
             if check_tiflash_operator(op) {
                 return Ok(());
             }
-            let scan_time = extract_scan_time_from_execution_info(op)
-                .map_err(|_| format!("failed to extract scan time from execution info, operator name: {}", op.name))?;
+            let scan_time = extract_scan_time_from_execution_info(op).map_err(|_| {
+                format!(
+                    "failed to extract scan time from execution info, operator name: {}",
+                    op.name
+                )
+            })?;
             let mem_usage = op.memory_bytes;
             let (db_name, table_name) = extract_table_name_from_children_table_scan(op);
             if db_name.is_empty() || table_name.is_empty() {
@@ -425,7 +478,12 @@ fn extract_metrics_from_operator_tree(
                     op.name
                 ));
             }
-            operator_metrics.push(Some(scan_metric(&db_name, &table_name, scan_time, mem_usage)));
+            operator_metrics.push(Some(scan_metric(
+                &db_name,
+                &table_name,
+                scan_time,
+                mem_usage,
+            )));
         }
         "IndexMerge" => {
             let total_memory_usage = op.memory_bytes;
@@ -452,7 +510,12 @@ fn extract_metrics_from_operator_tree(
     Ok(())
 }
 
-fn scan_metric(db_name: &str, table_name: &str, scan_time: i64, mem_usage: i64) -> TableReadCostMetrics {
+fn scan_metric(
+    db_name: &str,
+    table_name: &str,
+    scan_time: i64,
+    mem_usage: i64,
+) -> TableReadCostMetrics {
     TableReadCostMetrics {
         db_name: CiString::new(db_name),
         table_name: CiString::new(table_name),
@@ -480,8 +543,12 @@ fn extract_table_name_from_access_object(access_object: &AccessObject) -> (Strin
         Some(access_object::AccessObject::DynamicPartitionObjects(objects)) => objects
             .objects
             .first()
-            .map_or_else(Default::default, |access| (access.database.clone(), access.table.clone())),
-        Some(access_object::AccessObject::ScanObject(object)) => (object.database.clone(), object.table.clone()),
+            .map_or_else(Default::default, |access| {
+                (access.database.clone(), access.table.clone())
+            }),
+        Some(access_object::AccessObject::ScanObject(object)) => {
+            (object.database.clone(), object.table.clone())
+        }
         _ => (String::new(), String::new()),
     }
 }
@@ -521,7 +588,9 @@ fn extract_table_name_from_index_scan(op: &ExplainOperator) -> (String, String) 
 }
 
 /// Go `extractPartialMetricsFromChildrenIndexMerge`.
-fn extract_partial_metrics_from_children_index_merge(op: &ExplainOperator) -> Result<Vec<TableReadCostMetrics>, String> {
+fn extract_partial_metrics_from_children_index_merge(
+    op: &ExplainOperator,
+) -> Result<Vec<TableReadCostMetrics>, String> {
     let Some(first) = op.children.first() else {
         return Ok(Vec::new());
     };
@@ -529,15 +598,20 @@ fn extract_partial_metrics_from_children_index_merge(op: &ExplainOperator) -> Re
     if first_type == "IndexRangeScan" || first_type == "IndexFullScan" {
         let mut result = Vec::with_capacity(op.children.len());
         for child in &op.children {
-            let (db_name, table_name) = extract_table_name_from_access_object(&child.access_objects[0]);
+            let (db_name, table_name) =
+                extract_table_name_from_access_object(&child.access_objects[0]);
             if db_name.is_empty() || table_name.is_empty() {
                 return Err(format!(
                     "failed to get table name from children index xxx operator, operator name: {}",
                     child.name
                 ));
             }
-            let scan_time = extract_scan_time_from_execution_info(child)
-                .map_err(|_| format!("failed to extract scan time from execution info, operator name: {}", child.name))?;
+            let scan_time = extract_scan_time_from_execution_info(child).map_err(|_| {
+                format!(
+                    "failed to extract scan time from execution info, operator name: {}",
+                    child.name
+                )
+            })?;
             result.push(scan_metric(&db_name, &table_name, scan_time, 0));
         }
         return Ok(result);
@@ -557,7 +631,9 @@ fn extract_partial_metrics_from_children_index_merge(op: &ExplainOperator) -> Re
 fn extract_operator_type_from_name(name: &str) -> Result<&str, String> {
     let names: Vec<&str> = name.split('_').collect();
     if names.len() != 2 {
-        return Err(format!("failed to extract operator type from operator name: {name}"));
+        return Err(format!(
+            "failed to extract operator type from operator name: {name}"
+        ));
     }
     Ok(names[0])
 }
@@ -606,7 +682,8 @@ fn extract_scan_time_from_string(input: &str) -> Result<i64, String> {
         return Err("',' not found after 'time:'".to_owned());
     };
     let time_str = input[start..start + end].trim();
-    tidb_config_configtypes::parse_duration(time_str).map_err(|error| format!("failed to parse duration: {error}"))
+    tidb_config_configtypes::parse_duration(time_str)
+        .map_err(|error| format!("failed to parse duration: {error}"))
 }
 
 #[cfg(test)]
@@ -625,11 +702,13 @@ mod tests {
         ExplainOperator {
             name: name.to_owned(),
             access_objects: vec![AccessObject {
-                access_object: Some(access_object::AccessObject::ScanObject(tidb_proto::tipb::ScanAccessObject {
-                    database: "test".to_owned(),
-                    table: table.to_owned(),
-                    ..Default::default()
-                })),
+                access_object: Some(access_object::AccessObject::ScanObject(
+                    tidb_proto::tipb::ScanAccessObject {
+                        database: "test".to_owned(),
+                        table: table.to_owned(),
+                        ..Default::default()
+                    },
+                )),
             }],
             ..ExplainOperator::default()
         }
@@ -637,7 +716,10 @@ mod tests {
 
     #[test]
     fn scan_time_is_go_parse_duration_of_the_time_field() {
-        assert_eq!(extract_scan_time_from_string("time:274.5µs, loops:1, cop_task:"), Ok(274_500));
+        assert_eq!(
+            extract_scan_time_from_string("time:274.5µs, loops:1, cop_task:"),
+            Ok(274_500)
+        );
         assert!(extract_scan_time_from_string("loops:1").is_err());
         assert!(extract_scan_time_from_string("time:1ms").is_err());
         let mut op = operator("TableReader_1", vec![]);
@@ -648,20 +730,47 @@ mod tests {
 
     #[test]
     fn operator_trees_yield_one_metric_per_scan_after_gos_nil_seed() {
-        let mut reader = operator("TableReader_3", vec![operator("Selection_2", vec![scan("TableFullScan_1", "t1")])]);
+        let mut reader = operator(
+            "TableReader_3",
+            vec![operator("Selection_2", vec![scan("TableFullScan_1", "t1")])],
+        );
         reader.root_basic_exec_info = "time:1ms, loops:1".to_owned();
         reader.memory_bytes = 64;
-        let mut lookup = operator("IndexLookUp_6", vec![scan("IndexRangeScan_4", "t2"), scan("TableRowIDScan_5", "t2")]);
+        let mut lookup = operator(
+            "IndexLookUp_6",
+            vec![
+                scan("IndexRangeScan_4", "t2"),
+                scan("TableRowIDScan_5", "t2"),
+            ],
+        );
         lookup.root_basic_exec_info = "time:3ms, loops:1".to_owned();
         lookup.memory_bytes = 8;
         let mut metrics = vec![None];
-        extract_metrics_from_operator_tree(&operator("HashJoin_7", vec![reader, lookup]), &mut metrics).unwrap();
+        extract_metrics_from_operator_tree(
+            &operator("HashJoin_7", vec![reader, lookup]),
+            &mut metrics,
+        )
+        .unwrap();
         assert_eq!(metrics.len(), 3);
         assert!(metrics[0].is_none(), "Go's make([]*T, 1) seed");
         let t1 = metrics[1].as_ref().unwrap();
-        assert_eq!((t1.table_name.original(), t1.table_scan_time, t1.table_mem_usage), ("t1", 1_000_000, 64));
+        assert_eq!(
+            (
+                t1.table_name.original(),
+                t1.table_scan_time,
+                t1.table_mem_usage
+            ),
+            ("t1", 1_000_000, 64)
+        );
         let t2 = metrics[2].as_ref().unwrap();
-        assert_eq!((t2.table_name.original(), t2.table_scan_time, t2.table_mem_usage), ("t2", 3_000_000, 8));
+        assert_eq!(
+            (
+                t2.table_name.original(),
+                t2.table_scan_time,
+                t2.table_mem_usage
+            ),
+            ("t2", 3_000_000, 8)
+        );
         assert!(extract_operator_type_from_name("Table_Reader_1").is_err());
     }
 

@@ -396,10 +396,9 @@ impl Parser {
             (key, true)
         } else {
             let start = self.position;
-            while self
-                .peek()
-                .is_some_and(|ch| !(is_json_path_white_space(ch) || ch == '.' || ch == '[' || ch == '*'))
-            {
+            while self.peek().is_some_and(|ch| {
+                !(is_json_path_white_space(ch) || ch == '.' || ch == '[' || ch == '*')
+            }) {
                 self.position += 1;
             }
             (
@@ -621,7 +620,8 @@ fn is_json_path_digit(c: char) -> bool {
 fn is_unicode_connector_punctuation(c: char) -> bool {
     matches!(
         c,
-        '_' | '\u{203F}' | '\u{2040}' | '\u{2054}' | '\u{FE33}' | '\u{FE34}' | '\u{FE4D}'..='\u{FE4F}' | '\u{FF3F}'
+        '_' | '\u{203F}' | '\u{2040}' | '\u{2054}' | '\u{FE33}' | '\u{FE34}' | '\u{FE4D}'
+            ..='\u{FE4F}' | '\u{FF3F}'
     )
 }
 
@@ -758,10 +758,26 @@ mod tests {
     /// same key.
     #[test]
     fn test_path_key_round_trip() {
-        for key in ["a", "a b", "é", "你", "a\u{a0}b", "a\u{85}b", "a\u{1680}b", "a\u{3000}b", "a.b", "a\"b"] {
+        for key in [
+            "a",
+            "a b",
+            "é",
+            "你",
+            "a\u{a0}b",
+            "a\u{85}b",
+            "a\u{1680}b",
+            "a\u{3000}b",
+            "a.b",
+            "a\"b",
+        ] {
             let path = format!("$.{}", crate::binary_json::quote_json_string(key));
-            let expression = parse_json_path_expr(&path).unwrap_or_else(|error| panic!("{key}: {error:?}"));
-            assert_eq!(expression.legs(), [JSONPathLeg::Key(key.to_owned())], "{key}");
+            let expression =
+                parse_json_path_expr(&path).unwrap_or_else(|error| panic!("{key}: {error:?}"));
+            assert_eq!(
+                expression.legs(),
+                [JSONPathLeg::Key(key.to_owned())],
+                "{key}"
+            );
         }
     }
 

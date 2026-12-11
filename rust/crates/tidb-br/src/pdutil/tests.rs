@@ -18,14 +18,15 @@
 
 use std::sync::Mutex;
 
-use tikv_client::pd_http::{HttpClient, HttpRequest, HttpResponse, RoundTripper, ServiceClient, ServiceDiscovery};
+use tikv_client::pd_http::{
+    HttpClient, HttpRequest, HttpResponse, RoundTripper, ServiceClient, ServiceDiscovery,
+};
 
 use super::*;
 use crate::test_util::{go_records, MockPdClient};
 
 const SCHEDULE_CFG: &str = r#"{"merge-schedule-limit":8,"leader-schedule-limit":4,"region-schedule-limit":2048,"max-snapshot-count":64,"enable-location-replacement":"true","max-pending-peer-count":64,"hot-region-schedule-limit":4,"replica-schedule-limit":64,"enable-tikv-split-region":"true","max-merge-region-size":20}"#;
-const SCHEDULERS_JSON: &str =
-    r#"["balance-leader-scheduler","balance-hot-region-scheduler","evict-slow-store-scheduler","grant-leader-scheduler"]"#;
+const SCHEDULERS_JSON: &str = r#"["balance-leader-scheduler","balance-hot-region-scheduler","evict-slow-store-scheduler","grant-leader-scheduler"]"#;
 
 /// A PD HTTP server: records each request, answers the schedule config
 /// and schedulers, and fails every request while `fail` is set.
@@ -40,7 +41,10 @@ impl RoundTripper for MockPd {
     async fn round_trip(&self, req: HttpRequest) -> tikv_client::Result<HttpResponse> {
         let uri = req.url.trim_start_matches("http://pd");
         let body = String::from_utf8_lossy(&req.body).into_owned();
-        self.calls.lock().unwrap().push(format!("{} {uri} {body}", req.method));
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("{} {uri} {body}", req.method));
         let (status, body) = if *self.fail.lock().unwrap() {
             (500, b"failed".to_vec())
         } else if req.method == "GET" && uri == "/pd/api/v1/config/schedule" {
@@ -75,11 +79,24 @@ fn controller(pd: &Arc<MockPd>) -> Arc<PdController> {
     let http = pd_http::new_client_with_service_discovery(
         "test",
         Arc::new(OneMember),
-        vec![pd_http::with_http_client(HttpClient::with_transport(Arc::clone(pd) as Arc<dyn RoundTripper>))],
+        vec![pd_http::with_http_client(HttpClient::with_transport(
+            Arc::clone(pd) as Arc<dyn RoundTripper>,
+        ))],
     )
     .unwrap();
-    let stores = (1..=3).map(|id| tidb_proto::metapb::Store { id, ..Default::default() }).collect();
-    let runtime = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap());
+    let stores = (1..=3)
+        .map(|id| tidb_proto::metapb::Store {
+            id,
+            ..Default::default()
+        })
+        .collect();
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
     Arc::new(PdController::with_pd_client(
         Arc::new(MockPdClient::with_stores(stores)),
         http,
@@ -96,11 +113,20 @@ fn remove_schedulers_requests_match_go() {
         let pd = Arc::new(MockPd::default());
         let ctrl = controller(&pd);
         let (ctx, cancel) = Context::with_cancel(&Context::background());
-        let (undo, res) = if r["mode"] == "default" { ctrl.remove_schedulers(&ctx) } else { ctrl.remove_all_pd_schedulers(&ctx) };
+        let (undo, res) = if r["mode"] == "default" {
+            ctrl.remove_schedulers(&ctx)
+        } else {
+            ctrl.remove_all_pd_schedulers(&ctx)
+        };
         res.unwrap();
         undo(&ctx).unwrap();
         cancel.cancel();
-        let want: Vec<String> = r["calls"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
+        let want: Vec<String> = r["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_str().unwrap().to_owned())
+            .collect();
         assert_eq!(*pd.calls.lock().unwrap(), want, "{}", r["mode"]);
     }
 }
@@ -114,7 +140,9 @@ fn test_scheduler() {
     let ctrl = controller(&pd);
     let ctx = Context::background();
     let scheduler = vec!["balance-leader-scheduler".to_owned()];
-    assert!(ctrl.pause_schedulers_and_config_with(&ctx, scheduler.clone(), None).is_err());
+    assert!(ctrl
+        .pause_schedulers_and_config_with(&ctx, scheduler.clone(), None)
+        .is_err());
     ctrl.resume_scheduler_with(&scheduler).unwrap();
     let cfg = BTreeMap::from([
         ("max-merge-region-keys".to_owned(), Json::from(0)),
@@ -122,11 +150,14 @@ fn test_scheduler() {
         ("enable-location-replacement".to_owned(), Json::Bool(false)),
         ("max-pending-peer-count".to_owned(), Json::from(16_u64)),
     ]);
-    let err = ctrl.pause_schedulers_and_config_with(&ctx, Vec::new(), Some(cfg.clone())).unwrap_err();
+    let err = ctrl
+        .pause_schedulers_and_config_with(&ctx, Vec::new(), Some(cfg.clone()))
+        .unwrap_err();
     assert!(err.to_string().starts_with("failed to update PD"), "{err}");
     ctrl.resume_scheduler_with(&scheduler).unwrap();
     *pd.fail.lock().unwrap() = false;
-    ctrl.pause_schedulers_and_config_with(&ctx, scheduler.clone(), Some(cfg)).unwrap();
+    ctrl.pause_schedulers_and_config_with(&ctx, scheduler.clone(), Some(cfg))
+        .unwrap();
     ctrl.resume_scheduler_with(&scheduler).unwrap();
 }
 
@@ -135,7 +166,10 @@ fn test_scheduler() {
 fn test_pd_version() {
     let r = parse_version("\"v4.1.0-alpha1\"\n");
     let want = tidb_go_semver::new("4.1.0-alpha1");
-    assert_eq!((r.major, r.minor, r.pre_release), (want.major, want.minor, want.pre_release));
+    assert_eq!(
+        (r.major, r.minor, r.pre_release),
+        (want.major, want.minor, want.pre_release)
+    );
     assert_eq!(parse_version("bogus"), Version::default());
 }
 
@@ -161,8 +195,16 @@ fn test_pause_schedulers_by_key_range() {
         r#"POST /pd/api/v1/config/region-label/rule {{"id":"{rule_id}","index":0,"labels":[{{"key":"schedule","value":"deny","ttl":"1s"}}],"rule_type":"key-range","data":[{{"end_key":"ffffffff","start_key":"00000000"}}]}}"#
     );
     assert!(calls.len() >= 4, "{calls:?}");
-    assert!(calls[..calls.len() - 1].iter().all(|c| c == &set), "{calls:?}");
+    assert!(
+        calls[..calls.len() - 1].iter().all(|c| c == &set),
+        "{calls:?}"
+    );
     // Go marshals the nil `SetRules` as `null`; the vendored PD HTTP
     // client's `LabelRulePatch` writes `[]`. PD reads both as no rules.
-    assert_eq!(calls.last().unwrap(), &format!(r#"PATCH /pd/api/v1/config/region-label/rules {{"sets":[],"deletes":["{rule_id}"]}}"#));
+    assert_eq!(
+        calls.last().unwrap(),
+        &format!(
+            r#"PATCH /pd/api/v1/config/region-label/rules {{"sets":[],"deletes":["{rule_id}"]}}"#
+        )
+    );
 }

@@ -130,7 +130,10 @@ impl PartialStatsRange {
     /// Creates a source-shaped partial-statistics range.
     #[must_use]
     pub fn new(column_row_counts: Vec<f64>) -> Self {
-        Self { column_row_counts, exp_backoff: None }
+        Self {
+            column_row_counts,
+            exp_backoff: None,
+        }
     }
 }
 

@@ -42,13 +42,22 @@ fn test_add_index_row_count_update() {
     let (row_cnt_updated_tx, row_cnt_updated) = std::sync::mpsc::sync_channel::<()>(1);
     let backfill_done_tx = Mutex::new(backfill_done_tx);
     let row_cnt_updated = Mutex::new(row_cnt_updated);
-    let _interval = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/updateProgressIntervalInMs", "return(50)");
+    let _interval = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/updateProgressIntervalInMs",
+        "return(50)",
+    );
     let recorded = job_id.clone();
-    let _handled = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterHandleBackfillTask", move |id| {
-        recorded.store(*id.downcast_mut::<i64>().expect("the job ID"), Ordering::SeqCst);
-        let _ = backfill_done_tx.lock().unwrap().try_send(());
-        let _ = row_cnt_updated.lock().unwrap().recv();
-    });
+    let _handled = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterHandleBackfillTask",
+        move |id| {
+            recorded.store(
+                *id.downcast_mut::<i64>().expect("the job ID"),
+                Ordering::SeqCst,
+            );
+            let _ = backfill_done_tx.lock().unwrap().try_send(());
+            let _ = row_cnt_updated.lock().unwrap().recv();
+        },
+    );
     let mut tk2 = tk.new_tk();
     let watcher = std::thread::spawn(move || {
         let _updated = OnDrop(Some(row_cnt_updated_tx));
@@ -58,11 +67,17 @@ fn test_add_index_row_count_update() {
         loop {
             let rs = tk2.must_query("admin show ddl jobs 1;");
             let row = &rs.rows()[0];
-            assert_eq!(row[0].parse::<i64>().unwrap(), job_id.load(Ordering::SeqCst));
+            assert_eq!(
+                row[0].parse::<i64>().unwrap(),
+                job_id.load(Ordering::SeqCst)
+            );
             if row[7].parse::<i64>().unwrap() > 0 {
                 break;
             }
-            assert!(Instant::now() < deadline, "the row count is never updated: {row:?}");
+            assert!(
+                Instant::now() < deadline,
+                "the row count is never updated: {row:?}"
+            );
             std::thread::sleep(Duration::from_millis(60));
         }
     });

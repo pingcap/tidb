@@ -17,11 +17,11 @@
 
 use std::fmt::Write as _;
 
-use tidb_parser_format::{RestoreCtx, RestoreFlags, RestoreWriter};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-use tidb_timer::go_time::GoTime;
 use tidb_model::ColumnInfo;
+use tidb_parser_format::{RestoreCtx, RestoreFlags, RestoreWriter};
 use tidb_sqlescape::escape_string;
+use tidb_timer::go_time::GoTime;
 
 pub use crate::cache::table::PhysicalTable;
 
@@ -297,7 +297,10 @@ impl SqlBuilder {
     /// Go `writeForceIndex` (c5c97d97a64).
     fn write_force_index(&mut self, index_name: &str) -> Result<()> {
         if self.state != SqlBuilderState::SelOrDel || !self.is_read_only {
-            return Err(error(format!("invalid state for FORCE INDEX: {}", self.state.ordinal())));
+            return Err(error(format!(
+                "invalid state for FORCE INDEX: {}",
+                self.state.ordinal()
+            )));
         }
         self.restore_ctx.write_plain(" FORCE INDEX(");
         self.restore_ctx.write_name(index_name);
@@ -308,7 +311,10 @@ impl SqlBuilder {
     /// Go `writeUseNoIndex` (c5c97d97a64): a primary-key scan reads the table.
     fn write_use_no_index(&mut self) -> Result<()> {
         if self.state != SqlBuilderState::SelOrDel || !self.is_read_only {
-            return Err(error(format!("invalid state for USE INDEX: {}", self.state.ordinal())));
+            return Err(error(format!(
+                "invalid state for USE INDEX: {}",
+                self.state.ordinal()
+            )));
         }
         self.restore_ctx.write_plain(" USE INDEX ()");
         Ok(())
@@ -572,7 +578,9 @@ impl ScanQueryGenerator {
         range_end: &[Datum],
         index: Option<&tidb_model::GoShared<tidb_model::IndexInfo>>,
     ) -> Result<Self> {
-        let index_plan = index.map(|index| tbl.build_ttl_index_scan_plan(index)).transpose()?;
+        let index_plan = index
+            .map(|index| tbl.build_ttl_index_scan_plan(index))
+            .transpose()?;
         Ok(Self {
             tbl: tbl.clone(),
             expire: expire.clone(),
@@ -601,7 +609,9 @@ impl ScanQueryGenerator {
         }
 
         if continue_from_result.len() >= self.limit {
-            let continue_from_key = continue_from_result.last().map(|row| self.order_key(row).to_vec());
+            let continue_from_key = continue_from_result
+                .last()
+                .map(|row| self.order_key(row).to_vec());
             self.set_stack(continue_from_key.as_deref())?;
         } else {
             self.stack.pop();
@@ -725,13 +735,20 @@ impl ScanQueryGenerator {
 
     /// Go `buildSQLForIndex` (c5c97d97a64).
     fn build_sql_for_index(&self, builder: &mut SqlBuilder) -> Result<String> {
-        let plan = self.index_plan.as_ref().expect("an index scan has its plan");
+        let plan = self
+            .index_plan
+            .as_ref()
+            .expect("an index scan has its plan");
         builder.write_select_columns(&plan.scan_columns)?;
         builder.write_force_index(plan.index.read().name.original())?;
         self.write_stack_conditions(builder, &plan.order_columns)?;
 
         if !self.key_range_end.is_empty() {
-            let time_column = self.tbl.time_column.clone().expect("an index scan plan has the TTL column");
+            let time_column = self
+                .tbl
+                .time_column
+                .clone()
+                .expect("an index scan plan has the TTL column");
             builder.write_common_condition(&[time_column], "<", &self.key_range_end)?;
         }
 

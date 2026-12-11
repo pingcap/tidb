@@ -565,8 +565,10 @@ impl<'sql> Parser<'sql> {
             // here under Go's builtin-token rule -- the `(` adjacent, or after
             // spaces under IGNORE_SPACE.
             TokenKind::Ident
-                if matches!(t.text.to_ascii_uppercase().as_str(), "MAX_COUNT" | "MIN_COUNT")
-                    && self.peek_n(1).kind == TokenKind::Op
+                if matches!(
+                    t.text.to_ascii_uppercase().as_str(),
+                    "MAX_COUNT" | "MIN_COUNT"
+                ) && self.peek_n(1).kind == TokenKind::Op
                     && self.peek_n(1).text == "("
                     && (self.ignore_space || self.peek_n(1).offset == t.end_offset) =>
             {

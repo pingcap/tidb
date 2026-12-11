@@ -314,7 +314,14 @@ mod tests {
     #[test]
     fn the_initial_job_version_and_global_index_support_follow_go_init() {
         let next_gen = tidb_config_kerneltype::is_next_gen();
-        assert_eq!(get_job_ver_in_use(), if next_gen { JobVersion::V2 } else { JobVersion::V1 });
+        assert_eq!(
+            get_job_ver_in_use(),
+            if next_gen {
+                JobVersion::V2
+            } else {
+                JobVersion::V1
+            }
+        );
         assert_eq!(crate::index::get_global_index_v_1_supported(), next_gen);
     }
 

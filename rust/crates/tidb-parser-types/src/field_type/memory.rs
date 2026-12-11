@@ -63,7 +63,10 @@ impl FieldType {
             // Null-filled slots contribute zero. Skip an empty prefix before
             // summing independent lanes on long member lists.
             let elems = if elems.len() >= 8 && elems[0].is_empty() {
-                let start = elems.iter().position(|s| !s.is_empty()).unwrap_or(elems.len());
+                let start = elems
+                    .iter()
+                    .position(|s| !s.is_empty())
+                    .unwrap_or(elems.len());
                 &elems[start..]
             } else {
                 elems

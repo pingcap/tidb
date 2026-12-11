@@ -60,7 +60,12 @@ pub(crate) fn write_setting_item_to_builder(sb: &mut String, item: &str, sep: Op
 }
 
 /// Go `writeSettingStringToBuilder`: `ITEM="value"` with `"` escaped to `\"`.
-pub(crate) fn write_setting_string_to_builder(sb: &mut String, item: &str, value: &str, sep: Option<&str>) {
+pub(crate) fn write_setting_string_to_builder(
+    sb: &mut String,
+    item: &str,
+    value: &str,
+    sep: Option<&str>,
+) {
     match sep {
         None => write_setting_string_with_separators(sb, item, value, &mut []),
         Some(separator) => {
@@ -82,7 +87,12 @@ pub(crate) fn write_setting_string_with_separators(
 }
 
 /// Go `writeSettingIntegerToBuilder`: `ITEM=value`.
-pub(crate) fn write_setting_integer_to_builder(sb: &mut String, item: &str, value: u64, sep: Option<&str>) {
+pub(crate) fn write_setting_integer_to_builder(
+    sb: &mut String,
+    item: &str,
+    value: u64,
+    sep: Option<&str>,
+) {
     match sep {
         None => write_setting_integer_with_separators(sb, item, value, &mut []),
         Some(separator) => {

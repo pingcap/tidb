@@ -71,18 +71,21 @@ impl JsonSchemaCache {
         }
 
         if schema_arg.const_level() >= ConstLevel::ONLY_IN_CONTEXT {
-            let schema = self
-                .0
-                .get_or_init_cache(ctx.context_id(), || {
-                    let mut disabled = false;
-                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/expression/jsonSchemaValidDisableCacheRefresh", |_| {
+            let schema = self.0.get_or_init_cache(ctx.context_id(), || {
+                let mut disabled = false;
+                tidb_failpoint::inject(
+                    "github.com/pingcap/tidb/pkg/expression/jsonSchemaValidDisableCacheRefresh",
+                    |_| {
                         disabled = true;
-                    });
-                    if disabled {
-                        return Err(EvalError::Raw("Cache refresh disabled by failpoint".to_owned()));
-                    }
-                    prepare_json_schema(&schema_value)
-                })?;
+                    },
+                );
+                if disabled {
+                    return Err(EvalError::Raw(
+                        "Cache refresh disabled by failpoint".to_owned(),
+                    ));
+                }
+                prepare_json_schema(&schema_value)
+            })?;
             let Some(schema) = schema.as_ref().as_ref() else {
                 return Ok(Datum::Null);
             };

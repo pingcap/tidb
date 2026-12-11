@@ -35,7 +35,8 @@ fn test_issue_29221() {
         "│ └─IndexRangeScan cop[tikv] table:t, index:idx_b(b) range:[1,1], keep order:false, stats:pseudo",
         "└─TableRowIDScan(Probe) cop[tikv] table:t keep order:false, stats:pseudo",
     ];
-    tk.must_query("explain format = 'plan_tree' select * from t where a = 1 or b = 1").check(embedded);
+    tk.must_query("explain format = 'plan_tree' select * from t where a = 1 or b = 1")
+        .check(embedded);
     tk.must_query("explain format = 'plan_tree' select /*+ use_index_merge(t) */ * from t where a = 1 or b = 1")
         .check(embedded);
 }
@@ -50,11 +51,12 @@ fn test_issue_27949() {
         "create global binding for select * from t27949 where b=1 using select * from t27949 ignore index(b) where b=1",
     );
     tk.must_exec("set @@sql_select_limit=100");
-    tk.must_query("explain format='plan_tree' select * from t27949 where b=1").check([
-        "Limit root  offset:0, count:100",
-        "└─TableReader root  data:Limit",
-        "  └─Limit cop[tikv]  offset:0, count:100",
-        "    └─Selection cop[tikv]  eq(test.t27949.b, 1)",
-        "      └─TableFullScan cop[tikv] table:t27949 keep order:false, stats:pseudo",
-    ]);
+    tk.must_query("explain format='plan_tree' select * from t27949 where b=1")
+        .check([
+            "Limit root  offset:0, count:100",
+            "└─TableReader root  data:Limit",
+            "  └─Limit cop[tikv]  offset:0, count:100",
+            "    └─Selection cop[tikv]  eq(test.t27949.b, 1)",
+            "      └─TableFullScan cop[tikv] table:t27949 keep order:false, stats:pseudo",
+        ]);
 }

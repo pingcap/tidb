@@ -236,6 +236,7 @@ pub fn init_from_pb_flags(flags: u64, err_levels: LevelMap) -> PbInitializedStat
             .with_truncate_as_warning((flags & FLAG_TRUNCATE_AS_WARNING) > 0)
             .with_ignore_zero_in_date_err((flags & FLAG_IGNORE_ZERO_IN_DATE) > 0)
             .with_allow_negative_to_unsigned(!in_insert_stmt),
-        enable_tikv_short_circuit_expression: (flags & FLAG_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION) > 0,
+        enable_tikv_short_circuit_expression: (flags & FLAG_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION)
+            > 0,
     }
 }

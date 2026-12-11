@@ -90,10 +90,15 @@ pub(crate) fn go_parse_time_error_value(text: &str, cols: &dyn Columns) -> Strin
     if parsed.is_ok() {
         return text.to_owned();
     }
-    let mut parts = text.trim().splitn(2, |c: char| c.is_whitespace() || c == 'T');
+    let mut parts = text
+        .trim()
+        .splitn(2, |c: char| c.is_whitespace() || c == 'T');
     let date = parts.next().unwrap_or("");
     if parts.next().is_some_and(|clock| {
-        !clock.trim().bytes().all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.'))
+        !clock
+            .trim()
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.'))
     }) {
         return text.to_owned();
     }
@@ -101,16 +106,24 @@ pub(crate) fn go_parse_time_error_value(text: &str, cols: &dyn Columns) -> Strin
     let [year, month, day] = fields.as_slice() else {
         return text.to_owned();
     };
-    if [year, month, day].iter().any(|field| field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit())) {
+    if [year, month, day]
+        .iter()
+        .any(|field| field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()))
+    {
         return text.to_owned();
     }
-    let (Ok(mut y), Ok(m), Ok(d)) = (year.parse::<i64>(), month.parse::<u32>(), day.parse::<u32>()) else {
+    let (Ok(mut y), Ok(m), Ok(d)) = (
+        year.parse::<i64>(),
+        month.parse::<u32>(),
+        day.parse::<u32>(),
+    ) else {
         return text.to_owned();
     };
     if year.len() <= 2 {
         y += if y < 70 { 2000 } else { 1900 };
     }
-    let past_month_length = (1..=12).contains(&m) && (1..=31).contains(&d) && d > days_in_month(y, m);
+    let past_month_length =
+        (1..=12).contains(&m) && (1..=31).contains(&d) && d > days_in_month(y, m);
     if m > 12 || past_month_length {
         format!("{y}-{m}-{d}")
     } else {
@@ -594,7 +607,10 @@ pub(crate) fn to_days(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalE
         u32::from(core.day()),
     );
     if days == 0 {
-        crate::expression_errors::handle_truncate(cols, &format!("Incorrect datetime value: '{time}'"))?;
+        crate::expression_errors::handle_truncate(
+            cols,
+            &format!("Incorrect datetime value: '{time}'"),
+        )?;
         return Ok(Datum::Null);
     }
     Ok(Datum::Int(days))
@@ -622,7 +638,10 @@ pub(crate) fn to_seconds(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, Ev
         + i64::from(core.minute()) * 60
         + i64::from(core.second());
     if seconds == 0 {
-        crate::expression_errors::handle_truncate(cols, &format!("Incorrect datetime value: '{time}'"))?;
+        crate::expression_errors::handle_truncate(
+            cols,
+            &format!("Incorrect datetime value: '{time}'"),
+        )?;
         return Ok(Datum::Null);
     }
     Ok(Datum::Int(seconds))
@@ -957,11 +976,13 @@ fn interval_date_text(date: &Datum, cols: &dyn Columns) -> Result<Option<String>
                 Datum::Decimal(value) => {
                     let text = value.to_string();
                     let (integral, fraction) = text.split_once('.').unwrap_or((&text, ""));
-                    let n = integral.parse::<i64>().unwrap_or(if integral.starts_with('-') {
-                        i64::MIN
-                    } else {
-                        i64::MAX
-                    });
+                    let n = integral
+                        .parse::<i64>()
+                        .unwrap_or(if integral.starts_with('-') {
+                            i64::MIN
+                        } else {
+                            i64::MAX
+                        });
                     let digits: String = fraction.chars().take(6).collect();
                     let micros = if digits.is_empty() {
                         0
@@ -1063,7 +1084,10 @@ pub(super) fn whole_interval_amount(
         Datum::UInt(value) => match i64::try_from(*value) {
             Ok(value) => value,
             Err(_) => {
-                crate::expression_errors::handle_truncate(cols, &format!("Incorrect datetime value: '{value}'"))?;
+                crate::expression_errors::handle_truncate(
+                    cols,
+                    &format!("Incorrect datetime value: '{value}'"),
+                )?;
                 i64::MAX
             }
         },
@@ -1072,7 +1096,10 @@ pub(super) fn whole_interval_amount(
         Datum::Decimal(value) => match value.round_to_i64() {
             Some(rounded) => rounded,
             None => {
-                crate::expression_errors::handle_truncate(cols, &format!("Truncated incorrect DECIMAL value: '{value}'"))?;
+                crate::expression_errors::handle_truncate(
+                    cols,
+                    &format!("Truncated incorrect DECIMAL value: '{value}'"),
+                )?;
                 value.round_to_i64_saturating()
             }
         },
@@ -1093,7 +1120,10 @@ pub(super) fn whole_interval_amount(
                     .trim_start_matches(|c: char| c.is_ascii_digit())
                     .len();
             if digits == 0 || digits < after_sign.len() {
-                crate::expression_errors::handle_truncate(cols, &format!("Truncated incorrect DECIMAL value: '{value}'"))?;
+                crate::expression_errors::handle_truncate(
+                    cols,
+                    &format!("Truncated incorrect DECIMAL value: '{value}'"),
+                )?;
             }
             n
         }
@@ -2212,11 +2242,7 @@ pub(crate) fn date_format_in(
                 && core.microsecond() == 0;
             if !(all_zero && time.fsp() == 0) {
                 if let Some(cols) = cols {
-                    handle_invalid_time(
-                        cols,
-                        1292,
-                        format!("Incorrect datetime value: '{s}'"),
-                    )?;
+                    handle_invalid_time(cols, 1292, format!("Incorrect datetime value: '{s}'"))?;
                 }
             }
             return Ok(Datum::Null);
@@ -2333,8 +2359,12 @@ pub(crate) fn date_format_in(
             Some('u') => out.push_str(&format!("{:02}", week_core(y, m, d).week(1))),
             Some('V') => out.push_str(&format!("{:02}", week_core(y, m, d).week(2))),
             Some('v') => out.push_str(&format!("{:02}", week_core(y, m, d).year_week(3).1)),
-            Some('X') => out.push_str(&format_week_year(i64::from(week_core(y, m, d).year_week(2).0))),
-            Some('x') => out.push_str(&format_week_year(i64::from(week_core(y, m, d).year_week(3).0))),
+            Some('X') => out.push_str(&format_week_year(i64::from(
+                week_core(y, m, d).year_week(2).0,
+            ))),
+            Some('x') => out.push_str(&format_week_year(i64::from(
+                week_core(y, m, d).year_week(3).0,
+            ))),
             Some('%') => out.push('%'),
             // An unknown specifier emits the letter verbatim (MySQL rule).
             Some(other) => out.push(other),
@@ -2445,17 +2475,29 @@ mod date_add_microsecond_tests {
     fn microsecond_preserves_six_digit_results() {
         let date = Datum::new_string_datum("2026-07-25 10:00:00");
         let result = date_add("MICROSECOND", &date, &Datum::Int(1_500_000), 1).unwrap();
-        assert_eq!(result, Datum::new_string_datum("2026-07-25 10:00:01.500000"));
+        assert_eq!(
+            result,
+            Datum::new_string_datum("2026-07-25 10:00:01.500000")
+        );
 
         let result = date_add("MICROSECOND", &date, &Datum::Int(499_999), 1).unwrap();
-        assert_eq!(result, Datum::new_string_datum("2026-07-25 10:00:00.499999"));
+        assert_eq!(
+            result,
+            Datum::new_string_datum("2026-07-25 10:00:00.499999")
+        );
 
         let result = date_add("MICROSECOND", &date, &Datum::Int(1_500_000), -1).unwrap();
-        assert_eq!(result, Datum::new_string_datum("2026-07-25 09:59:58.500000"));
+        assert_eq!(
+            result,
+            Datum::new_string_datum("2026-07-25 09:59:58.500000")
+        );
 
         let date = Datum::new_string_datum("2026-07-25 10:00:00.250000");
         let result = date_add("MICROSECOND", &date, &Datum::Int(500_000), 1).unwrap();
-        assert_eq!(result, Datum::new_string_datum("2026-07-25 10:00:00.750000"));
+        assert_eq!(
+            result,
+            Datum::new_string_datum("2026-07-25 10:00:00.750000")
+        );
     }
 }
 
@@ -2471,7 +2513,9 @@ mod week_tests {
     fn week_of_year_matches_go_for_boundary_dates() {
         // y, m, d, %U, %u, %V, %v, %X, %x
         for &(y, m, d, uu, ul, vu, vl, xu, xl) in &[
-            (2000i64, 1u32, 1u32, 0i32, 0i32, 52i32, 52i32, 1999i32, 1999i32),
+            (
+                2000i64, 1u32, 1u32, 0i32, 0i32, 52i32, 52i32, 1999i32, 1999i32,
+            ),
             (2001, 1, 1, 0, 1, 53, 1, 2000, 2001),
             (1999, 12, 31, 52, 52, 52, 52, 1999, 1999),
             (2000, 12, 31, 53, 52, 53, 52, 2000, 2000),
@@ -2505,12 +2549,22 @@ mod composite_extract_tests {
         // DAY_MICROSECOND over a datetime: day 1 + 01:02:03.456700.
         let date = Datum::new_string_datum("2023-03-14 01:02:03.4567".to_string());
         assert_eq!(
-            crate::tests::builtin_in("extract", &[Datum::new_string_datum("DAY_MICROSECOND".to_string()), date], &tidb_exprctx::context::NoColumns).unwrap(),
+            crate::tests::builtin_in(
+                "extract",
+                &[Datum::new_string_datum("DAY_MICROSECOND".to_string()), date],
+                &tidb_exprctx::context::NoColumns
+            )
+            .unwrap(),
             Datum::Int(14_010_203_456_700)
         );
         // HOUR_MICROSECOND over a duration string.
         assert_eq!(
-            crate::tests::builtin_in("extract", &[Datum::new_string_datum("HOUR_MICROSECOND".to_string()), Datum::new_string_datum("01:02:03.4567".to_string())],
+            crate::tests::builtin_in(
+                "extract",
+                &[
+                    Datum::new_string_datum("HOUR_MICROSECOND".to_string()),
+                    Datum::new_string_datum("01:02:03.4567".to_string())
+                ],
                 &tidb_exprctx::context::NoColumns,
             )
             .unwrap(),
@@ -2520,7 +2574,12 @@ mod composite_extract_tests {
         // `02:03.4567` is the duration `02:03:00.4567`, so MINUTE_MICROSECOND
         // reads 03:00.456700 and HOUR_MICROSECOND 02:03:00.456700.
         assert_eq!(
-            crate::tests::builtin_in("extract", &[Datum::new_string_datum("MINUTE_MICROSECOND".to_string()), Datum::new_string_datum("02:03.4567".to_string())],
+            crate::tests::builtin_in(
+                "extract",
+                &[
+                    Datum::new_string_datum("MINUTE_MICROSECOND".to_string()),
+                    Datum::new_string_datum("02:03.4567".to_string())
+                ],
                 &tidb_exprctx::context::NoColumns,
             )
             .unwrap(),
@@ -2528,14 +2587,24 @@ mod composite_extract_tests {
         );
         // SECOND_MICROSECOND.
         assert_eq!(
-            crate::tests::builtin_in("extract", &[Datum::new_string_datum("SECOND_MICROSECOND".to_string()), Datum::new_string_datum("03.4567".to_string())],
+            crate::tests::builtin_in(
+                "extract",
+                &[
+                    Datum::new_string_datum("SECOND_MICROSECOND".to_string()),
+                    Datum::new_string_datum("03.4567".to_string())
+                ],
                 &tidb_exprctx::context::NoColumns,
             )
             .unwrap(),
             Datum::Int(3_456_700)
         );
         assert_eq!(
-            crate::tests::builtin_in("extract", &[Datum::new_string_datum("HOUR_MICROSECOND".to_string()), Datum::new_string_datum("02:03.4567".to_string())],
+            crate::tests::builtin_in(
+                "extract",
+                &[
+                    Datum::new_string_datum("HOUR_MICROSECOND".to_string()),
+                    Datum::new_string_datum("02:03.4567".to_string())
+                ],
                 &tidb_exprctx::context::NoColumns,
             )
             .unwrap(),
@@ -2544,7 +2613,12 @@ mod composite_extract_tests {
         // A negative duration applies its sign to the WHOLE composite result.
         let dur = Datum::new_string_datum("-01:02:03.4567".to_string());
         assert_eq!(
-            crate::tests::builtin_in("extract", &[Datum::new_string_datum("DAY_MICROSECOND".to_string()), dur], &tidb_exprctx::context::NoColumns).unwrap(),
+            crate::tests::builtin_in(
+                "extract",
+                &[Datum::new_string_datum("DAY_MICROSECOND".to_string()), dur],
+                &tidb_exprctx::context::NoColumns
+            )
+            .unwrap(),
             // A Duration has no day field: DAY_MICROSECOND degenerates to the
             // h/mi/s/us composite, sign applied to the whole result.
             Datum::Int(-10_203_456_700)

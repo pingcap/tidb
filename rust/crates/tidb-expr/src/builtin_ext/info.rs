@@ -46,12 +46,14 @@ pub(crate) fn decode_plan(value: &Datum) -> Result<Datum, EvalError> {
 
 /// `TIDB_DECODE_BINARY_PLAN(value)`. Its error policy differs from the textual
 /// builtin: malformed data becomes an empty string and one statement warning.
-pub(crate) fn decode_binary_plan(value: &Datum, ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
+pub(crate) fn decode_binary_plan(
+    value: &Datum,
+    ctx: &dyn crate::Columns,
+) -> Result<Datum, EvalError> {
     let Some(input) = crate::arg_eval_type::eval_string(value)? else {
         return Ok(Datum::Null);
     };
-    let decoded =
-        tidb_plancodec::decode_binary_plan(&input).map_err(|error| error.to_string());
+    let decoded = tidb_plancodec::decode_binary_plan(&input).map_err(|error| error.to_string());
     match decoded {
         Ok(decoded) => Ok(Datum::new_string_datum(decoded)),
         Err(error) => {
@@ -85,7 +87,10 @@ pub(crate) fn format_bytes(value: &Datum, ctx: &dyn crate::Columns) -> Result<Da
 /// `GetFormatNanoTime` in `pkg/expression/builtin_info.go` / `util.go`.
 /// Despite the similarly named MySQL documentation function, TiDB's SQL name
 /// is `FORMAT_NANO_TIME` and its input unit is nanoseconds.
-pub(crate) fn format_nano_time(value: &Datum, ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
+pub(crate) fn format_nano_time(
+    value: &Datum,
+    ctx: &dyn crate::Columns,
+) -> Result<Datum, EvalError> {
     let Some(value) = real_arg(value, ctx)? else {
         return Ok(Datum::Null);
     };
@@ -195,9 +200,12 @@ mod tests {
         }
         assert_eq!(call("FORMAT_BYTES", Datum::Null), Datum::Null);
         assert_eq!(
-            call("FORMAT_BYTES", Datum::new_string_datum("1e9999".to_string()))
-                .sql_string()
-                .unwrap(),
+            call(
+                "FORMAT_BYTES",
+                Datum::new_string_datum("1e9999".to_string())
+            )
+            .sql_string()
+            .unwrap(),
             "1.56e+290 EiB",
             "ETReal overflow clamps before formatting"
         );
@@ -234,9 +242,12 @@ mod tests {
         }
         assert_eq!(call("FORMAT_NANO_TIME", Datum::Null), Datum::Null);
         assert_eq!(
-            call("FORMAT_NANO_TIME", Datum::new_string_datum("1e9999".to_string()))
-                .sql_string()
-                .unwrap(),
+            call(
+                "FORMAT_NANO_TIME",
+                Datum::new_string_datum("1e9999".to_string())
+            )
+            .sql_string()
+            .unwrap(),
             "2.08e+294 d"
         );
         assert_eq!(

@@ -17,8 +17,8 @@
 use std::cmp::Ordering;
 
 use tidb_datatype::{
-    check_vector_dim_valid, deserialize_vector_float32, peek_vector_float32, VectorFloat32, VectorFloat32Ref,
-    MAX_VECTOR_DIMENSION,
+    check_vector_dim_valid, deserialize_vector_float32, peek_vector_float32, VectorFloat32,
+    VectorFloat32Ref, MAX_VECTOR_DIMENSION,
 };
 
 fn vector_text(dimensions: usize) -> String {
@@ -228,7 +228,11 @@ fn vector_text_parse_and_format_rules_match_source() {
 fn vector_text_number_tokens_and_error_order_match_go() {
     let vector = VectorFloat32::parse("[+1,-+1,+.5,-0,-1e-500]").unwrap();
     assert_eq!(
-        vector.elements().iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+        vector
+            .elements()
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>(),
         [1.0_f32, -1.0, 0.5, -0.0, -0.0].map(f32::to_bits),
     );
     for text in ["[1e39,]", "[1e39]suffix", "[1e39,2"] {
@@ -252,11 +256,9 @@ fn vector_text_formats_halfway_values_and_nonfinite_values_like_go() {
     assert_eq!(rounded.to_string(), "[-181168.62,447746.62]");
 
     let mut nonfinite = VectorFloat32::init(3);
-    nonfinite.elements_mut().copy_from_slice(&[
-        f32::INFINITY,
-        f32::NEG_INFINITY,
-        f32::NAN,
-    ]);
+    nonfinite
+        .elements_mut()
+        .copy_from_slice(&[f32::INFINITY, f32::NEG_INFINITY, f32::NAN]);
     assert_eq!(nonfinite.to_string(), "[+Inf,-Inf,NaN]");
 }
 
@@ -304,7 +306,11 @@ fn vector_wire_format_and_decode_rules_match_source() {
     unaligned.extend_from_slice(b"tail");
     let (decoded, remaining) = deserialize_vector_float32(&unaligned[1..]).unwrap();
     assert_eq!(remaining, b"tail");
-    assert!(decoded.elements().iter().map(|value| value.to_bits()).eq(bits));
+    assert!(decoded
+        .elements()
+        .iter()
+        .map(|value| value.to_bits())
+        .eq(bits));
     let view = VectorFloat32Ref::from_encoded(&unaligned[1..]).unwrap();
     assert!(view.l2_norm().is_nan());
     assert!(VectorFloat32Ref::from_encoded(&unaligned[1..encoded.len()]).is_err());

@@ -301,6 +301,6 @@ impl StmtIndexUsageCollector {
     }
 }
 
+pub mod cluster_index_id;
 #[cfg(test)]
 mod tests;
-pub mod cluster_index_id;

@@ -95,7 +95,6 @@
 //! schema-presence checks. Execution does not carry a second substitution
 //! path.
 
-
 use tidb_terror::MysqlError;
 
 use tidb_datatype::FieldType;
@@ -161,7 +160,6 @@ pub fn is_disallowed_generated_function(name: &str) -> bool {
         .any(|blocked| name.eq_ignore_ascii_case(blocked))
 }
 
-
 use tidb_table::generated_column::*;
 
 /// Go `findDependedColumnNames` over `FindColumnNamesInExpr`: whether the
@@ -193,16 +191,14 @@ pub fn find_depended_column_names(
         if let Some(db) = db.filter(|db| !db.is_empty() && !schema.is_empty()) {
             if !db.go_lower_eq(schema) {
                 return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_WRONG_DB_NAME
-                        .gen_with_stack_by_args(&[db.into()]),
+                    &tidb_dbterror::ERR_WRONG_DB_NAME.gen_with_stack_by_args(&[db.into()]),
                 ));
             }
         }
         if let Some(tbl) = tbl.filter(|tbl| !tbl.is_empty() && !table.is_empty()) {
             if !tbl.go_lower_eq(table) {
                 return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_WRONG_TABLE_NAME
-                        .gen_with_stack_by_args(&[tbl.into()]),
+                    &tidb_dbterror::ERR_WRONG_TABLE_NAME.gen_with_stack_by_args(&[tbl.into()]),
                 ));
             }
         }
@@ -248,7 +244,10 @@ fn visit_column_paths(
         }
         Expr::Paren(inner) | Expr::Unary(_, inner) => visit_column_paths(inner, visit),
         _ => {
-            let mut visitor = ColumnVisitor { visit, result: Ok(()) };
+            let mut visitor = ColumnVisitor {
+                visit,
+                result: Ok(()),
+            };
             expr.clone().accept(&mut visitor);
             visitor.result
         }
@@ -337,20 +336,23 @@ pub fn build_generated_columns_with_like_default_escape(
             return Err(GeneratedDdlError::UnknownDependency(name));
         }
         dependencies_at.push((position, resolver.dependencies()));
-        built.push(Some(GeneratedColumnDefinition {
-            expr_text: expression.restore_with_flags_and_string_charset(
-                generated_restore_flags(),
-                connection_charset,
-            ),
-            stored: *stored,
-            expr,
-            dependencies: resolver.dependency_names(),
-            source: expression.clone(),
-            build_zone: zone.clone(),
-            build_like_default_escape: like_default_escape,
-            zone_sensitive: resolver.zone_was_read(),
-            like_default_escape_sensitive: resolver.like_default_escape_was_read(),
-        }.into()));
+        built.push(Some(
+            GeneratedColumnDefinition {
+                expr_text: expression.restore_with_flags_and_string_charset(
+                    generated_restore_flags(),
+                    connection_charset,
+                ),
+                stored: *stored,
+                expr,
+                dependencies: resolver.dependency_names(),
+                source: expression.clone(),
+                build_zone: zone.clone(),
+                build_like_default_escape: like_default_escape,
+                zone_sensitive: resolver.zone_was_read(),
+                like_default_escape_sensitive: resolver.like_default_escape_was_read(),
+            }
+            .into(),
+        ));
     }
     // Go `checkGeneratedColumn`: once every column is read, a generated
     // column may not read the AUTO_INCREMENT column unless
@@ -445,14 +447,16 @@ pub fn build_added_generated_column_with_like_default_escape(
     Ok(generated)
 }
 
-
 /// Go `normalizeGeneratedColumnWeekMode` (`generated_column.go`,
 /// 3189a0ef128): every one-argument `WEEK(...)` gets the DDL session's
 /// `default_week_format` as its explicit mode, so later evaluation and index
 /// maintenance do not depend on the executing session. The caller's tree is
 /// untouched; one without such a call comes back borrowed.
 #[must_use]
-pub fn normalize_generated_column_week_mode(default_week_format: i64, expr: &tidb_ast::Expr) -> std::borrow::Cow<'_, tidb_ast::Expr> {
+pub fn normalize_generated_column_week_mode(
+    default_week_format: i64,
+    expr: &tidb_ast::Expr,
+) -> std::borrow::Cow<'_, tidb_ast::Expr> {
     struct WeekModeVisitor {
         mode: i64,
         found: bool,
@@ -464,7 +468,9 @@ pub fn normalize_generated_column_week_mode(default_week_format: i64, expr: &tid
 
         // Go appends after visiting the original arguments.
         fn leave(&mut self, node: &mut dyn std::any::Any) -> bool {
-            if let Some(tidb_ast::Expr::Func { name, args, .. }) = node.downcast_mut::<tidb_ast::Expr>() {
+            if let Some(tidb_ast::Expr::Func { name, args, .. }) =
+                node.downcast_mut::<tidb_ast::Expr>()
+            {
                 if name.eq_ignore_ascii_case("week") && args.len() == 1 {
                     args.push(tidb_ast::Expr::Int(self.mode.to_string()));
                     self.found = true;
@@ -474,7 +480,10 @@ pub fn normalize_generated_column_week_mode(default_week_format: i64, expr: &tid
         }
     }
     let mut normalized = expr.clone();
-    let mut visitor = WeekModeVisitor { mode: default_week_format, found: false };
+    let mut visitor = WeekModeVisitor {
+        mode: default_week_format,
+        found: false,
+    };
     tidb_ast::Visitable::accept(&mut normalized, &mut visitor);
     if visitor.found {
         std::borrow::Cow::Owned(normalized)

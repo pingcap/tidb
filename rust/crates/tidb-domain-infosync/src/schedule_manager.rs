@@ -27,7 +27,10 @@ pub trait ScheduleManager: Send + Sync + std::fmt::Debug {
     /// Go `GetScheduleConfig`.
     fn get_schedule_config(&self) -> Result<HashMap<String, serde_json::Value>, String>;
     /// Go `SetScheduleConfig`.
-    fn set_schedule_config(&self, config: &HashMap<String, serde_json::Value>) -> Result<(), String>;
+    fn set_schedule_config(
+        &self,
+        config: &HashMap<String, serde_json::Value>,
+    ) -> Result<(), String>;
 }
 
 /// Go `PDScheduleManager`: manages schedule with PD.
@@ -58,7 +61,10 @@ impl ScheduleManager for PdScheduleManager {
         block_on_pd_http(self.pd_http_client.get_schedule_config())
     }
 
-    fn set_schedule_config(&self, config: &HashMap<String, serde_json::Value>) -> Result<(), String> {
+    fn set_schedule_config(
+        &self,
+        config: &HashMap<String, serde_json::Value>,
+    ) -> Result<(), String> {
         block_on_pd_http(self.pd_http_client.set_schedule_config(config))
     }
 }
@@ -78,11 +84,18 @@ impl ScheduleManager for MockScheduleManager {
             .clone())
     }
 
-    fn set_schedule_config(&self, config: &HashMap<String, serde_json::Value>) -> Result<(), String> {
+    fn set_schedule_config(
+        &self,
+        config: &HashMap<String, serde_json::Value>,
+    ) -> Result<(), String> {
         self.schedules
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .extend(config.iter().map(|(key, value)| (key.clone(), value.clone())));
+            .extend(
+                config
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
         Ok(())
     }
 }
@@ -133,7 +146,10 @@ mod tests {
             ]))
             .unwrap();
         manager
-            .set_schedule_config(&HashMap::from([("merge-schedule-limit".to_owned(), serde_json::json!(0))]))
+            .set_schedule_config(&HashMap::from([(
+                "merge-schedule-limit".to_owned(),
+                serde_json::json!(0),
+            )]))
             .unwrap();
         let mut copy = manager.get_schedule_config().unwrap();
         assert_eq!(copy["merge-schedule-limit"], serde_json::json!(0));

@@ -116,18 +116,25 @@ impl DefaultDataSinkRegisterer {
     /// Go `NewDefaultDataSinkRegisterer`.
     #[must_use]
     pub fn new(ctx: Arc<crate::reporter::Context>) -> Self {
-        Self { ctx, inner: Mutex::default() }
+        Self {
+            ctx,
+            inner: Mutex::default(),
+        }
     }
 
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Registered> {
-        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
 /// Go's type switch: non-pubsub sinks do not carry subscription collectors;
 /// keep TopSQL enabled by default.
 fn enable_top_sql(data_sink: &dyn DataSink) -> bool {
-    data_sink.pub_sub_subscription().is_none_or(|subscription| subscription.enable_top_sql)
+    data_sink
+        .pub_sub_subscription()
+        .is_none_or(|subscription| subscription.enable_top_sql)
 }
 
 impl DataSinkRegisterer for DefaultDataSinkRegisterer {
@@ -136,7 +143,11 @@ impl DataSinkRegisterer for DefaultDataSinkRegisterer {
         if self.ctx.is_done() {
             return Err("DefaultDataSinkRegisterer closed".to_owned());
         }
-        if registered.data_sinks.iter().any(|ds| Arc::ptr_eq(ds, &data_sink)) {
+        if registered
+            .data_sinks
+            .iter()
+            .any(|ds| Arc::ptr_eq(ds, &data_sink))
+        {
             return Ok(());
         }
         if registered.data_sinks.len() >= 10 {
@@ -161,7 +172,11 @@ impl DataSinkRegisterer for DefaultDataSinkRegisterer {
         if self.ctx.is_done() {
             return;
         }
-        let Some(position) = registered.data_sinks.iter().position(|ds| Arc::ptr_eq(ds, data_sink)) else {
+        let Some(position) = registered
+            .data_sinks
+            .iter()
+            .position(|ds| Arc::ptr_eq(ds, data_sink))
+        else {
             return;
         };
         registered.data_sinks.remove(position);
@@ -171,7 +186,10 @@ impl DataSinkRegisterer for DefaultDataSinkRegisterer {
                 tidb_topsql_state::disable_top_sql();
             }
         }
-        if data_sink.pub_sub_subscription().is_some_and(|s| s.enable_top_ru) {
+        if data_sink
+            .pub_sub_subscription()
+            .is_some_and(|s| s.enable_top_ru)
+        {
             tidb_topsql_state::disable_top_ru();
         }
     }
@@ -243,7 +261,10 @@ mod tests {
         for _ in 0..9 {
             r.register(Arc::new(MockDataSink2(None))).unwrap();
         }
-        assert_eq!(r.register(Arc::new(MockDataSink2(None))).unwrap_err(), "too many datasinks");
+        assert_eq!(
+            r.register(Arc::new(MockDataSink2(None))).unwrap_err(),
+            "too many datasinks"
+        );
         r.deregister(&top_ru);
         assert!(!tidb_topsql_state::top_ru_enabled());
         assert!(tidb_topsql_state::top_sql_enabled());

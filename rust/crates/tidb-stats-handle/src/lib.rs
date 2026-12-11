@@ -21,9 +21,9 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use tidb_stats_handle_syncload::sync_load::{StatisticsItemLoader, StatisticsLoadWorkers};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tidb_stats_handle_syncload::sync_load::{StatisticsItemLoader, StatisticsLoadWorkers};
 
 pub mod bootstrap;
 pub mod catalog_statistics;
@@ -33,7 +33,6 @@ pub mod table_size_stats;
 
 pub use source::{StatisticsSource, StatisticsView};
 
-
 #[derive(Default)]
 pub struct StatsHandle {
     /// Go `Handle`'s statistics view over the domain's canonical cache, when
@@ -41,7 +40,8 @@ pub struct StatsHandle {
     pub view: std::sync::RwLock<Option<Arc<StatisticsView>>>,
     pub values: std::sync::RwLock<HashMap<i64, Arc<tidb_stats::Table>>>,
     pub loader: std::sync::RwLock<Option<Arc<dyn StatisticsItemLoader>>>,
-    pub sync_load: std::sync::RwLock<Option<Arc<tidb_stats_handle_syncload::sync_load::SyncLoadService>>>,
+    pub sync_load:
+        std::sync::RwLock<Option<Arc<tidb_stats_handle_syncload::sync_load::SyncLoadService>>>,
 }
 
 impl std::fmt::Debug for StatsHandle {
@@ -68,9 +68,6 @@ impl std::fmt::Debug for StatsHandle {
     }
 }
 
-
-
-
 impl StatsHandle {
     /// Publishes one table's loaded statistics, which the access-path choice
     /// and `EXPLAIN`'s `estRows` then read instead of the pseudo constants.
@@ -80,11 +77,7 @@ impl StatsHandle {
     /// `ANALYZE TABLE` computes them. Both build the histograms through the
     /// same code, so a table's estimates do not depend on which storage it
     /// sits on.
-    pub fn set_table_statistics(
-        &self,
-        table_id: i64,
-        statistics: Arc<tidb_stats::Table>,
-    ) {
+    pub fn set_table_statistics(&self, table_id: i64, statistics: Arc<tidb_stats::Table>) {
         self.values
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -110,7 +103,8 @@ impl StatsHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(
             tidb_stats_handle_syncload::sync_load::SyncLoadService::with_pool(
                 service_loader,
-                Arc::downgrade(self) as std::sync::Weak<dyn tidb_stats_handle_types::stats_cache::StatsCache>,
+                Arc::downgrade(self)
+                    as std::sync::Weak<dyn tidb_stats_handle_types::stats_cache::StatsCache>,
                 workers,
             ),
         );
@@ -118,7 +112,9 @@ impl StatsHandle {
 
     /// The synchronous-load worker service, once the domain started it.
     #[must_use]
-    pub fn sync_load_service(&self) -> Option<Arc<tidb_stats_handle_syncload::sync_load::SyncLoadService>> {
+    pub fn sync_load_service(
+        &self,
+    ) -> Option<Arc<tidb_stats_handle_syncload::sync_load::SyncLoadService>> {
         self.sync_load
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -213,5 +209,4 @@ mod sync_load_tests {
             "closed handle retains workers"
         );
     }
-
 }

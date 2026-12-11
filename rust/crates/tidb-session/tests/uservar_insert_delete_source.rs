@@ -9,7 +9,9 @@ use crate::support::integer_rows as rows;
 #[test]
 fn uservars_bind_in_insert_and_delete() {
     let mut session = Session::new();
-    session.run("create table t (a int primary key, v int)").unwrap();
+    session
+        .run("create table t (a int primary key, v int)")
+        .unwrap();
     session.run("set @k = 5").unwrap();
     session.run("set @v = 50").unwrap();
 

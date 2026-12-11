@@ -104,8 +104,8 @@ use tikv_client::trace::TraceContext;
 use tikv_client::util::with_internal_source_type;
 
 use crate::binding::{Binding, STATUS_DISABLED, STATUS_ENABLED, STATUS_USING};
-use tidb_hint::HintsSet;
 use tidb_hack::go_to_lower;
+use tidb_hint::HintsSet;
 
 /// Go `bindinfo.BuiltinPseudoSQL4BindLock` (`binding_handle.go:34`). Declared
 /// in another file of the package; inlined here because
@@ -178,7 +178,9 @@ pub fn exec_rows<R: InternalSqlRunner + ?Sized>(
     sctx.get_restricted_sql_executor()
         .exec_restricted_sql(
             &bind_info_ctx(),
-            &[std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session)],
+            &[std::sync::Arc::new(
+                tidb_sqlexec::exec_option_use_cur_session,
+            )],
             sql,
             args,
         )
@@ -187,7 +189,9 @@ pub fn exec_rows<R: InternalSqlRunner + ?Sized>(
 }
 
 fn sql_exec_error(error: tidb_sqlexec::SqlExecError) -> DriverError {
-    DriverError::Mysql(tidb_store_driver_error::sql_query_error::mysql_error_of(error))
+    DriverError::Mysql(tidb_store_driver_error::sql_query_error::mysql_error_of(
+        error,
+    ))
 }
 
 /// Go `callWithSCtx` (lines 41-71), minus the session pool.
@@ -376,7 +380,10 @@ where
         let rows = exec_rows(runner, &sql, args)?;
         let mut bindings = Vec::with_capacity(rows.len());
         for row in &rows {
-            if row.first().and_then(tidb_datatype::datum_text::sysvar_datum_text).as_deref()
+            if row
+                .first()
+                .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+                .as_deref()
                 == Some(BUILTIN_PSEUDO_SQL_4_BIND_LOCK)
             {
                 continue;
@@ -397,7 +404,10 @@ where
 /// column, an unrepresentable status, or a `bind_sql` that no longer parses.
 #[must_use]
 pub fn new_binding_from_storage(row: &[Datum]) -> Option<Binding> {
-    let text = |index: usize| row.get(index).and_then(tidb_datatype::datum_text::sysvar_datum_text);
+    let text = |index: usize| {
+        row.get(index)
+            .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+    };
     // "For compatibility, the 'Using' status binding will be converted to the
     // 'Enabled' status binding."
     let status = match text(3)?.as_str() {
@@ -556,7 +566,10 @@ where
             exec(
                 runner,
                 &save_binding_usage_sql(&write.plan_digest),
-                &[SqlArg::from(last_used.as_str()), SqlArg::from(write.sql_digest.as_str())],
+                &[
+                    SqlArg::from(last_used.as_str()),
+                    SqlArg::from(write.sql_digest.as_str()),
+                ],
             )?;
         }
         Ok(())
@@ -668,14 +681,18 @@ mod tests {
             sql: &str,
             arguments: &[SqlArg<'_>],
         ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
-            if sql.starts_with("UPDATE mysql.bind_info USE INDEX(digest_index) SET last_used_date") {
+            if sql.starts_with("UPDATE mysql.bind_info USE INDEX(digest_index) SET last_used_date")
+            {
                 let mut updates = self.usage_updates.lock().unwrap();
                 *updates += 1;
                 if self.fail_usage_from.is_some_and(|from| *updates >= from) {
                     return Err("second batch failed".into());
                 }
             }
-            self.statements.lock().unwrap().push(rendered(sql, arguments));
+            self.statements
+                .lock()
+                .unwrap()
+                .push(rendered(sql, arguments));
             Ok(None)
         }
 
@@ -732,14 +749,15 @@ mod tests {
                 last_saved_at: None,
             })
             .collect::<Vec<_>>();
-        assert!(
-            update_binding_usage_info_to_storage(
-                &mut RecordingRunner { fail_usage_from: Some(101), ..RecordingRunner::default() },
-                &mut usages,
-                now,
-            )
-                .is_err()
-        );
+        assert!(update_binding_usage_info_to_storage(
+            &mut RecordingRunner {
+                fail_usage_from: Some(101),
+                ..RecordingRunner::default()
+            },
+            &mut usages,
+            now,
+        )
+        .is_err());
         assert!(usages[..100]
             .iter()
             .all(|usage| usage.last_saved_at == Some(now)));

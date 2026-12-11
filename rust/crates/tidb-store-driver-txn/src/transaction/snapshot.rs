@@ -88,7 +88,11 @@ impl<S: PdClient> TikvSnapshot<S> {
     /// at that version under the same MemDB, with the statement settings,
     /// calls and statistics of this one (Go `getSnapshotByTS`'s snapshot,
     /// which the statement's readers at that timestamp share).
-    pub(crate) fn at(&self, snapshot: Arc<tikv_client::transaction::KvSnapshot<S>>, read_ts: u64) -> Self {
+    pub(crate) fn at(
+        &self,
+        snapshot: Arc<tikv_client::transaction::KvSnapshot<S>>,
+        read_ts: u64,
+    ) -> Self {
         Self {
             union: self.union.with_snapshot(snapshot),
             calls: self.calls.clone(),
@@ -136,7 +140,12 @@ impl<S: PdClient> TikvSnapshot<S> {
             return None;
         }
         state.reader_stats = stats;
-        Some(state.reader_stats.clone().unwrap_or_else(|| Arc::clone(&self.stats)))
+        Some(
+            state
+                .reader_stats
+                .clone()
+                .unwrap_or_else(|| Arc::clone(&self.stats)),
+        )
     }
 
     /// The statistics the native snapshot collects into now.
@@ -192,7 +201,8 @@ impl<S: PdClient> TikvSnapshot<S> {
                 state.kv_context.as_ref().map(|cell| cell.get()),
             )
         };
-        self.calls.set(&tidb_kv::rpc::with_rpc_interceptor(call, interceptor));
+        self.calls
+            .set(&tidb_kv::rpc::with_rpc_interceptor(call, interceptor));
         let snapshot = self.union.inner().get_snapshot();
         if let Some(context) = context {
             if let Some(caller) = &context.caller_context {

@@ -213,7 +213,10 @@ impl MetaError {
     /// ones Go wraps with more text.
     #[must_use]
     pub fn to_terror(&self) -> Option<tidb_terror::TerrorError> {
-        if matches!(self, Self::MaskingPolicyIdExists(_) | Self::MaskingPolicyIdNotExists(_)) {
+        if matches!(
+            self,
+            Self::MaskingPolicyIdExists(_) | Self::MaskingPolicyIdNotExists(_)
+        ) {
             return None;
         }
         Some(self.proto()?.generate(self.classed_message()?))
@@ -224,8 +227,8 @@ impl MetaError {
     /// class and code travel with the value.
     #[must_use]
     pub fn proto(&self) -> Option<&'static tidb_terror::TerrorError> {
-        use tidb_kv::kv_errors as kv;
         use crate::meta_errors as meta;
+        use tidb_kv::kv_errors as kv;
         Some(match self {
             Self::Structure(error) => return error.proto(),
             Self::InvalidFieldPrefix(_) => &meta::ERR_INVALID_STRING,

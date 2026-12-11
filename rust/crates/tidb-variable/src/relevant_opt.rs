@@ -50,12 +50,15 @@ impl RecordScope {
     #[must_use]
     pub fn recorded(&self) -> (Vec<String>, Vec<u64>) {
         RECORDING.with(|recording| {
-            recording.borrow().as_ref().map_or_else(Default::default, |recorded| {
-                (
-                    recorded.vars.iter().cloned().collect(),
-                    recorded.fixes.iter().copied().collect(),
-                )
-            })
+            recording
+                .borrow()
+                .as_ref()
+                .map_or_else(Default::default, |recorded| {
+                    (
+                        recorded.vars.iter().cloned().collect(),
+                        recorded.fixes.iter().copied().collect(),
+                    )
+                })
         })
     }
 }
@@ -108,7 +111,10 @@ mod tests {
         record_relevant_opt_fix(44855);
         assert_eq!(
             scope.recorded(),
-            (vec!["tidb_opt_a".to_owned(), "tidb_opt_b".to_owned()], vec![44855, 52869])
+            (
+                vec!["tidb_opt_a".to_owned(), "tidb_opt_b".to_owned()],
+                vec![44855, 52869]
+            )
         );
         drop(scope);
         record_relevant_opt_var("after");

@@ -83,11 +83,10 @@ impl PasswordLocking {
 }
 
 fn process_local_zone() -> &'static tidb_timeutil::TimeZone {
-    static ZONE: std::sync::LazyLock<tidb_timeutil::TimeZone> =
-        std::sync::LazyLock::new(|| {
-            tidb_timeutil::load_location(&tidb_timeutil::infer_system_tz())
-                .unwrap_or(tidb_timeutil::TimeZone::Local)
-        });
+    static ZONE: std::sync::LazyLock<tidb_timeutil::TimeZone> = std::sync::LazyLock::new(|| {
+        tidb_timeutil::load_location(&tidb_timeutil::infer_system_tz())
+            .unwrap_or(tidb_timeutil::TimeZone::Local)
+    });
     &ZONE
 }
 
@@ -95,10 +94,7 @@ fn parse_unix_date(value: &str) -> Result<i64, String> {
     parse_unix_date_in_zone(value, process_local_zone())
 }
 
-fn parse_unix_date_in_zone(
-    value: &str,
-    zone: &tidb_timeutil::TimeZone,
-) -> Result<i64, String> {
+fn parse_unix_date_in_zone(value: &str, zone: &tidb_timeutil::TimeZone) -> Result<i64, String> {
     // Go ignores a valid weekday and resolves the abbreviation against Local;
     // an unknown abbreviation has offset zero. UTC always has offset zero.
     let parts: Vec<_> = value.split_whitespace().collect();

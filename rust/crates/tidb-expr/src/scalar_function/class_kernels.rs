@@ -48,13 +48,19 @@ macro_rules! session_values {
 }
 
 /// Go `SessionVarsPropReader.GetSessionVars`.
-fn session_vars(ctx: &dyn Columns) -> Result<std::sync::Arc<dyn tidb_expropt::SessionVars>, EvalError> {
-    tidb_expropt::SessionVarsPropReader.get_session_vars(ctx).map_err(crate::builtin_ext::misc::opt_prop_error)
+fn session_vars(
+    ctx: &dyn Columns,
+) -> Result<std::sync::Arc<dyn tidb_expropt::SessionVars>, EvalError> {
+    tidb_expropt::SessionVarsPropReader
+        .get_session_vars(ctx)
+        .map_err(crate::builtin_ext::misc::opt_prop_error)
 }
 
 /// Go `builtinCurrentResourceGroupSig.evalString`.
 pub(crate) fn current_resource_group(_: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    Ok(Datum::new_string_datum(session_vars(ctx)?.hint_resource_group_name().into_bytes()))
+    Ok(Datum::new_string_datum(
+        session_vars(ctx)?.hint_resource_group_name().into_bytes(),
+    ))
 }
 
 /// Go `builtinConnectionIDSig.evalInt`: `SessionVars.ConnectionID`.
@@ -111,7 +117,9 @@ pub(crate) fn current_role(_: &[Datum], ctx: &dyn Columns) -> Result<Datum, Eval
 }
 
 fn string_or_null(value: Option<String>) -> Datum {
-    value.map_or(Datum::Null, |value| Datum::new_string_datum(value.into_bytes()))
+    value.map_or(Datum::Null, |value| {
+        Datum::new_string_datum(value.into_bytes())
+    })
 }
 
 session_values! {
@@ -201,7 +209,10 @@ fn sequence_operator(
     privilege: tidb_mysql::PrivilegeType,
     name: &'static str,
 ) -> Result<
-    Option<(std::sync::Arc<dyn tidb_expropt::SequenceOperator>, std::sync::Arc<dyn tidb_expropt::SessionVars>)>,
+    Option<(
+        std::sync::Arc<dyn tidb_expropt::SequenceOperator>,
+        std::sync::Arc<dyn tidb_expropt::SessionVars>,
+    )>,
     EvalError,
 > {
     if path.is_null() {
@@ -215,17 +226,23 @@ fn sequence_operator(
     };
     let opt_err = crate::builtin_ext::misc::opt_prop_error;
     // Check the table name is valid.
-    let sequence = tidb_expropt::SequenceOperatorPropReader.get_sequence_operator(ctx, &db, &seq).map_err(opt_err)?;
+    let sequence = tidb_expropt::SequenceOperatorPropReader
+        .get_sequence_operator(ctx, &db, &seq)
+        .map_err(opt_err)?;
     let vars = session_vars(ctx)?;
-    let checker = tidb_expropt::PrivilegeCheckerPropReader.get_privilege_checker(ctx).map_err(opt_err)?;
+    let checker = tidb_expropt::PrivilegeCheckerPropReader
+        .get_privilege_checker(ctx)
+        .map_err(opt_err)?;
     if !checker.request_verification(&db, &seq, "", privilege) {
         let user = vars.user().unwrap_or_default();
-        return Err(EvalError::Sequence(tidb_exprctx::SequenceEvalError::AccessDenied {
-            privilege: name,
-            user: user.auth_username.clone(),
-            host: user.auth_hostname.clone(),
-            sequence: seq,
-        }));
+        return Err(EvalError::Sequence(
+            tidb_exprctx::SequenceEvalError::AccessDenied {
+                privilege: name,
+                user: user.auth_username.clone(),
+                host: user.auth_hostname.clone(),
+                sequence: seq,
+            },
+        ));
     }
     Ok(Some((sequence, vars)))
 }
@@ -236,7 +253,8 @@ pub(crate) fn setval(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalE
     let [path, value] = values else {
         return Err(EvalError::Unsupported("bad function arity"));
     };
-    let Some((sequence, _)) = sequence_operator(path, ctx, tidb_mysql::InsertPriv, "INSERT")? else {
+    let Some((sequence, _)) = sequence_operator(path, ctx, tidb_mysql::InsertPriv, "INSERT")?
+    else {
         return Ok(Datum::Null);
     };
     if value.is_null() {
@@ -245,22 +263,37 @@ pub(crate) fn setval(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalE
     let Some(value) = value.as_int() else {
         return Err(EvalError::Unsupported("SETVAL needs an integer value"));
     };
-    let (set_value, is_null) = sequence.set_sequence_val(value).map_err(crate::builtin_ext::misc::opt_prop_error)?;
-    Ok(if is_null { Datum::Null } else { Datum::Int(set_value) })
+    let (set_value, is_null) = sequence
+        .set_sequence_val(value)
+        .map_err(crate::builtin_ext::misc::opt_prop_error)?;
+    Ok(if is_null {
+        Datum::Null
+    } else {
+        Datum::Int(set_value)
+    })
 }
 
 /// Go `builtinTiDBDecodeSQLDigestsSig`.
-pub(crate) fn tidb_decode_sql_digests(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn tidb_decode_sql_digests(
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     crate::builtin_ext::misc::tidb_decode_sql_digests(&values[0], values.get(1), ctx)
 }
 
 /// Go `builtinTiDBEncodeRecordKeySig`.
-pub(crate) fn tidb_encode_record_key(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn tidb_encode_record_key(
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     crate::builtin_ext::misc::tidb_encode_key(values, false, ctx)
 }
 
 /// Go `builtinTiDBEncodeIndexKeySig`.
-pub(crate) fn tidb_encode_index_key(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn tidb_encode_index_key(
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     crate::builtin_ext::misc::tidb_encode_key(values, true, ctx)
 }
 
@@ -305,37 +338,71 @@ pub(crate) fn period_diff(values: &[Datum], _: &dyn Columns) -> Result<Datum, Ev
 }
 
 /// Go `builtinTidbParseTsoLogicalSig`.
-pub(crate) fn tidb_parse_tso_logical(values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn tidb_parse_tso_logical(
+    values: &[Datum],
+    _: &dyn Columns,
+) -> Result<Datum, EvalError> {
     crate::time_fn::tidb_parse_tso_logical(values)
 }
 
 /// Go `builtinCurrentDateSig`.
-pub(crate) fn current_date(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    super::pb_builtin::temporal_of_ret_type(function, crate::time_fn::current_date(values, ctx)?, ctx)
+pub(crate) fn current_date(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    super::pb_builtin::temporal_of_ret_type(
+        function,
+        crate::time_fn::current_date(values, ctx)?,
+        ctx,
+    )
 }
 
 /// Go `builtinUTCDateSig`.
-pub(crate) fn utc_date(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn utc_date(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     super::pb_builtin::temporal_of_ret_type(function, crate::time_fn::utc_date(values, ctx)?, ctx)
 }
 
 /// Go `builtinJSONOverlapsSig`.
-pub(crate) fn json_overlaps(function: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
-    let types: Vec<Option<FieldType>> =
-        function.args.iter().map(|arg| arg.static_type().cloned()).collect();
+pub(crate) fn json_overlaps(
+    function: &ScalarFunction,
+    values: &[Datum],
+    _: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    let types: Vec<Option<FieldType>> = function
+        .args
+        .iter()
+        .map(|arg| arg.static_type().cloned())
+        .collect();
     crate::builtin_ext::json_dispatch_typed("JSON_OVERLAPS", values, &types)
         .expect("the native JSON family registers JSON_OVERLAPS")
 }
 
 /// Go `builtinJSONSchemaValidSig`: the compiled schema is cached per node.
-pub(crate) fn json_schema_valid(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
-    function.extra.get_or_init().json_schema_cache.eval(&function.args, ctx, row)
+pub(crate) fn json_schema_valid(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
+    function
+        .extra
+        .get_or_init()
+        .json_schema_cache
+        .eval(&function.args, ctx, row)
 }
 
 /// Go `builtinValues*Sig`: `SessionVars.CurrInsertValues` at the offset
 /// `NewValuesFunc` fixed; an empty row is SQL NULL, and an offset past the
 /// row is Go's length/offset error.
-pub(crate) fn values(function: &ScalarFunction, ctx: &dyn Columns, _: Row<'_>) -> Result<Datum, EvalError> {
+pub(crate) fn values(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    _: Row<'_>,
+) -> Result<Datum, EvalError> {
     let vars = session_vars(ctx)?;
     let offset = function
         .values_offset()
@@ -355,7 +422,10 @@ pub(crate) fn values(function: &ScalarFunction, ctx: &dyn Columns, _: Row<'_>) -
             let bytes = value
                 .to_bytes()
                 .map_err(|_| EvalError::Unsupported("ENUM/SET VALUES() name"))?;
-            Ok(Datum::new_collation_string_datum(bytes, function.derived_collation()))
+            Ok(Datum::new_collation_string_datum(
+                bytes,
+                function.derived_collation(),
+            ))
         }
         value => Ok(value),
     }
@@ -363,22 +433,35 @@ pub(crate) fn values(function: &ScalarFunction, ctx: &dyn Columns, _: Row<'_>) -
 
 /// Go `builtinCharsetSig`, `builtinCollationSig` and
 /// `builtinCoercibilitySig`: the argument's metadata, never its value.
-pub(crate) fn info_metadata(function: &ScalarFunction, _: &dyn Columns, _: Row<'_>) -> Result<Datum, EvalError> {
+pub(crate) fn info_metadata(
+    function: &ScalarFunction,
+    _: &dyn Columns,
+    _: Row<'_>,
+) -> Result<Datum, EvalError> {
     let [arg] = function.args.as_slice() else {
         return Err(EvalError::Unsupported("bad function arity"));
     };
-    crate::collation_derive::info_metadata_value(function.func_name.lowercase(), arg)
-        .ok_or(EvalError::Unsupported("this scalar function is not yet ported"))
+    crate::collation_derive::info_metadata_value(function.func_name.lowercase(), arg).ok_or(
+        EvalError::Unsupported("this scalar function is not yet ported"),
+    )
 }
 
 /// Go `builtinBenchmarkSig.evalInt`.
-pub(crate) fn benchmark(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+pub(crate) fn benchmark(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     let [count, expression] = function.args.as_slice() else {
         return Err(EvalError::Unsupported("BENCHMARK arguments"));
     };
     let loop_count = match function.sig {
         SigFields::Benchmark { const_loop_count } if const_loop_count > 0 => const_loop_count,
-        _ => match crate::func::benchmark_loop_count(count.eval(ctx, row)?, count.static_type(), ctx)? {
+        _ => match crate::func::benchmark_loop_count(
+            count.eval(ctx, row)?,
+            count.static_type(),
+            ctx,
+        )? {
             Some(value) => value,
             None => return Ok(Datum::Null),
         },
@@ -436,7 +519,9 @@ pub(crate) fn sleep(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalEr
         return Ok(Datum::Int(0));
     }
     if seconds > f64::MAX / 1_000_000_000.0 {
-        return Err(EvalError::IncorrectArguments("Incorrect arguments to sleep".to_owned()));
+        return Err(EvalError::IncorrectArguments(
+            "Incorrect arguments to sleep".to_owned(),
+        ));
     }
     if seconds <= 0.0 {
         return Ok(Datum::Int(0));
@@ -448,20 +533,30 @@ pub(crate) fn sleep(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalEr
 
 /// The lock name the advisory-lock signatures read from their first
 /// argument.
-fn lock_name(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<String, EvalError> {
+fn lock_name(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<String, EvalError> {
     let name = crate::cast::cast_arg_as_string(&values[0], function.args[0].static_type(), ctx)?;
     advisory_lock_name(name)
 }
 
 /// Go `AdvisoryLockPropReader.AdvisoryLockCtx`.
-fn advisory_lock_ctx(ctx: &dyn Columns) -> Result<std::sync::Arc<tidb_expropt::AdvisoryLockPropProvider>, EvalError> {
+fn advisory_lock_ctx(
+    ctx: &dyn Columns,
+) -> Result<std::sync::Arc<tidb_expropt::AdvisoryLockPropProvider>, EvalError> {
     tidb_expropt::AdvisoryLockPropReader
         .advisory_lock_ctx(ctx)
         .map_err(crate::builtin_ext::misc::opt_prop_error)
 }
 
 /// Go `builtinLockSig.evalInt`.
-pub(crate) fn get_lock(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn get_lock(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     use tidb_expropt::AdvisoryLockContext as _;
     let lock_ctx = advisory_lock_ctx(ctx)?;
     let lock_name = lock_name(function, values, ctx)?;
@@ -489,23 +584,39 @@ pub(crate) fn get_lock(function: &ScalarFunction, values: &[Datum], ctx: &dyn Co
 }
 
 /// Go `builtinReleaseLockSig.evalInt`.
-pub(crate) fn release_lock(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn release_lock(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     use tidb_expropt::AdvisoryLockContext as _;
     let lock_ctx = advisory_lock_ctx(ctx)?;
     let lock_name = lock_name(function, values, ctx)?;
-    Ok(Datum::Int(i64::from(lock_ctx.release_advisory_lock(&lock_name))))
+    Ok(Datum::Int(i64::from(
+        lock_ctx.release_advisory_lock(&lock_name),
+    )))
 }
 
 /// Go `builtinFreeLockSig.evalInt`.
-pub(crate) fn is_free_lock(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn is_free_lock(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     use tidb_expropt::AdvisoryLockContext as _;
     let lock_ctx = advisory_lock_ctx(ctx)?;
     let lock_name = lock_name(function, values, ctx)?;
-    Ok(Datum::Int(i64::from(lock_ctx.is_used_advisory_lock(&lock_name) == 0)))
+    Ok(Datum::Int(i64::from(
+        lock_ctx.is_used_advisory_lock(&lock_name) == 0,
+    )))
 }
 
 /// Go `builtinUsedLockSig.evalInt`: the owning connection, or NULL.
-pub(crate) fn is_used_lock(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn is_used_lock(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     use tidb_expropt::AdvisoryLockContext as _;
     let lock_ctx = advisory_lock_ctx(ctx)?;
     let lock_name = lock_name(function, values, ctx)?;
@@ -517,9 +628,15 @@ pub(crate) fn is_used_lock(function: &ScalarFunction, values: &[Datum], ctx: &dy
 
 /// Go `builtinGetVar*Sig`: the variable's name is a build-time constant and
 /// its value is converted onto the type the build declared.
-pub(crate) fn getvar(function: &ScalarFunction, ctx: &dyn Columns, _: Row<'_>) -> Result<Datum, EvalError> {
+pub(crate) fn getvar(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    _: Row<'_>,
+) -> Result<Datum, EvalError> {
     let (Some(var), Some(ret_type)) = (function.uservar_name(), function.ret_type.as_ref()) else {
-        return Err(EvalError::Unsupported("GETVAR has no constant variable name"));
+        return Err(EvalError::Unsupported(
+            "GETVAR has no constant variable name",
+        ));
     };
     let kind = match ret_type.eval_type() {
         EvalType::Int if ret_type.is_unsigned() => "uint",
@@ -535,13 +652,17 @@ pub(crate) fn getvar(function: &ScalarFunction, ctx: &dyn Columns, _: Row<'_>) -
 /// Go `builtinSetVar*Sig`: `GetSessionVars` first, then the value; a NULL
 /// value is returned without touching the variable, any other is stored
 /// under the lowercased name (`SessionVars.SetUserVarVal`).
-pub(crate) fn setvar(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+pub(crate) fn setvar(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     let vars = tidb_expropt::SessionVarsPropReader
         .get_session_vars(ctx)
         .map_err(crate::builtin_ext::misc::opt_prop_error)?;
-    let var = function
-        .uservar_name()
-        .ok_or(EvalError::Unsupported("SETVAR has no constant variable name"))?;
+    let var = function.uservar_name().ok_or(EvalError::Unsupported(
+        "SETVAR has no constant variable name",
+    ))?;
     let value = function.args[1].eval(ctx, row)?;
     if !value.is_null() {
         vars.set_user_var_val(&tidb_hack::go_to_lower(&var), value.clone());
@@ -550,14 +671,24 @@ pub(crate) fn setvar(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>)
 }
 
 /// Go `builtinWeightStringNullSig`.
-pub(crate) fn weight_string_null(_: &ScalarFunction, _: &dyn Columns, _: Row<'_>) -> Result<Datum, EvalError> {
+pub(crate) fn weight_string_null(
+    _: &ScalarFunction,
+    _: &dyn Columns,
+    _: Row<'_>,
+) -> Result<Datum, EvalError> {
     Ok(Datum::Null)
 }
 
 /// Go `builtinWeightStringSig`.
-pub(crate) fn weight_string(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+pub(crate) fn weight_string(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     let SigFields::WeightString { padding, length } = function.sig else {
-        return Err(EvalError::Unsupported("weight_string is built by weightStringFunctionClass"));
+        return Err(EvalError::Unsupported(
+            "weight_string is built by weightStringFunctionClass",
+        ));
     };
     let padding = match padding {
         crate::builtin::WeightStringPadding::None => None,
@@ -573,12 +704,18 @@ pub(crate) fn weight_string(function: &ScalarFunction, ctx: &dyn Columns, row: R
 }
 
 /// Go `builtinFindInSetSig`: a constant list is split once per statement.
-pub(crate) fn find_in_set(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+pub(crate) fn find_in_set(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     let collation = function.derived_collation();
     let needle = function.args[0].eval(ctx, row)?;
     if function.args[1].const_level() >= ConstLevel::ONLY_IN_CONTEXT {
         let lookup = function
-            .extra.get_or_init().find_in_set_cache
+            .extra
+            .get_or_init()
+            .find_in_set_cache
             .get_or_init_cache(ctx.context_id(), || {
                 let list = function.args[1].eval(ctx, Row::empty())?;
                 crate::builtin_ext::build_find_in_set_lookup(&list, collation)
@@ -590,14 +727,22 @@ pub(crate) fn find_in_set(function: &ScalarFunction, ctx: &dyn Columns, row: Row
 }
 
 /// Go `builtinCastJSONAsArraySig`.
-pub(crate) fn cast_json_as_array(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+pub(crate) fn cast_json_as_array(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     let ret_type = cast_ret_type(function)?;
     crate::cast::eval_json(function.args[0].eval(ctx, row)?, ret_type)
 }
 
 /// Go `builtinCastVectorFloat32AsUnsupportedSig`: fails before reading its
 /// argument.
-pub(crate) fn cast_vector_float32_as_unsupported(function: &ScalarFunction, _: &dyn Columns, _: Row<'_>) -> Result<Datum, EvalError> {
+pub(crate) fn cast_vector_float32_as_unsupported(
+    function: &ScalarFunction,
+    _: &dyn Columns,
+    _: Row<'_>,
+) -> Result<Datum, EvalError> {
     Err(EvalError::Vector(format!(
         "cannot cast from vector to {}",
         tidb_datatype::type_str(cast_ret_type(function)?.code()),
@@ -605,7 +750,11 @@ pub(crate) fn cast_vector_float32_as_unsupported(function: &ScalarFunction, _: &
 }
 
 /// Go `builtinCastUnsupportedAsVectorFloat32Sig`.
-pub(crate) fn cast_unsupported_as_vector_float32(function: &ScalarFunction, _: &dyn Columns, _: Row<'_>) -> Result<Datum, EvalError> {
+pub(crate) fn cast_unsupported_as_vector_float32(
+    function: &ScalarFunction,
+    _: &dyn Columns,
+    _: Row<'_>,
+) -> Result<Datum, EvalError> {
     cast_ret_type(function)?;
     let source = function.args[0]
         .static_type()
@@ -617,7 +766,11 @@ pub(crate) fn cast_unsupported_as_vector_float32(function: &ScalarFunction, _: &
 }
 
 /// Go `builtinCastStringAsVectorFloat32Sig`.
-pub(crate) fn cast_string_as_vector_float32(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+pub(crate) fn cast_string_as_vector_float32(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     let ret_type = cast_ret_type(function)?;
     let value = function.args[0].eval_string(ctx, row)?;
     if value.is_null() {
@@ -632,73 +785,127 @@ fn cast_ret_type(function: &ScalarFunction) -> Result<&FieldType, EvalError> {
         .ok_or(EvalError::Unsupported("a cast with no result type"))
 }
 
-fn vector_arithmetic(function: &ScalarFunction, op: BinaryOp, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+fn vector_arithmetic(
+    function: &ScalarFunction,
+    op: BinaryOp,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     let left = function.args[0].eval(ctx, row)?;
     let right = function.args[1].eval(ctx, row)?;
     function.eval_binary_values(op, left, right, ctx)
 }
 
 /// Go `builtinArithmeticPlusVectorFloat32Sig`.
-pub(crate) fn plus_vector_float32(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+pub(crate) fn plus_vector_float32(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     vector_arithmetic(function, BinaryOp::Plus, ctx, row)
 }
 
 /// Go `builtinArithmeticMinusVectorFloat32Sig`.
-pub(crate) fn minus_vector_float32(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+pub(crate) fn minus_vector_float32(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     vector_arithmetic(function, BinaryOp::Minus, ctx, row)
 }
 
 /// Go `builtinArithmeticMultiplyVectorFloat32Sig`.
-pub(crate) fn multiply_vector_float32(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+pub(crate) fn multiply_vector_float32(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     vector_arithmetic(function, BinaryOp::Mul, ctx, row)
 }
 
 /// A signature whose Go implementation is not ported.
 pub(crate) fn not_yet_ported(_: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
-    Err(EvalError::Unsupported("this scalar function is not yet ported"))
+    Err(EvalError::Unsupported(
+        "this scalar function is not yet ported",
+    ))
 }
 
 /// Go `builtinTanSig`.
-pub(crate) fn tan(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    crate::math_fn::tan(values, ctx).map_err(|error| super::math_overflow_error(function, error, ctx))
+pub(crate) fn tan(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    crate::math_fn::tan(values, ctx)
+        .map_err(|error| super::math_overflow_error(function, error, ctx))
 }
 
 /// Go `builtinQuoteSig`: a NULL argument is the string `NULL`.
-pub(crate) fn quote(_: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn quote(
+    _: &ScalarFunction,
+    values: &[Datum],
+    _: &dyn Columns,
+) -> Result<Datum, EvalError> {
     crate::string_fn::quote(values)
 }
 
 /// Go `builtinOrdSig`, which reads the argument's charset.
-pub(crate) fn ord(function: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
-    crate::string_fn::ord_with_type(values, function.args.first().and_then(|arg| arg.static_type()))
+pub(crate) fn ord(
+    function: &ScalarFunction,
+    values: &[Datum],
+    _: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    crate::string_fn::ord_with_type(
+        values,
+        function.args.first().and_then(|arg| arg.static_type()),
+    )
 }
 
 /// Go `builtinRepeatSig`: `vecEvalString` bounds the result by the return
 /// type's flen where `evalString` bounds it by `max_allowed_packet`.
-pub(crate) fn repeat(_function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn repeat(
+    _function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     crate::string_packet::repeat_in_mode(values, None, ctx)
 }
 
 /// Go `builtinPasswordSig.evalString` (its `vecEvalString`, which hashes a
 /// NULL to "", is `builtin_encryption_vec.rs`'s).
-pub(crate) fn password(_function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn password(
+    _function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     crate::builtin_ext::crypto::password_hash(&values[0], ctx)
 }
 
 /// Go `builtinLastDaySig`.
-pub(crate) fn last_day(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn last_day(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     super::pb_builtin::temporal_of_ret_type(function, crate::time_fn::last_day(values, ctx)?, ctx)
 }
 
 /// Go `builtinSoundexSig.evalString`, reading the argument as Go's
 /// `soundexModeOf` selects from its type.
-pub(crate) fn soundex(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn soundex(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     let arg_type = function.args[0].static_type();
     let value = crate::cast::cast_arg_as_string(&values[0], arg_type, ctx)?;
     let Some(bytes) = crate::arg_eval_type::eval_string_bytes(&value)? else {
         return Ok(Datum::Null);
     };
-    let mode = arg_type.map_or(crate::string_fn::SoundexMode::Runes, crate::string_fn::soundex_mode_of);
+    let mode = arg_type.map_or(
+        crate::string_fn::SoundexMode::Runes,
+        crate::string_fn::soundex_mode_of,
+    );
     let code = crate::string_fn::soundex(bytes, mode);
     Ok(if mode == crate::string_fn::SoundexMode::Binary {
         Datum::new_bytes_datum(code)

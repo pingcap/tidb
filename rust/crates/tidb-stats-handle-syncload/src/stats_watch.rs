@@ -61,11 +61,11 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use tidb_stats_handle_storage::cluster_stats_load::ClusterStatsItem;
 use tidb_stats::{Column, CopyIntent, Index, Table};
 use tidb_stats_handle_cache::{
     CacheUpdate, StatsCacheImpl, StatsRefreshSource, UpdateError, UpdateOptions,
 };
+use tidb_stats_handle_storage::cluster_stats_load::ClusterStatsItem;
 
 /// One table's statistics state, as this node currently knows it.
 ///
@@ -1230,10 +1230,16 @@ mod tests {
     #[test]
     fn analyze_publication_does_not_advance_the_cache_lifecycle_version() {
         let shared = shared_stats(StatsSnapshot::from([loaded_at(1, 10)]));
-        assert_eq!(shared.get_next_check_version_with_offset(Duration::ZERO), 10);
+        assert_eq!(
+            shared.get_next_check_version_with_offset(Duration::ZERO),
+            10
+        );
         shared.store_after_analyze(StatsSnapshot::from([loaded_at(1, 20)]));
         assert_eq!(shared.load()[&1].version(), Some(20));
-        assert_eq!(shared.get_next_check_version_with_offset(Duration::ZERO), 10);
+        assert_eq!(
+            shared.get_next_check_version_with_offset(Duration::ZERO),
+            10
+        );
     }
 
     #[test]

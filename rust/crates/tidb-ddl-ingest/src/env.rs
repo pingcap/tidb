@@ -200,7 +200,7 @@ pub static LIT_INITIALIZED: std::sync::atomic::AtomicBool =
 static LIGHTNING_ENV: std::sync::OnceLock<LightningEnv> = std::sync::OnceLock::new();
 /// Go `InitGlobalLightningEnv`.
 pub fn init_global_lightning_env(path: &Path) -> bool {
-    use std::sync::{Arc, atomic::Ordering};
+    use std::sync::{atomic::Ordering, Arc};
     let cfg = tidb_config::config_tree::config::get_global_config();
     if cfg.store.0 != tidb_config::store::STORE_TYPE_TIKV {
         return false;

@@ -14,7 +14,9 @@ fn odku_cannot_assign_generated_column() {
     session
         .run("create table t (id int primary key, k int unique, b int as (id * 2) virtual)")
         .unwrap();
-    session.run("insert into t (id, k) values (1, 100)").unwrap();
+    session
+        .run("insert into t (id, k) values (1, 100)")
+        .unwrap();
 
     assert_eq!(
         error(

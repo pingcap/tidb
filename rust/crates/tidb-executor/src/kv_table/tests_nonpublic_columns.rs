@@ -14,11 +14,16 @@
 
 use super::*;
 use std::collections::BTreeMap;
+use tidb_datatype::FieldTypeCode;
 #[allow(unused_imports)]
 use tidb_table::tables::nonpublic_columns::*;
-use tidb_datatype::FieldTypeCode;
 
-fn column(name: &str, id: i64, code: FieldTypeCode, origin: Option<Datum>) -> tidb_table::column::Column {
+fn column(
+    name: &str,
+    id: i64,
+    code: FieldTypeCode,
+    origin: Option<Datum>,
+) -> tidb_table::column::Column {
     tidb_table::column::Column {
         info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
             id: id,
@@ -48,7 +53,9 @@ fn nonpublic(
         let mut info = column.info.write();
         info.state = state;
         info.change_state_info = dependency.map(|offset| {
-            tidb_model::GoShared::new(tidb_model::column::ChangeStateInfo { dependency_column_offset: offset })
+            tidb_model::GoShared::new(tidb_model::column::ChangeStateInfo {
+                dependency_column_offset: offset,
+            })
         });
     }
     column
@@ -100,23 +107,46 @@ fn writes_carry_nonpublic_columns_like_go() {
     // Go `TableCommon.Columns`: one list in `TableInfo.Columns` order, the
     // public columns its `Cols()` prefix.
     assert_eq!(table.columns().len(), 2);
-    let ids = |columns: &[tidb_table::column::Column]| columns.iter().map(|c| c.read().id).collect::<Vec<_>>();
+    let ids = |columns: &[tidb_table::column::Column]| {
+        columns.iter().map(|c| c.read().id).collect::<Vec<_>>()
+    };
     assert_eq!(ids(table.deletable_columns()), vec![1, 2, 3, 4]);
     assert_eq!(
-        table.meta().read().columns.iter_deref().map(|c| c.read().offset).collect::<Vec<_>>(),
+        table
+            .meta()
+            .read()
+            .columns
+            .iter_deref()
+            .map(|c| c.read().offset)
+            .collect::<Vec<_>>(),
         vec![0, 1, 2, 3]
     );
-    assert_eq!(table.writable_columns().map(|(offset, _)| offset).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+    assert_eq!(
+        table
+            .writable_columns()
+            .map(|(offset, _)| offset)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 2, 3]
+    );
     let ctx = crate::StmtContext::for_dml(false, false, false);
     let handle = table
-        .insert_row_with_row_id_checked(&mut store, &[Datum::Int(1), Datum::Int(5)], None, 0, &ctx, false)
+        .insert_row_with_row_id_checked(
+            &mut store,
+            &[Datum::Int(1), Datum::Int(5)],
+            None,
+            0,
+            &ctx,
+            false,
+        )
         .unwrap();
     let row = stored(&mut table, &mut store, &handle);
     assert_eq!(row.get(&3), Some(&Datum::Int(7)));
     assert_eq!(row.get(&4), Some(&Datum::Int(5)));
 
     table
-        .update_row_with_old_context(&mut store, &handle,
+        .update_row_with_old_context(
+            &mut store,
+            &handle,
             Some(&[Datum::Int(1), Datum::Int(5)]),
             &[Datum::Int(1), Datum::Int(9)],
             &ctx,
@@ -129,9 +159,17 @@ fn writes_carry_nonpublic_columns_like_go() {
 
     // Once delete-only, a column is no longer written.
     let mut later = table_with(tidb_model::SchemaState::DELETE_ONLY);
-    assert_eq!(later.writable_columns().map(|(offset, _)| offset).collect::<Vec<_>>(), vec![0, 1, 3]);
+    assert_eq!(
+        later
+            .writable_columns()
+            .map(|(offset, _)| offset)
+            .collect::<Vec<_>>(),
+        vec![0, 1, 3]
+    );
     let handle = later
-        .insert_row_with_row_id_checked(&mut store, &[Datum::Int(2), Datum::Int(3)],
+        .insert_row_with_row_id_checked(
+            &mut store,
+            &[Datum::Int(2), Datum::Int(3)],
             Some(2),
             0,
             &ctx,
@@ -160,10 +198,12 @@ fn mview_log_rows_follow_go_master() {
         ],
     );
     base.update_meta_for_test(|meta| {
-        meta.materialized_view_base = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewBaseInfo {
-            mlog_id: 43,
-            ..Default::default()
-        }));
+        meta.materialized_view_base = Some(tidb_model::GoShared::new(
+            tidb_model::table::MaterializedViewBaseInfo {
+                mlog_id: 43,
+                ..Default::default()
+            },
+        ));
     });
     let mut mlog = TableCommon::new(
         43,
@@ -175,38 +215,81 @@ fn mview_log_rows_follow_go_master() {
         ],
     );
     mlog.update_meta_for_test(|meta| {
-        meta.materialized_view_log = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewLogInfo {
-            base_table_id: 42,
-            columns: vec![tidb_ast::CiString::new("b"), tidb_ast::CiString::new("a")].into(),
-            ..Default::default()
-        }));
+        meta.materialized_view_log = Some(tidb_model::GoShared::new(
+            tidb_model::table::MaterializedViewLogInfo {
+                base_table_id: 42,
+                columns: vec![tidb_ast::CiString::new("b"), tidb_ast::CiString::new("a")].into(),
+                ..Default::default()
+            },
+        ));
     });
     let mut store = tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
     let ctx = crate::StmtContext::for_dml(false, false, false);
     let row = |a: i64, b: i64, c: i64| [Datum::Int(a), Datum::Int(b), Datum::Int(c)];
-    let mut insert = wrap_table_with_materialized_view_log(&base, mlog.clone(), MLogSourceStmt::Insert).unwrap();
+    let mut insert =
+        wrap_table_with_materialized_view_log(&base, mlog.clone(), MLogSourceStmt::Insert).unwrap();
     let marker = insert.take_removed_conflict();
-    insert.add_record(&mut store, &row(1, 10, 100), false, marker, false, &ctx).unwrap();
-    let mut update = wrap_table_with_materialized_view_log(&base, mlog.clone(), MLogSourceStmt::Update).unwrap();
+    insert
+        .add_record(&mut store, &row(1, 10, 100), false, marker, false, &ctx)
+        .unwrap();
+    let mut update =
+        wrap_table_with_materialized_view_log(&base, mlog.clone(), MLogSourceStmt::Update).unwrap();
     // `b` (offset 1) assigned: logged; only `c` (offset 2): not.
-    update.update_record(&mut store, &row(1, 10, 100), &row(1, 11, 100), &|offset| offset == 1, false, &ctx).unwrap();
-    update.update_record(&mut store, &row(1, 11, 100), &row(1, 11, 101), &|offset| offset == 2, false, &ctx).unwrap();
-    let mut delete = wrap_table_with_materialized_view_log(&base, mlog.clone(), MLogSourceStmt::Delete).unwrap();
-    delete.remove_record(&mut store, &row(1, 11, 101), &ctx).unwrap();
-    let mut replace = wrap_table_with_materialized_view_log(&base, mlog.clone(), MLogSourceStmt::Replace).unwrap();
-    replace.remove_record(&mut store, &row(2, 20, 200), &ctx).unwrap();
+    update
+        .update_record(
+            &mut store,
+            &row(1, 10, 100),
+            &row(1, 11, 100),
+            &|offset| offset == 1,
+            false,
+            &ctx,
+        )
+        .unwrap();
+    update
+        .update_record(
+            &mut store,
+            &row(1, 11, 100),
+            &row(1, 11, 101),
+            &|offset| offset == 2,
+            false,
+            &ctx,
+        )
+        .unwrap();
+    let mut delete =
+        wrap_table_with_materialized_view_log(&base, mlog.clone(), MLogSourceStmt::Delete).unwrap();
+    delete
+        .remove_record(&mut store, &row(1, 11, 101), &ctx)
+        .unwrap();
+    let mut replace =
+        wrap_table_with_materialized_view_log(&base, mlog.clone(), MLogSourceStmt::Replace)
+            .unwrap();
+    replace
+        .remove_record(&mut store, &row(2, 20, 200), &ctx)
+        .unwrap();
     for new in [row(2, 21, 200), row(3, 30, 300)] {
         // Go `mlogTable.AddRecord` takes the marker before the base add.
         let marker = replace.take_removed_conflict();
-        replace.add_record(&mut store, &new, false, marker, false, &ctx).unwrap();
+        replace
+            .add_record(&mut store, &new, false, marker, false, &ctx)
+            .unwrap();
     }
     // The log's rows, in row-id order: tracked columns, type, old/new.
     let mut rows = Vec::new();
     for handle in 1..=8 {
-        let Some((_, entry)) = mlog.stored_record(&mut store, &TableHandle::Int(handle)).unwrap() else { continue };
-        let types = [(1, FieldType::new(FieldTypeCode::LongLong)), (2, FieldType::new(FieldTypeCode::LongLong)), (3, FieldType::new(FieldTypeCode::Varchar)), (4, FieldType::new(FieldTypeCode::Tiny))]
-            .into_iter()
-            .collect();
+        let Some((_, entry)) = mlog
+            .stored_record(&mut store, &TableHandle::Int(handle))
+            .unwrap()
+        else {
+            continue;
+        };
+        let types = [
+            (1, FieldType::new(FieldTypeCode::LongLong)),
+            (2, FieldType::new(FieldTypeCode::LongLong)),
+            (3, FieldType::new(FieldTypeCode::Varchar)),
+            (4, FieldType::new(FieldTypeCode::Tiny)),
+        ]
+        .into_iter()
+        .collect();
         let values = tidb_tablecodec::decode_table_row_to_map(&entry, &types, None).unwrap();
         rows.push(format!(
             "{}|{}|{}|{}",
@@ -216,9 +299,26 @@ fn mview_log_rows_follow_go_master() {
             values[&4].sql_string().unwrap()
         ));
     }
-    assert_eq!(rows, ["10|1|I|1", "10|1|U|-1", "11|1|U|1", "11|1|D|-1", "20|2|U|-1", "21|2|U|1", "30|3|I|1"]);
+    assert_eq!(
+        rows,
+        [
+            "10|1|I|1",
+            "10|1|U|-1",
+            "11|1|U|1",
+            "11|1|D|-1",
+            "20|2|U|-1",
+            "21|2|U|1",
+            "30|3|I|1"
+        ]
+    );
     // Go `WrapTableWithMaterializedViewLog`'s checks: the IDs must pair up.
     let mut other = mlog.clone();
-    other.update_meta_for_test(|meta| meta.materialized_view_log.as_ref().unwrap().write().base_table_id = 7);
+    other.update_meta_for_test(|meta| {
+        meta.materialized_view_log
+            .as_ref()
+            .unwrap()
+            .write()
+            .base_table_id = 7
+    });
     assert!(wrap_table_with_materialized_view_log(&base, other, MLogSourceStmt::Insert).is_err());
 }

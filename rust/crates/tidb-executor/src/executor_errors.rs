@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `executor.errCheckPartialIndexWithoutFastCheck` (`pkg/executor/check_table_index.go:54`).
 pub static ERR_CHECK_PARTIAL_INDEX_WITHOUT_FAST_CHECK: LazyLock<TerrorError> =

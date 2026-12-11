@@ -183,7 +183,8 @@ fn propagate_constant_equalities(
                 )
             {
                 if maybe_over_optimized_4_plan_cache(use_plan_cache, conditions) {
-                    skip_reason = Some("some parameters may be overwritten when constant propagation");
+                    skip_reason =
+                        Some("some parameters may be overwritten when constant propagation");
                 }
                 *conditions = vec![false_constant()];
                 return skip_reason;

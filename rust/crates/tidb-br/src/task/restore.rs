@@ -577,28 +577,58 @@ struct EtcdOpsMetaStore(Arc<dyn tidb_domain_serverinfo::serverinfo_syncer::EtcdO
 impl crate::streamhelper::MetaStore for EtcdOpsMetaStore {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let key = String::from_utf8_lossy(key).into_owned();
-        Ok(self.0.get_prefix(&key).map_err(errors::errorf)?.into_iter().find(|(k, _)| *k == key).map(|(_, v)| v))
+        Ok(self
+            .0
+            .get_prefix(&key)
+            .map_err(errors::errorf)?
+            .into_iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v))
     }
     fn get_prefix(&self, prefix: &[u8]) -> Result<crate::streamhelper::client::PrefixRead> {
-        let kvs = self.0.get_prefix(&String::from_utf8_lossy(prefix)).map_err(errors::errorf)?;
-        Ok((kvs.into_iter().map(|(k, v)| (k.into_bytes(), v)).collect(), 0))
+        let kvs = self
+            .0
+            .get_prefix(&String::from_utf8_lossy(prefix))
+            .map_err(errors::errorf)?;
+        Ok((
+            kvs.into_iter().map(|(k, v)| (k.into_bytes(), v)).collect(),
+            0,
+        ))
     }
-    fn scan(&self, from: &[u8], to: &[u8], limit: usize) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
+    fn scan(
+        &self,
+        from: &[u8],
+        to: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
         self.0.scan(from, to, limit).map_err(errors::errorf)
     }
     fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.0.put(&String::from_utf8_lossy(key), value).map_err(errors::errorf)
+        self.0
+            .put(&String::from_utf8_lossy(key), value)
+            .map_err(errors::errorf)
     }
     // The collector makes none of the advancer's deadline-bounded metadata
     // requests; the server's etcd client bounds each call itself.
-    fn get_with_timeout(&self, key: &[u8], _timeout: std::time::Duration) -> Result<Option<Vec<u8>>> {
+    fn get_with_timeout(
+        &self,
+        key: &[u8],
+        _timeout: std::time::Duration,
+    ) -> Result<Option<Vec<u8>>> {
         self.get(key)
     }
-    fn put_with_timeout(&self, key: &[u8], value: &[u8], _timeout: std::time::Duration) -> Result<()> {
+    fn put_with_timeout(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        _timeout: std::time::Duration,
+    ) -> Result<()> {
         self.put(key, value)
     }
     fn delete(&self, key: &[u8]) -> Result<()> {
-        self.0.delete(&String::from_utf8_lossy(key)).map_err(errors::errorf)
+        self.0
+            .delete(&String::from_utf8_lossy(key))
+            .map_err(errors::errorf)
     }
     fn watch_prefix(
         &self,
@@ -607,7 +637,9 @@ impl crate::streamhelper::MetaStore for EtcdOpsMetaStore {
         _is_cancelled: Box<dyn Fn() -> bool + Send>,
         _on_response: Box<dyn Fn(&tidb_pd_client::WatchResponse) + Send>,
     ) -> Result<Box<dyn Send>> {
-        Err(errors::errorf("watching is not supported over the restore's etcd client"))
+        Err(errors::errorf(
+            "watching is not supported over the restore's etcd client",
+        ))
     }
 }
 
@@ -1444,7 +1476,8 @@ pub fn run_restore(
     cmd_name: &str,
     cfg: &mut RestoreConfig,
 ) -> Result<()> {
-    cfg.config.ensure_operation_context(restore_operation_command_name(cmd_name))?;
+    cfg.config
+        .ensure_operation_context(restore_operation_command_name(cmd_name))?;
     if is_stream_restore(cmd_name) {
         return Err(errors::errorf("log restore (PiTR) is not supported"));
     }
@@ -2267,7 +2300,10 @@ fn run_snapshot_restore_inner(
 
     // Go `failpoint.InjectCall("run-snapshot-restore-about-to-finish", &err)`.
     let mut err: Option<errors::Error> = None;
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/br/pkg/task/run-snapshot-restore-about-to-finish", &mut err);
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/br/pkg/task/run-snapshot-restore-about-to-finish",
+        &mut err,
+    );
     if let Some(err) = err {
         return Err(err);
     }

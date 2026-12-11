@@ -21,8 +21,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::query_transport::{send_request, QueryOperation, QueryTransport};
-use tidb_kv::TransportRequest;
 use tidb_kv::RequestTypeSupportedChecker;
+use tidb_kv::TransportRequest;
 
 /// Go `CopNextMaxBackoff`, in milliseconds: a task's backoff budget, shared
 /// by its sends, its region-miss rebuilds and its lock resolution.
@@ -35,7 +35,9 @@ pub fn new_backoffer_with_vars(
     vars: Option<Arc<tikv_client::Variables>>,
 ) -> tikv_client::tikv::Backoffer {
     match vars {
-        Some(vars) => tikv_client::tikv::Backoffer::with_variables(Default::default(), max_sleep, vars),
+        Some(vars) => {
+            tikv_client::tikv::Backoffer::with_variables(Default::default(), max_sleep, vars)
+        }
         None => tikv_client::tikv::Backoffer::new(Default::default(), max_sleep),
     }
 }
@@ -98,28 +100,31 @@ where
     fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         // Go `Send` answers every failure as a response (`copErrorResponse`).
         (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> {
-        let operation = QueryOperation::for_request_type(request.metadata().request_type).ok_or_else(|| {
-            format!(
-                "unsupported coprocessor request type {:?}",
-                request.metadata().request_type
-            )
-        })?;
-        // Go `CopClient.Send`: `if req.StoreType == kv.TiFlash && req.BatchCop {
-        // return c.sendBatch(ctx, req, vars, option) }`.
-        if request.metadata().store_type == tidb_kv::StoreType::TiFlash
-            && request.metadata().batch_cop
-        {
-            let bound = request
-                .bind(tidb_kv::TransportBinding::new())
-                .map_err(|error| format!("{error:?}"))?;
-            return self.factory.send_batch(&bound);
-        }
-        let mut transport = self.factory.open_session_transport()?;
-        let response = send_request(&mut transport, request, operation, None, None)
-            .map_err(|error| error.to_string())?;
-        Ok(Box::new(response))
-    })()
-        .unwrap_or_else(|error| tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error)))
+            let operation = QueryOperation::for_request_type(request.metadata().request_type)
+                .ok_or_else(|| {
+                    format!(
+                        "unsupported coprocessor request type {:?}",
+                        request.metadata().request_type
+                    )
+                })?;
+            // Go `CopClient.Send`: `if req.StoreType == kv.TiFlash && req.BatchCop {
+            // return c.sendBatch(ctx, req, vars, option) }`.
+            if request.metadata().store_type == tidb_kv::StoreType::TiFlash
+                && request.metadata().batch_cop
+            {
+                let bound = request
+                    .bind(tidb_kv::TransportBinding::new())
+                    .map_err(|error| format!("{error:?}"))?;
+                return self.factory.send_batch(&bound);
+            }
+            let mut transport = self.factory.open_session_transport()?;
+            let response = send_request(&mut transport, request, operation, None, None)
+                .map_err(|error| error.to_string())?;
+            Ok(Box::new(response))
+        })()
+        .unwrap_or_else(|error| {
+            tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error))
+        })
     }
 
     fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
@@ -134,13 +139,19 @@ mod backoffer_tests {
     /// a request's vars scale it by their own weight.
     #[test]
     fn nil_vars_are_client_go_default_vars() {
-        let bo = super::new_backoffer_with_vars(crate::batch_cop_tasks::COP_BUILD_TASK_MAX_BACKOFF, None);
+        let bo = super::new_backoffer_with_vars(
+            crate::batch_cop_tasks::COP_BUILD_TASK_MAX_BACKOFF,
+            None,
+        );
         assert_eq!(bo.max_sleep_ms(), 10_000);
         let vars = tikv_client::Variables {
             backoff_weight: 3,
             ..Default::default()
         };
-        let bo = super::new_backoffer_with_vars(super::COP_NEXT_MAX_BACKOFF, Some(std::sync::Arc::new(vars)));
+        let bo = super::new_backoffer_with_vars(
+            super::COP_NEXT_MAX_BACKOFF,
+            Some(std::sync::Arc::new(vars)),
+        );
         assert_eq!(bo.max_sleep_ms(), 60_000);
     }
 }

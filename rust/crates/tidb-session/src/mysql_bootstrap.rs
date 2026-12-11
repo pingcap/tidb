@@ -51,18 +51,18 @@
 use std::fmt;
 
 use tidb_ast::{CiString, DdlStmt, Stmt};
+use tidb_kv::transaction::{BufferMutation, MutationSetError};
 use tidb_meta::{key, value};
 use tidb_metadef::BootstrapTable;
 use tidb_model::schema_diff::SchemaDiff;
 use tidb_model::schema_state::SchemaState;
 use tidb_model::table_info::TableInfo;
-use tidb_kv::transaction::{BufferMutation, MutationSetError};
 
-use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaSnapshot};
 use tidb_ddl::pre_split::BootstrapSplits;
+use tidb_ddl_build::table_info_build::{build_table_info_from_ast, DdlAdmissionError};
+use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaSnapshot};
 use tidb_syssession::advisory_locks::SystemTableLookupError;
 use tidb_syssession::mysql_system_tables::SYSTEM_DB;
-use tidb_ddl_build::table_info_build::{build_table_info_from_ast, DdlAdmissionError};
 
 pub(crate) mod jobs;
 mod rows;
@@ -167,7 +167,6 @@ impl From<MutationSetError> for BootstrapError {
         Self::Mutations(error)
     }
 }
-
 
 /// Everything one bootstrap publishes, in a deterministic order.
 #[derive(Clone, Debug)]
@@ -291,7 +290,10 @@ pub fn get_schema_cache_size<S: MetaSnapshot>(
 }
 
 fn schema_cache_size_kv_key() -> Vec<u8> {
-    tidb_structure::encode_string_data_key(tidb_tablecodec::table_key::META_PREFIX, key::SCHEMA_CACHE_SIZE)
+    tidb_structure::encode_string_data_key(
+        tidb_tablecodec::table_key::META_PREFIX,
+        key::SCHEMA_CACHE_SIZE,
+    )
 }
 
 /// Go `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)` for a retried meta
@@ -332,8 +334,12 @@ pub(crate) fn check_bootstrap_schema_deployment<T: tidb_meta::transaction::MetaT
     let system_db = m
         .database(tidb_metadef::system::SYSTEM_DATABASE_ID)
         .map_err(|error| error.to_string())?;
-    let bootstrap_ver = m.get_bootstrap_version().map_err(|error| error.to_string())?;
-    let classic_mysql_db_id = m.get_legacy_system_db_id().map_err(|error| error.to_string())?;
+    let bootstrap_ver = m
+        .get_bootstrap_version()
+        .map_err(|error| error.to_string())?;
+    let classic_mysql_db_id = m
+        .get_legacy_system_db_id()
+        .map_err(|error| error.to_string())?;
 
     if system_db.is_none() && bootstrap_ver > 0 && !tidb_config_deploymode::is_starter() {
         return Err(format!(
@@ -381,14 +387,26 @@ pub fn bootstrap_next_gen_schemas<S: tidb_store_driver_txn::transaction::StoreCl
             .map_err(|e| e.to_string())
     };
     let versions = [
-        (NextGenBootTableVersion::BASE.0, true, build(NextGenBootTableVersion::BASE.0)?),
-        (NextGenBootTableVersion::MASKING_POLICY.0, false, build(NextGenBootTableVersion::MASKING_POLICY.0)?),
+        (
+            NextGenBootTableVersion::BASE.0,
+            true,
+            build(NextGenBootTableVersion::BASE.0)?,
+        ),
+        (
+            NextGenBootTableVersion::MASKING_POLICY.0,
+            false,
+            build(NextGenBootTableVersion::MASKING_POLICY.0)?,
+        ),
         (
             NextGenBootTableVersion::STORAGE_CLASS_TRANSITION.0,
             false,
             build(NextGenBootTableVersion::STORAGE_CLASS_TRANSITION.0)?,
         ),
-        (NextGenBootTableVersion::MATERIALIZED_VIEW.0, false, build(NextGenBootTableVersion::MATERIALIZED_VIEW.0)?),
+        (
+            NextGenBootTableVersion::MATERIALIZED_VIEW.0,
+            false,
+            build(NextGenBootTableVersion::MATERIALIZED_VIEW.0)?,
+        ),
         (
             NextGenBootTableVersion::MATERIALIZED_VIEW_REFRESH_SOURCE.0,
             false,
@@ -460,7 +478,11 @@ pub(crate) fn create_tables_if_not_exists<T: tidb_meta::transaction::MetaTransac
     let existing = mutator.tables(database_id)?;
     let mut missing: Vec<TableInfo> = tables
         .iter()
-        .filter(|table| !existing.iter().any(|held| held.name.lowercase() == table.name.lowercase()))
+        .filter(|table| {
+            !existing
+                .iter()
+                .any(|held| held.name.lowercase() == table.name.lowercase())
+        })
         .cloned()
         .collect();
     if missing.is_empty() {
@@ -493,7 +515,11 @@ pub fn init_bootstrap_dependent_tables<S: tidb_store_driver_txn::transaction::St
     if !needs_bootstrap_dependent_tables(ver) {
         return Ok(Vec::new());
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockInitBootstrapDependentTablesError").is_some() {
+    if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/session/mockInitBootstrapDependentTablesError",
+    )
+    .is_some()
+    {
         return Err("mock init bootstrap dependent tables error".to_owned());
     }
     let tables = masking_policy_tables()?;
@@ -527,7 +553,9 @@ fn masking_policy_tables() -> Result<Vec<TableInfo>, String> {
     use tidb_meta::transaction::NextGenBootTableVersion;
     tidb_metadef::BOOTSTRAP_TABLES
         .iter()
-        .filter(|table| next_gen_boot_table_version(table) == NextGenBootTableVersion::MASKING_POLICY.0)
+        .filter(|table| {
+            next_gen_boot_table_version(table) == NextGenBootTableVersion::MASKING_POLICY.0
+        })
         .map(|table| build_bootstrap_table(table, 0))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())
@@ -683,11 +711,7 @@ pub const BOOTSTRAP_VIEW_COUNT: usize = BOOTSTRAP_VIEWS.len();
 /// views above.
 const SYS_DB: &str = "sys";
 
-fn build_bootstrap_view(
-    view: &BootstrapView,
-    table_id: i64,
-    start_ts: u64,
-) -> TableInfo {
+fn build_bootstrap_view(view: &BootstrapView, table_id: i64, start_ts: u64) -> TableInfo {
     use tidb_model::table::ViewInfo;
     let columns = view
         .columns
@@ -733,16 +757,19 @@ fn build_bootstrap_table(
 ) -> Result<TableInfo, BootstrapError> {
     // Go `createAndSplitTables` ranges over copies of the tables.
     let mut table = *table;
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/session/mockCreateSystemTableSQL", &mut table);
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/session/mockCreateSystemTableSQL",
+        &mut table,
+    );
     let table = &table;
     let admission = |error| BootstrapError::Admission {
         table: table.name,
         error,
     };
     let parsed = tidb_parser::parse(table.create_sql).map_err(|error| {
-        admission(DdlAdmissionError::plain(
-            format!("its CREATE TABLE does not parse: {error:?}"),
-        ))
+        admission(DdlAdmissionError::plain(format!(
+            "its CREATE TABLE does not parse: {error:?}"
+        )))
     })?;
     let Stmt::Ddl(ddl) = &parsed else {
         return Err(admission(DdlAdmissionError::plain(
@@ -770,7 +797,8 @@ fn build_bootstrap_table(
     .map_err(admission)?;
     info.id = table.id;
     info.update_ts = start_ts;
-    check_system_table_constraint(&info).map_err(|detail| admission(DdlAdmissionError::plain(detail)))?;
+    check_system_table_constraint(&info)
+        .map_err(|detail| admission(DdlAdmissionError::plain(detail)))?;
     Ok(info)
 }
 
@@ -832,12 +860,42 @@ mod source_tests {
             ("fresh", 0, 0, 0, ""),
             ("interrupted nextgen bootstrap", reserved, 0, 0, ""),
             ("bootstrapped nextgen", reserved, 0, current, ""),
-            ("interrupted classic bootstrap", 1, 0, 0, "interrupted Classic bootstrap"),
-            ("interrupted classic bootstrap at scan boundary", 10, 0, 0, "interrupted Classic bootstrap"),
+            (
+                "interrupted classic bootstrap",
+                1,
+                0,
+                0,
+                "interrupted Classic bootstrap",
+            ),
+            (
+                "interrupted classic bootstrap at scan boundary",
+                10,
+                0,
+                0,
+                "interrupted Classic bootstrap",
+            ),
             ("bootstrapped classic", 1, 0, current, ""),
-            ("positive bootstrap version without mysql", 0, 0, current, ""),
-            ("mixed schemas before bootstrap", reserved, 1, 0, "both reserved-ID and legacy-ID mysql databases"),
-            ("mixed schemas after bootstrap at scan boundary", reserved, 10, current, "both reserved-ID and legacy-ID mysql databases"),
+            (
+                "positive bootstrap version without mysql",
+                0,
+                0,
+                current,
+                "",
+            ),
+            (
+                "mixed schemas before bootstrap",
+                reserved,
+                1,
+                0,
+                "both reserved-ID and legacy-ID mysql databases",
+            ),
+            (
+                "mixed schemas after bootstrap at scan boundary",
+                reserved,
+                10,
+                current,
+                "both reserved-ID and legacy-ID mysql databases",
+            ),
         ] {
             let m = Mutator::new(MemoryTransaction::default());
             // An unrelated early database must not be mistaken for mysql.
@@ -849,7 +907,10 @@ mod source_tests {
                 m.create_sys_database_by_id("mysql", legacy_db_id).unwrap();
             }
             m.finish_bootstrap(version).unwrap();
-            let err_msg = if db_id != reserved && version > 0 && !tidb_config_deploymode::is_starter() {
+            let err_msg = if db_id != reserved
+                && version > 0
+                && !tidb_config_deploymode::is_starter()
+            {
                 r#"the cluster is already bootstrapped with a non-NextGen binary; please start with starter deployment mode (deploy-mode="starter")"#
             } else {
                 err_msg
@@ -857,9 +918,16 @@ mod source_tests {
             match check_bootstrap_schema_deployment(&m) {
                 Ok(classic_bootstrapped) => {
                     assert!(err_msg.is_empty(), "{name}: expected {err_msg}");
-                    assert_eq!(classic_bootstrapped, db_id != reserved && version > 0, "{name}");
+                    assert_eq!(
+                        classic_bootstrapped,
+                        db_id != reserved && version > 0,
+                        "{name}"
+                    );
                 }
-                Err(error) => assert!(!err_msg.is_empty() && error.contains(err_msg), "{name}: {error}"),
+                Err(error) => assert!(
+                    !err_msg.is_empty() && error.contains(err_msg),
+                    "{name}: {error}"
+                ),
             }
         }
     }
@@ -876,14 +944,29 @@ mod source_tests {
         assert!(!needs_bootstrap_dependent_tables(VERSION280));
 
         let tables = masking_policy_tables().unwrap();
-        assert_eq!(tables.iter().map(|table| table.name.lowercase()).collect::<Vec<_>>(), ["tidb_masking_policy"]);
+        assert_eq!(
+            tables
+                .iter()
+                .map(|table| table.name.lowercase())
+                .collect::<Vec<_>>(),
+            ["tidb_masking_policy"]
+        );
         let m = Mutator::new(MemoryTransaction::default());
         let database_id = m.create_mysql_database_if_not_exists().unwrap();
         let ids = create_tables_if_not_exists(&m, database_id, &tables).unwrap();
         assert_eq!(ids.len(), 1);
         assert!(!tidb_metadef::system::is_reserved_id(ids[0]), "{ids:?}");
-        assert_eq!(m.tables(database_id).unwrap().iter().map(|table| table.id).collect::<Vec<_>>(), ids);
-        assert!(create_tables_if_not_exists(&m, database_id, &tables).unwrap().is_empty());
+        assert_eq!(
+            m.tables(database_id)
+                .unwrap()
+                .iter()
+                .map(|table| table.id)
+                .collect::<Vec<_>>(),
+            ids
+        );
+        assert!(create_tables_if_not_exists(&m, database_id, &tables)
+            .unwrap()
+            .is_empty());
         assert_eq!(m.tables(database_id).unwrap().len(), 1);
     }
 
@@ -894,7 +977,10 @@ mod source_tests {
     #[test]
     fn test_versioned_bootstrap_schemas() {
         use tidb_meta::transaction::NextGenBootTableVersion as V;
-        use tidb_metadef::{NEXT_GEN_ONLY_BOOTSTRAP_TABLES, RESERVED_GLOBAL_ID_LOWER_BOUND, RESERVED_GLOBAL_ID_UPPER_BOUND};
+        use tidb_metadef::{
+            NEXT_GEN_ONLY_BOOTSTRAP_TABLES, RESERVED_GLOBAL_ID_LOWER_BOUND,
+            RESERVED_GLOBAL_ID_UPPER_BOUND,
+        };
         let group = |version: i64| {
             tidb_metadef::BOOTSTRAP_TABLES
                 .iter()
@@ -905,8 +991,14 @@ mod source_tests {
         // make sure that later change won't affect existing version schemas.
         assert_eq!(group(V::BASE.0).len(), 52);
         assert_eq!(group(V::MASKING_POLICY.0), ["tidb_masking_policy"]);
-        assert_eq!(group(V::STORAGE_CLASS_TRANSITION.0), ["tidb_storage_class_transition_history"]);
-        assert_eq!(NEXT_GEN_ONLY_BOOTSTRAP_TABLES, group(V::STORAGE_CLASS_TRANSITION.0).as_slice());
+        assert_eq!(
+            group(V::STORAGE_CLASS_TRANSITION.0),
+            ["tidb_storage_class_transition_history"]
+        );
+        assert_eq!(
+            NEXT_GEN_ONLY_BOOTSTRAP_TABLES,
+            group(V::STORAGE_CLASS_TRANSITION.0).as_slice()
+        );
         assert_eq!(
             group(V::MATERIALIZED_VIEW.0),
             [
@@ -917,7 +1009,10 @@ mod source_tests {
                 "tidb_mlog_purge_hist",
             ]
         );
-        assert_eq!(group(V::MATERIALIZED_VIEW_REFRESH_SOURCE.0), ["tidb_mview_fast_refresh_source_info"]);
+        assert_eq!(
+            group(V::MATERIALIZED_VIEW_REFRESH_SOURCE.0),
+            ["tidb_mview_fast_refresh_source_info"]
+        );
 
         let versions = [
             V::BASE.0,
@@ -926,13 +1021,25 @@ mod source_tests {
             V::MATERIALIZED_VIEW.0,
             V::MATERIALIZED_VIEW_REFRESH_SOURCE.0,
         ];
-        assert!(versions.windows(2).all(|pair| pair[0] < pair[1]), "{versions:?}");
-        let mut all_table_ids: Vec<i64> = tidb_metadef::BOOTSTRAP_TABLES.iter().map(|table| table.id).collect();
+        assert!(
+            versions.windows(2).all(|pair| pair[0] < pair[1]),
+            "{versions:?}"
+        );
+        let mut all_table_ids: Vec<i64> = tidb_metadef::BOOTSTRAP_TABLES
+            .iter()
+            .map(|table| table.id)
+            .collect();
         for id in &all_table_ids {
-            assert!(*id > RESERVED_GLOBAL_ID_LOWER_BOUND && *id <= RESERVED_GLOBAL_ID_UPPER_BOUND, "{id}");
+            assert!(
+                *id > RESERVED_GLOBAL_ID_LOWER_BOUND && *id <= RESERVED_GLOBAL_ID_UPPER_BOUND,
+                "{id}"
+            );
         }
         all_table_ids.sort_unstable();
-        assert!(all_table_ids.windows(2).all(|pair| pair[0] < pair[1]), "duplicate table ids");
+        assert!(
+            all_table_ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "duplicate table ids"
+        );
     }
 
     // Go pkg/session/tidb_test.go::TestSchemaCacheSizeVar.

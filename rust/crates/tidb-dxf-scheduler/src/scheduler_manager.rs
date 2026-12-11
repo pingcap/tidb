@@ -21,14 +21,17 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use tidb_dxf::{
-    get_max_concurrent_task, Task, TaskBase, TaskState, TaskType, MAX_CONCURRENT_TASK_UPPER_BOUND, TASK_STATE_FAILED,
-    TASK_STATE_MODIFYING, TASK_STATE_PENDING, TASK_STATE_RESUMING, TASK_STATE_RUNNING,
+    get_max_concurrent_task, Task, TaskBase, TaskState, TaskType, MAX_CONCURRENT_TASK_UPPER_BOUND,
+    TASK_STATE_FAILED, TASK_STATE_MODIFYING, TASK_STATE_PENDING, TASK_STATE_RESUMING,
+    TASK_STATE_RUNNING,
 };
 use tidb_gocontext::{CancelFunc, Context};
 use tidb_log::{Field, Value};
 
 use crate::balancer::Balancer;
-use crate::interface::{get_cleaner_factory, get_scheduler_factory, BatchCleaner, Cleaner, Error, Param};
+use crate::interface::{
+    get_cleaner_factory, get_scheduler_factory, BatchCleaner, Cleaner, Error, Param,
+};
 use crate::scheduler::{on_task_finished, plain, BaseScheduler, ServerInfoSource};
 use crate::{NodeManager, Scheduler, SlotManager, TaskManager};
 
@@ -44,7 +47,9 @@ pub static DEFAULT_CLEAN_UP_INTERVAL: RwLock<Duration> = RwLock::new(Duration::f
 const DEFAULT_COLLECT_METRICS_INTERVAL: Duration = Duration::from_secs(15);
 
 pub(crate) fn read(duration: &RwLock<Duration>) -> Duration {
-    *duration.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    *duration
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn str_field(name: &str, value: impl Into<String>) -> Field {
@@ -77,7 +82,10 @@ pub struct Manager {
     logger: tidb_logutil::Logger,
     /// Buffers a finish signal per concurrent task at the largest
     /// `maxConcurrentTask`, so raising the limit after start drops none.
-    finish_ch: (crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>),
+    finish_ch: (
+        crossbeam_channel::Sender<()>,
+        crossbeam_channel::Receiver<()>,
+    ),
     mu: RwLock<Schedulers>,
     node_res: tidb_dxf::NodeResource,
     /// Go's `infosync` global: the cluster's server infos.
@@ -151,37 +159,63 @@ impl Manager {
     }
 
     fn get_scheduler_count(&self) -> usize {
-        self.mu.read().unwrap_or_else(std::sync::PoisonError::into_inner).scheduler_map.len()
+        self.mu
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .scheduler_map
+            .len()
     }
 
     fn add_scheduler(&self, task_id: i64, scheduler: Arc<dyn Scheduler>) {
-        let mut mu = self.mu.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut mu = self
+            .mu
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         mu.scheduler_map.insert(task_id, Arc::clone(&scheduler));
         mu.schedulers.push(scheduler);
-        mu.schedulers.sort_by(|i, j| i.get_task().compare_task(&j.get_task()));
+        mu.schedulers
+            .sort_by(|i, j| i.get_task().compare_task(&j.get_task()));
     }
 
     fn has_scheduler(&self, task_id: i64) -> bool {
-        self.mu.read().unwrap_or_else(std::sync::PoisonError::into_inner).scheduler_map.contains_key(&task_id)
+        self.mu
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .scheduler_map
+            .contains_key(&task_id)
     }
 
     fn del_scheduler(&self, task_id: i64) {
-        let mut mu = self.mu.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut mu = self
+            .mu
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         mu.scheduler_map.remove(&task_id);
-        if let Some(i) = mu.schedulers.iter().position(|scheduler| scheduler.get_task().base.id == task_id) {
+        if let Some(i) = mu
+            .schedulers
+            .iter()
+            .position(|scheduler| scheduler.get_task().base.id == task_id)
+        {
             mu.schedulers.remove(i);
         }
     }
 
     fn clear_schedulers(&self) {
-        let mut mu = self.mu.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut mu = self
+            .mu
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         mu.scheduler_map.clear();
         mu.schedulers.clear();
     }
 
     /// Go `getSchedulers`: a copy of the schedulers, in task order.
     pub(crate) fn get_schedulers(&self) -> Vec<Arc<dyn Scheduler>> {
-        self.mu.read().unwrap_or_else(std::sync::PoisonError::into_inner).schedulers.clone()
+        self.mu
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .schedulers
+            .clone()
     }
 
     fn spawn(self: &Arc<Self>, name: &str, f: impl FnOnce(Arc<Self>) + Send + 'static) {
@@ -190,14 +224,19 @@ impl Manager {
             .name(format!("dxf-scheduler-{name}"))
             .spawn(move || f(manager))
             .expect("the scheduler manager thread spawns");
-        self.wg.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(handle);
+        self.wg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(handle);
     }
 
     /// Go `startDaemons`: one daemon of every registered factory for this
     /// ownership term, each on its own thread until the manager stops.
     pub(crate) fn start_daemons(self: &Arc<Self>) {
         for (name, factory) in crate::daemon::get_daemon_factories() {
-            let logger = self.logger.with_fields(&[str_field("daemon", name.clone())]);
+            let logger = self
+                .logger
+                .with_fields(&[str_field("daemon", name.clone())]);
             let Some(mut daemon) = factory(crate::daemon::DaemonParam {
                 store: self.store.clone(),
                 task_manager: Some(Arc::clone(&self.task_mgr)),
@@ -217,7 +256,8 @@ impl Manager {
     /// metrics, and maintain and balance the nodes.
     pub fn start(self: &Arc<Self>) {
         // init cached managed nodes
-        self.node_mgr.refresh_nodes(&self.ctx, self.task_mgr.as_ref(), &self.slot_mgr);
+        self.node_mgr
+            .refresh_nodes(&self.ctx, self.task_mgr.as_ref(), &self.slot_mgr);
 
         self.spawn("schedule", |sm| sm.schedule_task_loop());
         self.spawn("gc", |sm| sm.gc_subtask_history_table_loop());
@@ -256,11 +296,21 @@ impl Manager {
     /// Go `Stop`.
     pub fn stop(&self) {
         self.cancel.cancel();
-        let schedulers = std::mem::take(&mut *self.scheduler_wg.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let schedulers = std::mem::take(
+            &mut *self
+                .scheduler_wg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         for handle in schedulers {
             let _ = handle.join();
         }
-        let loops = std::mem::take(&mut *self.wg.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let loops = std::mem::take(
+            &mut *self
+                .wg
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         for handle in loops {
             let _ = handle.join();
         }
@@ -294,7 +344,10 @@ impl Manager {
                 recv(task_changed) -> _ => {}
             }
 
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/beforeGetSchedulableTasks", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/beforeGetSchedulableTasks",
+                &mut (),
+            );
             let Ok(schedulable_tasks) = self.get_schedulable_tasks() else {
                 continue;
             };
@@ -317,7 +370,10 @@ impl Manager {
             self.task_mgr.get_top_unfinished_tasks(&self.ctx)
         }
         .map_err(|err| {
-            self.logger.warn("get unfinished tasks failed", &[str_field("error", err.to_string())]);
+            self.logger.warn(
+                "get unfinished tasks failed",
+                &[str_field("error", err.to_string())],
+            );
             err
         })?;
 
@@ -348,18 +404,29 @@ impl Manager {
     }
 
     /// Go `startSchedulers`.
-    fn start_schedulers(self: &Arc<Self>, schedulable_tasks: Vec<TaskBase>) -> tidb_dxf_storage::Result<()> {
+    fn start_schedulers(
+        self: &Arc<Self>,
+        schedulable_tasks: Vec<TaskBase>,
+    ) -> tidb_dxf_storage::Result<()> {
         if schedulable_tasks.is_empty() {
             return Ok(());
         }
-        self.slot_mgr.update(&self.ctx, &self.node_mgr, self.task_mgr.as_ref()).map_err(|err| {
-            self.logger.warn("update used slot failed", &[str_field("error", err.to_string())]);
-            err
-        })?;
+        self.slot_mgr
+            .update(&self.ctx, &self.node_mgr, self.task_mgr.as_ref())
+            .map_err(|err| {
+                self.logger.warn(
+                    "update used slot failed",
+                    &[str_field("error", err.to_string())],
+                );
+                err
+            })?;
         for task in schedulable_tasks {
             let mut reserved_exec_id = String::new();
             let mut allocate_slots = true;
-            if task.state == TASK_STATE_PENDING || task.state == TASK_STATE_RUNNING || task.state == TASK_STATE_RESUMING {
+            if task.state == TASK_STATE_PENDING
+                || task.state == TASK_STATE_RUNNING
+                || task.state == TASK_STATE_RESUMING
+            {
                 if self.get_scheduler_count() >= get_max_concurrent_task() as usize {
                     continue;
                 }
@@ -388,10 +455,16 @@ impl Manager {
 
     /// Go `failTask`.
     fn fail_task(&self, id: i64, curr_state: &TaskState, err: Error) {
-        match self.task_mgr.fail_task(&self.ctx, id, curr_state, Some(as_dyn(err.as_ref()))) {
+        match self
+            .task_mgr
+            .fail_task(&self.ctx, id, curr_state, Some(as_dyn(err.as_ref())))
+        {
             Err(err2) => self.logger.warn(
                 "failed to update task state to failed",
-                &[Field::new("task-id", Value::I64(id)), str_field("error", err2.to_string())],
+                &[
+                    Field::new("task-id", Value::I64(id)),
+                    str_field("error", err2.to_string()),
+                ],
             ),
             Ok(()) => on_task_finished(&TASK_STATE_FAILED, Some(as_dyn(err.as_ref()))),
         }
@@ -401,7 +474,10 @@ impl Manager {
     fn gc_subtask_history_table_loop(self: &Arc<Self>) {
         self.logger.info("subtask table gc loop start", &[]);
         let mut history_subtask_table_gc_interval = DEFAULT_HISTORY_SUBTASK_TABLE_GC_INTERVAL;
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/historySubtaskTableGcInterval", &mut history_subtask_table_gc_interval);
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/historySubtaskTableGcInterval",
+            &mut history_subtask_table_gc_interval,
+        );
         let ticker = crossbeam_channel::tick(history_subtask_table_gc_interval);
         let done = self.ctx.done();
         loop {
@@ -419,7 +495,12 @@ impl Manager {
     }
 
     /// Go `startScheduler`.
-    fn start_scheduler(self: &Arc<Self>, basic_task: &TaskBase, allocate_slots: bool, reserved_exec_id: &str) {
+    fn start_scheduler(
+        self: &Arc<Self>,
+        basic_task: &TaskBase,
+        allocate_slots: bool,
+        reserved_exec_id: &str,
+    ) {
         let task = match self.task_mgr.get_task_by_id(&self.ctx, basic_task.id) {
             Ok(task) => task,
             Err(err) => {
@@ -437,24 +518,29 @@ impl Manager {
 
         let holder_id = tidb_dxf_dxfutil::gen_holder_id("scheduler", task.base.id);
         let session_provider = TaskManagerSessions(Arc::clone(&self.task_mgr));
-        let (task_runtime, release_fn) =
-            match tidb_dxf_dxfutil::acquire_task_runtime(&session_provider, &task.base.keyspace, &holder_id) {
-                Ok(acquired) => acquired,
-                Err(err) => {
-                    self.logger.warn(
-                        "acquire task runtime failed",
-                        &[
-                            Field::new("task-id", Value::I64(basic_task.id)),
-                            str_field("task-key", basic_task.key.clone()),
-                            str_field("error", err.to_string()),
-                        ],
-                    );
-                    return;
-                }
-            };
+        let (task_runtime, release_fn) = match tidb_dxf_dxfutil::acquire_task_runtime(
+            &session_provider,
+            &task.base.keyspace,
+            &holder_id,
+        ) {
+            Ok(acquired) => acquired,
+            Err(err) => {
+                self.logger.warn(
+                    "acquire task runtime failed",
+                    &[
+                        Field::new("task-id", Value::I64(basic_task.id)),
+                        str_field("task-key", basic_task.key.clone()),
+                        str_field("error", err.to_string()),
+                    ],
+                );
+                return;
+            }
+        };
 
-        let scheduler_factory = get_scheduler_factory(&task.base.tp).expect("checked in getSchedulableTasks");
-        let (task_id, task_key, task_state) = (task.base.id, task.base.key.clone(), task.base.state.clone());
+        let scheduler_factory =
+            get_scheduler_factory(&task.base.tp).expect("checked in getSchedulableTasks");
+        let (task_id, task_key, task_state) =
+            (task.base.id, task.base.key.clone(), task.base.state.clone());
         let scheduler = scheduler_factory(
             &self.ctx,
             task,
@@ -469,7 +555,10 @@ impl Manager {
             },
         );
         if let Err(err) = scheduler.init() {
-            self.logger.error("init scheduler failed", &[str_field("error", err.to_string())]);
+            self.logger.error(
+                "init scheduler failed",
+                &[str_field("error", err.to_string())],
+            );
             self.fail_task(task_id, &task_state, err);
             release_fn();
             return;
@@ -478,7 +567,13 @@ impl Manager {
         if allocate_slots {
             self.slot_mgr.reserve(basic_task, reserved_exec_id);
         }
-        self.logger.info("task scheduler started", &[Field::new("task-id", Value::I64(task_id)), str_field("task-key", task_key.clone())]);
+        self.logger.info(
+            "task scheduler started",
+            &[
+                Field::new("task-id", Value::I64(task_id)),
+                str_field("task-key", task_key.clone()),
+            ],
+        );
         let manager = Arc::clone(self);
         let basic_task = basic_task.clone();
         let reserved_exec_id = reserved_exec_id.to_owned();
@@ -494,10 +589,19 @@ impl Manager {
                     manager.slot_mgr.un_reserve(&basic_task, &reserved_exec_id);
                 }
                 tidb_dxf_handle::notify_task_change();
-                manager.logger.info("task scheduler exit", &[Field::new("task-id", Value::I64(task_id)), str_field("task-key", task_key)]);
+                manager.logger.info(
+                    "task scheduler exit",
+                    &[
+                        Field::new("task-id", Value::I64(task_id)),
+                        str_field("task-key", task_key),
+                    ],
+                );
             })
             .expect("the task scheduler thread spawns");
-        self.scheduler_wg.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(handle);
+        self.scheduler_wg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(handle);
     }
 
     /// Go `cleanTaskLoop`.
@@ -533,7 +637,10 @@ impl Manager {
         let tasks = match self.task_mgr.get_cleanup_tasks(&self.ctx) {
             Ok(tasks) => tasks,
             Err(err) => {
-                self.logger.warn("get cleanup tasks failed", &[str_field("error", err.to_string())]);
+                self.logger.warn(
+                    "get cleanup tasks failed",
+                    &[str_field("error", err.to_string())],
+                );
                 return false;
             }
         };
@@ -541,22 +648,34 @@ impl Manager {
             return false;
         }
         // Keep the failpoint name stable for existing integration tests.
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/processCleanupTaskBatch", &mut ());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/processCleanupTaskBatch",
+            &mut (),
+        );
         self.logger.info("task cleanup starts", &[]);
         let total = tasks.len();
         let transferred_task_count = match self.clean_finished_tasks(tasks) {
             Ok(count) => count,
             Err(err) => {
-                self.logger.warn("task cleanup failed", &[str_field("error", err.to_string())]);
+                self.logger.warn(
+                    "task cleanup failed",
+                    &[str_field("error", err.to_string())],
+                );
                 return false;
             }
         };
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/WaitCleanUpFinished", &mut ());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/WaitCleanUpFinished",
+            &mut (),
+        );
         let batch_fully_handled = transferred_task_count == total;
         self.logger.info(
             "task cleanup finished",
             &[
-                Field::new("transferred-task-count", Value::I64(transferred_task_count as i64)),
+                Field::new(
+                    "transferred-task-count",
+                    Value::I64(transferred_task_count as i64),
+                ),
                 Field::new("total-task-count", Value::I64(total as i64)),
                 Field::new("batch-fully-handled", Value::Bool(batch_fully_handled)),
             ],
@@ -577,8 +696,17 @@ impl Manager {
         let mut cleaned_tasks = Vec::with_capacity(tasks.len());
         let mut first_err: Option<Error> = None;
         for task in tasks {
-            self.logger.info("cleanup task", &[Field::new("task-id", Value::I64(task.base.id)), str_field("task-key", task.base.key.clone())]);
-            if let Some((_, group)) = batch_cleaner_task_groups.iter_mut().find(|(tp, _)| *tp == task.base.tp) {
+            self.logger.info(
+                "cleanup task",
+                &[
+                    Field::new("task-id", Value::I64(task.base.id)),
+                    str_field("task-key", task.base.key.clone()),
+                ],
+            );
+            if let Some((_, group)) = batch_cleaner_task_groups
+                .iter_mut()
+                .find(|(tp, _)| *tp == task.base.tp)
+            {
                 group.tasks.push(task);
                 continue;
             }
@@ -589,7 +717,13 @@ impl Manager {
             };
             let cleaner = cleaner_factory();
             if cleaner.as_batch_cleaner().is_some() {
-                batch_cleaner_task_groups.push((task.base.tp.clone(), BatchGroup { cleaner, tasks: vec![task] }));
+                batch_cleaner_task_groups.push((
+                    task.base.tp.clone(),
+                    BatchGroup {
+                        cleaner,
+                        tasks: vec![task],
+                    },
+                ));
                 continue;
             }
             single_cleaner_tasks.push((task, cleaner));
@@ -605,7 +739,10 @@ impl Manager {
         }
         if first_err.is_none() {
             for (_, mut group) in batch_cleaner_task_groups {
-                let batch: &dyn BatchCleaner = group.cleaner.as_batch_cleaner().expect("grouped as a batch cleaner");
+                let batch: &dyn BatchCleaner = group
+                    .cleaner
+                    .as_batch_cleaner()
+                    .expect("grouped as a batch cleaner");
                 if let Err(err) = batch.batch_clean(&self.ctx, &mut group.tasks) {
                     first_err = Some(err);
                     break;
@@ -620,13 +757,23 @@ impl Manager {
             tidb_dxf_dxfmetric::SCHEDULE_EVENT_COUNTER
                 .with_label_values(&["-", tidb_dxf_dxfmetric::EVENT_CLEANUP_FAILED])
                 .inc();
-            self.logger.warn("task cleanup failed", &[str_field("error", err.to_string())]);
+            self.logger.warn(
+                "task cleanup failed",
+                &[str_field("error", err.to_string())],
+            );
         }
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockTransferErr").is_some() {
-            return Err(tidb_dxf_storage::StorageError::Other("transfer err".to_owned()));
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockTransferErr",
+        )
+        .is_some()
+        {
+            return Err(tidb_dxf_storage::StorageError::Other(
+                "transfer err".to_owned(),
+            ));
         }
 
-        self.task_mgr.transfer_tasks2_history(&self.ctx, &cleaned_tasks)?;
+        self.task_mgr
+            .transfer_tasks2_history(&self.ctx, &cleaned_tasks)?;
         Ok(cleaned_tasks.len())
     }
 
@@ -639,10 +786,14 @@ impl Manager {
         // add a unique label to avoid conflict.
         if tidb_intest::in_test() {
             static NEXT_COLLECTOR: AtomicU64 = AtomicU64::new(1);
-            const_labels.insert("server_id".to_owned(), NEXT_COLLECTOR.fetch_add(1, Ordering::Relaxed).to_string());
+            const_labels.insert(
+                "server_id".to_owned(),
+                NEXT_COLLECTOR.fetch_add(1, Ordering::Relaxed).to_string(),
+            );
         }
         let metric_collector = Arc::new(tidb_dxf_dxfmetric::Collector::new(const_labels));
-        let registered = prometheus::default_registry().register(Box::new(SharedCollector(Arc::clone(&metric_collector))));
+        let registered = prometheus::default_registry()
+            .register(Box::new(SharedCollector(Arc::clone(&metric_collector))));
         let done = self.ctx.done();
         loop {
             crossbeam_channel::select! {
@@ -654,20 +805,30 @@ impl Manager {
             }
         }
         if registered.is_ok() {
-            let _ = prometheus::default_registry().unregister(Box::new(SharedCollector(metric_collector)));
+            let _ = prometheus::default_registry()
+                .unregister(Box::new(SharedCollector(metric_collector)));
         }
     }
 
     /// Go `collect`.
     fn collect(&self, metric_collector: &tidb_dxf_dxfmetric::Collector) {
-        let tasks = self.task_mgr.get_all_tasks(&self.ctx).unwrap_or_else(|err| {
-            self.logger.warn("get all tasks failed", &[str_field("error", err.to_string())]);
-            Vec::new()
-        });
+        let tasks = self
+            .task_mgr
+            .get_all_tasks(&self.ctx)
+            .unwrap_or_else(|err| {
+                self.logger.warn(
+                    "get all tasks failed",
+                    &[str_field("error", err.to_string())],
+                );
+                Vec::new()
+            });
         let subtasks = match self.task_mgr.get_all_subtasks(&self.ctx) {
             Ok(subtasks) => subtasks,
             Err(err) => {
-                self.logger.warn("get all subtasks failed", &[str_field("error", err.to_string())]);
+                self.logger.warn(
+                    "get all subtasks failed",
+                    &[str_field("error", err.to_string())],
+                );
                 return;
             }
         };
@@ -683,14 +844,20 @@ impl Manager {
         let manager = match tidb_dxf_storage::get_task_manager() {
             Ok(manager) => manager,
             Err(err) => {
-                self.logger.warn("failed to get task manager", &[str_field("error", err.to_string())]);
+                self.logger.warn(
+                    "failed to get task manager",
+                    &[str_field("error", err.to_string())],
+                );
                 return;
             }
         };
         let (node_count, node_cpu) = match tidb_dxf_handle::get_nodes_info(&self.ctx, &manager) {
             Ok(info) => info,
             Err(err) => {
-                self.logger.warn("failed to get nodes info", &[str_field("error", err.to_string())]);
+                self.logger.warn(
+                    "failed to get nodes info",
+                    &[str_field("error", err.to_string())],
+                );
                 return;
             }
         };
@@ -700,8 +867,12 @@ impl Manager {
             .collect();
         scheduled_tasks.sort_by(TaskBase::compare);
         let required_nodes = tidb_dxf_handle::calculate_required_nodes(&scheduled_tasks, node_cpu);
-        tidb_dxf_dxfmetric::WORKER_COUNT.with_label_values(&["required"]).set(required_nodes as f64);
-        tidb_dxf_dxfmetric::WORKER_COUNT.with_label_values(&["current"]).set(node_count as f64);
+        tidb_dxf_dxfmetric::WORKER_COUNT
+            .with_label_values(&["required"])
+            .set(required_nodes as f64);
+        tidb_dxf_dxfmetric::WORKER_COUNT
+            .with_label_values(&["current"])
+            .set(node_count as f64);
     }
 
     #[cfg(test)]
@@ -738,7 +909,9 @@ impl Manager {
     }
 }
 
-fn as_dyn<'a>(err: &'a (dyn std::error::Error + Send + Sync + 'static)) -> &'a (dyn std::error::Error + 'static) {
+fn as_dyn<'a>(
+    err: &'a (dyn std::error::Error + Send + Sync + 'static),
+) -> &'a (dyn std::error::Error + 'static) {
     err
 }
 

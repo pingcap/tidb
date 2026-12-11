@@ -1412,11 +1412,14 @@ impl BaseJoinProbe {
         // so the `AppendCellNTimes` loop below never reallocates. Go asserts
         // that in test builds; that assertion is dropped (see module header).
         let pre_alloc = |source: &Column, destination: &mut Column| {
-            let null_bitmap_delta =
-                destination.calculate_len_delta_for_append_cell_n_times_for_null_bit_map(total_times);
+            let null_bitmap_delta = destination
+                .calculate_len_delta_for_append_cell_n_times_for_null_bit_map(total_times);
             let (data_delta, offset_delta) = if destination.is_fixed() {
                 (
-                    Column::calculate_len_delta_for_append_cell_n_times_for_fixed_elem(source, total_times),
+                    Column::calculate_len_delta_for_append_cell_n_times_for_fixed_elem(
+                        source,
+                        total_times,
+                    ),
                     0,
                 )
             } else {

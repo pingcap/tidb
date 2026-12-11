@@ -36,7 +36,9 @@ fn test_analyze_v2_release_column_collector_memory_immediately() {
     tk.must_exec("set @@tidb_analyze_skip_column_types = ''");
     tk.must_exec("drop table if exists t_mem_release");
     tk.must_exec("create table t_mem_release(a text collate utf8mb4_general_ci)");
-    tk.must_exec(&format!("insert into t_mem_release values (repeat('a', {VALUE_LEN}))"));
+    tk.must_exec(&format!(
+        "insert into t_mem_release values (repeat('a', {VALUE_LEN}))"
+    ));
     for _ in 0..6 {
         tk.must_exec("insert into t_mem_release select a from t_mem_release");
     }
@@ -50,7 +52,10 @@ fn test_analyze_v2_release_column_collector_memory_immediately() {
         "github.com/pingcap/tidb/pkg/executor/analyzeSamplingBuildBeforeReleaseCollectorMemory",
         move |arg| {
             let (collector_mem_size, bytes_consumed) = *arg.downcast_mut::<(i64, i64)>().unwrap();
-            if bytes.compare_exchange(0, bytes_consumed, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            if bytes
+                .compare_exchange(0, bytes_consumed, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
                 mem.store(collector_mem_size, Ordering::SeqCst);
             }
         },
@@ -60,7 +65,10 @@ fn test_analyze_v2_release_column_collector_memory_immediately() {
         "github.com/pingcap/tidb/pkg/executor/analyzeSamplingBuildAfterReleaseCollectorMemory",
         move |arg| {
             let (collector_mem_size, bytes_consumed) = *arg.downcast_mut::<(i64, i64)>().unwrap();
-            if bytes.compare_exchange(0, bytes_consumed, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            if bytes
+                .compare_exchange(0, bytes_consumed, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
                 mem.store(collector_mem_size, Ordering::SeqCst);
             }
         },
@@ -70,7 +78,10 @@ fn test_analyze_v2_release_column_collector_memory_immediately() {
 
     assert_ne!(before_bytes.load(Ordering::SeqCst), 0);
     assert_ne!(after_bytes.load(Ordering::SeqCst), 0);
-    assert_eq!(before_collector_mem.load(Ordering::SeqCst), after_collector_mem.load(Ordering::SeqCst));
+    assert_eq!(
+        before_collector_mem.load(Ordering::SeqCst),
+        after_collector_mem.load(Ordering::SeqCst)
+    );
     assert_eq!(
         before_collector_mem.load(Ordering::SeqCst),
         before_bytes.load(Ordering::SeqCst) - after_bytes.load(Ordering::SeqCst)

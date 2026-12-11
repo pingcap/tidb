@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, std_err_msg, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `types.ErrInvalidJSONText` (`pkg/types/json_constants.go:222`).
 pub static ERR_INVALID_JSON_TEXT: LazyLock<TerrorError> =
@@ -225,9 +225,7 @@ mod go_class_code_tests {
             "types::ERR_INVALID_JSON_TEXT_IN_PARAM"
         );
         assert_eq!(
-            super::ERR_INVALID_JSON_TEXT_IN_PARAM
-                .code()
-                .value(),
+            super::ERR_INVALID_JSON_TEXT_IN_PARAM.code().value(),
             errcode::ErrInvalidJSONTextInParam as isize,
             "types::ERR_INVALID_JSON_TEXT_IN_PARAM"
         );
@@ -279,9 +277,7 @@ mod go_class_code_tests {
             "types::ERR_INVALID_JSON_CONTAINS_PATH_TYPE"
         );
         assert_eq!(
-            super::ERR_INVALID_JSON_CONTAINS_PATH_TYPE
-                .code()
-                .value(),
+            super::ERR_INVALID_JSON_CONTAINS_PATH_TYPE.code().value(),
             errcode::ErrInvalidJSONContainsPathType as isize,
             "types::ERR_INVALID_JSON_CONTAINS_PATH_TYPE"
         );
@@ -321,9 +317,7 @@ mod go_class_code_tests {
             "types::ERR_INVALID_JSON_PATH_ARRAY_CELL"
         );
         assert_eq!(
-            super::ERR_INVALID_JSON_PATH_ARRAY_CELL
-                .code()
-                .value(),
+            super::ERR_INVALID_JSON_PATH_ARRAY_CELL.code().value(),
             errcode::ErrInvalidJSONPathArrayCell as isize,
             "types::ERR_INVALID_JSON_PATH_ARRAY_CELL"
         );
@@ -333,9 +327,7 @@ mod go_class_code_tests {
             "types::ERR_UNSUPPORTED_SECOND_ARGUMENT_TYPE"
         );
         assert_eq!(
-            super::ERR_UNSUPPORTED_SECOND_ARGUMENT_TYPE
-                .code()
-                .value(),
+            super::ERR_UNSUPPORTED_SECOND_ARGUMENT_TYPE.code().value(),
             errcode::ErrUnsupportedSecondArgumentType as isize,
             "types::ERR_UNSUPPORTED_SECOND_ARGUMENT_TYPE"
         );
@@ -495,9 +487,7 @@ mod go_class_code_tests {
             "types::ERR_DATETIME_FUNCTION_OVERFLOW"
         );
         assert_eq!(
-            super::ERR_DATETIME_FUNCTION_OVERFLOW
-                .code()
-                .value(),
+            super::ERR_DATETIME_FUNCTION_OVERFLOW.code().value(),
             errcode::ErrDatetimeFunctionOverflow as isize,
             "types::ERR_DATETIME_FUNCTION_OVERFLOW"
         );
@@ -627,9 +617,7 @@ mod go_class_code_tests {
             "types::ERR_PARTITION_COLUMN_STATS_MISSING"
         );
         assert_eq!(
-            super::ERR_PARTITION_COLUMN_STATS_MISSING
-                .code()
-                .value(),
+            super::ERR_PARTITION_COLUMN_STATS_MISSING.code().value(),
             errcode::ErrPartitionColumnStatsMissing as isize,
             "types::ERR_PARTITION_COLUMN_STATS_MISSING"
         );
@@ -669,9 +657,7 @@ mod go_class_code_tests {
             "types::ERR_TIMESTAMP_IN_DST_TRANSITION"
         );
         assert_eq!(
-            super::ERR_TIMESTAMP_IN_DST_TRANSITION
-                .code()
-                .value(),
+            super::ERR_TIMESTAMP_IN_DST_TRANSITION.code().value(),
             errcode::ErrTimeStampInDSTTransition as isize,
             "types::ERR_TIMESTAMP_IN_DST_TRANSITION"
         );

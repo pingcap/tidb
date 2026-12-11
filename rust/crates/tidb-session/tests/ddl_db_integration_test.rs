@@ -33,22 +33,34 @@ fn test_ddl_last_info() {
     let mut tk2 = tk.new_tk();
     tk2.must_exec("use test;");
     tk.must_exec("create table t2(a int)");
-    tk.must_query(last_ddl_sql).check([format!("\"create table t2(a int)\" {}", first_sequence + 1)]);
+    tk.must_query(last_ddl_sql)
+        .check([format!("\"create table t2(a int)\" {}", first_sequence + 1)]);
 
     tk.must_exec("drop table t, t2");
-    tk.must_query(last_ddl_sql).check([format!("\"drop table t, t2\" {}", first_sequence + 3)]);
+    tk.must_query(last_ddl_sql)
+        .check([format!("\"drop table t, t2\" {}", first_sequence + 3)]);
 
     // owner change, sequence will be reset
     let (closed_tx, closed_rx) = std::sync::mpsc::channel();
     let closed_tx = std::sync::Mutex::new(Some(closed_tx));
-    let _closed = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterSchedulerClose", move |_| {
-        if let Some(tx) = closed_tx.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
-    });
-    let owner = tk.session().ddl_for_test().owner_manager().expect("the DDL's owner manager");
-    owner.resign_owner(&tidb_owner::Context::background()).unwrap();
+    let _closed = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterSchedulerClose",
+        move |_| {
+            if let Some(tx) = closed_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        },
+    );
+    let owner = tk
+        .session()
+        .ddl_for_test()
+        .owner_manager()
+        .expect("the DDL's owner manager");
+    owner
+        .resign_owner(&tidb_owner::Context::background())
+        .unwrap();
     closed_rx.recv().unwrap();
     tk.must_exec("create table t(a int)");
-    tk.must_query(last_ddl_sql).check(["\"create table t(a int)\" 1"]);
+    tk.must_query(last_ddl_sql)
+        .check(["\"create table t(a int)\" 1"]);
 }

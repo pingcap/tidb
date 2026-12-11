@@ -26,7 +26,8 @@ fn test_limit_push_down() {
     tk.must_exec("create table t (a int)");
     tk.must_exec("insert into t values (1)");
     tk.must_exec("analyze table t all columns");
-    tk.must_query("select @@tidb_opt_limit_push_down_threshold").check(["5000"]);
+    tk.must_query("select @@tidb_opt_limit_push_down_threshold")
+        .check(["5000"]);
     let root = |count: u64| {
         vec![
             format!("TopN root  test.t.a:desc, offset:0, count:{count}"),
@@ -43,10 +44,15 @@ fn test_limit_push_down() {
         ]
     };
     tk.must_exec("set tidb_opt_limit_push_down_threshold=0");
-    tk.must_query("explain format='plan_tree' select a from t order by a desc limit 10").check(root(10));
+    tk.must_query("explain format='plan_tree' select a from t order by a desc limit 10")
+        .check(root(10));
     tk.must_exec("set tidb_opt_limit_push_down_threshold=10");
-    tk.must_query("explain format='plan_tree' select a from t order by a desc limit 10").check(pushed(10));
-    tk.must_query("explain format='plan_tree' select a from t order by a desc limit 11").check(root(11));
-    tk.must_query("explain format='plan_tree' select /*+ limit_to_cop() */ a from t order by a desc limit 11")
-        .check(pushed(11));
+    tk.must_query("explain format='plan_tree' select a from t order by a desc limit 10")
+        .check(pushed(10));
+    tk.must_query("explain format='plan_tree' select a from t order by a desc limit 11")
+        .check(root(11));
+    tk.must_query(
+        "explain format='plan_tree' select /*+ limit_to_cop() */ a from t order by a desc limit 11",
+    )
+    .check(pushed(11));
 }

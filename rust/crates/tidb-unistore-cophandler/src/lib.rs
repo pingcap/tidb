@@ -62,9 +62,8 @@ use prost::Message;
 use tidb_proto::coprocessor;
 use tidb_proto::tipb;
 
-use tidb_tablecodec::table_key::RecordHandle;
 use tidb_expr::EvalErrorSql;
-
+use tidb_tablecodec::table_key::RecordHandle;
 
 /// Go `kv.ReqTypeDAG` / `ReqTypeAnalyze` / `ReqTypeChecksum`
 /// (`pkg/kv/kv.go:375-377`).
@@ -179,7 +178,9 @@ pub fn handle_mpp_dag_req(
         name => TimeZoneSpec::Named(name.to_owned()),
     };
     let sctx = RequestEvalContext::new(
-        time_zone.resolve().unwrap_or_else(|_| tidb_datatype::SessionTimeZone::utc()),
+        time_zone
+            .resolve()
+            .unwrap_or_else(|_| tidb_datatype::SessionTimeZone::utc()),
         4,
         dag_req.flags.unwrap_or(0),
     );
@@ -203,9 +204,15 @@ pub fn handle_mpp_dag_req(
         .root_executor
         .as_ref()
         .unwrap_or_else(|| panic!("build error: the DAG has no root executor"));
-    let mut mpp_exec = builder.build_mpp_executor(root_exec).unwrap_or_else(|err| panic!("build error: {err}"));
-    mpp_exec.open().unwrap_or_else(|err| panic!("open phase find error: {err:?}"));
-    mpp_exec.next().unwrap_or_else(|err| panic!("running phase find error: {err:?}"));
+    let mut mpp_exec = builder
+        .build_mpp_executor(root_exec)
+        .unwrap_or_else(|err| panic!("build error: {err}"));
+    mpp_exec
+        .open()
+        .unwrap_or_else(|err| panic!("open phase find error: {err:?}"));
+    mpp_exec
+        .next()
+        .unwrap_or_else(|err| panic!("running phase find error: {err:?}"));
     coprocessor::Response::default()
 }
 
@@ -243,7 +250,6 @@ impl CopExecError {
             msg: Some(message),
         }
     }
-
 }
 
 impl From<tidb_exprctx::EvalError> for CopExecError {
@@ -277,9 +283,9 @@ fn handle_cop_dag_request(
     store: &dyn tidb_unistore_dbreader::DbReader,
     req: &coprocessor::Request,
 ) -> coprocessor::Response {
-    if let Some(cache_version) =
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/cophandler/mockCopCacheInUnistore")
-    {
+    if let Some(cache_version) = tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/store/mockstore/unistore/cophandler/mockCopCacheInUnistore",
+    ) {
         if req.is_cache_enabled {
             let cache_version = cache_version.int() as u64;
             if cache_version == req.cache_if_match_version {
@@ -295,14 +301,21 @@ fn handle_cop_dag_request(
             resp.cache_last_version = cache_version;
             // Go's `ExecDetailsV2.TimeDetail` is the very `ExecDetails`
             // object (`genRespWithMPPExec`), so the 500ms reaches both.
-            let aliased = resp.exec_details.as_ref().is_some_and(|details| details.time_detail.is_some());
+            let aliased = resp
+                .exec_details
+                .as_ref()
+                .is_some_and(|details| details.time_detail.is_some());
             resp.exec_details
                 .get_or_insert_with(Default::default)
                 .time_detail
                 .get_or_insert_with(Default::default)
                 .process_wall_time_ms = 500;
             if aliased {
-                if let Some(time_detail) = resp.exec_details_v2.as_mut().and_then(|details| details.time_detail.as_mut()) {
+                if let Some(time_detail) = resp
+                    .exec_details_v2
+                    .as_mut()
+                    .and_then(|details| details.time_detail.as_mut())
+                {
                     time_detail.process_wall_time_ms = 500;
                 }
             }
@@ -355,11 +368,11 @@ fn build_and_run_mpp_executor<'a>(
         Some(root) => root.clone(),
         None => executor_lists_to_tree(&dag_req.executors)?,
     };
-    let counts = dag_req.collect_range_counts().then(|| {
-        Rc::new(mpp_exec::RangeCounts::new(context.key_ranges.len()))
-    });
-    let paging = (context.paging_size > 0)
-        .then(|| Rc::new(RefCell::new(coprocessor::KeyRange::default())));
+    let counts = dag_req
+        .collect_range_counts()
+        .then(|| Rc::new(mpp_exec::RangeCounts::new(context.key_ranges.len())));
+    let paging =
+        (context.paging_size > 0).then(|| Rc::new(RefCell::new(coprocessor::KeyRange::default())));
     let mut builder = mpp::MppExecBuilder {
         keyspace_id: context.keyspace_id,
         sctx: Arc::clone(&context.expression_context),
@@ -374,7 +387,8 @@ fn build_and_run_mpp_executor<'a>(
         in_build_index_look_up: false,
     };
     let mut exec = builder.build_mpp_executor(&root_exec)?;
-    let (chunks, intermediate_chunks, err) = mpp_execute(exec.as_mut(), dag_req, context.paging_size);
+    let (chunks, intermediate_chunks, err) =
+        mpp_execute(exec.as_mut(), dag_req, context.paging_size);
     // An empty paging range means the scan never reported one.
     let last_range = paging
         .map(|paging| paging.take())
@@ -518,13 +532,21 @@ fn gen_resp_with_mpp_exec(
         };
         (chunks, Vec::new(), Vec::new(), Vec::new())
     } else {
-        let chunks =
-            match encode_chunks(&run.chunks, run.exec.get_field_types(), &dag_req.output_offsets, context) {
-                Ok(chunks) => chunks,
-                Err(message) => return other_error(&message),
-            };
+        let chunks = match encode_chunks(
+            &run.chunks,
+            run.exec.get_field_types(),
+            &dag_req.output_offsets,
+            context,
+        ) {
+            Ok(chunks) => chunks,
+            Err(message) => return other_error(&message),
+        };
         let mut intermediate_outputs = Vec::with_capacity(run.intermediate_chunks.len());
-        for (channel, chunks) in dag_req.intermediate_output_channels.iter().zip(&run.intermediate_chunks) {
+        for (channel, chunks) in dag_req
+            .intermediate_output_channels
+            .iter()
+            .zip(&run.intermediate_chunks)
+        {
             let fields = mpp_execs[channel.executor_idx as usize].get_intermediate_field_types();
             match encode_chunks(chunks, &fields, &channel.output_offsets, context) {
                 Ok(output) => intermediate_outputs.push(tipb::IntermediateOutput {
@@ -646,9 +668,9 @@ fn encode_chunks(
         output_offsets
             .iter()
             .map(|offset| {
-                row.get(*offset as usize).cloned().ok_or_else(|| {
-                    format!("output offset {offset} is outside the executor schema")
-                })
+                row.get(*offset as usize)
+                    .cloned()
+                    .ok_or_else(|| format!("output offset {offset} is outside the executor schema"))
             })
             .collect()
     };
@@ -715,7 +737,9 @@ pub(crate) fn use_default_encoding(
             match err {
                 Ok(()) => {}
                 Err(tidb_codec::CodecError::DecimalTruncated) => sctx
-                    .handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack_by_args(&[]))
+                    .handle_truncate_error(
+                        tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack_by_args(&[]),
+                    )
                     .map_err(|error| format!("encode row failed: {error:?}"))?,
                 Err(error) => return Err(format!("encode row failed: {error:?}")),
             }
@@ -833,7 +857,8 @@ impl RegionAggregator {
     }
 
     fn update(&mut self, row: &[tidb_datatype::Datum]) -> Result<(), String> {
-        self.inner.update(self.context.as_ref(), &self.context.zone, row)
+        self.inner
+            .update(self.context.as_ref(), &self.context.zone, row)
     }
 
     fn finish(self) -> Vec<Vec<tidb_datatype::Datum>> {
@@ -897,9 +922,11 @@ impl TopNSpec {
     /// Go `topNExec.open`'s key evaluation (`mpp_exec.go`):
     /// every key datum of one surviving row.
     fn evaluate(&self, row: &[tidb_datatype::Datum]) -> Result<Vec<tidb_datatype::Datum>, String> {
-        self.keys.iter().map(|(expr, _, _)| eval_datum(expr, row)).collect()
+        self.keys
+            .iter()
+            .map(|(expr, _, _)| eval_datum(expr, row))
+            .collect()
     }
-
 }
 
 /// Go's cop TopN is NOT sort-then-truncate: `topNHeap.tryToAddRow`
@@ -950,40 +977,39 @@ fn go_topn_heap_finish(
         |heap: &[(Vec<tidb_datatype::Datum>, Vec<tidb_datatype::Datum>)], i: usize, j: usize| {
             ordering_in(&heap[i].1, &heap[j].1, true) == std::cmp::Ordering::Greater
         };
-    let heap_up =
-        |heap: &mut Vec<(Vec<tidb_datatype::Datum>, Vec<tidb_datatype::Datum>)>, mut j: usize| {
-            while j > 0 {
-                let i = (j - 1) / 2;
-                if i == j || !heap_less(heap, j, i) {
-                    break;
-                }
-                heap.swap(i, j);
-                j = i;
+    let heap_up = |heap: &mut Vec<(Vec<tidb_datatype::Datum>, Vec<tidb_datatype::Datum>)>,
+                   mut j: usize| {
+        while j > 0 {
+            let i = (j - 1) / 2;
+            if i == j || !heap_less(heap, j, i) {
+                break;
             }
-        };
-    let heap_down =
-        |heap: &mut Vec<(Vec<tidb_datatype::Datum>, Vec<tidb_datatype::Datum>)>,
-         i0: usize,
-         n: usize| {
-            let mut i = i0;
-            loop {
-                let j1 = 2 * i + 1;
-                if j1 >= n {
-                    break;
-                }
-                let mut j = j1;
-                let j2 = j1 + 1;
-                if j2 < n && heap_less(heap, j2, j1) {
-                    j = j2;
-                }
-                if !heap_less(heap, j, i) {
-                    break;
-                }
-                heap.swap(i, j);
-                i = j;
+            heap.swap(i, j);
+            j = i;
+        }
+    };
+    let heap_down = |heap: &mut Vec<(Vec<tidb_datatype::Datum>, Vec<tidb_datatype::Datum>)>,
+                     i0: usize,
+                     n: usize| {
+        let mut i = i0;
+        loop {
+            let j1 = 2 * i + 1;
+            if j1 >= n {
+                break;
             }
-            i > i0
-        };
+            let mut j = j1;
+            let j2 = j1 + 1;
+            if j2 < n && heap_less(heap, j2, j1) {
+                j = j2;
+            }
+            if !heap_less(heap, j, i) {
+                break;
+            }
+            heap.swap(i, j);
+            i = j;
+        }
+        i > i0
+    };
     let mut heap: Vec<(Vec<tidb_datatype::Datum>, Vec<tidb_datatype::Datum>)> = Vec::new();
     for candidate in topn_rows {
         if heap.len() == limit {
@@ -1092,10 +1118,18 @@ pub fn executor_lists_to_tree(exec: &[tipb::Executor]) -> Result<tipb::Executor,
         let child = Some(Box::new(child));
         match tp {
             tipb::ExecType::TypeAggregation | tipb::ExecType::TypeStreamAgg => {
-                parent.aggregation.as_mut().unwrap_or_else(|| missing()).child = child;
+                parent
+                    .aggregation
+                    .as_mut()
+                    .unwrap_or_else(|| missing())
+                    .child = child;
             }
             tipb::ExecType::TypeProjection => {
-                parent.projection.as_mut().unwrap_or_else(|| missing()).child = child;
+                parent
+                    .projection
+                    .as_mut()
+                    .unwrap_or_else(|| missing())
+                    .child = child;
             }
             tipb::ExecType::TypeTopN => {
                 parent.top_n.as_mut().unwrap_or_else(|| missing()).child = child;
@@ -1134,7 +1168,9 @@ pub fn executor_lists_to_tree(exec: &[tipb::Executor]) -> Result<tipb::Executor,
         // Every child of `i` has a smaller index, so it is already attached.
         let child = nodes[i].take().expect("each executor is attached once");
         append_child(
-            nodes[parent_idx].as_mut().expect("a parent is attached after its children"),
+            nodes[parent_idx]
+                .as_mut()
+                .expect("a parent is attached after its children"),
             child,
         );
     }
@@ -1582,7 +1618,11 @@ mod tests {
         assert_eq!(root.tp(), tipb::ExecType::TypeLimit);
         let selection = root.limit.unwrap().child.expect("the limit's child");
         assert_eq!(selection.tp(), tipb::ExecType::TypeSelection);
-        let scan = selection.selection.unwrap().child.expect("the selection's child");
+        let scan = selection
+            .selection
+            .unwrap()
+            .child
+            .expect("the selection's child");
         assert_eq!(scan.tp(), tipb::ExecType::TypeTableScan);
     }
 
@@ -1631,9 +1671,9 @@ mod tests {
         // in-process. The row value is the OLD row format (per-column
         // `EncodeInt(colID) ++ EncodeDatum(value)`), which
         // `decode_table_row_to_map` handles exactly as Go's decoder does.
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
 
         let mut store = MvccStore::new();
         let table_id = 42_i64;
@@ -1686,7 +1726,8 @@ mod tests {
         };
         let mut data = Vec::new();
         dag.encode(&mut data).expect("encodes");
-        let (range_start, range_end) = tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
+        let (range_start, range_end) =
+            tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
         let resp = handle_cop_request(
             &mut store,
             &coprocessor::Request {
@@ -1724,9 +1765,9 @@ mod tests {
     /// outright, and then to answer NULL for every primary-key column.
     #[test]
     fn a_clustered_primary_key_is_read_back_out_of_the_row_key() {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
 
         let mut store = MvccStore::new();
         let table_id = 77_i64;
@@ -1775,7 +1816,8 @@ mod tests {
         };
         let mut data = Vec::new();
         dag.encode(&mut data).expect("encodes");
-        let (range_start, range_end) = tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
+        let (range_start, range_end) =
+            tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
         let resp = handle_cop_request(
             &mut store,
             &coprocessor::Request {
@@ -1815,9 +1857,9 @@ mod tests {
     /// rebuilt a handle that no index entry had requested.
     #[test]
     fn a_clustered_key_column_reads_its_value_before_the_row_key() {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
 
         let mut store = MvccStore::new();
         let table_id = 78_i64;
@@ -1879,7 +1921,8 @@ mod tests {
         };
         let mut data = Vec::new();
         dag.encode(&mut data).expect("encodes");
-        let (range_start, range_end) = tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
+        let (range_start, range_end) =
+            tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
         let resp = handle_cop_request(
             &mut store,
             &coprocessor::Request {
@@ -1970,8 +2013,8 @@ mod tests {
 
     #[test]
     fn a_lock_in_the_scanned_range_answers_locked() {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         use tidb_proto::{KvrpcMutation, KvrpcOp};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         let mut store = MvccStore::new();
         let key = encode_row_key_with_handle(7, &RecordHandle::Int(1));
         store
@@ -2021,8 +2064,8 @@ mod tests {
     /// `OtherError`.
     #[test]
     fn a_row_decode_error_travels_in_the_select_response() {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         use tidb_proto::{KvrpcMutation, KvrpcOp};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         let mut store = MvccStore::new();
         let key = encode_row_key_with_handle(9, &RecordHandle::Int(1));
         store
@@ -2081,9 +2124,9 @@ mod tests {
     #[test]
     fn a_limit_above_the_scan_breaks_at_the_count() {
         // Go `ce.limit`: nothing but a break during the scan.
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         let mut store = MvccStore::new();
         for handle in 1..=3_i64 {
             let key = encode_row_key_with_handle(9, &RecordHandle::Int(handle));
@@ -2162,9 +2205,9 @@ mod tests {
     fn a_selection_filters_rows_with_mysql_three_valued_logic() {
         // `SELECT id, b FROM t WHERE b = 88` over three rows — only the
         // matching row survives; a condition over NULL drops the row.
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         let mut store = MvccStore::new();
         for (handle, b_value) in [
             (1_i64, Datum::Int(77)),
@@ -2281,9 +2324,9 @@ mod tests {
     /// wire path cannot replay verbatim.
     #[test]
     fn a_grouped_partial_aggregation_answers_per_group_rows() {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
 
         let mut store = MvccStore::new();
         let table_id = 77_i64;
@@ -2365,7 +2408,8 @@ mod tests {
         };
         let mut data = Vec::new();
         dag.encode(&mut data).expect("encodes");
-        let (range_start, range_end) = tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
+        let (range_start, range_end) =
+            tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
         let resp = handle_cop_request(
             &mut store,
             &coprocessor::Request {
@@ -2402,9 +2446,9 @@ mod tests {
     /// order, and COUNT(1) includes a row whose column is NULL.
     #[test]
     fn a_streamed_partial_aggregation_reuses_groups_in_first_seen_order() {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
 
         let mut store = MvccStore::new();
         let table_id = 78_i64;
@@ -2489,7 +2533,8 @@ mod tests {
         };
         let mut data = Vec::new();
         dag.encode(&mut data).expect("encodes");
-        let (range_start, range_end) = tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
+        let (range_start, range_end) =
+            tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
         let resp = handle_cop_request(
             &mut store,
             &coprocessor::Request {
@@ -2520,9 +2565,9 @@ mod tests {
     ///
     /// `b` values 30/10/20 across handles 1/2/3.
     fn seed_three_rows(store: &mut MvccStore, table_id: i64) {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         for (handle, b_value) in [(1_i64, 30_i64), (2, 10), (3, 20)] {
             let key = encode_row_key_with_handle(table_id, &RecordHandle::Int(handle));
             let value =
@@ -2596,7 +2641,8 @@ mod tests {
         };
         let mut data = Vec::new();
         dag.encode(&mut data).expect("encodes");
-        let (range_start, range_end) = tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
+        let (range_start, range_end) =
+            tidb_tablecodec::table_key::get_table_handle_key_range(table_id);
         coprocessor::Request {
             tp: REQ_TYPE_DAG,
             data: data.into(),
@@ -2658,9 +2704,9 @@ mod tests {
     /// `[5, 1, 3]` -- the order Go's `ORDER BY a LIMIT 3` answers.
     #[test]
     fn top_n_ties_never_evict_and_keep_go_heap_array_order() {
-        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         use tidb_datatype::Datum;
         use tidb_proto::{KvrpcMutation, KvrpcOp};
+        use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
         let mut store = MvccStore::new();
         for (handle, b_value) in [
             (1_i64, 1_i64),

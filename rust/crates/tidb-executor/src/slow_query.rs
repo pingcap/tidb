@@ -181,7 +181,10 @@ const MAX_READ_CACHE_SIZE: u64 = 1024 * 1024 * 64;
 /// Go `readLastLines`: the whole lines that end at `end_cursor`, growing the
 /// window backwards until it holds a line break that starts a non-empty
 /// line, and the bytes they span (0 at the file's start).
-fn read_last_lines(file: &mut std::fs::File, end_cursor: u64) -> Result<(Vec<String>, usize), String> {
+fn read_last_lines(
+    file: &mut std::fs::File,
+    end_cursor: u64,
+) -> Result<(Vec<String>, usize), String> {
     let mut lines: Vec<u8> = Vec::new();
     let mut first_non_newline = 0usize;
     let mut cursor = end_cursor;
@@ -208,7 +211,10 @@ fn read_last_lines(file: &mut std::fs::File, end_cursor: u64) -> Result<(Vec<Str
         lines = chars;
         // find first '\n' or '\r'
         for i in 0..scanned.saturating_sub(1) {
-            if (lines[i] == b'\n' || lines[i] == b'\r') && lines[i + 1] != b'\n' && lines[i + 1] != b'\r' {
+            if (lines[i] == b'\n' || lines[i] == b'\r')
+                && lines[i + 1] != b'\n'
+                && lines[i + 1] != b'\r'
+            {
                 first_non_newline = i + 1;
                 break;
             }
@@ -218,12 +224,19 @@ fn read_last_lines(file: &mut std::fs::File, end_cursor: u64) -> Result<(Vec<Str
         }
     }
     let tail = &lines[first_non_newline..];
-    Ok((split_slow_log_lines(&String::from_utf8_lossy(tail)), tail.len()))
+    Ok((
+        split_slow_log_lines(&String::from_utf8_lossy(tail)),
+        tail.len(),
+    ))
 }
 
 /// Go `splitSlowLogLines`.
 fn split_slow_log_lines(s: &str) -> Vec<String> {
-    let mut lines: Vec<String> = s.replace("\r\n", "\n").split('\n').map(str::to_owned).collect();
+    let mut lines: Vec<String> = s
+        .replace("\r\n", "\n")
+        .split('\n')
+        .map(str::to_owned)
+        .collect();
     // strip the last empty string if the ending is new line symbol.
     if lines.last().is_some_and(String::is_empty) {
         lines.pop();
@@ -837,7 +850,10 @@ impl Parser<'_> {
     /// (`dataForSlowLog`'s `lastFetchSize`).
     fn parse(
         &mut self,
-        next_batch: &mut dyn FnMut(usize, &mut SlowQueryRuntimeStats) -> Result<Vec<(String, usize)>, String>,
+        next_batch: &mut dyn FnMut(
+            usize,
+            &mut SlowQueryRuntimeStats,
+        ) -> Result<Vec<(String, usize)>, String>,
         mem_tracker: Option<&std::sync::Arc<tidb_memory::Tracker>>,
         stats: &mut SlowQueryRuntimeStats,
         limit: u64,
@@ -903,7 +919,11 @@ impl Parser<'_> {
             let parser = &*self;
             let mem_consume = &mem_consume;
             #[allow(clippy::type_complexity)]
-            let parsed: Vec<(Result<(Vec<Vec<Datum>>, Vec<SlowQueryKey>), String>, Vec<String>, Duration)> = std::thread::scope(|scope| {
+            let parsed: Vec<(
+                Result<(Vec<Vec<Datum>>, Vec<SlowQueryKey>), String>,
+                Vec<String>,
+                Duration,
+            )> = std::thread::scope(|scope| {
                 let workers: Vec<_> = batches
                     .iter()
                     .map(|log| {
@@ -953,7 +973,9 @@ impl Parser<'_> {
     ) -> i64 {
         let accounted = calculate_datums_size(rows);
         if let Some(index) = self.in_memory_original_query_index {
-            if let Some(unredacted_queries) = crate::slow_query_cache::global_unredacted_queries(keys) {
+            if let Some(unredacted_queries) =
+                crate::slow_query_cache::global_unredacted_queries(keys)
+            {
                 for (row, query) in rows.iter_mut().zip(unredacted_queries) {
                     row[index] = Datum::new_string_datum(query);
                 }
@@ -976,11 +998,14 @@ impl Parser<'_> {
         warnings: &mut Vec<String>,
     ) -> Result<(Vec<Vec<Datum>>, Vec<SlowQueryKey>), String> {
         tidb_driver_error::panic_recovery::recover_worker_panic(|| {
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/errorMockParseSlowLogPanic", |val| {
-                if val.bool() {
-                    panic!("panic test");
-                }
-            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/executor/errorMockParseSlowLogPanic",
+                |val| {
+                    if val.bool() {
+                        panic!("panic test");
+                    }
+                },
+            );
             Ok(self.parse_log_lines(log, mem_consume, warnings))
         })
         .map_err(|error| {
@@ -990,7 +1015,10 @@ impl Parser<'_> {
             };
             tidb_logutil::bg_logger().warn(
                 "slow query parse slow log panic",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.clone()))],
+                &[tidb_log::Field::new(
+                    "error",
+                    tidb_log::Value::Str(error.clone()),
+                )],
             );
             error
         })
@@ -1022,82 +1050,83 @@ impl Parser<'_> {
                 }
                 continue;
             }
-                if let Some(rest) = line.strip_prefix(SLOW_LOG_ROW_PREFIX_STR) {
-                    let mut valid = true;
-                    if let Some(value) = rest.strip_prefix(SLOW_LOG_PREV_STMT_PREFIX) {
-                        valid = self.set_column_value(warnings, &mut row, "Prev_stmt", value, line_num);
-                    } else if let Some(value) = rest.strip_prefix("User@Host: ") {
-                        let Some((user_part, host_part)) = value.split_once('@') else {
-                            continue;
-                        };
-                        user = parse_user_or_host_value(user_part);
-                        if !self.checker.has_privilege(&user) {
-                            start_flag = false;
-                            continue;
-                        }
-                        let user_value = user.clone();
-                        if !self.set_column_value(warnings, &mut row, "User", &user_value, line_num) {
-                            start_flag = false;
-                            continue;
-                        }
-                        let host = parse_user_or_host_value(host_part);
-                        valid = self.set_column_value(warnings, &mut row, "Host", &host, line_num);
-                    } else if rest.starts_with("Cop_backoff_") {
-                        valid = self.set_column_value(warnings, &mut row, "Backoff_Detail", rest, line_num);
-                    } else if let Some(value) = rest.strip_prefix("Warnings: ") {
-                        valid = self.set_column_value(warnings, &mut row, "Warnings", value, line_num);
-                    } else if let Some(value) = rest.strip_prefix("Session_connect_attrs: ") {
-                        valid = self.set_column_value(
-                            warnings,
-                            &mut row,
-                            "Session_connect_attrs",
-                            value,
-                            line_num,
-                        );
-                    } else if let Some(value) = rest.strip_prefix("DB: ") {
-                        valid = self.set_column_value(warnings, &mut row, "DB", value, line_num);
-                    } else {
-                        let (fields, values) = split_by_colon(rest);
-                        for (field, value) in fields.iter().zip(values.iter()) {
-                            update_slow_query_key(&mut key, field, value);
-                            if !self.set_column_value(warnings, &mut row, field, value, line_num) {
-                                start_flag = false;
-                                break;
-                            }
-                        }
-                    }
-                    if !valid {
-                        start_flag = false;
-                    }
-                } else if line.ends_with(SLOW_LOG_SQL_SUFFIX_STR) {
-                    // `use DB` lines keep the log MySQL-compatible; the `# DB`
-                    // field already carries the database (tidb#17846).
-                    if line.starts_with("use") {
+            if let Some(rest) = line.strip_prefix(SLOW_LOG_ROW_PREFIX_STR) {
+                let mut valid = true;
+                if let Some(value) = rest.strip_prefix(SLOW_LOG_PREV_STMT_PREFIX) {
+                    valid = self.set_column_value(warnings, &mut row, "Prev_stmt", value, line_num);
+                } else if let Some(value) = rest.strip_prefix("User@Host: ") {
+                    let Some((user_part, host_part)) = value.split_once('@') else {
                         continue;
-                    }
+                    };
+                    user = parse_user_or_host_value(user_part);
                     if !self.checker.has_privilege(&user) {
                         start_flag = false;
                         continue;
                     }
-                    let _ = self.set_column_value(warnings, &mut row, "Query", line, line_num);
-                    // Go `setDefaultValue`: an unset column takes its type's
-                    // zero value.
-                    let finished = row
-                        .iter_mut()
-                        .zip(self.columns.iter())
-                        .map(|(value, (_, field_type))| {
-                            value
-                                .take()
-                                .unwrap_or_else(|| crate::bad_null::get_zero_value(field_type))
-                        })
-                        .collect::<Vec<_>>();
-                    mem_consume(tidb_datatype::estimated_mem_usage(&finished, 1));
-                    data.push(finished);
-                    keys.push(key.clone());
-                    start_flag = false;
+                    let user_value = user.clone();
+                    if !self.set_column_value(warnings, &mut row, "User", &user_value, line_num) {
+                        start_flag = false;
+                        continue;
+                    }
+                    let host = parse_user_or_host_value(host_part);
+                    valid = self.set_column_value(warnings, &mut row, "Host", &host, line_num);
+                } else if rest.starts_with("Cop_backoff_") {
+                    valid =
+                        self.set_column_value(warnings, &mut row, "Backoff_Detail", rest, line_num);
+                } else if let Some(value) = rest.strip_prefix("Warnings: ") {
+                    valid = self.set_column_value(warnings, &mut row, "Warnings", value, line_num);
+                } else if let Some(value) = rest.strip_prefix("Session_connect_attrs: ") {
+                    valid = self.set_column_value(
+                        warnings,
+                        &mut row,
+                        "Session_connect_attrs",
+                        value,
+                        line_num,
+                    );
+                } else if let Some(value) = rest.strip_prefix("DB: ") {
+                    valid = self.set_column_value(warnings, &mut row, "DB", value, line_num);
                 } else {
+                    let (fields, values) = split_by_colon(rest);
+                    for (field, value) in fields.iter().zip(values.iter()) {
+                        update_slow_query_key(&mut key, field, value);
+                        if !self.set_column_value(warnings, &mut row, field, value, line_num) {
+                            start_flag = false;
+                            break;
+                        }
+                    }
+                }
+                if !valid {
                     start_flag = false;
                 }
+            } else if line.ends_with(SLOW_LOG_SQL_SUFFIX_STR) {
+                // `use DB` lines keep the log MySQL-compatible; the `# DB`
+                // field already carries the database (tidb#17846).
+                if line.starts_with("use") {
+                    continue;
+                }
+                if !self.checker.has_privilege(&user) {
+                    start_flag = false;
+                    continue;
+                }
+                let _ = self.set_column_value(warnings, &mut row, "Query", line, line_num);
+                // Go `setDefaultValue`: an unset column takes its type's
+                // zero value.
+                let finished = row
+                    .iter_mut()
+                    .zip(self.columns.iter())
+                    .map(|(value, (_, field_type))| {
+                        value
+                            .take()
+                            .unwrap_or_else(|| crate::bad_null::get_zero_value(field_type))
+                    })
+                    .collect::<Vec<_>>();
+                mem_consume(tidb_datatype::estimated_mem_usage(&finished, 1));
+                data.push(finished);
+                keys.push(key.clone());
+                start_flag = false;
+            } else {
+                start_flag = false;
+            }
         }
         (data, keys)
     }
@@ -1113,7 +1142,9 @@ fn calculate_log_size(log: &[(String, usize)]) -> i64 {
 
 /// Go `calculateDatumsSize`.
 fn calculate_datums_size(rows: &[Vec<Datum>]) -> i64 {
-    rows.iter().map(|row| tidb_datatype::estimated_mem_usage(row, 1)).sum()
+    rows.iter()
+        .map(|row| tidb_datatype::estimated_mem_usage(row, 1))
+        .sum()
 }
 
 /// Go `slowQueryRetriever`'s reader state over the selected files: the open
@@ -1180,7 +1211,9 @@ fn count_next_file(file: &LogFile, stats: &mut SlowQueryRuntimeStats) {
 /// Go's test for a line that ends an entry: the SQL suffix on a line that is
 /// neither a `use` nor a `# ` line.
 fn ends_entry(line: &str) -> bool {
-    line.ends_with(SLOW_LOG_SQL_SUFFIX_STR) && !line.starts_with("use") && !line.starts_with(SLOW_LOG_ROW_PREFIX_STR)
+    line.ends_with(SLOW_LOG_SQL_SUFFIX_STR)
+        && !line.starts_with("use")
+        && !line.starts_with(SLOW_LOG_ROW_PREFIX_STR)
 }
 
 /// Go `slowLogReverseScanner`: the entries of the selected files (newest
@@ -1266,7 +1299,10 @@ impl<'a> ReverseScanner<'a> {
 
     /// Go `slowLogReverseScanner.nextBlock`: the previous entry, `None` once
     /// every file is read.
-    fn next_block(&mut self, stats: &mut SlowQueryRuntimeStats) -> Result<Option<Vec<String>>, String> {
+    fn next_block(
+        &mut self,
+        stats: &mut SlowQueryRuntimeStats,
+    ) -> Result<Option<Vec<String>>, String> {
         loop {
             if let Some(blocks) = &mut self.compressed_blocks {
                 let Some(block) = blocks.pop() else {
@@ -1295,7 +1331,8 @@ impl<'a> ReverseScanner<'a> {
                     self.compressed_blocks = Some(load_compressed_blocks(&file.path)?);
                     continue;
                 }
-                let opened = std::fs::File::open(&file.path).map_err(|error| go_open_error(&file.path, &error))?;
+                let opened = std::fs::File::open(&file.path)
+                    .map_err(|error| go_open_error(&file.path, &error))?;
                 self.end_cursor = opened.metadata().map_err(|error| error.to_string())?.len();
                 self.file = Some(opened);
             }
@@ -1389,7 +1426,9 @@ pub fn retrieve_slow_query_rows(
         columns,
         kinds: columns.iter().map(|(name, _)| column_kind(name)).collect(),
         in_memory_original_query_index: columns.iter().position(|(name, _)| {
-            name.eq_ignore_ascii_case(tidb_variable::slow_log::SLOW_LOG_IN_MEMORY_ORIGINAL_QUERY_STR)
+            name.eq_ignore_ascii_case(
+                tidb_variable::slow_log::SLOW_LOG_IN_MEMORY_ORIGINAL_QUERY_STR,
+            )
         }),
         checker,
         tz,
@@ -1399,10 +1438,22 @@ pub fn retrieve_slow_query_rows(
         // Go `initialize` reverses the files for `parseSlowLogReversed`.
         files.reverse();
         let mut scanner = ReverseScanner::new(&files, checker);
-        parser.parse(&mut |batch_size, stats| scanner.next_batch(batch_size, stats), mem_tracker, &mut stats, limit, concurrency)?
+        parser.parse(
+            &mut |batch_size, stats| scanner.next_batch(batch_size, stats),
+            mem_tracker,
+            &mut stats,
+            limit,
+            concurrency,
+        )?
     } else {
         let mut reader = BatchReader::new(&files);
-        parser.parse(&mut |batch_size, stats| reader.get_batch_log(batch_size, stats), mem_tracker, &mut stats, limit, concurrency)?
+        parser.parse(
+            &mut |batch_size, stats| reader.get_batch_log(batch_size, stats),
+            mem_tracker,
+            &mut stats,
+            limit,
+            concurrency,
+        )?
     };
     Ok(SlowQueryRows {
         rows,
@@ -1421,7 +1472,9 @@ mod tests {
     /// releases exactly what is held.
     #[test]
     fn slow_query_unredacted_memory_accounting() {
-        use crate::slow_query_cache::{global_unredacted_queries, put_into_global_cache, slow_query_key_of};
+        use crate::slow_query_cache::{
+            global_unredacted_queries, put_into_global_cache, slow_query_key_of,
+        };
         let sql_text = "select secret_value;";
         let key = slow_query_key_of(42, 1.5, "mem-digest");
         // The production Server.Run path starts the process-wide worker
@@ -1452,9 +1505,14 @@ mod tests {
         let mut rows = vec![vec![Datum::new_string_datum("")]];
         let _ = tracker.consume(tidb_datatype::estimated_mem_usage(&rows[0], 1));
         let last_fetch_size =
-            parser.fill_in_memory_original_query(&mut rows, vec![key], &|bytes| { let _ = tracker.consume(bytes); });
+            parser.fill_in_memory_original_query(&mut rows, vec![key], &|bytes| {
+                let _ = tracker.consume(bytes);
+            });
         assert_eq!(rows[0][0], Datum::new_string_datum(sql_text));
-        assert_eq!(tracker.bytes_consumed(), tidb_datatype::estimated_mem_usage(&rows[0], 1));
+        assert_eq!(
+            tracker.bytes_consumed(),
+            tidb_datatype::estimated_mem_usage(&rows[0], 1)
+        );
         assert_eq!(last_fetch_size, tracker.bytes_consumed());
 
         // Go's next fetch, with no task left, releases the last one.
@@ -1492,7 +1550,10 @@ mod tests {
         .unwrap();
         assert_eq!(read.rows.len(), 2);
         let log_size: i64 = log.lines().map(|line| line.len() as i64).sum();
-        assert_eq!(tracker.max_consumed(), log_size + calculate_datums_size(&read.rows));
+        assert_eq!(
+            tracker.max_consumed(),
+            log_size + calculate_datums_size(&read.rows)
+        );
         assert_eq!(tracker.bytes_consumed(), 0);
         // Go `slowQueryRuntimeStats`: the files the directory holds with the
         // log's prefix, the ones read and their bytes.
@@ -1514,7 +1575,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("slow-query-panic-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tidb-slow.log");
-        let log = "# Time: 2019-04-28T15:24:04.309074+08:00\n# Query_time: 0.216905\nselect * from t;\n";
+        let log =
+            "# Time: 2019-04-28T15:24:04.309074+08:00\n# Query_time: 0.216905\nselect * from t;\n";
         std::fs::write(&path, log).unwrap();
         let columns = tidb_infoschema::infoschema_meta::table_schema("SLOW_QUERY").unwrap();
         let checker = SlowLogChecker {
@@ -1616,10 +1678,19 @@ mod tests {
             ..Default::default()
         };
         let read = |limit| {
-            retrieve_slow_query_rows(&columns, &checker, &SessionTimeZone::utc(), path.to_str().unwrap(), None, limit, false, 4)
-                .unwrap()
-                .rows
-                .len()
+            retrieve_slow_query_rows(
+                &columns,
+                &checker,
+                &SessionTimeZone::utc(),
+                path.to_str().unwrap(),
+                None,
+                limit,
+                false,
+                4,
+            )
+            .unwrap()
+            .rows
+            .len()
         };
         assert_eq!(read(0), 3);
         assert_eq!(read(2), 2);
@@ -1632,8 +1703,13 @@ mod tests {
 
     /// The `Query` column of `rows`.
     fn queries(columns: &[(String, FieldType)], rows: &[Vec<Datum>]) -> Vec<String> {
-        let query = columns.iter().position(|(name, _)| name == "Query").unwrap();
-        rows.iter().map(|row| row[query].sql_string().unwrap()).collect()
+        let query = columns
+            .iter()
+            .position(|(name, _)| name == "Query")
+            .unwrap();
+        rows.iter()
+            .map(|row| row[query].sql_string().unwrap())
+            .collect()
     }
 
     /// Go `TestBatchLogForReversedScan`.
@@ -1670,7 +1746,12 @@ mod tests {
             (
                 "2020-02-16T18:00:03.000000+08:00",
                 "2020-02-16T18:00:06.000000+08:00",
-                &["# Time: 2020-02-16T18:00:05.000000+08:00", "select 5;", "", ""],
+                &[
+                    "# Time: 2020-02-16T18:00:05.000000+08:00",
+                    "select 5;",
+                    "",
+                    "",
+                ],
             ),
             (
                 "2020-02-15T18:00:00.000000+08:00",
@@ -1721,7 +1802,13 @@ mod tests {
                 ..Default::default()
             };
             let mut stats = SlowQueryRuntimeStats::default();
-            let mut files = get_all_files(&checker, path.to_str().unwrap(), &mut Vec::new(), &mut stats).unwrap();
+            let mut files = get_all_files(
+                &checker,
+                path.to_str().unwrap(),
+                &mut Vec::new(),
+                &mut stats,
+            )
+            .unwrap();
             files.reverse();
             let mut scanner = ReverseScanner::new(&files, &checker);
             let got: Vec<String> = scanner
@@ -1730,7 +1817,11 @@ mod tests {
                 .into_iter()
                 .map(|(line, _)| line)
                 .collect();
-            let want: Vec<&str> = want.iter().copied().filter(|line| !line.is_empty()).collect();
+            let want: Vec<&str> = want
+                .iter()
+                .copied()
+                .filter(|line| !line.is_empty())
+                .collect();
             assert_eq!(got, want, "{start}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1740,7 +1831,8 @@ mod tests {
     /// `TestSlowQueryRetrieverReversedScanWithTimeJitter`.
     #[test]
     fn a_descending_read_takes_its_limit_from_the_end() {
-        let dir = std::env::temp_dir().join(format!("slow-query-desc-limit-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("slow-query-desc-limit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let columns = tidb_infoschema::infoschema_meta::table_schema("SLOW_QUERY").unwrap();
         let read = |name: &str, data: &str, checker: &SlowLogChecker, limit| {
@@ -1765,13 +1857,25 @@ mod tests {
         };
         let log = "# Time: 2020-02-15T18:00:01.000000+08:00\nselect 1;\n# Time: 2020-02-15T19:00:05.000000+08:00\nselect 2;\n# Time: 2020-02-15T20:00:05.000000+08:00\nselect 3;\n# Time: 2020-02-15T21:00:05.000000+08:00\nselect 4;\n# Time: 2020-02-15T22:00:05.000000+08:00\nselect 5;";
         assert_eq!(read("limit.log", log, &all, 2), ["select 5;", "select 4;"]);
-        assert_eq!(read("limit.log", log, &all, 0), ["select 5;", "select 4;", "select 3;", "select 2;", "select 1;"]);
+        assert_eq!(
+            read("limit.log", log, &all, 0),
+            [
+                "select 5;",
+                "select 4;",
+                "select 3;",
+                "select 2;",
+                "select 1;"
+            ]
+        );
         // The long DB line makes the middle block cross `readLastLines` chunks.
         let cross_chunk = format!(
             "# Time: 2020-02-15T18:00:01.000000+08:00\nselect 1;\n# Time: 2020-02-15T19:00:05.000000+08:00\n# DB: {}\nselect 2;\n# Time: 2020-02-15T20:00:05.000000+08:00\nselect 3;",
             "x".repeat(5000)
         );
-        assert_eq!(read("cross-chunk.log", &cross_chunk, &all, 3), ["select 3;", "select 2;", "select 1;"]);
+        assert_eq!(
+            read("cross-chunk.log", &cross_chunk, &all, 3),
+            ["select 3;", "select 2;", "select 1;"]
+        );
         // A block just before the lower bound does not stop the scan before
         // earlier in-range blocks.
         let jitter = "# Time: 2020-02-15T18:00:00.000500+08:00\nselect in-window-1;\n# Time: 2020-02-15T18:00:00.001000+08:00\nselect in-window-2;\n# Time: 2020-02-15T17:59:59.999700+08:00\nselect just-before-window;\n# Time: 2020-02-15T18:00:00.001500+08:00\nselect in-window-3;";
@@ -1786,7 +1890,11 @@ mod tests {
         };
         assert_eq!(
             read("jitter.log", jitter, &window, 3),
-            ["select in-window-3;", "select in-window-2;", "select in-window-1;"]
+            [
+                "select in-window-3;",
+                "select in-window-2;",
+                "select in-window-1;"
+            ]
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1826,8 +1934,11 @@ mod tests {
                 concurrency,
             )
             .unwrap();
-            let rows: Vec<Vec<String>> =
-                read.rows.iter().map(|row| row.iter().map(Datum::string).collect()).collect();
+            let rows: Vec<Vec<String>> = read
+                .rows
+                .iter()
+                .map(|row| row.iter().map(Datum::string).collect())
+                .collect();
             (rows, read.warnings, read.stats.concurrent)
         };
         let (serial_rows, serial_warnings, _) = read(1);

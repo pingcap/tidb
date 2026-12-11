@@ -73,4 +73,3 @@ impl PushdownBlacklists {
         *self.rules.lock().expect("blacklist mutex") = Arc::new(loaded);
     }
 }
-

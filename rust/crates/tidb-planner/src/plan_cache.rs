@@ -20,7 +20,7 @@
 use crate::plan_cache_instance::InstancePlanCache;
 use crate::plan_cache_lru::{LruPlanCache, PlanCacheValue};
 pub use crate::plan_cache_utils::PhysicalPlanCacheKey;
-use crate::plan_cache_utils::{PreparedParameterType, prepared_parameter_types_compatible};
+use crate::plan_cache_utils::{prepared_parameter_types_compatible, PreparedParameterType};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use tidb_ast::Stmt;
 use tidb_datatype::Datum;
@@ -30,8 +30,8 @@ use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_sessionctx::StmtContext;
 
 use crate::plan_cache_utils::{
-    PreparedPlanCacheEnvironment, collect_prepared_table_names, prepared_dml_kind,
-    prepared_dml_table_names,
+    collect_prepared_table_names, prepared_dml_kind, prepared_dml_table_names,
+    PreparedPlanCacheEnvironment,
 };
 
 use crate::plan_cache_rebuild::RebuildPlanForCache as _;
@@ -1270,7 +1270,11 @@ impl PlanCacheStmt {
         let snapshot_version = self.snapshot_version(catalog, environment);
         cache.delete(&PhysicalPlanCacheKey {
             statement: self.cache_key.clone(),
-            schema_version: if snapshot_version.is_some() { 0 } else { catalog.schema_version() },
+            schema_version: if snapshot_version.is_some() {
+                0
+            } else {
+                catalog.schema_version()
+            },
             stats_version_hash: self.stats_version_hash(catalog, environment),
             environment: environment.clone(),
             limit_values: self
@@ -1497,7 +1501,11 @@ impl PlanCacheStmt {
         };
         let cache_key_ref = crate::plan_cache_utils::PhysicalPlanCacheKeyRef {
             statement: &self.cache_key,
-            schema_version: if snapshot_version.is_some() { 0 } else { schema_version },
+            schema_version: if snapshot_version.is_some() {
+                0
+            } else {
+                schema_version
+            },
             stats_version_hash,
             environment,
             limit_values: &limit_values_heap,

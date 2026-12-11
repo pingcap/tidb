@@ -19,12 +19,12 @@
 //! later job's lookup met the earlier jobs' unpublished rows, and one failed
 //! job discarded every job's writes.
 
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use super::{map_error, ClusterServerSession, MaterializedResultSetSource, QueryResult};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use crate::{NonTransactionalInput, NonTransactionalStep, StmtOutput};
 use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
-use crate::{NonTransactionalInput, NonTransactionalStep, StmtOutput};
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 fn driver_error(error: SqlQueryError) -> DriverError {
     DriverError::Mysql(

@@ -22,15 +22,14 @@
 //! warnings a read raises go to the statement context, which the session
 //! drains into its own warnings.
 
-use tidb_datatype::{Datum, FieldType};
-use crate::SessionExtendedInfoSchema;
 use crate::DriverError;
+use crate::SessionExtendedInfoSchema;
+use tidb_datatype::{Datum, FieldType};
 
-use crate::memtable_reader::ViewerState;
-use std::sync::Arc;
 use crate::infoschema_reader::datetime_datum;
 use crate::memtable_reader::go_uptime_string;
-
+use crate::memtable_reader::ViewerState;
+use std::sync::Arc;
 
 impl ViewerState {
     /// Go `SQLDigestTextRetriever` over this node and, with `global`, its
@@ -81,15 +80,20 @@ impl ViewerState {
         })?;
         let mut warnings: Vec<String> = Vec::new();
         let mut servers = match self.cluster_topology.clone() {
-            Some(topology) => topology.servers(&mut warnings).map_err(DriverError::unsupported),
-            None => Err(DriverError::unsupported("CLUSTER_CONFIG cluster discovery is not installed")),
+            Some(topology) => topology
+                .servers(&mut warnings)
+                .map_err(DriverError::unsupported),
+            None => Err(DriverError::unsupported(
+                "CLUSTER_CONFIG cluster discovery is not installed",
+            )),
         };
         for warning in warnings.drain(..) {
             ctx.append_warning_parts(1105, &warning);
         }
-        if let Some(mocked) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockClusterConfigServerInfo")
-            .map(|value| value.string())
-            .filter(|mocked| !mocked.is_empty())
+        if let Some(mocked) =
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockClusterConfigServerInfo")
+                .map(|value| value.string())
+                .filter(|mocked| !mocked.is_empty())
         {
             // erase the error
             servers = Ok(parse_failpoint_server_info(&mocked));
@@ -108,7 +112,6 @@ impl ViewerState {
         }
         Ok(rows)
     }
-
 
     /// Go `infoschema.GetClusterServerInfo` filtered by the scans'
     /// `FilterClusterServerInfo` needs, or None when this session has no
@@ -145,7 +148,6 @@ impl ViewerState {
         Ok(Some((client, servers)))
     }
 
-
     /// Go `clusterServerInfoRetriever.retrieve` after its privilege check:
     /// ask every matching server's diagnostics service; a server that fails
     /// is a warning.
@@ -172,13 +174,13 @@ impl ViewerState {
             return Ok(Vec::new());
         };
         let mut warnings: Vec<String> = Vec::new();
-        let rows = client.fetch_cluster_server_info_without_privilege_check(&servers, tp, &mut warnings);
+        let rows =
+            client.fetch_cluster_server_info_without_privilege_check(&servers, tp, &mut warnings);
         for warning in warnings {
             ctx.append_warning_parts(1105, &warning);
         }
         Ok(rows)
     }
-
 
     /// Go `clusterLogRetriever.retrieve` and `initialize`: a contradiction
     /// reads nothing; otherwise PROCESS is required, and the search needs a
@@ -227,9 +229,11 @@ impl ViewerState {
         };
         // Go `mockClusterLogServerInfo`: `type,address,statusAddr` triples
         // (`parseFailpointServerInfo`) in place of the cluster's servers.
-        let servers = match tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockClusterLogServerInfo")
-            .map(|value| value.string())
-            .filter(|servers| !servers.is_empty())
+        let servers = match tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/executor/mockClusterLogServerInfo",
+        )
+        .map(|value| value.string())
+        .filter(|servers| !servers.is_empty())
         {
             Some(mocked) => parse_failpoint_server_info(&mocked)
                 .into_iter()
@@ -255,7 +259,6 @@ impl ViewerState {
         }
         Ok(rows)
     }
-
 
     /// Go's seven-source GetClusterServerInfo in dataForTiDBClusterInfo column order.
     pub fn cluster_info_rows(
@@ -314,7 +317,6 @@ impl ViewerState {
             .collect())
     }
 
-
     /// Go infoschema.GetInstanceAddr uses local status identity. This does not
     /// discover peers: loss of etcd cannot relabel or hide local process rows.
     pub fn cluster_instance_address(&self) -> String {
@@ -332,7 +334,6 @@ impl ViewerState {
         }
     }
 
-
     /// Go `setDataForServersInfo` (`infoschema_reader.go:2730`): one row per
     /// server `GetAllServerInfo` reports, in Go's column order.
     ///
@@ -343,14 +344,14 @@ impl ViewerState {
     ///
     /// The rows are ordered by id so the table reads deterministically;
     /// Go's map iteration leaves the order unspecified.
-    pub fn set_data_for_servers_info(
-        &self,
-    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
+    pub fn set_data_for_servers_info(&self) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
         use tidb_datatype::Datum;
         let Some(syncer) = self.server_info_syncer.as_ref() else {
             return Ok(Vec::new());
         };
-        let all = syncer.get_all_server_info().map_err(DriverError::unsupported)?;
+        let all = syncer
+            .get_all_server_info()
+            .map_err(DriverError::unsupported)?;
         let mut ids: Vec<&String> = all.keys().collect();
         ids.sort();
         let redact = self.hides_cluster_metadata;
@@ -371,14 +372,15 @@ impl ViewerState {
                     text(&info.static_info.lease),
                     text(&info.static_info.version_info.version),
                     text(&info.static_info.version_info.git_hash),
-                    text(&tidb_domain_serverinfo::serverinfo_syncer::build_string_from_labels(
-                        &info.dynamic_info.labels,
-                    )),
+                    text(
+                        &tidb_domain_serverinfo::serverinfo_syncer::build_string_from_labels(
+                            &info.dynamic_info.labels,
+                        ),
+                    ),
                 ]
             })
             .collect())
     }
-
 
     /// Go `MemTableReaderExec` on the node a cluster table's coprocessor
     /// request reaches: this node's rows of the table, with its instance
@@ -401,7 +403,10 @@ impl ViewerState {
         // Go's DDL owner reads `TIFLASH_REPLICA` with its memtable retriever
         // (`dataForTableTiFlashReplica`); it has no INSTANCE column.
         if table_name.eq_ignore_ascii_case("TIFLASH_REPLICA") {
-            return Ok(crate::infoschema_reader::tiflash_replica_rows(catalog, &self.visibility));
+            return Ok(crate::infoschema_reader::tiflash_replica_rows(
+                catalog,
+                &self.visibility,
+            ));
         }
         let source = tidb_infoschema::infoschema_meta::cluster_table_source(table_name)
             .ok_or_else(|| DriverError::unsupported("unsupported TiDB cluster table"))?;
@@ -413,7 +418,10 @@ impl ViewerState {
                         zone,
                     )
                 } else {
-                    crate::memtable_reader::format_process_rows(self.visible_process_rows(true), zone)
+                    crate::memtable_reader::format_process_rows(
+                        self.visible_process_rows(true),
+                        zone,
+                    )
                 }
             }
             "TRX_SUMMARY" => self.set_data_for_trx_summary(registry),
@@ -443,7 +451,8 @@ impl ViewerState {
                     _ => None,
                 };
                 let digests = digests.as_ref();
-                let columns = tidb_infoschema::infoschema_meta::table_schema(source).expect("registered summary source");
+                let columns = tidb_infoschema::infoschema_meta::table_schema(source)
+                    .expect("registered summary source");
                 let offsets: Vec<_> = columns
                     .iter()
                     .enumerate()
@@ -502,7 +511,6 @@ impl ViewerState {
         Ok(rows)
     }
 
-
     /// Local and received diagnostics borrow the same data and admission owners.
     fn diagnostic_rows(
         &self,
@@ -522,7 +530,9 @@ impl ViewerState {
                             .gen_with_stack_by_args(&["PROCESS".into()]),
                     ));
                 }
-                self.deadlock_history_rows(ctx, catalog, 
+                self.deadlock_history_rows(
+                    ctx,
+                    catalog,
                     needs("CURRENT_SQL_DIGEST_TEXT"),
                     needs("KEY_INFO"),
                 )?
@@ -548,7 +558,6 @@ impl ViewerState {
         })
     }
 
-
     /// Pinned Go `tidbTrxTableRetriever.retrieve` for this node.
     fn tidb_trx_rows(
         &self,
@@ -557,8 +566,8 @@ impl ViewerState {
         needs_text: bool,
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
         use chrono::{DateTime, Local};
+        use tidb_charset::Collation;
         use tidb_datatype::{core_time_from_datetime, Datum, MysqlEnum, Time, TimeType};
-use tidb_charset::Collation;
 
         // Go (bf712cf67f6): an internal reader, which has no session manager
         // of its own, reads the domain's (`InfoSyncer().GetSessionManager()`;
@@ -585,8 +594,7 @@ use tidb_charset::Collation;
                 // made the transaction Idle with no current statement: the
                 // statement reading `TIDB_TRX` sees its own row that way.
                 // The rows here are built while the statement still runs.
-                if Some(transaction.session_id) == own_connection
-                    && transaction.state == "Running"
+                if Some(transaction.session_id) == own_connection && transaction.state == "Running"
                 {
                     transaction.state = "Idle";
                     transaction.current_sql_digest = None;
@@ -599,7 +607,8 @@ use tidb_charset::Collation;
             })
             .collect();
         let texts = if needs_text {
-            self.sql_digest_texts(ctx, 
+            self.sql_digest_texts(
+                ctx,
                 transactions
                     .iter()
                     .filter_map(|transaction| transaction.current_sql_digest.clone()),
@@ -617,15 +626,17 @@ use tidb_charset::Collation;
                     .and_then(|digest| texts.get(digest))
                     .filter(|text| !text.is_empty())
                     .cloned();
-                let start = DateTime::from_timestamp_millis(tikv_client::oracle::extract_physical(transaction.start_ts))
-                    .map(DateTime::<Local>::from)
-                    .map(|value| {
-                        Datum::new_time(
-                            Time::new(core_time_from_datetime(value), TimeType::Timestamp, 6)
-                                .expect("fsp 6 is valid"),
-                        )
-                    })
-                    .unwrap_or(Datum::Null);
+                let start = DateTime::from_timestamp_millis(tikv_client::oracle::extract_physical(
+                    transaction.start_ts,
+                ))
+                .map(DateTime::<Local>::from)
+                .map(|value| {
+                    Datum::new_time(
+                        Time::new(core_time_from_datetime(value), TimeType::Timestamp, 6)
+                            .expect("fsp 6 is valid"),
+                    )
+                })
+                .unwrap_or(Datum::Null);
                 let waiting_start = transaction
                     .waiting_start
                     .map(DateTime::<Local>::from)
@@ -694,7 +705,6 @@ use tidb_charset::Collation;
             })
             .collect())
     }
-
 
     /// Pinned Go `dataLockWaitsTableRetriever.retrieve` for pessimistic waits.
     fn data_lock_waits_rows(
@@ -781,7 +791,6 @@ use tidb_charset::Collation;
             .collect())
     }
 
-
     /// Go `dctx.Client` for a reader on the `kv.TiDB` store: copr's TiDB
     /// tasks over every TiDB the server-info syncer lists (Go
     /// `infosync.GetAllServerInfo`), each answered at its status port, and
@@ -802,7 +811,8 @@ use tidb_charset::Collation;
                 user_name: Some(name.to_owned()),
                 user_host: Some(host.to_owned()),
             });
-        let client: Arc<dyn tidb_kv::Client> = match (&self.server_info_syncer, &self.cluster_peer) {
+        let client: Arc<dyn tidb_kv::Client> = match (&self.server_info_syncer, &self.cluster_peer)
+        {
             (Some(syncer), Some(peer)) => {
                 let syncer = Arc::clone(syncer);
                 Arc::new(crate::cluster_peer::TiDbMemCopClient::new(
@@ -861,15 +871,16 @@ use tidb_charset::Collation;
         needs_text: bool,
         needs_key_info: bool,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
+        use tidb_charset::Collation;
         use tidb_datatype::StringDatum;
-use tidb_charset::Collation;
         use tidb_deadlockhistory::{
             COL_CURRENT_SQL_DIGEST, COL_DEADLOCK_ID, COL_KEY, COL_OCCUR_TIME, COL_RETRYABLE,
             COL_TRX_HOLDING_LOCK, COL_TRY_LOCK_TRX_ID, GLOBAL_DEADLOCK_HISTORY,
         };
         let records = GLOBAL_DEADLOCK_HISTORY.get_all();
         let texts = if needs_text {
-            self.sql_digest_texts(ctx, 
+            self.sql_digest_texts(
+                ctx,
                 records.iter().flat_map(|record| {
                     record.wait_chain.iter().map(|item| item.sql_digest.clone())
                 }),
@@ -934,7 +945,9 @@ use tidb_charset::Collation;
         &self,
         ctx: &crate::StmtContext,
         catalog: &SessionExtendedInfoSchema,
-        extractor: Option<&tidb_planner::memtable_predicate_extractor::HotRegionsHistoryTableExtractor>,
+        extractor: Option<
+            &tidb_planner::memtable_predicate_extractor::HotRegionsHistoryTableExtractor,
+        >,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
         let Some(extractor) = extractor else {
             return Ok(Vec::new());
@@ -996,7 +1009,9 @@ use tidb_charset::Collation;
             ));
         }
         let extractors = [extractor
-            .and_then(tidb_planner::memtable_predicate_extractor::MemTableExtractor::as_cluster_table)
+            .and_then(
+                tidb_planner::memtable_predicate_extractor::MemTableExtractor::as_cluster_table,
+            )
             .cloned()
             .unwrap_or_default()];
         self.cluster_server_info_rows(ctx, tp, &extractors)
@@ -1051,7 +1066,13 @@ impl crate::coprocessor::PbMemTableSource for ViewerMemTableSource<'_> {
             .map_err(|error| error.to_string())?;
         Ok(rows
             .into_iter()
-            .map(|row| table.columns.iter().map(|offset| row[*offset].clone()).collect())
+            .map(|row| {
+                table
+                    .columns
+                    .iter()
+                    .map(|offset| row[*offset].clone())
+                    .collect()
+            })
             .collect())
     }
 }
@@ -1067,7 +1088,9 @@ struct LocalTiDbCopClient {
 
 impl std::fmt::Debug for LocalTiDbCopClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("LocalTiDbCopClient").finish_non_exhaustive()
+        formatter
+            .debug_struct("LocalTiDbCopClient")
+            .finish_non_exhaustive()
     }
 }
 
@@ -1075,53 +1098,57 @@ impl tidb_kv::Client for LocalTiDbCopClient {
     fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         // Go `Send` answers every failure as a response (`copErrorResponse`).
         (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> {
-        use prost::Message;
-        let metadata = request.metadata();
-        // A session that discovers TiDBs but cannot reach them.
-        if let Some(syncer) = self.viewer.server_info_syncer.as_deref() {
-            let local_id = syncer.get_local_server_info().static_info.id;
-            if syncer
-                .get_all_server_info()?
-                .into_values()
-                .any(|server| server.static_info.id != local_id && !server.static_info.is_disable_rpc())
-            {
-                return Err("TiDB peer RPC client is not installed".into());
+            use prost::Message;
+            let metadata = request.metadata();
+            // A session that discovers TiDBs but cannot reach them.
+            if let Some(syncer) = self.viewer.server_info_syncer.as_deref() {
+                let local_id = syncer.get_local_server_info().static_info.id;
+                if syncer.get_all_server_info()?.into_values().any(|server| {
+                    server.static_info.id != local_id && !server.static_info.is_disable_rpc()
+                }) {
+                    return Err("TiDB peer RPC client is not installed".into());
+                }
             }
-        }
-        let dag = tidb_proto::tipb::DagRequest::decode(metadata.data.as_deref().unwrap_or_default())
-            .map_err(|error| error.to_string())?;
-        let ranges: Vec<_> = metadata
-            .key_ranges
-            .as_ref()
-            .map(|ranges| {
-                ranges
-                    .first_partition_ranges()
-                    .iter()
-                    .map(|range| tidb_proto::coprocessor::KeyRange {
-                        start: range.start_key.as_bytes().to_vec().into(),
-                        end: range.end_key.as_bytes().to_vec().into(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let ctx = tidb_sessionctx::StmtContext::for_query().with_time_zone(self.zone.clone());
-        let mut builder = crate::coprocessor::PBPlanBuilder::new(&ctx, &ranges);
-        // Go `buildErrorResponse`'s `OtherError`, which copr reports as
-        // `other error: ...` (`handleCopResponse`).
-        let answer = builder
-            .build(&dag.executors)
-            .and_then(|plan| self.viewer.handle_cop_plan(&ctx, &self.catalog, None, &dag, &plan))
-            .map(|response| tidb_kv::QueryResultSubset {
-                data: response.encode_to_vec().into(),
-                runtime: None,
-            })
-            .map_err(|error| tidb_kv::QueryResponseError::Sql {
-                code: 1105,
-                message: format!("other error: {error}"),
-            });
-        Ok(Box::new(LocalTiDbCopResponse(Some(answer))))
-    })()
-        .unwrap_or_else(|error| tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error)))
+            let dag =
+                tidb_proto::tipb::DagRequest::decode(metadata.data.as_deref().unwrap_or_default())
+                    .map_err(|error| error.to_string())?;
+            let ranges: Vec<_> = metadata
+                .key_ranges
+                .as_ref()
+                .map(|ranges| {
+                    ranges
+                        .first_partition_ranges()
+                        .iter()
+                        .map(|range| tidb_proto::coprocessor::KeyRange {
+                            start: range.start_key.as_bytes().to_vec().into(),
+                            end: range.end_key.as_bytes().to_vec().into(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ctx = tidb_sessionctx::StmtContext::for_query().with_time_zone(self.zone.clone());
+            let mut builder = crate::coprocessor::PBPlanBuilder::new(&ctx, &ranges);
+            // Go `buildErrorResponse`'s `OtherError`, which copr reports as
+            // `other error: ...` (`handleCopResponse`).
+            let answer = builder
+                .build(&dag.executors)
+                .and_then(|plan| {
+                    self.viewer
+                        .handle_cop_plan(&ctx, &self.catalog, None, &dag, &plan)
+                })
+                .map(|response| tidb_kv::QueryResultSubset {
+                    data: response.encode_to_vec().into(),
+                    runtime: None,
+                })
+                .map_err(|error| tidb_kv::QueryResponseError::Sql {
+                    code: 1105,
+                    message: format!("other error: {error}"),
+                });
+            Ok(Box::new(LocalTiDbCopResponse(Some(answer))))
+        })()
+        .unwrap_or_else(|error| {
+            tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error))
+        })
     }
 
     fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
@@ -1265,7 +1292,9 @@ impl ClusterTablesRetriever {
                 Some(Extractor::HotRegionsHistoryTable(extractor)) => Some(extractor),
                 _ => None,
             };
-            return self.viewer.hot_regions_history_rows(ctx, catalog, extractor);
+            return self
+                .viewer
+                .hot_regions_history_rows(ctx, catalog, extractor);
         }
         if ["CLUSTER_HARDWARE", "CLUSTER_LOAD", "CLUSTER_SYSTEMINFO"]
             .iter()
@@ -1321,7 +1350,10 @@ fn build_time_ranges(
         return Vec::new();
     };
     let end = range.end_time.timestamp() + i64::from(range.end_time.timestamp_subsec_nanos() != 0);
-    vec![tidb_stmtsummary::v2::reader::StmtTimeRange { begin: range.start_time.timestamp(), end }]
+    vec![tidb_stmtsummary::v2::reader::StmtTimeRange {
+        begin: range.start_time.timestamp(),
+        end,
+    }]
 }
 
 #[cfg(test)]
@@ -1331,7 +1363,10 @@ mod build_time_ranges_tests {
     #[test]
     fn build_time_ranges_widens_fractional_bounds() {
         let at = |secs: i64, nanos: u32| chrono::DateTime::from_timestamp(secs, nanos).unwrap();
-        let range = |start, end| tidb_planner::memtable_predicate_extractor::TimeRange { start_time: start, end_time: end };
+        let range = |start, end| tidb_planner::memtable_predicate_extractor::TimeRange {
+            start_time: start,
+            end_time: end,
+        };
         assert!(super::build_time_ranges(None).is_empty());
         let ranges = super::build_time_ranges(Some(&range(at(100, 500_000), at(200, 500_000))));
         assert_eq!((ranges[0].begin, ranges[0].end), (100, 201));

@@ -32,7 +32,8 @@ use tidb_topsql_state::GLOBAL_STATE;
 use tidb_topsql_stmtstats::{RuIncrementMap, StatementStatsMap};
 
 use crate::datamodel::{
-    cpu_records_top_n, records_to_proto, Collecting, CpuRecords, NormalizedPlanMap, NormalizedSqlMap,
+    cpu_records_top_n, records_to_proto, Collecting, CpuRecords, NormalizedPlanMap,
+    NormalizedSqlMap,
 };
 use crate::datasink::{DataSink, DataSinkRegisterer, DefaultDataSinkRegisterer, ReportData};
 use crate::report_ticker::new_report_ticker;
@@ -47,7 +48,9 @@ const REPORT_COLLECTED_DATA_CHAN_SIZE: usize = 2;
 
 /// Go `nowFunc`.
 fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Go `planBinaryDecodeFunc`, owned for the reporter's lifetime.
@@ -78,7 +81,10 @@ impl Context {
 
     /// Go `cancel()`.
     pub fn cancel(&self) {
-        self.done_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        self.done_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         self.cancelled.send_replace(true);
     }
 
@@ -212,7 +218,9 @@ impl RemoteTopSqlReporter {
     pub fn new(decode_plan: PlanBinaryDecoder, compress_plan: PlanBinaryCompressor) -> Arc<Self> {
         let ctx = Context::new();
         let (cpu_tx, cpu_rx) = bounded(COLLECT_CHAN_BUFFER_SIZE);
-        let chans = Arc::new(CollectChans { collect_cpu_time_chan: cpu_tx });
+        let chans = Arc::new(CollectChans {
+            collect_cpu_time_chan: cpu_tx,
+        });
         Arc::new(Self {
             registerer: DefaultDataSinkRegisterer::new(Arc::clone(&ctx)),
             ctx,
@@ -235,7 +243,10 @@ impl RemoteTopSqlReporter {
     }
 
     fn keyspace_name(&self) -> Vec<u8> {
-        self.keyspace_name.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.keyspace_name
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Go `collectWorker` consumes and collects data from
@@ -267,11 +278,15 @@ impl RemoteTopSqlReporter {
     }
 
     fn lock_collecting(&self) -> std::sync::MutexGuard<'_, Collecting> {
-        self.collecting.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.collecting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn lock_stmt_stats_buffer(&self) -> std::sync::MutexGuard<'_, HashMap<u64, StatementStatsMap>> {
-        self.stmt_stats_buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.stmt_stats_buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Go `processCPUTimeData` collects top N cpuRecords of each round into
@@ -282,7 +297,9 @@ impl RemoteTopSqlReporter {
         // tsr.collecting for each round. SQL meta will not be evicted, since
         // the evicted SQL can be appeared on other components (TiKV) TopN
         // DataRecords.
-        let n = GLOBAL_STATE.max_statement_count.load(std::sync::atomic::Ordering::SeqCst);
+        let n = GLOBAL_STATE
+            .max_statement_count
+            .load(std::sync::atomic::Ordering::SeqCst);
         let (top, evicted) = cpu_records_top_n(data, n.max(0) as usize);
         let mut collecting = self.lock_collecting();
         for r in &top {
@@ -308,7 +325,10 @@ impl RemoteTopSqlReporter {
     /// tsr.collecting. All the evicted items will be summary into the others.
     pub fn process_stmt_stats_data(&self) {
         let buffer = std::mem::take(&mut *self.lock_stmt_stats_buffer());
-        let k = GLOBAL_STATE.max_statement_count.load(std::sync::atomic::Ordering::SeqCst).max(0) as usize;
+        let k = GLOBAL_STATE
+            .max_statement_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .max(0) as usize;
         let mut collecting = self.lock_collecting();
         for (timestamp, data) in buffer {
             let kth_network_bytes = find_kth_network_bytes(&data, k);
@@ -441,8 +461,11 @@ pub fn find_kth_network_bytes(data: &StatementStatsMap, k: usize) -> u64 {
     if data.0.len() <= k {
         return 0;
     }
-    let mut u64_slice: Vec<u64> =
-        data.0.values().map(|item| item.network_in_bytes + item.network_out_bytes).collect();
+    let mut u64_slice: Vec<u64> = data
+        .0
+        .values()
+        .map(|item| item.network_in_bytes + item.network_out_bytes)
+        .collect();
     // Go's QuickSelect(k) with a greater-than Less leaves the k largest first.
     u64_slice.select_nth_unstable_by(k, |a, b| b.cmp(a));
     u64_slice[..k].iter().copied().min().unwrap_or(u64_slice[0])
@@ -487,7 +510,11 @@ impl tidb_topsql_stmtstats::RuCollector for RemoteTopSqlReporter {
         if data.0.is_empty() {
             return;
         }
-        let batch = RuBatch { timestamp: now_unix(), data: data.clone(), version };
+        let batch = RuBatch {
+            timestamp: now_unix(),
+            data: data.clone(),
+            version,
+        };
         if let Err(TrySendError::Full(_)) = self.collect_ru_increments_chan.0.try_send(batch) {
             IGNORE_COLLECT_RU_CHANNEL_FULL_COUNTER.inc();
         }
@@ -512,8 +539,14 @@ impl DataSinkRegisterer for RemoteTopSqlReporter {
 
 impl TopSqlReporter for RemoteTopSqlReporter {
     fn start(self: Arc<Self>) {
-        self.sql_cpu_collector.lock().unwrap_or_else(std::sync::PoisonError::into_inner).start();
-        let mut workers = self.workers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.sql_cpu_collector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .start();
+        let mut workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tsr = Arc::clone(&self);
         workers.extend(
             std::thread::Builder::new()
@@ -532,12 +565,14 @@ impl TopSqlReporter for RemoteTopSqlReporter {
 
     /// This function is thread-safe and efficient.
     fn register_sql(&self, sql_digest: &[u8], normalized_sql: &str, is_internal: bool) {
-        self.normalized_sql_map.register(sql_digest, normalized_sql, is_internal);
+        self.normalized_sql_map
+            .register(sql_digest, normalized_sql, is_internal);
     }
 
     /// This function is thread-safe and efficient.
     fn register_plan(&self, plan_digest: &[u8], normalized_plan: &str, is_large: bool) {
-        self.normalized_plan_map.register(plan_digest, normalized_plan, is_large);
+        self.normalized_plan_map
+            .register(plan_digest, normalized_plan, is_large);
     }
 
     fn bind_process_cpu_time_updater(&self, updater: Arc<dyn ProcessCpuTimeUpdater>) {
@@ -548,14 +583,25 @@ impl TopSqlReporter for RemoteTopSqlReporter {
     }
 
     fn bind_keyspace_name(&self, keyspace_name: Vec<u8>) {
-        *self.keyspace_name.write().unwrap_or_else(std::sync::PoisonError::into_inner) = keyspace_name;
+        *self
+            .keyspace_name
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = keyspace_name;
     }
 
     fn close(&self) {
         self.ctx.cancel();
-        self.sql_cpu_collector.lock().unwrap_or_else(std::sync::PoisonError::into_inner).stop();
+        self.sql_cpu_collector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stop();
         self.on_reporter_closing();
-        let workers = std::mem::take(&mut *self.workers.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let workers = std::mem::take(
+            &mut *self
+                .workers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         for worker in workers {
             let _ = worker.join();
         }
@@ -610,7 +656,11 @@ pub(crate) mod tests {
                         sql_digest: tidb_topsql_stmtstats::BinaryDigest::from("ru-sql"),
                         plan_digest: tidb_topsql_stmtstats::BinaryDigest::from("ru-plan"),
                     },
-                    tidb_topsql_stmtstats::RuIncrement { total_ru: 1.0, exec_count: 1, exec_duration: 1 },
+                    tidb_topsql_stmtstats::RuIncrement {
+                        total_ru: 1.0,
+                        exec_count: 1,
+                        exec_duration: 1,
+                    },
                 );
                 data
             },
@@ -618,8 +668,15 @@ pub(crate) mod tests {
         };
         for i in 0..REPORT_COLLECTED_DATA_CHAN_SIZE as u64 {
             let report_end = (i + 1) * 60;
-            tsr.register_sql(format!("bounded-sql-{i}").as_bytes(), &format!("select {i}"), false);
-            tsr.process_cpu_time_data(report_end - 1, vec![record(&format!("bounded-sql-{i}"), "p", 1)]);
+            tsr.register_sql(
+                format!("bounded-sql-{i}").as_bytes(),
+                &format!("select {i}"),
+                false,
+            );
+            tsr.process_cpu_time_data(
+                report_end - 1,
+                vec![record(&format!("bounded-sql-{i}"), "p", 1)],
+            );
             tsr.ru_aggregator.add_batch(&ru(report_end - 1));
             tsr.take_data_and_send_to_report_chan(report_end);
         }
@@ -634,9 +691,15 @@ pub(crate) mod tests {
         tsr.take_data_and_send_to_report_chan(drop_end);
         assert!(tsr.lock_collecting().records.is_empty());
         assert!(tsr.lock_collecting().evicted.is_empty());
-        assert!(tsr.ru_aggregator.take_report_records(drop_end, 60, KEYSPACE_NAME).is_none());
+        assert!(tsr
+            .ru_aggregator
+            .take_report_records(drop_end, 60, KEYSPACE_NAME)
+            .is_none());
         assert_eq!(IGNORE_REPORT_CHANNEL_FULL_COUNTER.get(), report_drops + 1.0);
-        assert_eq!(IGNORE_REPORT_DATA_BY_BACKPRESSURE_COUNTER.get(), backpressure_drops + 1.0);
+        assert_eq!(
+            IGNORE_REPORT_DATA_BY_BACKPRESSURE_COUNTER.get(),
+            backpressure_drops + 1.0
+        );
         assert_eq!(chan.1.len(), REPORT_COLLECTED_DATA_CHAN_SIZE);
 
         for _ in 0..REPORT_COLLECTED_DATA_CHAN_SIZE {
@@ -652,53 +715,97 @@ pub(crate) mod tests {
         tsr.take_data_and_send_to_report_chan(recovery_end);
         let mut recovered = chan.1.try_recv().unwrap();
         assert_eq!(recovered.collected.get_report_records().len(), 1);
-        assert_eq!(recovered.normalized_sql_map.to_proto(KEYSPACE_NAME).len(), 1);
+        assert_eq!(
+            recovered.normalized_sql_map.to_proto(KEYSPACE_NAME).len(),
+            1
+        );
     }
 
     pub(crate) fn new_reporter() -> Arc<RemoteTopSqlReporter> {
-        RemoteTopSqlReporter::new(Box::new(|plan| Ok(plan.to_owned())), Box::new(|plan| {
-            String::from_utf8_lossy(plan).into_owned()
-        }))
+        RemoteTopSqlReporter::new(
+            Box::new(|plan| Ok(plan.to_owned())),
+            Box::new(|plan| String::from_utf8_lossy(plan).into_owned()),
+        )
     }
 
     fn record(sql: &str, plan: &str, cpu_time_ms: u32) -> SqlCpuTimeRecord {
-        SqlCpuTimeRecord { sql_digest: sql.into(), plan_digest: plan.into(), cpu_time_ms }
+        SqlCpuTimeRecord {
+            sql_digest: sql.into(),
+            plan_digest: plan.into(),
+            cpu_time_ms,
+        }
     }
 
     /// Go `setupRemoteTopSQLReporter` + `populateCache`.
     fn populate_cache(begin: usize, end: usize, timestamp: u64) -> Arc<ReportData> {
-        GLOBAL_STATE.max_statement_count.store(MAX_SQL_NUM as i64, std::sync::atomic::Ordering::SeqCst);
-        GLOBAL_STATE.max_collect.store(10000, std::sync::atomic::Ordering::SeqCst);
+        GLOBAL_STATE
+            .max_statement_count
+            .store(MAX_SQL_NUM as i64, std::sync::atomic::Ordering::SeqCst);
+        GLOBAL_STATE
+            .max_collect
+            .store(10000, std::sync::atomic::Ordering::SeqCst);
         let tsr = new_reporter();
         let (tx, rx) = bounded(1);
         tsr.register(Arc::new(MockDataSink(tx))).unwrap();
         for i in begin..end {
-            tsr.register_sql(format!("sqlDigest{}", i + 1).as_bytes(), &format!("sqlNormalized{}", i + 1), false);
-            tsr.register_plan(format!("planDigest{}", i + 1).as_bytes(), &format!("planNormalized{}", i + 1), false);
+            tsr.register_sql(
+                format!("sqlDigest{}", i + 1).as_bytes(),
+                &format!("sqlNormalized{}", i + 1),
+                false,
+            );
+            tsr.register_plan(
+                format!("planDigest{}", i + 1).as_bytes(),
+                &format!("planNormalized{}", i + 1),
+                false,
+            );
         }
         let records = (begin..end)
-            .map(|i| record(&format!("sqlDigest{}", i + 1), &format!("planDigest{}", i + 1), (i + 1) as u32))
+            .map(|i| {
+                record(
+                    &format!("sqlDigest{}", i + 1),
+                    &format!("planDigest{}", i + 1),
+                    (i + 1) as u32,
+                )
+            })
             .collect();
         tsr.process_cpu_time_data(timestamp, records);
         // Go `reportCache`.
         tsr.do_report(ReportData {
-            data_records: records_to_proto(&tsr.lock_collecting().take().get_report_records(), KEYSPACE_NAME),
+            data_records: records_to_proto(
+                &tsr.lock_collecting().take().get_report_records(),
+                KEYSPACE_NAME,
+            ),
             sql_metas: tsr.normalized_sql_map.take().to_proto(KEYSPACE_NAME),
-            plan_metas: tsr.normalized_plan_map.take().to_proto(KEYSPACE_NAME, &*tsr.decode_plan, &*tsr.compress_plan),
+            plan_metas: tsr.normalized_plan_map.take().to_proto(
+                KEYSPACE_NAME,
+                &*tsr.decode_plan,
+                &*tsr.compress_plan,
+            ),
             ..ReportData::default()
         });
         rx.try_recv().unwrap()
     }
 
     fn id_of(sql_digest: &[u8]) -> usize {
-        std::str::from_utf8(sql_digest).unwrap().strip_prefix("sqlDigest").map_or(0, |n| n.parse().unwrap())
+        std::str::from_utf8(sql_digest)
+            .unwrap()
+            .strip_prefix("sqlDigest")
+            .map_or(0, |n| n.parse().unwrap())
     }
 
     fn check_metas(data: &ReportData, sql_digest: &[u8], plan_digest: &[u8], id: usize) {
-        let sql_meta = data.sql_metas.iter().find(|m| m.sql_digest == sql_digest).unwrap();
+        let sql_meta = data
+            .sql_metas
+            .iter()
+            .find(|m| m.sql_digest == sql_digest)
+            .unwrap();
         assert_eq!(sql_meta.keyspace_name, KEYSPACE_NAME);
         assert_eq!(sql_meta.normalized_sql, format!("sqlNormalized{id}"));
-        let plan_meta = data.plan_metas.iter().find(|m| m.plan_digest == plan_digest).unwrap();
+        let plan_meta = data
+            .plan_metas
+            .iter()
+            .find(|m| m.plan_digest == plan_digest)
+            .unwrap();
         assert_eq!(plan_meta.normalized_plan, format!("planNormalized{id}"));
     }
 
@@ -749,7 +856,9 @@ pub(crate) mod tests {
             }],
             ..ReportData::default()
         });
-        let payload = rx.recv_timeout(Duration::from_secs(1)).expect("meta-only payload should still be reported");
+        let payload = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("meta-only payload should still be reported");
         assert!(payload.ru_records.is_empty() && payload.data_records.is_empty());
         assert_eq!(payload.sql_metas[0].sql_digest, b"S_meta_only");
         // Nothing to report sends nothing.
@@ -758,8 +867,17 @@ pub(crate) mod tests {
         tsr.close();
     }
 
-    fn stmt_item(exec_count: u64, network_in_bytes: u64, network_out_bytes: u64) -> StatementStatsItem {
-        StatementStatsItem { exec_count, network_in_bytes, network_out_bytes, ..StatementStatsItem::default() }
+    fn stmt_item(
+        exec_count: u64,
+        network_in_bytes: u64,
+        network_out_bytes: u64,
+    ) -> StatementStatsItem {
+        StatementStatsItem {
+            exec_count,
+            network_in_bytes,
+            network_out_bytes,
+            ..StatementStatsItem::default()
+        }
     }
 
     fn digest(sql: &str, plan: &str) -> SqlPlanDigest {
@@ -772,33 +890,47 @@ pub(crate) mod tests {
     #[test]
     fn reporter_worker_reports_cpu_time_and_stmt_stats() {
         let restore = crate::report_ticker::set_report_ticker_interval_seconds_for_test(1);
-        GLOBAL_STATE.max_statement_count.store(3, std::sync::atomic::Ordering::SeqCst);
+        GLOBAL_STATE
+            .max_statement_count
+            .store(3, std::sync::atomic::Ordering::SeqCst);
         let r = new_reporter();
         Arc::clone(&r).start();
         let (tx, rx) = bounded(1);
         r.register(Arc::new(MockDataSink(tx))).unwrap();
 
         tidb_topsql_collector::Collector::collect(&*r, Vec::new());
-        tidb_topsql_collector::Collector::collect(&*r, vec![record("S1", "P1", 1), record("S2", "P2", 2)]);
+        tidb_topsql_collector::Collector::collect(
+            &*r,
+            vec![record("S1", "P1", 1), record("S2", "P2", 2)],
+        );
         let mut stats = StatementStatsMap::default();
         stats.0.insert(digest("S1", "P1"), stmt_item(1, 1, 0));
         stats.0.insert(digest("S2", "P2"), stmt_item(2, 0, 2));
         stats.0.insert(digest("S3", "P3"), stmt_item(3, 1, 2));
-        tidb_topsql_stmtstats::Collector::collect_stmt_stats_map(&*r, &StatementStatsMap::default());
+        tidb_topsql_stmtstats::Collector::collect_stmt_stats_map(
+            &*r,
+            &StatementStatsMap::default(),
+        );
         tidb_topsql_stmtstats::Collector::collect_stmt_stats_map(&*r, &stats);
 
-        let data = rx.recv_timeout(Duration::from_secs(5)).expect("no data in ch");
+        let data = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no data in ch");
         r.close();
         restore();
         let mut records = data.data_records.clone();
         assert_eq!(records.len(), 3);
-        records.sort_by_key(|r| r.items[0].stmt_network_in_bytes + r.items[0].stmt_network_out_bytes);
+        records
+            .sort_by_key(|r| r.items[0].stmt_network_in_bytes + r.items[0].stmt_network_out_bytes);
         for (i, record) in records.iter().enumerate() {
             let j = i + 1;
             assert_eq!(record.sql_digest, format!("S{j}").as_bytes());
             assert_eq!(record.plan_digest, format!("P{j}").as_bytes());
             assert_eq!(record.items[0].stmt_exec_count, j as u64);
-            assert_eq!(record.items[0].stmt_network_in_bytes + record.items[0].stmt_network_out_bytes, j as u64);
+            assert_eq!(
+                record.items[0].stmt_network_in_bytes + record.items[0].stmt_network_out_bytes,
+                j as u64
+            );
         }
         assert_eq!(records[0].items[0].cpu_time_ms, 1);
         assert_eq!(records[1].items[0].cpu_time_ms, 2);
@@ -810,7 +942,8 @@ pub(crate) mod tests {
     fn find_kth_network_bytes_is_the_kth_largest() {
         let mut data = StatementStatsMap::default();
         for (i, bytes) in [5u64, 1, 9, 7, 3].into_iter().enumerate() {
-            data.0.insert(digest(&format!("S{i}"), ""), stmt_item(1, bytes, 0));
+            data.0
+                .insert(digest(&format!("S{i}"), ""), stmt_item(1, bytes, 0));
         }
         assert_eq!(find_kth_network_bytes(&data, 2), 7);
         assert_eq!(find_kth_network_bytes(&data, 1), 9);
@@ -837,6 +970,9 @@ pub(crate) mod tests {
         r.register(Arc::new(ClosingSink(tx.clone()))).unwrap();
         r.close();
         assert!(rx.try_recv().is_ok());
-        assert_eq!(r.register(Arc::new(ClosingSink(tx))).unwrap_err(), "DefaultDataSinkRegisterer closed");
+        assert_eq!(
+            r.register(Arc::new(ClosingSink(tx))).unwrap_err(),
+            "DefaultDataSinkRegisterer closed"
+        );
     }
 }

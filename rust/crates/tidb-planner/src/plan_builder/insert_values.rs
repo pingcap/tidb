@@ -24,11 +24,11 @@ use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_hack::go_to_lower;
 
-use tidb_infoschema::table_source::TableSource;
 use super::marker::MarkerKind;
 use super::{ClauseCode, PlanBuilder};
-use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalTableDual};
+use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalTableDual};
 
 /// The columns of an INSERT's target the statement writes, resolved as Go's
 /// `getAffectCols` does over the table's visible columns.
@@ -85,21 +85,28 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .try_find_table(&target.database, &target.table)?
             .ok_or_else(|| {
                 PlanError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.fast_gen_by_args(&[
-                        (&target.database).into(),
-                        (&target.table).into(),
-                    ]),
+                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                        .fast_gen_by_args(&[(&target.database).into(), (&target.table).into()]),
                 )
             })?
             .clone();
-        if !table.columns.iter().any(|column| column.read().is_generated()) {
+        if !table
+            .columns
+            .iter()
+            .any(|column| column.read().is_generated())
+        {
             return Ok(Vec::new());
         }
         let mut schema = Schema::default();
         let mut names = Vec::with_capacity(table.columns.len());
         for column in table.columns.iter() {
             let mut built = Column::new(self.column_ids.alloc(), column.read().field_type.clone());
-            built.orig_name = format!("{}.{}.{}", table.db_name, table.table_name(), column.read().name);
+            built.orig_name = format!(
+                "{}.{}.{}",
+                table.db_name,
+                table.table_name(),
+                column.read().name
+            );
             schema.columns.push(built);
             names.push(FieldName::new(FieldNameMetadata {
                 original_table: IdentifierMetadata::new(table.table_name().as_str()),
@@ -161,11 +168,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         for &offset in &target.offsets {
             if target.generated[offset] {
                 return Err(PlanError::from(
-                    tidb_plannererrors::ERR_BAD_GENERATED_COLUMN
-                        .gen_with_stack_by_args(&[
-                            (target.columns[offset].0.clone()).into(),
-                            (target.table.clone()).into(),
-                        ]),
+                    tidb_plannererrors::ERR_BAD_GENERATED_COLUMN.gen_with_stack_by_args(&[
+                        (target.columns[offset].0.clone()).into(),
+                        (target.table.clone()).into(),
+                    ]),
                 ));
             }
         }
@@ -186,10 +192,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             .try_find_table(&target.database, &target.table)?
             .ok_or_else(|| {
                 PlanError::from(
-                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.fast_gen_by_args(&[
-                        (&target.database).into(),
-                        (&target.table).into(),
-                    ]),
+                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                        .fast_gen_by_args(&[(&target.database).into(), (&target.table).into()]),
                 )
             })?
             .clone();
@@ -228,7 +232,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
     /// Go `TableInfo2SchemaAndNames`, as `mockTablePlan` carries it: drawn
     /// once per INSERT, every later use sharing it.
-    pub(super) fn table_info_2_schema_and_names(&self, target: &InsertTarget) -> (Schema, Vec<FieldName>) {
+    pub(super) fn table_info_2_schema_and_names(
+        &self,
+        target: &InsertTarget,
+    ) -> (Schema, Vec<FieldName>) {
         self.insert_target_schema
             .get_or_init(|| self.new_insert_target_schema(target))
             .clone()
@@ -275,25 +282,26 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let found = table
                         .columns
                         .iter()
-                        .find(|column| go_to_lower(column.read().name.original()) == go_to_lower(written))
+                        .find(|column| {
+                            go_to_lower(column.read().name.original()) == go_to_lower(written)
+                        })
                         .ok_or_else(|| {
                             PlanError::from(
-                                tidb_plannererrors::ERR_UNKNOWN_COLUMN
-                                    .gen_with_stack_by_args(&[
-                                        tidb_hack::go_to_lower(written.clone()).into(),
-                                        "field list".into(),
-                                    ]),
+                                tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                                    tidb_hack::go_to_lower(written.clone()).into(),
+                                    "field list".into(),
+                                ]),
                             )
                         })?;
                     // `DEFAULT(generated column)` only for the same column.
-                    let same = go_to_lower(found.read().name.original()) == go_to_lower(column_name);
+                    let same =
+                        go_to_lower(found.read().name.original()) == go_to_lower(column_name);
                     if !same && (generated || found.read().is_generated()) {
                         return Err(PlanError::from(
-                            tidb_plannererrors::ERR_BAD_GENERATED_COLUMN
-                                .gen_with_stack_by_args(&[
-                                    (column_name.clone()).into(),
-                                    (target.table.clone()).into(),
-                                ]),
+                            tidb_plannererrors::ERR_BAD_GENERATED_COLUMN.gen_with_stack_by_args(&[
+                                (column_name.clone()).into(),
+                                (target.table.clone()).into(),
+                            ]),
                         ));
                     }
                     if same && generated {
@@ -389,19 +397,23 @@ pub fn resolve_insert_target(
     // Go master `buildInsert`: after the view and sequence refusals.
     if let Some(info) = &table.table_info {
         let op = if insert.replace { "REPLACE" } else { "INSERT" };
-        crate::util::check_mview_updatable(&crate::util::MViewSessionVars::of(sv), &info.read(), name, op)?;
+        crate::util::check_mview_updatable(
+            &crate::util::MViewSessionVars::of(sv),
+            &info.read(),
+            name,
+            op,
+        )?;
     }
     let mut columns: Vec<(String, FieldType)> = Vec::new();
     let mut generated = Vec::new();
-    for column in table
-        .columns
-        .iter()
-        .filter(|column| {
-            let column = column.read();
-            !column.hidden && column.state == tidb_model::SchemaState::PUBLIC
-        })
-    {
-        columns.push((column.read().name.original().to_owned(), column.read().field_type.clone()));
+    for column in table.columns.iter().filter(|column| {
+        let column = column.read();
+        !column.hidden && column.state == tidb_model::SchemaState::PUBLIC
+    }) {
+        columns.push((
+            column.read().name.original().to_owned(),
+            column.read().field_type.clone(),
+        ));
         generated.push(column.read().is_generated());
     }
     let named: Vec<String> = if insert.set_syntax {
@@ -438,11 +450,10 @@ pub fn resolve_insert_target(
                     .position(|(candidate, _)| go_to_lower(candidate) == go_to_lower(name))
                     .ok_or_else(|| {
                         PlanError::from(
-                            tidb_plannererrors::ERR_UNKNOWN_COLUMN
-                                .gen_with_stack_by_args(&[
-                                    tidb_hack::go_to_lower(name.clone()).into(),
-                                    "field list".into(),
-                                ]),
+                            tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                                tidb_hack::go_to_lower(name.clone()).into(),
+                                "field list".into(),
+                            ]),
                         )
                     })
             })

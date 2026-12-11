@@ -17,16 +17,26 @@ fn list_routing_and_qualified_delete() {
              (partition p0 values in (1, 2), partition p1 values in (3, 4))",
         )
         .unwrap();
-    session.run("insert into t values (1), (3), (2), (4)").unwrap();
+    session
+        .run("insert into t values (1), (3), (2), (4)")
+        .unwrap();
 
-    assert_eq!(rows(&mut session, "select a from t partition (p0) order by a"), "1;2");
-    assert_eq!(rows(&mut session, "select a from t partition (p1) order by a"), "3;4");
+    assert_eq!(
+        rows(&mut session, "select a from t partition (p0) order by a"),
+        "1;2"
+    );
+    assert_eq!(
+        rows(&mut session, "select a from t partition (p1) order by a"),
+        "3;4"
+    );
 
     let error = session
         .run("insert into t values (5)")
         .expect_err("5 has no partition");
     assert!(
-        error.to_string().contains("Table has no partition for value 5"),
+        error
+            .to_string()
+            .contains("Table has no partition for value 5"),
         "{error}"
     );
 

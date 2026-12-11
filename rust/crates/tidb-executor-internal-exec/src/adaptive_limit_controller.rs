@@ -277,7 +277,10 @@ impl AdaptiveLimitController {
     /// window to keep the parent's current outer window supplied, and it stops
     /// and resets together with the parent. It must be created before the
     /// parent's executor tree starts running.
-    pub fn new_nested_join(config: AdaptiveLimitConfig, parent: &AdaptiveLimitController) -> Arc<Self> {
+    pub fn new_nested_join(
+        config: AdaptiveLimitConfig,
+        parent: &AdaptiveLimitController,
+    ) -> Arc<Self> {
         let c = Arc::new(Self::with_mode(config, AdaptiveLimitMode::NestedIndexJoin));
         let parent_stopped = {
             let parent_state = parent.lock();
@@ -301,7 +304,10 @@ impl AdaptiveLimitController {
     /// Go `outerOnly`: whether the join's outer input is admitted in outer
     /// rows only.
     fn outer_only(&self) -> bool {
-        matches!(self.mode, AdaptiveLimitMode::IndexJoinOuterOnly | AdaptiveLimitMode::NestedIndexJoin)
+        matches!(
+            self.mode,
+            AdaptiveLimitMode::IndexJoinOuterOnly | AdaptiveLimitMode::NestedIndexJoin
+        )
     }
 
     /// Go `newAdaptiveLimitController`.
@@ -352,7 +358,9 @@ impl AdaptiveLimitController {
             lookup_window: initial_lookup_window,
             initial_lookup_batch_size,
             max_lookup_batch_size,
-            no_output_lookup_batch_size: config.no_output_lookup_batch_size.min(max_lookup_batch_size),
+            no_output_lookup_batch_size: config
+                .no_output_lookup_batch_size
+                .min(max_lookup_batch_size),
             no_output_lookup_window: config.no_output_lookup_window.min(max_lookup_window),
             lookup_batch_size: initial_lookup_batch_size,
             join_lookup_batch_size: 0,
@@ -372,7 +380,10 @@ impl AdaptiveLimitController {
             state.max_outer_window = 0;
             state.outer_window = 0;
         }
-        if matches!(mode, AdaptiveLimitMode::IndexJoinOuterOnly | AdaptiveLimitMode::NestedIndexJoin) {
+        if matches!(
+            mode,
+            AdaptiveLimitMode::IndexJoinOuterOnly | AdaptiveLimitMode::NestedIndexJoin
+        ) {
             state.initial_lookup_window = 0;
             state.max_lookup_window = 0;
             state.lookup_window = 0;
@@ -450,7 +461,11 @@ impl AdaptiveLimitController {
 
     /// Go `ReserveLookup`: bounds handles admitted to the double-read table
     /// lookup stage.
-    pub fn reserve_lookup(&self, ctx: &Context, max_handles: usize) -> Result<(usize, bool), CtxError> {
+    pub fn reserve_lookup(
+        &self,
+        ctx: &Context,
+        max_handles: usize,
+    ) -> Result<(usize, bool), CtxError> {
         if !self.has_lookup_stage() {
             return match ctx.err() {
                 Some(error) => Err(error),
@@ -460,7 +475,12 @@ impl AdaptiveLimitController {
         self.reserve(ctx, max_handles, AdaptiveAdmissionStage::LookupHandles)
     }
 
-    fn reserve(&self, ctx: &Context, max_units: usize, stage: AdaptiveAdmissionStage) -> Result<(usize, bool), CtxError> {
+    fn reserve(
+        &self,
+        ctx: &Context,
+        max_units: usize,
+        stage: AdaptiveAdmissionStage,
+    ) -> Result<(usize, bool), CtxError> {
         if let Some(error) = ctx.err() {
             return Err(error);
         }
@@ -495,8 +515,10 @@ impl AdaptiveLimitController {
                 // An in-flight task can free enough room for a full batch.
                 // With no task to consume, admit a partial batch to guarantee
                 // progress.
-                if matches!(c.mode, AdaptiveLimitMode::IndexJoinOuterOnly | AdaptiveLimitMode::NestedIndexJoin)
-                    && c.outer_in_no_output_growth
+                if matches!(
+                    c.mode,
+                    AdaptiveLimitMode::IndexJoinOuterOnly | AdaptiveLimitMode::NestedIndexJoin
+                ) && c.outer_in_no_output_growth
                     && outstanding != 0
                 {
                     min_units = max_units as u64;
@@ -626,7 +648,10 @@ impl AdaptiveLimitController {
     /// Go `nextChildWindowReportLocked`: the outer window to report to the
     /// child and the report's sequence number, sent after the lock is
     /// released.
-    fn next_child_window_report(&self, c: &mut State) -> Option<(&Arc<AdaptiveLimitController>, u64, u64)> {
+    fn next_child_window_report(
+        &self,
+        c: &mut State,
+    ) -> Option<(&Arc<AdaptiveLimitController>, u64, u64)> {
         let child = self.child.get()?;
         c.child_window_seq += 1;
         Some((child, c.outer_window, c.child_window_seq))
@@ -695,7 +720,8 @@ impl AdaptiveLimitController {
             }
             c.lookup_in_no_output_phase = true;
             c.join_lookup_batch_size = 0;
-            c.lookup_no_output_rows = saturating_add(c.lookup_no_output_rows, handles.max(1) as u64);
+            c.lookup_no_output_rows =
+                saturating_add(c.lookup_no_output_rows, handles.max(1) as u64);
             c.grow_lookup_window_on_no_output();
         }
         notify(&c.lookup_changed);
@@ -719,7 +745,9 @@ impl AdaptiveLimitController {
             return 1;
         }
         let batch_size = self.lock().lookup_execution_batch_size();
-        (batch_size.min(ceiling as u64) as usize).max(1).min(ceiling)
+        (batch_size.min(ceiling as u64) as usize)
+            .max(1)
+            .min(ceiling)
     }
 
     /// Go `Stop`: prevents future admission and wakes all blocked producers.
@@ -749,7 +777,8 @@ impl AdaptiveLimitController {
             lookup_physical_window: c.lookup_physical_window(),
             lookup_outstanding_at_stop: c.lookup_outstanding_at_stop,
             outer_admission_blocked: c.admission_blocked_time(AdaptiveAdmissionStage::OuterRows),
-            lookup_admission_blocked: c.admission_blocked_time(AdaptiveAdmissionStage::LookupHandles),
+            lookup_admission_blocked: c
+                .admission_blocked_time(AdaptiveAdmissionStage::LookupHandles),
             stopped: c.stop_tx.is_none(),
         }
     }
@@ -808,12 +837,16 @@ impl State {
         } else {
             self.demand_rows - self.output_rows
         };
-        let mut estimated_input =
-            divide_and_round_up(saturating_multiply(remaining_output, self.outer_consumed), self.output_rows);
+        let mut estimated_input = divide_and_round_up(
+            saturating_multiply(remaining_output, self.outer_consumed),
+            self.output_rows,
+        );
         let (recent_consumed, recent_output) = self.recent_outer_yield.totals();
         if recent_output > 0 {
-            let recent_estimate =
-                divide_and_round_up(saturating_multiply(remaining_output, recent_consumed), recent_output);
+            let recent_estimate = divide_and_round_up(
+                saturating_multiply(remaining_output, recent_consumed),
+                recent_output,
+            );
             estimated_input = estimated_input.max(recent_estimate);
         }
         let target = if nested {
@@ -850,11 +883,16 @@ impl State {
             let buffered_rows = lookup_buffered.max(self.outer_buffered_rows());
             self.outer_window - self.outer_window.min(buffered_rows)
         };
-        let mut target =
-            divide_and_round_up(saturating_multiply(remaining_rows, self.lookup_handles), self.lookup_rows);
+        let mut target = divide_and_round_up(
+            saturating_multiply(remaining_rows, self.lookup_handles),
+            self.lookup_rows,
+        );
         let (recent_handles, recent_rows) = self.recent_lookup_yield.totals();
         if recent_rows > 0 {
-            let recent_estimate = divide_and_round_up(saturating_multiply(remaining_rows, recent_handles), recent_rows);
+            let recent_estimate = divide_and_round_up(
+                saturating_multiply(remaining_rows, recent_handles),
+                recent_rows,
+            );
             target = target.max(recent_estimate);
         }
         // The Join path already includes headroom in its outer window.
@@ -887,12 +925,18 @@ impl State {
             return;
         }
         let outstanding = self.outer_buffered_rows() + self.outer_reserved;
-        if matches!(self.mode, AdaptiveLimitMode::IndexJoinOuterOnly | AdaptiveLimitMode::NestedIndexJoin) {
+        if matches!(
+            self.mode,
+            AdaptiveLimitMode::IndexJoinOuterOnly | AdaptiveLimitMode::NestedIndexJoin
+        ) {
             // Retry the first empty window at its original size in case
             // matches begin in the next batch. After that, use newly consumed
             // input to grow even when the producer keeps the window partially
             // occupied.
-            if self.output_rows == 0 && self.outer_consumed == self.initial_outer_window && outstanding == 0 {
+            if self.output_rows == 0
+                && self.outer_consumed == self.initial_outer_window
+                && outstanding == 0
+            {
                 self.outer_no_output_rows = 0;
                 return;
             }
@@ -905,8 +949,10 @@ impl State {
                 return;
             }
             if lookup_producing && self.outer_in_no_output_growth {
-                self.join_lookup_batch_size =
-                    grow_adaptive_window(self.lookup_execution_batch_size(), self.max_lookup_batch_size);
+                self.join_lookup_batch_size = grow_adaptive_window(
+                    self.lookup_execution_batch_size(),
+                    self.max_lookup_batch_size,
+                );
             }
         }
         self.outer_in_no_output_growth = true;
@@ -926,19 +972,23 @@ impl State {
         // Drain the initial probe before opening the fast-growth window. Once
         // fast growth is active, each window of completed zero-output work is
         // enough evidence to grow even if the producer keeps tasks in flight.
-        let can_grow_with_in_flight = self.no_output_lookup_batch_size > self.initial_lookup_batch_size
+        let can_grow_with_in_flight = self.no_output_lookup_batch_size
+            > self.initial_lookup_batch_size
             && self.lookup_batch_size >= self.no_output_lookup_batch_size;
-        if self.lookup_no_output_rows < self.lookup_window || (self.lookup_reserved != 0 && !can_grow_with_in_flight) {
+        if self.lookup_no_output_rows < self.lookup_window
+            || (self.lookup_reserved != 0 && !can_grow_with_in_flight)
+        {
             return;
         }
-        let next_window =
-            grow_adaptive_window(self.lookup_window, self.max_lookup_window).max(self.no_output_lookup_window);
+        let next_window = grow_adaptive_window(self.lookup_window, self.max_lookup_window)
+            .max(self.no_output_lookup_window);
         if next_window > self.lookup_window {
             self.lookup_growth_progress = self.lookup_handles;
         }
         self.lookup_window = next_window;
         self.lookup_batch_size =
-            grow_adaptive_window(self.lookup_batch_size, self.max_lookup_batch_size).max(self.no_output_lookup_batch_size);
+            grow_adaptive_window(self.lookup_batch_size, self.max_lookup_batch_size)
+                .max(self.no_output_lookup_batch_size);
         self.lookup_no_output_rows = 0;
     }
 
@@ -967,7 +1017,8 @@ impl State {
         let now = Instant::now();
         self.finish_admission_blocked(AdaptiveAdmissionStage::OuterRows, now);
         self.finish_admission_blocked(AdaptiveAdmissionStage::LookupHandles, now);
-        self.outer_outstanding_at_stop = saturating_add(self.outer_buffered_rows(), self.outer_reserved);
+        self.outer_outstanding_at_stop =
+            saturating_add(self.outer_buffered_rows(), self.outer_reserved);
         self.lookup_outstanding_at_stop = self.lookup_reserved;
         self.lookup_reserved = 0;
         self.outer_reserved = 0;
@@ -1015,7 +1066,11 @@ fn grow_adaptive_window(window: u64, maximum: u64) -> u64 {
 
 /// Go `addAdaptiveWindowHeadroom`: more headroom early in the statement,
 /// tapering as LIMIT completion approaches to reduce tail over-admission.
-fn add_adaptive_window_headroom(estimated_input: u64, remaining_output: u64, demand_rows: u64) -> u64 {
+fn add_adaptive_window_headroom(
+    estimated_input: u64,
+    remaining_output: u64,
+    demand_rows: u64,
+) -> u64 {
     if remaining_output <= demand_rows / 4 {
         estimated_input
     } else if remaining_output <= demand_rows / 2 {
@@ -1028,7 +1083,13 @@ fn add_adaptive_window_headroom(estimated_input: u64, remaining_output: u64, dem
 /// Go `adjustAdaptiveWindow`: shrink immediately near LIMIT completion.
 /// Growth requires new input progress and is capped at 2x so transient
 /// feedback cannot open the window without bound in one adjustment.
-fn adjust_adaptive_window(target: u64, current: u64, minimum: u64, maximum: u64, can_grow: bool) -> (u64, bool) {
+fn adjust_adaptive_window(
+    target: u64,
+    current: u64,
+    minimum: u64,
+    maximum: u64,
+    can_grow: bool,
+) -> (u64, bool) {
     let target = target.max(minimum).min(maximum);
     if target > current {
         if !can_grow {

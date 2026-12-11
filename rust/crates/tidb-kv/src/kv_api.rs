@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use crate::{
     AssertionOp, BatchGetOptions, BatchGetter, CacheDb, FlagsOp, GetOptions, Getter, Key, KeyFlags,
-    KvIterator, MppClient, OptionKey, QueryResponseError, QueryResultSubset,
-    TransportRequest, ValueEntry, Version,
+    KvIterator, MppClient, OptionKey, QueryResponseError, QueryResultSubset, TransportRequest,
+    ValueEntry, Version,
 };
 use tidb_tiflash::ReplicaRead;
 use tidb_trxevents::EventCallback;

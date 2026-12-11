@@ -217,8 +217,7 @@ pub use crate::backoff::Backoff;
 pub use crate::interceptor::{
     chain_rpc_interceptors, get_rpc_interceptor_from_ctx, new_rpc_interceptor,
     new_rpc_interceptor_with_passthrough, with_rpc_interceptor, MockInterceptorManager,
-    RpcDispatchResult,
-    RpcInterceptor, RpcInterceptorChain, RpcInterceptorHandle, RpcNext,
+    RpcDispatchResult, RpcInterceptor, RpcInterceptorChain, RpcInterceptorHandle, RpcNext,
 };
 #[doc(inline)]
 pub use crate::kv::codec;
@@ -355,20 +354,20 @@ pub use crate::transaction::SnapshotScanDetail;
 pub use crate::transaction::SnapshotTimeDetail;
 pub use crate::transaction::SnapshotVisibilityValidator;
 #[doc(inline)]
+pub use crate::transaction::SyncKvSnapshot;
+#[doc(inline)]
 pub use crate::transaction::SyncSnapshot;
 pub use crate::transaction::SyncSnapshotIterator;
-#[doc(inline)]
-pub use crate::transaction::SyncKvSnapshot;
-pub use crate::transaction::SyncUnionStore;
-pub use crate::transaction::UnionStore;
 pub use crate::transaction::SyncTransaction;
 #[doc(inline)]
 pub use crate::transaction::SyncTransactionClient;
+pub use crate::transaction::SyncUnionStore;
 #[doc(inline)]
 pub use crate::transaction::Transaction;
 #[doc(inline)]
 pub use crate::transaction::TransactionOptions;
 pub use crate::transaction::TransactionResourceGroupTagger;
+pub use crate::transaction::UnionStore;
 pub use crate::transaction::COMMIT_MAX_BACKOFF;
 pub use crate::transaction::MANAGED_LOCK_TTL;
 pub use crate::transaction::MAX_PIPELINED_TXN_TTL;

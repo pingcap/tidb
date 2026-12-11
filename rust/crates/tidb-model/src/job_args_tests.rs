@@ -1022,7 +1022,11 @@ pub(crate) fn first_source_getter_matrix_round_trips_values_in_both_versions() {
             ddl_start_ts: GoField::new(123),
             ..Default::default()
         });
-        let mut read_only_job = encoded_job(version, ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY, read_only_args);
+        let mut read_only_job = encoded_job(
+            version,
+            ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY,
+            read_only_args,
+        );
         let decoded = get_modify_schema_args(&mut read_only_job).unwrap().unwrap();
         assert!(decoded.read().read_only.get());
         assert_eq!(decoded.read().ddl_start_ts.get(), 123);
@@ -1384,10 +1388,18 @@ pub(crate) fn go_test_drop_schema_args() {
         );
         // Go master 6cc48a0c639: an unknown HasAffinityTables adds nothing.
         assert_eq!(decoded.read().has_affinity_tables.get(), None);
-        let raw = job.raw_args.as_ref().map(crate::PersistedRawJson::get).unwrap_or_default();
+        let raw = job
+            .raw_args
+            .as_ref()
+            .map(crate::PersistedRawJson::get)
+            .unwrap_or_default();
         if version == JobVersion::V1 {
             let slots: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
-            assert_eq!(slots.len(), 1, "unknown-affinity V1 DropSchemaArgs must stay 1 slot");
+            assert_eq!(
+                slots.len(),
+                1,
+                "unknown-affinity V1 DropSchemaArgs must stay 1 slot"
+            );
         } else {
             assert!(!raw.contains("has_affinity_tables"), "{raw}");
         }
@@ -1401,7 +1413,10 @@ pub(crate) fn go_test_drop_schema_args() {
             });
             let mut job = encoded_finished_job(version, ActionType::ACTION_DROP_SCHEMA, args);
             let decoded = get_finished_drop_schema_args(&mut job).unwrap().unwrap();
-            assert_eq!(decoded.read().all_dropped_table_ids.get().snapshot(), [10, 11, 12]);
+            assert_eq!(
+                decoded.read().all_dropped_table_ids.get().snapshot(),
+                [10, 11, 12]
+            );
             assert_eq!(decoded.read().has_affinity_tables.get(), Some(has_affinity));
             // Re-encoding after GetFinishedDropSchemaArgs (as finishDDLJob
             // does) preserves HasAffinityTables.
@@ -1409,7 +1424,10 @@ pub(crate) fn go_test_drop_schema_args() {
             let mut again = Job::default();
             again.decode(&bytes).unwrap();
             let decoded = get_finished_drop_schema_args(&mut again).unwrap().unwrap();
-            assert_eq!(decoded.read().all_dropped_table_ids.get().snapshot(), [10, 11, 12]);
+            assert_eq!(
+                decoded.read().all_dropped_table_ids.get().snapshot(),
+                [10, 11, 12]
+            );
             assert_eq!(decoded.read().has_affinity_tables.get(), Some(has_affinity));
         }
     }
@@ -1598,7 +1616,11 @@ pub(crate) fn go_test_truncate_table_args() {
         ..Default::default()
     });
     for version in [JobVersion::V1, JobVersion::V2] {
-        let mut job = encoded_job(version, ActionType::ACTION_TRUNCATE_TABLE_PARTITION, prepared.clone());
+        let mut job = encoded_job(
+            version,
+            ActionType::ACTION_TRUNCATE_TABLE_PARTITION,
+            prepared.clone(),
+        );
         let decoded = get_truncate_table_args(&mut job).unwrap().unwrap();
         let decoded = decoded.read();
         assert_eq!(decoded.old_partition_ids.get().snapshot(), [11, 2]);
@@ -1854,14 +1876,38 @@ fn recover_args_encode_and_decode_as_go() {
         affected_physical_ids: Vec::new(),
     });
     let cases = [
-        (JobVersion::V1, ActionType::ACTION_RECOVER_TABLE, &table_args, go[0]),
-        (JobVersion::V1, ActionType::ACTION_RECOVER_SCHEMA, &schema_args, go[1]),
-        (JobVersion::V2, ActionType::ACTION_RECOVER_TABLE, &table_args, go[2]),
-        (JobVersion::V2, ActionType::ACTION_RECOVER_SCHEMA, &schema_args, go[3]),
+        (
+            JobVersion::V1,
+            ActionType::ACTION_RECOVER_TABLE,
+            &table_args,
+            go[0],
+        ),
+        (
+            JobVersion::V1,
+            ActionType::ACTION_RECOVER_SCHEMA,
+            &schema_args,
+            go[1],
+        ),
+        (
+            JobVersion::V2,
+            ActionType::ACTION_RECOVER_TABLE,
+            &table_args,
+            go[2],
+        ),
+        (
+            JobVersion::V2,
+            ActionType::ACTION_RECOVER_SCHEMA,
+            &schema_args,
+            go[3],
+        ),
     ];
     for (version, action, args, go_bytes) in cases {
         let mut job = encoded_job(version, action, args.clone());
-        assert_eq!(job.raw_args.as_ref().unwrap().get(), go_bytes, "{version:?} {action}");
+        assert_eq!(
+            job.raw_args.as_ref().unwrap().get(),
+            go_bytes,
+            "{version:?} {action}"
+        );
         let decoded = get_recover_args(&mut job)
             .unwrap_or_else(|error| panic!("{version:?} {action}: {error}"))
             .unwrap();
@@ -1870,14 +1916,22 @@ fn recover_args_encode_and_decode_as_go() {
         let tables = decoded.recover_table_infos();
         let first = tables[0].read();
         assert_eq!(
-            (first.schema_id, first.drop_job_id, first.snapshot_ts, first.auto_ids.random_id),
+            (
+                first.schema_id,
+                first.drop_job_id,
+                first.snapshot_ts,
+                first.auto_ids.random_id
+            ),
             (2, 9, 11, 5)
         );
         assert_eq!(first.table_info.as_ref().unwrap().read().id, 7);
         if action == ActionType::ACTION_RECOVER_SCHEMA {
             let info = decoded.recover_info.as_ref().unwrap().read();
             assert_eq!(info.db_info.as_ref().unwrap().read().id, 2);
-            assert_eq!((info.drop_job_id, info.old_schema_name.original()), (12, "Test"));
+            assert_eq!(
+                (info.drop_job_id, info.old_schema_name.original()),
+                (12, "Test")
+            );
             assert!(info.load_tables_on_execute);
         }
     }
@@ -1935,7 +1989,11 @@ fn flashback_cluster_args_encode_and_decode_as_go() {
             ActionType::ACTION_FLASHBACK_CLUSTER,
             GoShared::new(args.clone()),
         );
-        assert_eq!(job.raw_args.as_ref().unwrap().get(), go_bytes, "{version:?}");
+        assert_eq!(
+            job.raw_args.as_ref().unwrap().get(),
+            go_bytes,
+            "{version:?}"
+        );
         let decoded = get_flashback_cluster_args(&mut job)
             .unwrap_or_else(|error| panic!("{version:?}: {error}"))
             .unwrap();
@@ -1976,8 +2034,15 @@ fn flashback_cluster_args_encode_and_decode_as_go() {
                     .collect::<Vec<_>>()
             })
         };
-        assert_eq!(floats(&decoded.pd_schedule_value), floats(&schedule), "{version:?}");
-        assert_eq!(decoded.flashback_key_ranges, args.flashback_key_ranges, "{version:?}");
+        assert_eq!(
+            floats(&decoded.pd_schedule_value),
+            floats(&schedule),
+            "{version:?}"
+        );
+        assert_eq!(
+            decoded.flashback_key_ranges, args.flashback_key_ranges,
+            "{version:?}"
+        );
     }
 }
 
@@ -1989,18 +2054,27 @@ fn materialized_view_job_args_are_go_masters_bytes() {
     let fixture = include_str!("testdata/mview_job_args_go.txt");
     let go = |name: &str, version: JobVersion| -> String {
         let tag = format!("{name} v{} ", if version == JobVersion::V1 { 1 } else { 2 });
-        fixture.lines().find_map(|line| line.strip_prefix(&tag)).unwrap_or_else(|| panic!("{tag}")).to_owned()
+        fixture
+            .lines()
+            .find_map(|line| line.strip_prefix(&tag))
+            .unwrap_or_else(|| panic!("{tag}"))
+            .to_owned()
     };
     let raw = |job: &Job| job.raw_args.as_ref().unwrap().get().to_owned();
     let from_go = |name: &str, version: JobVersion, action: ActionType| -> Job {
         Job {
             version,
             type_: action,
-            raw_args: Some(crate::PersistedRawJson::from_bytes(go(name, version).into_bytes())),
+            raw_args: Some(crate::PersistedRawJson::from_bytes(
+                go(name, version).into_bytes(),
+            )),
             ..Default::default()
         }
     };
-    let ident = |schema: &str, name: &str| Ident { schema: CiString::new(schema), name: CiString::new(name) };
+    let ident = |schema: &str, name: &str| Ident {
+        schema: CiString::new(schema),
+        name: CiString::new(name),
+    };
     for version in [JobVersion::V1, JobVersion::V2] {
         let mlog = TableInfo {
             id: 101,
@@ -2012,13 +2086,34 @@ fn materialized_view_job_args_are_go_masters_bytes() {
             })),
             ..Default::default()
         };
-        let args = GoShared::new(CreateMaterializedViewLogArgs { table_info: Some(GoShared::new(mlog)) });
-        let job = encoded_job(version, ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG, args);
+        let args = GoShared::new(CreateMaterializedViewLogArgs {
+            table_info: Some(GoShared::new(mlog)),
+        });
+        let job = encoded_job(
+            version,
+            ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG,
+            args,
+        );
         assert_eq!(raw(&job), go("create_mlog", version));
-        let mut job = from_go("create_mlog", version, ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG);
-        let decoded = get_create_materialized_view_log_args(&mut job).unwrap().unwrap();
+        let mut job = from_go(
+            "create_mlog",
+            version,
+            ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG,
+        );
+        let decoded = get_create_materialized_view_log_args(&mut job)
+            .unwrap()
+            .unwrap();
         let table = decoded.read().table_info.clone().unwrap();
-        assert_eq!(table.read().materialized_view_log.as_ref().unwrap().read().base_table_id, 88);
+        assert_eq!(
+            table
+                .read()
+                .materialized_view_log
+                .as_ref()
+                .unwrap()
+                .read()
+                .base_table_id,
+            88
+        );
 
         let mview = TableInfo {
             id: 102,
@@ -2034,17 +2129,25 @@ fn materialized_view_job_args_are_go_masters_bytes() {
         });
         let job = encoded_job(version, ActionType::ACTION_CREATE_MATERIALIZED_VIEW, args);
         assert_eq!(raw(&job), go("create_mview", version));
-        let mut job = from_go("create_mview", version, ActionType::ACTION_CREATE_MATERIALIZED_VIEW);
-        let decoded = get_create_materialized_view_args(&mut job).unwrap().unwrap();
+        let mut job = from_go(
+            "create_mview",
+            version,
+            ActionType::ACTION_CREATE_MATERIALIZED_VIEW,
+        );
+        let decoded = get_create_materialized_view_args(&mut job)
+            .unwrap()
+            .unwrap();
         assert_eq!(decoded.read().mlog_table_ids, [99]);
         assert_eq!(decoded.read().table_info.as_ref().unwrap().read().id, 102);
 
         let shadow = TableInfo {
             id: 103,
-            materialized_view_shadow: Some(GoShared::new(crate::table::MaterializedViewShadowInfo {
-                source_mview_id: 88,
-                ..Default::default()
-            })),
+            materialized_view_shadow: Some(GoShared::new(
+                crate::table::MaterializedViewShadowInfo {
+                    source_mview_id: 88,
+                    ..Default::default()
+                },
+            )),
             ..Default::default()
         };
         let args = GoShared::new(CreateTableArgs {
@@ -2052,9 +2155,17 @@ fn materialized_view_job_args_are_go_masters_bytes() {
             fk_check: GoField::new(true),
             ..Default::default()
         });
-        let job = encoded_job(version, ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW, args);
+        let job = encoded_job(
+            version,
+            ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW,
+            args,
+        );
         assert_eq!(raw(&job), go("create_shadow", version));
-        let mut job = from_go("create_shadow", version, ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW);
+        let mut job = from_go(
+            "create_shadow",
+            version,
+            ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW,
+        );
         let decoded = get_create_table_args(&mut job).unwrap().unwrap();
         assert!(decoded.read().fk_check.get());
 
@@ -2065,23 +2176,53 @@ fn materialized_view_job_args_are_go_masters_bytes() {
             refresh_schedule_sql_mode: 2_097_152,
             update_refresh_schedule: true,
         });
-        let job = encoded_job(version, ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH, args);
+        let job = encoded_job(
+            version,
+            ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH,
+            args,
+        );
         assert_eq!(raw(&job), go("alter_refresh", version));
-        let mut job = from_go("alter_refresh", version, ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH);
-        let decoded = get_alter_materialized_view_refresh_args(&mut job).unwrap().unwrap();
-        assert_eq!((decoded.read().refresh_next.as_str(), decoded.read().refresh_schedule_sql_mode), ("300", 2_097_152));
+        let mut job = from_go(
+            "alter_refresh",
+            version,
+            ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH,
+        );
+        let decoded = get_alter_materialized_view_refresh_args(&mut job)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                decoded.read().refresh_next.as_str(),
+                decoded.read().refresh_schedule_sql_mode
+            ),
+            ("300", 2_097_152)
+        );
 
         let args = GoShared::new(AlterMaterializedViewAttributesArgs {
             alert_warning_sec: 10,
             alert_overdue_sec: 20,
             alert_refresh_failed: true,
         });
-        let job = encoded_job(version, ActionType::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES, args);
+        let job = encoded_job(
+            version,
+            ActionType::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES,
+            args,
+        );
         assert_eq!(raw(&job), go("alter_attributes", version));
-        let mut job = from_go("alter_attributes", version, ActionType::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES);
-        let decoded = get_alter_materialized_view_attributes_args(&mut job).unwrap().unwrap();
+        let mut job = from_go(
+            "alter_attributes",
+            version,
+            ActionType::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES,
+        );
+        let decoded = get_alter_materialized_view_attributes_args(&mut job)
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            (decoded.read().alert_warning_sec, decoded.read().alert_overdue_sec, decoded.read().alert_refresh_failed),
+            (
+                decoded.read().alert_warning_sec,
+                decoded.read().alert_overdue_sec,
+                decoded.read().alert_refresh_failed
+            ),
             (10, 20, true)
         );
 
@@ -2092,11 +2233,27 @@ fn materialized_view_job_args_are_go_masters_bytes() {
             purge_schedule_sql_mode: 4,
             update_purge_schedule: true,
         });
-        let job = encoded_job(version, ActionType::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE, args);
+        let job = encoded_job(
+            version,
+            ActionType::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE,
+            args,
+        );
         assert_eq!(raw(&job), go("alter_mlog_purge", version));
-        let mut job = from_go("alter_mlog_purge", version, ActionType::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE);
-        let decoded = get_alter_materialized_view_log_purge_args(&mut job).unwrap().unwrap();
-        assert_eq!((decoded.read().purge_method.as_str(), decoded.read().purge_schedule_sql_mode), ("DEFERRED", 4));
+        let mut job = from_go(
+            "alter_mlog_purge",
+            version,
+            ActionType::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE,
+        );
+        let decoded = get_alter_materialized_view_log_purge_args(&mut job)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                decoded.read().purge_method.as_str(),
+                decoded.read().purge_schedule_sql_mode
+            ),
+            ("DEFERRED", 4)
+        );
 
         // Go `RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs`: every
         // field set, then the nil pointers and nil sources.
@@ -2106,7 +2263,10 @@ fn materialized_view_job_args_are_go_masters_bytes() {
             old_mview_id: 88,
             shadow_table_id: 103,
             build_read_tso: 4242,
-            build_sources: Some(vec![MViewRefreshSource { table_id: 77, mlog_id: 101 }]),
+            build_sources: Some(vec![MViewRefreshSource {
+                table_id: 77,
+                mlog_id: 101,
+            }]),
             expected_old_mview_revision: Some(7),
             expected_last_success_read_tso: 4000,
             expected_last_success_read_tso_null: false,
@@ -2127,7 +2287,10 @@ fn materialized_view_job_args_are_go_masters_bytes() {
             let job = encoded_job(version, action, GoShared::new(args.clone()));
             assert_eq!(raw(&job), go(name, version), "{name}");
             let mut job = from_go(name, version, action);
-            let decoded = get_refresh_materialized_view_complete_out_of_place_cutover_args(&mut job).unwrap().unwrap();
+            let decoded =
+                get_refresh_materialized_view_complete_out_of_place_cutover_args(&mut job)
+                    .unwrap()
+                    .unwrap();
             let decoded = decoded.read();
             assert_eq!(
                 (
@@ -2161,9 +2324,24 @@ fn materialized_view_job_args_are_go_masters_bytes() {
         }
 
         for (name, action, ident_name, fk_check) in [
-            ("drop_mview", ActionType::ACTION_DROP_MATERIALIZED_VIEW, "mv", true),
-            ("drop_mlog", ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG, "$mlog$t", false),
-            ("drop_shadow", ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW, "s", false),
+            (
+                "drop_mview",
+                ActionType::ACTION_DROP_MATERIALIZED_VIEW,
+                "mv",
+                true,
+            ),
+            (
+                "drop_mlog",
+                ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG,
+                "$mlog$t",
+                false,
+            ),
+            (
+                "drop_shadow",
+                ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW,
+                "s",
+                false,
+            ),
         ] {
             let args = GoShared::new(DropTableArgs {
                 identifiers: vec![ident("db", ident_name)],
@@ -2186,9 +2364,15 @@ fn materialized_view_job_args_are_go_masters_bytes() {
         raw_args: Some(crate::PersistedRawJson::from_bytes(b"[10,20]".to_vec())),
         ..Default::default()
     };
-    let decoded = get_alter_materialized_view_attributes_args(&mut legacy).unwrap().unwrap();
+    let decoded = get_alter_materialized_view_attributes_args(&mut legacy)
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        (decoded.read().alert_warning_sec, decoded.read().alert_overdue_sec, decoded.read().alert_refresh_failed),
+        (
+            decoded.read().alert_warning_sec,
+            decoded.read().alert_overdue_sec,
+            decoded.read().alert_refresh_failed
+        ),
         (10, 20, false)
     );
 }
@@ -2196,18 +2380,30 @@ fn materialized_view_job_args_are_go_masters_bytes() {
 // Go `TestAlterTableAffinityPolicyArgs` (Go master dae13f380e6).
 #[test]
 fn test_alter_table_affinity_policy_args() {
-    for (policy, partition_names) in [("fixed", vec![]), ("auto", vec![tidb_ast::CiString::new("P0")])] {
+    for (policy, partition_names) in [
+        ("fixed", vec![]),
+        ("auto", vec![tidb_ast::CiString::new("P0")]),
+    ] {
         for version in [JobVersion::V1, JobVersion::V2] {
             let args = GoShared::new(crate::AlterTableAffinityPolicyArgs {
                 policy: policy.to_owned(),
                 partition_names: partition_names.clone(),
             });
-            let mut job = encoded_job(version, ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY, args);
-            let decoded = crate::get_alter_table_affinity_policy_args(&mut job).unwrap().unwrap();
+            let mut job = encoded_job(
+                version,
+                ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY,
+                args,
+            );
+            let decoded = crate::get_alter_table_affinity_policy_args(&mut job)
+                .unwrap()
+                .unwrap();
             let decoded = decoded.read();
             assert_eq!(decoded.policy, policy);
             let names = |names: &[tidb_ast::CiString]| {
-                names.iter().map(|name| (name.original().to_owned(), name.lowercase().to_owned())).collect::<Vec<_>>()
+                names
+                    .iter()
+                    .map(|name| (name.original().to_owned(), name.lowercase().to_owned()))
+                    .collect::<Vec<_>>()
             };
             assert_eq!(names(&decoded.partition_names), names(&partition_names));
         }
@@ -2276,20 +2472,51 @@ fn test_masking_policy_args() {
                 continue;
             }
             let got = decoded.policy.as_ref().unwrap().read().clone();
-            assert_eq!((got.id, got.name.original(), got.state), (1, "policy", crate::SchemaState::DELETE_ONLY));
+            assert_eq!(
+                (got.id, got.name.original(), got.state),
+                (1, "policy", crate::SchemaState::DELETE_ONLY)
+            );
             if action == ActionType::ACTION_ALTER_MASKING_POLICY {
                 assert_eq!(decoded.policy_id, 123);
-                assert_eq!(decoded.alter_action, crate::MaskingPolicyAlterAction::RESTRICT_ON);
+                assert_eq!(
+                    decoded.alter_action,
+                    crate::MaskingPolicyAlterAction::RESTRICT_ON
+                );
             }
         }
     }
     for (name, v1, v2, action) in [
-        ("enable", r#"[{"id":1},61]"#, r#"{"policy":{"id":1},"policy_id":1,"alter_action":61}"#, 61),
-        ("disable", r#"[{"id":1},62]"#, r#"{"policy":{"id":1},"policy_id":1,"alter_action":62}"#, 62),
-        ("expression", r#"[{"id":1},64]"#, r#"{"policy":{"id":1},"policy_id":1,"alter_action":64}"#, 64),
-        ("restrict_on", r#"[{"id":1},65]"#, r#"{"policy":{"id":1},"policy_id":1,"alter_action":65}"#, 65),
+        (
+            "enable",
+            r#"[{"id":1},61]"#,
+            r#"{"policy":{"id":1},"policy_id":1,"alter_action":61}"#,
+            61,
+        ),
+        (
+            "disable",
+            r#"[{"id":1},62]"#,
+            r#"{"policy":{"id":1},"policy_id":1,"alter_action":62}"#,
+            62,
+        ),
+        (
+            "expression",
+            r#"[{"id":1},64]"#,
+            r#"{"policy":{"id":1},"policy_id":1,"alter_action":64}"#,
+            64,
+        ),
+        (
+            "restrict_on",
+            r#"[{"id":1},65]"#,
+            r#"{"policy":{"id":1},"policy_id":1,"alter_action":65}"#,
+            65,
+        ),
         // Jobs from before AlterAction carry a full replacement policy.
-        ("legacy", r#"[{"id":1}]"#, r#"{"policy":{"id":1},"policy_id":1}"#, 0),
+        (
+            "legacy",
+            r#"[{"id":1}]"#,
+            r#"{"policy":{"id":1},"policy_id":1}"#,
+            0,
+        ),
     ] {
         for version in [JobVersion::V1, JobVersion::V2] {
             let raw = if version == JobVersion::V1 { v1 } else { v2 };
@@ -2301,7 +2528,11 @@ fn test_masking_policy_args() {
                 ..Default::default()
             };
             let args = get_masking_policy_args(&mut job).unwrap().unwrap();
-            assert_eq!(args.read().alter_action, crate::MaskingPolicyAlterAction(action), "{name}/{version:?}");
+            assert_eq!(
+                args.read().alter_action,
+                crate::MaskingPolicyAlterAction(action),
+                "{name}/{version:?}"
+            );
             if action == 0 {
                 continue;
             }

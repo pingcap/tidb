@@ -23,14 +23,14 @@
 
 use std::collections::HashSet;
 
-use tidb_table::tables::TableCommon;
-use tidb_kv::region_map::{RegionMeta, RegionStore};
-use crate::{SessionExtendedInfoSchema, DriverError, MysqlError, TableEntry};
+use crate::{DriverError, MysqlError, SessionExtendedInfoSchema, TableEntry};
 use tidb_codec::decode_int;
 use tidb_datatype::Datum;
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
+use tidb_kv::region_map::{RegionMeta, RegionStore};
 use tidb_model::PlacementSettings;
+use tidb_table::tables::TableCommon;
 
 /// What `fetchSchedulingInfo` reports for a table whose placement policy
 /// applies: the in-process store runs no placement rules, so the schedule
@@ -81,8 +81,7 @@ fn resolve<'a>(
     };
     if target.table.is_some_and(TableCommon::is_temporary) {
         return Err(DriverError::from(
-            tidb_plannererrors::ERR_OPT_ON_TEMPORARY_TABLE
-                .gen_with_stack_by_args(&[what.into()]),
+            tidb_plannererrors::ERR_OPT_ON_TEMPORARY_TABLE.gen_with_stack_by_args(&[what.into()]),
         ));
     }
     Ok(target)
@@ -95,7 +94,10 @@ fn physical_ids(
     target: &Target<'_>,
     partitions: &[String],
 ) -> Result<(Vec<i64>, bool), DriverError> {
-    let Some(pi) = target.table.and_then(|table| table.meta().read().get_partition_info()) else {
+    let Some(pi) = target
+        .table
+        .and_then(|table| table.meta().read().get_partition_info())
+    else {
         if !partitions.is_empty() {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED
@@ -109,21 +111,24 @@ fn physical_ids(
     for name in partitions {
         let definition = definitions
             .iter()
-            .find(|definition| definition.name.lowercase().go_equal_fold(&name.go_to_lower()))
+            .find(|definition| {
+                definition
+                    .name
+                    .lowercase()
+                    .go_equal_fold(&name.go_to_lower())
+            })
             .ok_or_else(|| {
                 DriverError::from(
-                    tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(
-                        &[name.go_to_lower().into(), target.name.clone().into()],
-                    ),
+                    tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[
+                        name.go_to_lower().into(),
+                        target.name.clone().into(),
+                    ]),
                 )
             })?;
         ids.push(definition.id);
     }
     if ids.is_empty() {
-        ids = definitions
-            .iter()
-            .map(|definition| definition.id)
-            .collect();
+        ids = definitions.iter().map(|definition| definition.id).collect();
     }
     let has_global_index = target
         .table
@@ -318,10 +323,18 @@ fn scheduling(
     catalog: &SessionExtendedInfoSchema,
     target: &Target<'_>,
 ) -> Result<std::collections::HashMap<i64, PlacementSettings>, DriverError> {
-    let table_placement =
-        get_policy_placement(catalog, target.table.and_then(TableCommon::placement_policy).as_ref())?;
+    let table_placement = get_policy_placement(
+        catalog,
+        target
+            .table
+            .and_then(TableCommon::placement_policy)
+            .as_ref(),
+    )?;
     let mut by_id = std::collections::HashMap::new();
-    match target.table.and_then(|table| table.meta().read().get_partition_info()) {
+    match target
+        .table
+        .and_then(|table| table.meta().read().get_partition_info())
+    {
         Some(pi) => {
             for definition in pi.read().definitions.snapshot() {
                 let policy = definition
@@ -370,9 +383,10 @@ pub fn show_table_regions(
             });
             let Some(found) = found else {
                 return Err(DriverError::from(
-                    tidb_plannererrors::ERR_KEY_DOES_NOT_EXIST.gen_with_stack_by_args(
-                        &[name.to_owned().into(), target.name.clone().into()],
-                    ),
+                    tidb_plannererrors::ERR_KEY_DOES_NOT_EXIST.gen_with_stack_by_args(&[
+                        name.to_owned().into(),
+                        target.name.clone().into(),
+                    ]),
                 ));
             };
             if found.read().global {
@@ -445,7 +459,10 @@ pub fn show_table_distributions(
     let (physical_ids, _) = physical_ids(&target, partitions)?;
     // Go: the named partitions (lowercased) or every definition, else the
     // table's own lowercased name.
-    let partition_names: Vec<String> = match target.table.and_then(|table| table.meta().read().get_partition_info()) {
+    let partition_names: Vec<String> = match target
+        .table
+        .and_then(|table| table.meta().read().get_partition_info())
+    {
         Some(pi) if partitions.is_empty() => pi
             .read()
             .definitions
@@ -459,12 +476,20 @@ pub fn show_table_distributions(
     let mut rows = Vec::new();
     for (pid, partition_name) in physical_ids.into_iter().zip(partition_names) {
         let mut start_key = Vec::new();
-        tidb_codec::encode_bytes(&mut start_key, &tidb_tablecodec::table_key::gen_table_prefix(pid));
+        tidb_codec::encode_bytes(
+            &mut start_key,
+            &tidb_tablecodec::table_key::gen_table_prefix(pid),
+        );
         let mut end_key = Vec::new();
-        tidb_codec::encode_bytes(&mut end_key, &tidb_tablecodec::table_key::gen_table_prefix(pid + 1));
+        tidb_codec::encode_bytes(
+            &mut end_key,
+            &tidb_tablecodec::table_key::gen_table_prefix(pid + 1),
+        );
         // todo: support engine type
-        let resp = tidb_domain_infosync::region::get_region_distribution_by_key_range(&start_key, &end_key, "")
-            .map_err(|error| DriverError::Mysql(MysqlError::unknown(error)))?;
+        let resp = tidb_domain_infosync::region::get_region_distribution_by_key_range(
+            &start_key, &end_key, "",
+        )
+        .map_err(|error| DriverError::Mysql(MysqlError::unknown(error)))?;
         // Go `fillDistributionsToChunk`.
         for dis in resp.region_distributions {
             rows.push(vec![

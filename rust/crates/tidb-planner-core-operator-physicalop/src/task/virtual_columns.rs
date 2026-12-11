@@ -31,7 +31,10 @@ pub fn expand(plan: &mut PhysicalPlan) -> Result<(), PlanError> {
         // Go `ts.Columns` follows the schema: each dependency also takes its
         // column info (`FindColumnInfoByID(ts.Table.Columns, baseCol.ID)`).
         let columns_follow_schema = scan.columns.len() == original_len;
-        let table_columns = scan.table.as_ref().map(|table| table.read().columns.clone());
+        let table_columns = scan
+            .table
+            .as_ref()
+            .map(|table| table.read().columns.clone());
         for (insert_at, column) in expand_schema(&mut schema) {
             if columns_follow_schema {
                 if let Some(info) = table_columns
@@ -84,7 +87,9 @@ pub fn expand(plan: &mut PhysicalPlan) -> Result<(), PlanError> {
 /// columns not already present join the schema ahead of the trailing
 /// synthetic handle / physical-table columns. Returns each inserted column
 /// with its position, in insertion order.
-pub fn expand_schema(schema: &mut tidb_expr::schema::Schema) -> Vec<(usize, tidb_expr::column::Column)> {
+pub fn expand_schema(
+    schema: &mut tidb_expr::schema::Schema,
+) -> Vec<(usize, tidb_expr::column::Column)> {
     let dependencies = schema
         .columns
         .iter()
@@ -96,7 +101,8 @@ pub fn expand_schema(schema: &mut tidb_expr::schema::Schema) -> Vec<(usize, tidb
         .columns
         .iter()
         .rposition(|column| {
-            column.id != tidb_model::column::EXTRA_HANDLE_ID && column.id != tidb_model::column::EXTRA_PHYS_TBL_ID
+            column.id != tidb_model::column::EXTRA_HANDLE_ID
+                && column.id != tidb_model::column::EXTRA_PHYS_TBL_ID
         })
         .map_or(0, |position| position + 1);
     let mut inserted = Vec::new();

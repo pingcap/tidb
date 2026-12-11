@@ -97,7 +97,11 @@ impl ExchangerTunnel {
 
     /// Go `tunnel.DataCh <- chunk`.
     pub(crate) fn send_chunk(&self, chunk: tipb::Chunk) {
-        let tx = self.data_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let tx = self
+            .data_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if let Some(tx) = tx {
             let _ = tx.send(chunk);
         }
@@ -105,7 +109,11 @@ impl ExchangerTunnel {
 
     /// Go `tunnel.ErrCh <- err`.
     pub(crate) fn send_err(&self, err: String) {
-        let tx = self.err_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let tx = self
+            .err_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         if let Some(tx) = tx {
             let _ = tx.try_send(err);
         }
@@ -118,8 +126,14 @@ impl ExchangerTunnel {
 
     /// Go `close(tunnel.ErrCh); close(tunnel.DataCh)`.
     pub(crate) fn close(&self) {
-        self.err_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        self.data_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        self.err_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.data_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
     }
 
     /// Go `RecvChunk`: the next chunk (`None` once the sender closed the
@@ -170,18 +184,26 @@ impl MppTaskHandler {
     ///
     /// # Errors
     /// The gather ids mismatch, or no tunnel to the receiver appeared.
-    pub fn handle_establish_conn(&self, req: &mpp::EstablishMppConnectionRequest) -> Result<Arc<ExchangerTunnel>, String> {
+    pub fn handle_establish_conn(
+        &self,
+        req: &mpp::EstablishMppConnectionRequest,
+    ) -> Result<Arc<ExchangerTunnel>, String> {
         let meta = req.receiver_meta.clone().unwrap_or_default();
         for _ in 0..10 {
             match self.get_and_active_tunnel(req) {
                 Ok(tunnel) => return Ok(tunnel),
                 Err(err) if err.code == MPP_ERR_MPP_GATHER_ID_MISMATCH => return Err(err.msg),
                 Err(_) => {
-                    let tunnel_set = self.tunnel_set.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let tunnel_set = self
+                        .tunnel_set
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let target = meta.task_id;
                     let _ = self
                         .tunnel_registered
-                        .wait_timeout_while(tunnel_set, Duration::from_secs(1), |set| !set.contains_key(&target))
+                        .wait_timeout_while(tunnel_set, Duration::from_secs(1), |set| {
+                            !set.contains_key(&target)
+                        })
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             }
@@ -202,7 +224,10 @@ impl MppTaskHandler {
             return Err("mpp gather id mismatch, maybe a bug in MPP coordinator".to_owned());
         }
         let task_id = tunnel.target_task.task_id;
-        let mut tunnel_set = self.tunnel_set.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut tunnel_set = self
+            .tunnel_set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if tunnel_set.contains_key(&task_id) {
             return Err(format!("task id {task_id} has been registered"));
         }
@@ -212,7 +237,10 @@ impl MppTaskHandler {
     }
 
     /// Go `getAndActiveTunnel`.
-    fn get_and_active_tunnel(&self, req: &mpp::EstablishMppConnectionRequest) -> Result<Arc<ExchangerTunnel>, mpp::Error> {
+    fn get_and_active_tunnel(
+        &self,
+        req: &mpp::EstablishMppConnectionRequest,
+    ) -> Result<Arc<ExchangerTunnel>, mpp::Error> {
         let receiver = req.receiver_meta.clone().unwrap_or_default();
         if self.meta.gather_id != receiver.gather_id {
             return Err(mpp::Error {
@@ -222,9 +250,16 @@ impl MppTaskHandler {
             });
         }
         let target_id = receiver.task_id;
-        let tunnel_set = self.tunnel_set.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tunnel_set = self
+            .tunnel_set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(tunnel) = tunnel_set.get(&target_id) {
-            tunnel.connected_tx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            tunnel
+                .connected_tx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
             return Ok(Arc::clone(tunnel));
         }
         // We dont find this dataCh, may be task not ready or have been deleted.
@@ -253,7 +288,11 @@ mod tests {
     }
 
     fn task(task_id: i64) -> mpp::TaskMeta {
-        mpp::TaskMeta { task_id, gather_id: 7, ..mpp::TaskMeta::default() }
+        mpp::TaskMeta {
+            task_id,
+            gather_id: 7,
+            ..mpp::TaskMeta::default()
+        }
     }
 
     /// A connect request that arrives before the sender registered its
@@ -265,7 +304,9 @@ mod tests {
         let registrar = Arc::clone(&handler);
         let register = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(100));
-            registrar.register_tunnel(Arc::new(ExchangerTunnel::new(task(1), task(2)))).unwrap();
+            registrar
+                .register_tunnel(Arc::new(ExchangerTunnel::new(task(1), task(2))))
+                .unwrap();
         });
         let req = mpp::EstablishMppConnectionRequest {
             sender_meta: Some(task(1)),
@@ -277,6 +318,9 @@ mod tests {
         let waited = start.elapsed();
         register.join().unwrap();
         assert_eq!(tunnel.target_task.task_id, 2);
-        assert!(waited < Duration::from_millis(700), "waited {waited:?} for a tunnel registered after 100 ms");
+        assert!(
+            waited < Duration::from_millis(700),
+            "waited {waited:?} for a tunnel registered after 100 ms"
+        );
     }
 }

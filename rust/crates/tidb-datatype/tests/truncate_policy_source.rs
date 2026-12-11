@@ -15,8 +15,8 @@
 //! Direct truncation policy and `BinaryLiteral.ToInt` source obligations.
 
 use tidb_datatype::{parse_hex_str, TruncationPolicy};
-use tidb_mysql::errors::{errcode as mysql, FormatArg, SqlError};
 use tidb_errno::errcode as tidb;
+use tidb_mysql::errors::{errcode as mysql, FormatArg, SqlError};
 
 #[test]
 fn binary_literal_to_int_uses_the_source_context_policy() {

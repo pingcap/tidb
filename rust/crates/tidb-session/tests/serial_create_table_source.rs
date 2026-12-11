@@ -16,15 +16,21 @@
 //! CREATE TABLE whose step keeps failing ends at the error count limit.
 //! The tests hold the serial lock: `tidb_ddl_error_count_limit` is global.
 
-use crate::support::testkit::{TestKit, serial};
+use crate::support::testkit::{serial, TestKit};
 
 /// Go `TestCreateTableNoBlock`.
 #[test]
 fn test_create_table_no_block() {
     let _serial = serial();
     let mut tk = TestKit::new();
-    let _fail = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/checkOwnerCheckAllVersionsWaitTime", "return(true)");
-    let save = tk.must_query("select @@global.tidb_ddl_error_count_limit").rows()[0][0].clone();
+    let _fail = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/checkOwnerCheckAllVersionsWaitTime",
+        "return(true)",
+    );
+    let save = tk
+        .must_query("select @@global.tidb_ddl_error_count_limit")
+        .rows()[0][0]
+        .clone();
     tk.must_exec("set @@global.tidb_ddl_error_count_limit = 1");
 
     tk.must_exec("use test");
@@ -43,8 +49,10 @@ fn a_create_table_step_error_is_retried() {
     let mut tk = TestKit::new();
     tk.must_exec("drop table if exists t");
     {
-        let _fail =
-            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/checkOwnerCheckAllVersionsWaitTime", "1*return(true)");
+        let _fail = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/checkOwnerCheckAllVersionsWaitTime",
+            "1*return(true)",
+        );
         tk.must_exec("create table t(a int)");
     }
     tk.must_exec("insert into t values (1)");

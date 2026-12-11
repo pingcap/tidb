@@ -12,7 +12,9 @@ fn like_copies_structure_rename_moves_data() {
     session
         .run("create table base_t (a int primary key, b varchar(4) not null, key kb (b))")
         .unwrap();
-    session.run("insert into base_t values (1, 'x'), (2, 'y')").unwrap();
+    session
+        .run("insert into base_t values (1, 'x'), (2, 'y')")
+        .unwrap();
 
     // LIKE copies the structure but no rows.
     session.run("create table copy_t like base_t").unwrap();
@@ -24,7 +26,10 @@ fn like_copies_structure_rename_moves_data() {
 
     // RENAME TABLE carries the rows; the old name is gone.
     session.run("rename table copy_t to renamed_t").unwrap();
-    assert_eq!(rows(&mut session, "select a from renamed_t order by a"), "5");
+    assert_eq!(
+        rows(&mut session, "select a from renamed_t order by a"),
+        "5"
+    );
     let error = session
         .run("select * from copy_t")
         .expect_err("the old name no longer exists");

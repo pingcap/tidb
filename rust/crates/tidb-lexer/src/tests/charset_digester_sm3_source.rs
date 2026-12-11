@@ -174,6 +174,10 @@ fn test_utf8_mb3() {
         ("utf8mb3_unicode_ci", "utf8_unicode_ci"),
     ];
     for (name, alias) in tests {
-        assert_eq!(tidb_charset::collation_name(name), Some(alias), "name={name}");
+        assert_eq!(
+            tidb_charset::collation_name(name),
+            Some(alias),
+            "name={name}"
+        );
     }
 }

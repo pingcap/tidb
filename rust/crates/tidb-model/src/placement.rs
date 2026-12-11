@@ -243,7 +243,12 @@ impl std::fmt::Display for PlacementSettings {
             write_setting_integer_to_builder(&mut sb, "VOTERS", self.voters, None);
         }
         if !self.voter_constraints.is_empty() {
-            write_setting_string_to_builder(&mut sb, "VOTER_CONSTRAINTS", &self.voter_constraints, None);
+            write_setting_string_to_builder(
+                &mut sb,
+                "VOTER_CONSTRAINTS",
+                &self.voter_constraints,
+                None,
+            );
         }
         if self.followers > 0 {
             write_setting_integer_to_builder(&mut sb, "FOLLOWERS", self.followers, None);

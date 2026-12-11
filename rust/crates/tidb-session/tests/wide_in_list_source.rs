@@ -15,6 +15,9 @@ fn wide_in_list_matches_half() {
         .unwrap();
 
     let targets: Vec<String> = (1..=1000).step_by(2).map(|i| i.to_string()).collect();
-    let sql = format!("select count(*) from t where id in ({})", targets.join(", "));
+    let sql = format!(
+        "select count(*) from t where id in ({})",
+        targets.join(", ")
+    );
     assert_eq!(rows(&mut session, &sql), "i:500");
 }

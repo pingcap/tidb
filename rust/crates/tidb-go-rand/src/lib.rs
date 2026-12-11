@@ -50,7 +50,11 @@ pub struct Rand {
 impl Rand {
     /// Go `rand.New(rand.NewSource(seed))`.
     pub fn new(seed: i64) -> Self {
-        let mut rng = Self { tap: 0, feed: 0, vec: [0; RNG_LEN] };
+        let mut rng = Self {
+            tap: 0,
+            feed: 0,
+            vec: [0; RNG_LEN],
+        };
         rng.seed(seed);
         rng
     }
@@ -77,8 +81,16 @@ impl Rand {
 
     /// Go `rngSource.Uint64`.
     pub fn uint64(&mut self) -> u64 {
-        self.tap = if self.tap == 0 { RNG_LEN - 1 } else { self.tap - 1 };
-        self.feed = if self.feed == 0 { RNG_LEN - 1 } else { self.feed - 1 };
+        self.tap = if self.tap == 0 {
+            RNG_LEN - 1
+        } else {
+            self.tap - 1
+        };
+        self.feed = if self.feed == 0 {
+            RNG_LEN - 1
+        } else {
+            self.feed - 1
+        };
         let x = self.vec[self.feed].wrapping_add(self.vec[self.tap]);
         self.vec[self.feed] = x;
         x as u64

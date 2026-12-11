@@ -125,13 +125,16 @@ impl BinaryJSON {
     }
 
     /// Go SQL extraction reads only the selected path entries.
-    pub fn extract_for_sql(&self, paths: &[JSONPathExpression]) -> Result<Option<Self>, BinaryJSONError> {
+    pub fn extract_for_sql(
+        &self,
+        paths: &[JSONPathExpression],
+    ) -> Result<Option<Self>, BinaryJSONError> {
         Ok(extract_sql_selection(self.view(), paths)?.map(|selection| {
             let layout = selection.layout(self.known_layout());
             match selection {
-                EncodedJSONSelection::Borrowed { type_code, value, .. } => {
-                    self.share_extracted_view(BinaryJSONRef { type_code, value }, layout)
-                }
+                EncodedJSONSelection::Borrowed {
+                    type_code, value, ..
+                } => self.share_extracted_view(BinaryJSONRef { type_code, value }, layout),
                 EncodedJSONSelection::Owned(value) => value,
             }
         }))
@@ -155,7 +158,10 @@ impl BinaryJSON {
     /// Go `GetKeys` on the object selected by SQL `JSON_KEYS`.
     /// Only the path and the selected object's key entries are read.
     #[inline]
-    pub fn get_keys(&self, path: Option<&JSONPathExpression>) -> Result<Option<Self>, BinaryJSONError> {
+    pub fn get_keys(
+        &self,
+        path: Option<&JSONPathExpression>,
+    ) -> Result<Option<Self>, BinaryJSONError> {
         sql_keys(self.view(), path)
     }
 
@@ -214,7 +220,10 @@ impl BinaryJSON {
     /// SQL `JSON_LENGTH` reads the type or container count at an exact path.
     /// `None` means the selected path was absent.
     #[inline]
-    pub fn get_length(&self, path: Option<&JSONPathExpression>) -> Result<Option<usize>, BinaryJSONError> {
+    pub fn get_length(
+        &self,
+        path: Option<&JSONPathExpression>,
+    ) -> Result<Option<usize>, BinaryJSONError> {
         sql_length(self.view(), path)
     }
 
@@ -269,7 +278,9 @@ impl BinaryJSON {
             if root.type_code != JSON_TYPE_CODE_OBJECT {
                 return Ok(None);
             }
-            return root.container()?.find(key.as_bytes())
+            return root
+                .container()?
+                .find(key.as_bytes())
                 .map(|value| value.map(|value| self.share_view(value)));
         }
         let JSONNode::Object(values) = self.to_node()? else {
@@ -663,7 +674,10 @@ pub fn merge_binary_json(values: &[BinaryJSON]) -> Result<BinaryJSON, BinaryJSON
         let merged = merge_preserve_refs(&views)?;
         // Flattening arrays cannot add a nesting level. Merging other
         // values can, so retain the encoder's output depth check there.
-        if views.iter().all(|view| view.type_code == JSON_TYPE_CODE_ARRAY) {
+        if views
+            .iter()
+            .all(|view| view.type_code == JSON_TYPE_CODE_ARRAY)
+        {
             return Ok(merged);
         }
         return merged.validate_layout();
@@ -753,7 +767,8 @@ fn sql_keys(
     root: BinaryJSONRef<'_>,
     path: Option<&JSONPathExpression>,
 ) -> Result<Option<BinaryJSON>, BinaryJSONError> {
-    if root.type_code == JSON_TYPE_CODE_OBJECT && root.value == EMPTY_JSON_CONTAINER
+    if root.type_code == JSON_TYPE_CODE_OBJECT
+        && root.value == EMPTY_JSON_CONTAINER
         && path.is_none_or(|path| path.legs().is_empty())
     {
         return Ok(Some(BinaryJSON::empty_array()));
@@ -769,7 +784,8 @@ fn sql_key_array<'a>(
         Some(path) => select_key_object(root, path)?,
         None => Some(root),
     };
-    object.filter(|value| value.type_code == JSON_TYPE_CODE_OBJECT)
+    object
+        .filter(|value| value.type_code == JSON_TYPE_CODE_OBJECT)
         .map(|value| value.container()?.checked_key_array::<true>())
         .transpose()
 }
@@ -782,9 +798,9 @@ fn select_key_object<'a>(
         return extract_exact(root, path.legs());
     }
     match extract_sql_selection(root, std::slice::from_ref(path))? {
-        Some(EncodedJSONSelection::Borrowed { type_code, value, .. }) => {
-            Ok(Some(BinaryJSONRef { type_code, value }))
-        }
+        Some(EncodedJSONSelection::Borrowed {
+            type_code, value, ..
+        }) => Ok(Some(BinaryJSONRef { type_code, value })),
         _ => Ok(None), // Wrapped matches form an array, which has no object keys.
     }
 }
@@ -897,7 +913,10 @@ fn merge_preserve_objects(objects: &[BinaryJSONRef<'_>]) -> Result<BinaryJSON, B
 fn merge_preserve_refs(values: &[BinaryJSONRef<'_>]) -> Result<BinaryJSON, BinaryJSONError> {
     if values.len() == 2
         && values.iter().all(|value| {
-            !matches!(value.type_code, JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT)
+            !matches!(
+                value.type_code,
+                JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT
+            )
         })
     {
         return encode_view_array(values.iter().copied());
@@ -955,14 +974,16 @@ fn sql_length(
     if let Some(path) = path.filter(|path| !path.legs().is_empty()) {
         if path.requires_walk() {
             return match extract_sql_selection(root, std::slice::from_ref(path))? {
-                Some(EncodedJSONSelection::Borrowed { type_code, value, .. }) => {
-                    count_elements(BinaryJSONRef { type_code, value }).map(Some)
-                }
+                Some(EncodedJSONSelection::Borrowed {
+                    type_code, value, ..
+                }) => count_elements(BinaryJSONRef { type_code, value }).map(Some),
                 Some(EncodedJSONSelection::Owned(value)) => value.element_count().map(Some),
                 None => Ok(None),
             };
         }
-        return extract_exact(root, path.legs())?.map(count_elements).transpose();
+        return extract_exact(root, path.legs())?
+            .map(count_elements)
+            .transpose();
     }
     count_elements(root).map(Some)
 }
@@ -975,7 +996,10 @@ fn extract_exact<'a>(
 }
 
 #[inline]
-fn sql_path_exists(root: BinaryJSONRef<'_>, path: &JSONPathExpression) -> Result<bool, BinaryJSONError> {
+fn sql_path_exists(
+    root: BinaryJSONRef<'_>,
+    path: &JSONPathExpression,
+) -> Result<bool, BinaryJSONError> {
     if path.requires_walk() {
         visit_path_matches(root, path.legs(), &mut |_| true)
     } else {
@@ -1029,7 +1053,9 @@ fn pack_path_matches(
     match (paths, matches.as_slice()) {
         (_, []) => Ok(None),
         ([path], [value]) if !path.could_match_multiple_values() => Ok(Some(
-            value.copy().with_known_layout(Some(EncodedJSONLayout::canonical())),
+            value
+                .copy()
+                .with_known_layout(Some(EncodedJSONLayout::canonical())),
         )),
         _ => BinaryJSON::array_from_views(&matches).map(Some),
     }
@@ -1051,7 +1077,8 @@ fn extract_sql_selection<'a>(
         ([path], [value]) if !path.could_match_multiple_values() => {
             Ok(Some(EncodedJSONSelection::borrowed(root, *value)))
         }
-        _ => encode_view_array(matches.into_iter()).map(|value| Some(EncodedJSONSelection::Owned(value))),
+        _ => encode_view_array(matches.into_iter())
+            .map(|value| Some(EncodedJSONSelection::Owned(value))),
     }
 }
 
@@ -1069,14 +1096,17 @@ fn collect_path_matches<'a>(
                 let new = if let Some(seen) = &mut seen {
                     HashSet::insert(seen, pointer)
                 } else if matches.len() - first == 8 {
-                    let mut set: HashSet<_> = matches[first..].iter()
+                    let mut set: HashSet<_> = matches[first..]
+                        .iter()
                         .map(|value| value.value.as_ptr())
                         .collect();
                     let new = set.insert(pointer);
                     seen = Some(set);
                     new
                 } else {
-                    !matches[first..].iter().any(|value| value.value.as_ptr() == pointer)
+                    !matches[first..]
+                        .iter()
+                        .any(|value| value.value.as_ptr() == pointer)
                 };
                 if new {
                     matches.push(value);
@@ -1144,7 +1174,10 @@ fn visit_path_matches_at<'a>(
             if visit_path_matches_at(value, remain, depth, visit)? {
                 return Ok(true);
             }
-            if matches!(value.type_code, JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT) {
+            if matches!(
+                value.type_code,
+                JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT
+            ) {
                 let container = value.container()?;
                 for index in 0..container.count {
                     if visit_path_matches_at(container.child(index)?, legs, depth + 1, visit)? {
@@ -1398,8 +1431,9 @@ fn like_matches_from(
 fn selected_indices(selection: &JSONPathArraySelection, length: usize) -> Range<usize> {
     match selection {
         JSONPathArraySelection::Asterisk => 0..length,
-        JSONPathArraySelection::Index(index) => normalize_index(*index, length)
-            .map_or(0..0, |index| index..index + 1),
+        JSONPathArraySelection::Index(index) => {
+            normalize_index(*index, length).map_or(0..0, |index| index..index + 1)
+        }
         JSONPathArraySelection::Range { start, end } if length != 0 => {
             let Some(start) = normalize_range_start(*start, length) else {
                 return 0..0;
@@ -1755,7 +1789,10 @@ fn hash_ref_size(value: BinaryJSONRef<'_>) -> Result<usize, BinaryJSONError> {
 }
 
 fn append_hash_ref(value: BinaryJSONRef<'_>, output: &mut Vec<u8>) -> Result<(), BinaryJSONError> {
-    if matches!(value.type_code, JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64) {
+    if matches!(
+        value.type_code,
+        JSON_TYPE_CODE_INT64 | JSON_TYPE_CODE_UINT64
+    ) {
         let integer = u64::from_le_bytes(
             value
                 .value
@@ -1775,7 +1812,10 @@ fn append_hash_ref(value: BinaryJSONRef<'_>, output: &mut Vec<u8>) -> Result<(),
         }
     }
     output.push(value.type_code);
-    if matches!(value.type_code, JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT) {
+    if matches!(
+        value.type_code,
+        JSON_TYPE_CODE_ARRAY | JSON_TYPE_CODE_OBJECT
+    ) {
         let container = value.container()?;
         output.extend_from_slice(&(container.count as u32).to_le_bytes());
         for index in 0..container.count {
@@ -2112,16 +2152,28 @@ mod tests {
             let path = parse_json_path_expr(spelling).unwrap();
             let paths = std::slice::from_ref(&path);
             assert!(!path.could_match_multiple_values());
-            assert_eq!(multiple.extract_for_sql(paths).unwrap().unwrap(), json("[1, 2]"));
+            assert_eq!(
+                multiple.extract_for_sql(paths).unwrap().unwrap(),
+                json("[1, 2]")
+            );
             assert_eq!(multiple.extract(paths).unwrap().unwrap(), json("[1, 2]"));
             assert_eq!(multiple.get_length(Some(&path)).unwrap(), Some(2));
             assert!(multiple.get_keys(Some(&path)).unwrap().is_none());
             assert!(multiple.path_exists_for_sql(&path).unwrap());
-            assert_eq!(single.extract_for_sql(paths).unwrap().unwrap(), json(r#"{"key": 1}"#));
-            assert_eq!(single.get_keys(Some(&path)).unwrap().unwrap(), json(r#"["key"]"#));
+            assert_eq!(
+                single.extract_for_sql(paths).unwrap().unwrap(),
+                json(r#"{"key": 1}"#)
+            );
+            assert_eq!(
+                single.get_keys(Some(&path)).unwrap().unwrap(),
+                json(r#"["key"]"#)
+            );
         }
         let unquoted = parse_json_path_expr("$.*").unwrap();
-        assert_eq!(single.extract_for_sql(&[unquoted]).unwrap().unwrap(), json(r#"[{"key": 1}]"#));
+        assert_eq!(
+            single.extract_for_sql(&[unquoted]).unwrap().unwrap(),
+            json(r#"[{"key": 1}]"#)
+        );
     }
 
     #[test]
@@ -2138,8 +2190,14 @@ mod tests {
         payload[13] = 0xff;
         let malformed = BinaryJSON::from_encoded_parts(array.type_code(), payload);
         let path = parse_json_path_expr("$[0]").unwrap();
-        assert_eq!(malformed.extract(&[path]), Err(BinaryJSONError::InvalidBinary));
-        assert_eq!(malformed.element_count(), Err(BinaryJSONError::InvalidBinary));
+        assert_eq!(
+            malformed.extract(&[path]),
+            Err(BinaryJSONError::InvalidBinary)
+        );
+        assert_eq!(
+            malformed.element_count(),
+            Err(BinaryJSONError::InvalidBinary)
+        );
         assert_eq!(
             malformed.element_depth(),
             Err(BinaryJSONError::InvalidBinary)
@@ -2155,21 +2213,36 @@ mod tests {
     fn sql_extraction_reads_only_matches_and_leaves_unknown_layout_unchecked() {
         let object = json(r#"{"n":7,"payload":"text","z":{"n":8}}"#);
         let mut payload = object.value().to_vec();
-        let text = payload.windows(4).position(|bytes| bytes == b"text").unwrap();
+        let text = payload
+            .windows(4)
+            .position(|bytes| bytes == b"text")
+            .unwrap();
         payload[text] = 0xff;
         let raw = BinaryJSON::from_encoded_parts(object.type_code(), payload);
         let exact = parse_json_path_expr("$.n").unwrap();
         let missing = parse_json_path_expr("$.missing").unwrap();
         let wildcard = parse_json_path_expr("$.*.n").unwrap();
-        let selected = raw.extract_for_sql(std::slice::from_ref(&exact)).unwrap().unwrap();
+        let selected = raw
+            .extract_for_sql(std::slice::from_ref(&exact))
+            .unwrap()
+            .unwrap();
         assert_eq!(selected, json("7"));
         assert!(selected.known_layout().is_none());
         assert_eq!(raw.path_exists_for_sql(&exact), Ok(true));
         assert_eq!(raw.path_exists_for_sql(&missing), Ok(false));
-        assert_eq!(BinaryJSON::encoded_path_exists_for_sql(&raw.encoded(), &wildcard), Ok(true));
-        assert_eq!(raw.extract_for_sql(&[exact.clone(), missing, exact]), Ok(Some(json("[7,7]"))));
+        assert_eq!(
+            BinaryJSON::encoded_path_exists_for_sql(&raw.encoded(), &wildcard),
+            Ok(true)
+        );
+        assert_eq!(
+            raw.extract_for_sql(&[exact.clone(), missing, exact]),
+            Ok(Some(json("[7,7]")))
+        );
         assert_eq!(raw.extract_for_sql(&[wildcard]), Ok(Some(json("[8]"))));
-        assert_eq!(raw.extract(&[parse_json_path_expr("$.n").unwrap()]), Err(BinaryJSONError::InvalidBinary));
+        assert_eq!(
+            raw.extract(&[parse_json_path_expr("$.n").unwrap()]),
+            Err(BinaryJSONError::InvalidBinary)
+        );
     }
 
     #[test]
@@ -2179,7 +2252,10 @@ mod tests {
             value = encode_view_array(std::iter::once(value.view())).unwrap();
         }
         let path = parse_json_path_expr("$**.missing").unwrap();
-        assert_eq!(value.extract_for_sql(&[path]), Err(BinaryJSONError::TooDeep));
+        assert_eq!(
+            value.extract_for_sql(&[path]),
+            Err(BinaryJSONError::TooDeep)
+        );
     }
 
     #[test]
@@ -2195,7 +2271,10 @@ mod tests {
         }
         let unsorted = BinaryJSON::from_raw(encoded.type_code(), payload).unwrap();
         assert_eq!(unsorted.object_get("a").unwrap(), Some(json("1")));
-        assert_eq!(compare_binary_json(&encoded, &unsorted), std::cmp::Ordering::Equal);
+        assert_eq!(
+            compare_binary_json(&encoded, &unsorted),
+            std::cmp::Ordering::Equal
+        );
         assert_eq!(unsorted.keys().unwrap(), json(r#"["a","b"]"#));
         assert_eq!(unsorted.get_keys(None).unwrap(), Some(json(r#"["b","a"]"#)));
         assert_eq!(unsorted.element_depth().unwrap(), 2);
@@ -2496,16 +2575,25 @@ mod tests {
         let path = parse_json_path_expr("$.a").unwrap();
         assert_eq!(raw.get_keys(None), Ok(Some(json(r#"["a","z"]"#))));
         assert_eq!(raw.get_keys(Some(&path)), Ok(Some(json(r#"["","é"]"#))));
-        assert_eq!(BinaryJSON::get_encoded_keys(&encoded, Some(&path)), raw.get_keys(Some(&path)));
+        assert_eq!(
+            BinaryJSON::get_encoded_keys(&encoded, Some(&path)),
+            raw.get_keys(Some(&path))
+        );
         assert!(raw.known_layout().is_none());
         assert_eq!(raw.keys(), Err(BinaryJSONError::InvalidBinary));
 
         let mut object = json(r#"{"a":true}"#).encoded();
         let key_offset = u32::from_le_bytes(object[9..13].try_into().unwrap()) as usize;
         object[1 + key_offset] = 0xff;
-        assert_eq!(BinaryJSON::get_encoded_keys(&object, None), Err(BinaryJSONError::InvalidBinary));
+        assert_eq!(
+            BinaryJSON::get_encoded_keys(&object, None),
+            Err(BinaryJSONError::InvalidBinary)
+        );
         object[9..13].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(BinaryJSON::get_encoded_keys(&object, None), Err(BinaryJSONError::InvalidBinary));
+        assert_eq!(
+            BinaryJSON::get_encoded_keys(&object, None),
+            Err(BinaryJSONError::InvalidBinary)
+        );
     }
 
     #[test]
@@ -2520,10 +2608,16 @@ mod tests {
         for (path, count) in [("$.a", Some(2)), ("$.a[1]", Some(1)), ("$.missing", None)] {
             let path = parse_json_path_expr(path).unwrap();
             assert_eq!(raw.get_length(Some(&path)), Ok(count));
-            assert_eq!(BinaryJSON::get_encoded_length(&encoded, Some(&path)), Ok(count));
+            assert_eq!(
+                BinaryJSON::get_encoded_length(&encoded, Some(&path)),
+                Ok(count)
+            );
         }
         encoded[5] ^= 1;
-        assert_eq!(BinaryJSON::get_encoded_length(&encoded, None), Err(BinaryJSONError::InvalidBinary));
+        assert_eq!(
+            BinaryJSON::get_encoded_length(&encoded, None),
+            Err(BinaryJSONError::InvalidBinary)
+        );
     }
 
     #[test]
@@ -3111,7 +3205,9 @@ mod tests {
     fn binary_json_hash_size_counts_nested_keys_and_payloads() {
         for key_len in [0, 127, 128, 16_383, 16_384] {
             let key = "a".repeat(key_len);
-            let value = json(&format!(r#"[{{"{key}":[null,-1,18446744073709551615,0.5,{{}}]}}]"#));
+            let value = json(&format!(
+                r#"[{{"{key}":[null,-1,18446744073709551615,0.5,{{}}]}}]"#
+            ));
             assert_eq!(
                 value.hash_value_size().unwrap(),
                 value.hash_value().unwrap().len()

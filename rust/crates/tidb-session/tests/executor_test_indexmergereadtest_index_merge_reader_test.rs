@@ -30,7 +30,9 @@ fn test_index_merge_limit_not_pushed_on_partial_side_but_keep_order() {
     tk.must_exec("create table t(a int, b int, c int, index idx(a, c), index idx2(b, c), index idx3(a, b, c))");
 
     // Create a smaller dataset to reduce test execution time
-    let vals_insert: Vec<String> = (0..50).map(|i| format!("({}, {}, {})", i % 10, i % 8, i % 15)).collect();
+    let vals_insert: Vec<String> = (0..50)
+        .map(|i| format!("({}, {}, {})", i % 10, i % 8, i % 15))
+        .collect();
     tk.must_exec(&format!("insert into t values {}", vals_insert.join(",")));
 
     // Use standard TiDB test approach: set analyze version and analyze
@@ -62,10 +64,13 @@ fn test_index_merge_limit_not_pushed_on_partial_side_but_keep_order() {
         tk.must_have_plan(&query_with_index_merge, "IndexMerge");
         tk.must_have_plan(&query_with_index_merge, "Limit");
         let normal_result = tk.must_query(&query_with_normal_index).sort();
-        tk.must_query(&query_with_index_merge).sort().check_result(&normal_result);
+        tk.must_query(&query_with_index_merge)
+            .sort()
+            .check_result(&normal_result);
     }
     for idx in 0..10 {
-        let (val_a, val_b, val_c, limit, offset) = (idx % 10, idx % 8, idx % 15, (idx % 10) + 1, idx % 3);
+        let (val_a, val_b, val_c, limit, offset) =
+            (idx % 10, idx % 8, idx % 15, (idx % 10) + 1, idx % 3);
         let max_ele = tk
             .must_query(&format!(
                 "select ifnull(max(c), 100) from (select c from t use index(idx3) where (a = {val_a} or b = {val_b}) and c >= {val_c} order by c limit {limit} offset {offset}) t"
@@ -83,7 +88,9 @@ fn test_index_merge_limit_not_pushed_on_partial_side_but_keep_order() {
         tk.must_have_plan(&query_with_index_merge, "IndexMerge");
         tk.must_have_plan(&query_with_index_merge, "Limit");
         let normal_result = tk.must_query(&query_with_normal_index).sort();
-        tk.must_query(&query_with_index_merge).sort().check_result(&normal_result);
+        tk.must_query(&query_with_index_merge)
+            .sort()
+            .check_result(&normal_result);
     }
 }
 
@@ -135,13 +142,18 @@ fn test_intersection_worker_panic() {
         r#"panic("testIndexMergeIntersectionWorkerPanic")"#,
     );
     let err = query_to_err(&mut tk, "select /*+ use_index_merge(t1, primary, c2, c3) */ c1 from t1 where c2 < 1024 and c3 > 1024");
-    assert!(err.contains("testIndexMergeIntersectionWorkerPanic"), "{err}");
+    assert!(
+        err.contains("testIndexMergeIntersectionWorkerPanic"),
+        "{err}"
+    );
 }
 
 fn setup_partition_table_helper(tk: &mut TestKit) {
     tk.must_exec("use test");
     tk.must_exec("drop table if exists t1");
-    tk.must_exec("create table t1(c1 int, c2 bigint, c3 bigint, primary key(c1), key(c2), key(c3));");
+    tk.must_exec(
+        "create table t1(c1 int, c2 bigint, c3 bigint, primary key(c1), key(c2), key(c3));",
+    );
     let values: Vec<String> = (0..500).map(|i| format!("({i}, {i}, {i})")).collect();
     tk.must_exec(&format!("insert into t1 values{}", values.join(", ")));
     tk.must_exec("analyze table t1;");
@@ -159,9 +171,14 @@ fn test_index_merge_process_worker_hang() {
     let res = tk.must_query(&format!("explain {sql}"));
     assert!(res.rows()[1][0].contains("IndexMerge"), "{:?}", res.rows());
     {
-        let _early = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/testIndexMergeMainReturnEarly", "return()");
-        let _hang =
-            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/testIndexMergeProcessWorkerUnionHang", "return(true)");
+        let _early = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/testIndexMergeMainReturnEarly",
+            "return()",
+        );
+        let _hang = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/testIndexMergeProcessWorkerUnionHang",
+            "return(true)",
+        );
         let err = query_to_err(&mut tk, sql);
         assert!(err.contains("testIndexMergeMainReturnEarly"), "{err}");
     }
@@ -169,8 +186,15 @@ fn test_index_merge_process_worker_hang() {
     let sql = "select /*+ use_index_merge(t1, c2, c3) */ c1 from t1 where c2 < 900 and c3 < 1000;";
     let res = tk.must_query(&format!("explain {sql}"));
     assert!(res.rows()[1][0].contains("IndexMerge"), "{:?}", res.rows());
-    assert!(res.rows()[1][4].contains("intersection"), "{:?}", res.rows());
-    let _early = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/testIndexMergeMainReturnEarly", "return()");
+    assert!(
+        res.rows()[1][4].contains("intersection"),
+        "{:?}",
+        res.rows()
+    );
+    let _early = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/testIndexMergeMainReturnEarly",
+        "return()",
+    );
     let _hang = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/executor/testIndexMergeProcessWorkerIntersectionHang",
         "return(true)",
@@ -217,12 +241,18 @@ fn test_index_merge_panic() {
     }
 
     tk.must_exec("drop table if exists t1");
-    tk.must_exec("create table t1(c1 int, c2 bigint, c3 bigint, primary key(c1), key(c2), key(c3));");
+    tk.must_exec(
+        "create table t1(c1 int, c2 bigint, c3 bigint, primary key(c1), key(c2), key(c3));",
+    );
     tk.must_exec("insert into t1 values(1, 1, 1), (100, 100, 100)");
 
-    let _close_early =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/testIndexMergeResultChCloseEarly", "return(true)");
-    tk.must_exec("select /*+ use_index_merge(t1, primary, c2, c3) */ c1 from t1 where c1 < 100 or c2 < 100");
+    let _close_early = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/testIndexMergeResultChCloseEarly",
+        "return(true)",
+    );
+    tk.must_exec(
+        "select /*+ use_index_merge(t1, primary, c2, c3) */ c1 from t1 where c1 < 100 or c2 < 100",
+    );
 }
 
 /// Go `TestIndexMergeError`.
@@ -252,7 +282,10 @@ fn test_index_merge_copr_goroutines_leak() {
     let res = tk.must_query(&format!("explain {sql}"));
     assert!(res.rows()[1][0].contains("IndexMerge"), "{:?}", res.rows());
 
-    for name in ["testIndexMergePartialTableWorkerCoprLeak", "testIndexMergePartialIndexWorkerCoprLeak"] {
+    for name in [
+        "testIndexMergePartialTableWorkerCoprLeak",
+        "testIndexMergePartialIndexWorkerCoprLeak",
+    ] {
         let _fp = tidb_failpoint::enable_for_test(
             &format!("github.com/pingcap/tidb/pkg/executor/{name}"),
             &format!(r#"panic("{name}")"#),

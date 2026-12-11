@@ -77,4 +77,3 @@ pub struct VisitInfo {
     /// Go `visitInfo.alterWritable`: ALTER TABLE READ ONLY / READ WRITE.
     pub alter_writable: bool,
 }
-

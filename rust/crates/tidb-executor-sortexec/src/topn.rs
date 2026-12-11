@@ -75,20 +75,20 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_driver_error::ExecError;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType};
+use tidb_driver_error::ExecError;
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_memory::{ArcAction, Tracker};
 
-use tidb_variable::mem_quota::StatementMemory;
-use crate::{less_row, build_key_columns};
-use tidb_expression_aggregation::ByItems;
-use tidb_driver_error::panic_recovery::recover_worker_panic;
 use crate::topn_chunk_heap::TopNChunkHeap;
 use crate::topn_spill::{SpilledRun, TopNSpillAction, SPILL_CHUNK_SIZE};
+use crate::{build_key_columns, less_row};
+use tidb_driver_error::panic_recovery::recover_worker_panic;
+use tidb_expression_aggregation::ByItems;
+use tidb_variable::mem_quota::StatementMemory;
 
 /// Go `injectTopNRandomFail`.
 pub(crate) fn inject_top_n_random_fail(trigger_factor: i32) {
@@ -980,14 +980,8 @@ where
                 if let Some(key) = runs[run_id].head_key() {
                     self.merge_heads[0].key = key.to_vec();
                     let mut compare_error = None;
-                    tidb_goruntime::go_heap::fix(
-                        &mut self.merge_heads,
-                        0,
-                        &mut |left, right| match less_row(
-                            &self.by_items,
-                            &left.key,
-                            &right.key,
-                        ) {
+                    tidb_goruntime::go_heap::fix(&mut self.merge_heads, 0, &mut |left, right| {
+                        match less_row(&self.by_items, &left.key, &right.key) {
                             Ok(ordering) => ordering == Ordering::Less,
                             Err(error) => {
                                 if compare_error.is_none() {
@@ -995,8 +989,8 @@ where
                                 }
                                 false
                             }
-                        },
-                    );
+                        }
+                    });
                     if let Some(error) = compare_error {
                         return Err(error);
                     }
@@ -1005,11 +999,7 @@ where
                     tidb_goruntime::go_heap::remove(
                         &mut self.merge_heads,
                         0,
-                        &mut |left, right| match less_row(
-                            &self.by_items,
-                            &left.key,
-                            &right.key,
-                        ) {
+                        &mut |left, right| match less_row(&self.by_items, &left.key, &right.key) {
                             Ok(ordering) => ordering == Ordering::Less,
                             Err(error) => {
                                 if compare_error.is_none() {
@@ -1151,16 +1141,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_executor::limit::LimitExec;
-    use tidb_vardef::OomAction;
     use crate::SortExec;
     use tidb_ast::CiString;
     use tidb_datatype::FieldTypeCode;
+    use tidb_executor::limit::LimitExec;
     use tidb_expr::column::Column;
     use tidb_expr::constant::Constant;
     use tidb_expr::expression::Expression;
     use tidb_expr::scalar_function::ScalarFunction;
     use tidb_exprctx::NoColumns;
+    use tidb_vardef::OomAction;
 
     fn long() -> FieldType {
         FieldType::new(FieldTypeCode::Long)
@@ -1294,14 +1284,11 @@ mod tests {
                 col_expr(idx),
                 Expression::Constant(Constant::new(Datum::Int(1), long())),
             ],
-        ).unwrap()
+        )
+        .unwrap()
     }
 
-    pub fn source(
-        rows: &[Vec<Option<i64>>],
-        n_cols: usize,
-        batch: usize,
-    ) -> Box<dyn Executor> {
+    pub fn source(rows: &[Vec<Option<i64>>], n_cols: usize, batch: usize) -> Box<dyn Executor> {
         Box::new(ChunkedSource {
             meta: ExecutorMeta::new(schema_of(n_cols), 0, 4, 32),
             rows: rows.to_vec(),
@@ -2175,10 +2162,10 @@ mod tests {
 mod spill_tests {
     use super::tests::{by, drain, schema_of, source};
     use super::*;
-    use tidb_vardef::OomAction;
     use crate::test_temp_storage::{scratch_dir as scratch_temp_dir, storage as test_storage};
     use tidb_exprctx::NoColumns;
     use tidb_sqlkiller::KillSignal;
+    use tidb_vardef::OomAction;
 
     fn topn(
         rows: &[Vec<Option<i64>>],

@@ -182,7 +182,10 @@ pub trait SessionManager: Send + Sync {
     /// Go `Manager.GetConAttrs`: the connection attributes of every client by
     /// process id, or only of `user` (Go `auth.UserIdentity`'s `Username` and
     /// `Hostname`) when given.
-    fn get_con_attrs(&self, _user: Option<(&str, &str)>) -> HashMap<u64, std::collections::BTreeMap<String, String>> {
+    fn get_con_attrs(
+        &self,
+        _user: Option<(&str, &str)>,
+    ) -> HashMap<u64, std::collections::BTreeMap<String, String>> {
         HashMap::new()
     }
 

@@ -11,24 +11,22 @@
 
 use super::super::{SysVarDef, TypeFlag};
 
-pub(super) static ENTRIES: [SysVarDef; 1] = [
-    SysVarDef {
-        name: "tidb_analyze_sampled_ndv_threshold",
-        global_config_name: "",
-        scope: 1,
-        value: "0",
-        var_type: TypeFlag::Unsigned,
-        read_only: false,
-        allow_auto_value: false,
-        min_value: 0,
-        max_value: i64::MAX as u64,
-        possible_values: &[],
-        auto_convert_negative_bool: false,
-        validation: None,
-        set_session: None,
-        set_global: Some(super::super::process_hooks::set_tidb_analyze_sampled_ndv_threshold),
-        get_session: None,
-        get_global: Some(super::super::process_hooks::get_tidb_analyze_sampled_ndv_threshold),
-        get_state_value: None,
-    },
-];
+pub(super) static ENTRIES: [SysVarDef; 1] = [SysVarDef {
+    name: "tidb_analyze_sampled_ndv_threshold",
+    global_config_name: "",
+    scope: 1,
+    value: "0",
+    var_type: TypeFlag::Unsigned,
+    read_only: false,
+    allow_auto_value: false,
+    min_value: 0,
+    max_value: i64::MAX as u64,
+    possible_values: &[],
+    auto_convert_negative_bool: false,
+    validation: None,
+    set_session: None,
+    set_global: Some(super::super::process_hooks::set_tidb_analyze_sampled_ndv_threshold),
+    get_session: None,
+    get_global: Some(super::super::process_hooks::get_tidb_analyze_sampled_ndv_threshold),
+    get_state_value: None,
+}];

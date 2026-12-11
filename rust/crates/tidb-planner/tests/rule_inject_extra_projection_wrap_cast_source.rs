@@ -43,10 +43,10 @@
 //!   int-family arguments would not — they would flip to NewDecimal and fail).
 
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-use tidb_expression_aggregation::{names, AggFuncDesc, AggFunctionMode};
 use tidb_expr::constant::Constant;
 use tidb_expr::expression::Expression;
 use tidb_exprctx::NoColumns;
+use tidb_expression_aggregation::{names, AggFuncDesc, AggFunctionMode};
 use tidb_planner_coreusage::wrap_cast_for_agg_funcs;
 
 /// Go `aggNames := []string{ast.AggFuncSum}`
@@ -110,9 +110,8 @@ fn arg0_code(desc: &AggFuncDesc) -> FieldTypeCode {
 /// Final/Partial2 modes keep the exact pre-call argument types.
 #[test]
 fn wrap_cast_for_agg_funcs_gates_final_and_partial2_modes() {
-    let mut agg_funcs = Vec::with_capacity(
-        HAS_DISTINCTS.len() * AGG_NAMES.len() * MODES.len() * RET_TYPES.len(),
-    );
+    let mut agg_funcs =
+        Vec::with_capacity(HAS_DISTINCTS.len() * AGG_NAMES.len() * MODES.len() * RET_TYPES.len());
     for &has_distinct in &HAS_DISTINCTS {
         for &name in &AGG_NAMES {
             for &mode in &MODES {
@@ -133,7 +132,10 @@ fn wrap_cast_for_agg_funcs_gates_final_and_partial2_modes() {
 
     for (index, desc) in agg_funcs.iter().enumerate() {
         let original = &originals[index];
-        if !matches!(desc.mode, AggFunctionMode::Final | AggFunctionMode::Partial2) {
+        if !matches!(
+            desc.mode,
+            AggFunctionMode::Final | AggFunctionMode::Partial2
+        ) {
             assert_eq!(
                 desc.ret_type().code(),
                 arg0_code(desc),

@@ -12,18 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `SQLBindExec` (`executor/bind.go`): CREATE, DROP and SET BINDING,
 //! from a statement, from history or from a plan digest.
 
 use tidb_ast::{
-    BindingScope, CreateBindingSource, CreateBindingStmt, DropBindingStmt, DropBindingTarget,
-    Stmt,
+    BindingScope, CreateBindingSource, CreateBindingStmt, DropBindingStmt, DropBindingTarget, Stmt,
 };
 use tidb_bindinfo::binding::{self, Binding, SOURCE_MANUAL, STATUS_ENABLED};
 use tidb_datatype::Datum;
-use tidb_variable::user_vars::UserVarsReader;
 use tidb_hack::go_to_lower;
+use tidb_variable::user_vars::UserVarsReader;
 
 use crate::{DriverError, StmtOutput};
 
@@ -53,9 +51,7 @@ pub(crate) fn truncated_sample_text(query: &str) -> bool {
 }
 
 /// Go `SQLBindExec`.
-pub trait SqlBindExec:
-    crate::show::exec::ShowExec
-{
+pub trait SqlBindExec: crate::show::exec::ShowExec {
     /// Go `GlobalBindingHandle`'s storage write: one operation in an
     /// independent internal transaction.
     fn with_global_binding_storage(
@@ -94,7 +90,8 @@ pub trait SqlBindExec:
         let digest = match &set.target {
             tidb_ast::SetBindingTarget::Statement(target) => {
                 let current_db = self.session_vars().current_db.clone();
-                let (_, digest) = binding::normalize_stmt_for_binding(target.origin.as_ref(), &current_db);
+                let (_, digest) =
+                    binding::normalize_stmt_for_binding(target.origin.as_ref(), &current_db);
                 digest
             }
             tidb_ast::SetBindingTarget::SqlDigest(digest) => digest.clone(),
@@ -109,7 +106,9 @@ pub trait SqlBindExec:
         })?;
         if changed == 0 {
             // Go wraps `errors.NewNoStackError(...)` as an ordinary 1105.
-            self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105,
+            self.append_sql_warning(tidb_context::SqlWarn::with_code(
+                tidb_context::WarningLevel::Warning,
+                1105,
                 "There are no bindings can be set the status. Please check the SQL text".to_owned(),
             ));
         }
@@ -194,7 +193,10 @@ pub trait SqlBindExec:
         };
         if create.scope == BindingScope::Global {
             self.with_global_binding_storage(&mut |storage| {
-                tidb_bindinfo::binding_operator::create_binding(storage, std::slice::from_ref(&binding))?;
+                tidb_bindinfo::binding_operator::create_binding(
+                    storage,
+                    std::slice::from_ref(&binding),
+                )?;
                 Ok(0)
             })?;
         } else {
@@ -293,7 +295,11 @@ pub trait SqlBindExec:
                       query_sample_text, charset, collation, plan_hint, plan_digest";
         let literal = plan_digest.replace('\\', "\\\\").replace('\'', "\\'");
         // Go reads this node's tables under `intest.InTest`.
-        let prefix = if tidb_intest::in_test() { "" } else { "cluster_" };
+        let prefix = if tidb_intest::in_test() {
+            ""
+        } else {
+            "cluster_"
+        };
         let sql = format!(
             "select {fields} from information_schema.{prefix}tidb_statements_stats \
              where plan_digest = '{literal}' union distinct \
@@ -318,7 +324,8 @@ pub trait SqlBindExec:
                 let mut query = text(5);
                 // A prepared statement's sample carries its arguments.
                 let prepared = row.get(4).is_some_and(|value| {
-                    tidb_datatype::datum_text::sysvar_datum_text(value).is_some_and(|flag| flag == "1")
+                    tidb_datatype::datum_text::sysvar_datum_text(value)
+                        .is_some_and(|flag| flag == "1")
                 });
                 if prepared {
                     if let Some(index) = query.rfind("[arguments:") {
@@ -335,13 +342,24 @@ pub trait SqlBindExec:
     /// `plan_digest` with its plan's hints (`GenerateBindingSQL`), which
     /// `EXPLAIN '<plan digest>'` explains.
     fn hinted_stmt_through_plan_digest(&mut self, plan_digest: &str) -> Result<Stmt, DriverError> {
-        let (schema, query, plan_hint) = match self.fetch_record_from_statement_summary(plan_digest)? {
-            Some((schema, query, plan_hint, _, _)) if !query.is_empty() => (schema, query, plan_hint),
-            _ => return Err(plain_error(&format!("can't find any plans for '{plan_digest}'"))),
-        };
-        let origin = tidb_parser::parse(&query)
-            .map_err(|_| plain_error(&format!("failed to parse SQL for Plan Digest: {plan_digest}")))?;
-        let hinted_sql = tidb_bindinfo::binding_utils::generate_binding_sql(&origin, &plan_hint, &schema);
+        let (schema, query, plan_hint) =
+            match self.fetch_record_from_statement_summary(plan_digest)? {
+                Some((schema, query, plan_hint, _, _)) if !query.is_empty() => {
+                    (schema, query, plan_hint)
+                }
+                _ => {
+                    return Err(plain_error(&format!(
+                        "can't find any plans for '{plan_digest}'"
+                    )))
+                }
+            };
+        let origin = tidb_parser::parse(&query).map_err(|_| {
+            plain_error(&format!(
+                "failed to parse SQL for Plan Digest: {plan_digest}"
+            ))
+        })?;
+        let hinted_sql =
+            tidb_bindinfo::binding_utils::generate_binding_sql(&origin, &plan_hint, &schema);
         tidb_parser::parse(&hinted_sql)
             .map_err(|error| plain_error(&error.compatibility_message(&hinted_sql)))
     }
@@ -372,13 +390,16 @@ pub trait SqlBindExec:
         let origin = parse_one_stmt(&query, plan_digest)?;
         let (complete, reason) =
             tidb_hint::check_binding_from_history_complete(&origin, &plan_hint);
-        let bind_sql = tidb_bindinfo::binding_utils::generate_binding_sql(&origin, &plan_hint, &schema);
+        let bind_sql =
+            tidb_bindinfo::binding_utils::generate_binding_sql(&origin, &plan_hint, &schema);
         let hinted = parse_one_stmt(&bind_sql, plan_digest)?;
         let bind_sql = binding::restore_with_default_db(&hinted, &schema);
         let db = binding::get_default_db(&origin, &schema);
         let (original_sql, sql_digest) = binding::normalize_stmt_for_binding(&origin, &schema);
         if !handled_sql_digests.insert(sql_digest.clone()) {
-            self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105,
+            self.append_sql_warning(tidb_context::SqlWarn::with_code(
+                tidb_context::WarningLevel::Warning,
+                1105,
                 format!(
                     "{plan_digest} is ignored because it corresponds to the same SQL digest as \
                      another Plan Digest"
@@ -387,7 +408,9 @@ pub trait SqlBindExec:
             return Ok(None);
         }
         if !complete {
-            self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105,
+            self.append_sql_warning(tidb_context::SqlWarn::with_code(
+                tidb_context::WarningLevel::Warning,
+                1105,
                 format!("{reason}. Plan Digest: {plan_digest}"),
             ));
         }
@@ -463,10 +486,7 @@ pub trait SqlBindExec:
     /// NOT an error (measured on real TiDB: `DROP SESSION BINDING FOR <sql>`
     /// with no such binding answers OK), so the affected count is the only
     /// thing that distinguishes the two outcomes.
-    fn drop_binding_stmt(
-        &mut self,
-        drop: &DropBindingStmt,
-    ) -> Result<StmtOutput, DriverError> {
+    fn drop_binding_stmt(&mut self, drop: &DropBindingStmt) -> Result<StmtOutput, DriverError> {
         let digests: Vec<String> = match &drop.target {
             DropBindingTarget::Statement(target) => {
                 // Go `preprocessor` reaches `checkBindGrammar` for a
@@ -479,7 +499,8 @@ pub trait SqlBindExec:
                     self.refuse_binding_on_temporary_table(target.origin.as_ref())?;
                 }
                 let current_db = self.session_vars().current_db.clone();
-                let (_, digest) = binding::normalize_stmt_for_binding(target.origin.as_ref(), &current_db);
+                let (_, digest) =
+                    binding::normalize_stmt_for_binding(target.origin.as_ref(), &current_db);
                 vec![digest]
             }
             DropBindingTarget::SqlDigests(values) => values

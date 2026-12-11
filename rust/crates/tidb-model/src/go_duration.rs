@@ -115,7 +115,10 @@ pub fn format_explain_duration(ns: i64) -> String {
 
 /// Appends the same pruned duration as [`format_explain_duration`].
 pub fn append_explain_duration(output: &mut String, ns: i64) {
-    output.push_str(format_duration_into(prune_explain_duration(ns), &mut [0; 32]));
+    output.push_str(format_duration_into(
+        prune_explain_duration(ns),
+        &mut [0; 32],
+    ));
 }
 
 #[expect(
@@ -173,10 +176,7 @@ mod tests {
 
     #[test]
     fn pruned_duration_wraps_like_go_at_the_signed_limit() {
-        assert_eq!(
-            format_go_duration(i64::MIN),
-            "-2562047h47m16.854775808s"
-        );
+        assert_eq!(format_go_duration(i64::MIN), "-2562047h47m16.854775808s");
         let mut output = String::from("time:");
         append_explain_duration(&mut output, i64::MAX);
         assert_eq!(output, "time:-2562047h47m16.809551616s");

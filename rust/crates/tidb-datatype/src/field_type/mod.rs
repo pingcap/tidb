@@ -11,7 +11,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/types/field_type.go`: the functions over `parser/types.FieldType`
 //! (`type FieldType = types.FieldType`), and the collator its collation
 //! names (Go `collate.GetCollator(ft.GetCollate())`).

@@ -37,16 +37,29 @@ fn test_union_issue() {
     // Issue26532
     tk.must_query("select greatest(cast(\"2020-01-01 01:01:01\" as datetime), cast(\"2019-01-01 01:01:01\" as datetime) )union select null;").sort().check(["2020-01-01 01:01:01", "<nil>"]);
     tk.must_query("select least(cast(\"2020-01-01 01:01:01\" as datetime), cast(\"2019-01-01 01:01:01\" as datetime) )union select null;").sort().check(["2019-01-01 01:01:01", "<nil>"]);
-    tk.must_query("select greatest(\"2020-01-01 01:01:01\" ,\"2019-01-01 01:01:01\" )union select null;").sort().check(["2020-01-01 01:01:01", "<nil>"]);
-    tk.must_query("select least(\"2020-01-01 01:01:01\" , \"2019-01-01 01:01:01\" )union select null;").sort().check(["2019-01-01 01:01:01", "<nil>"]);
+    tk.must_query(
+        "select greatest(\"2020-01-01 01:01:01\" ,\"2019-01-01 01:01:01\" )union select null;",
+    )
+    .sort()
+    .check(["2020-01-01 01:01:01", "<nil>"]);
+    tk.must_query(
+        "select least(\"2020-01-01 01:01:01\" , \"2019-01-01 01:01:01\" )union select null;",
+    )
+    .sort()
+    .check(["2019-01-01 01:01:01", "<nil>"]);
     // Issue30971
     tk.must_exec("drop table if exists t1, t2");
     tk.must_exec("create table t1 (id int);");
     tk.must_exec("create table t2 (id int, c int);");
     // Issue56587
-    tk.must_query("select quote(cast('abc' as char)) union all select '1'").sort().check(["'abc'", "1"]);
-    tk.must_query(r#"select elt(2, "1", cast('abc' as char)) union all select "12" where false"#).check(["abc"]);
-    tk.must_query(r#"select hex(cast('1' as char)) union all select '1'"#).sort().check(["1", "31"]);
+    tk.must_query("select quote(cast('abc' as char)) union all select '1'")
+        .sort()
+        .check(["'abc'", "1"]);
+    tk.must_query(r#"select elt(2, "1", cast('abc' as char)) union all select "12" where false"#)
+        .check(["abc"]);
+    tk.must_query(r#"select hex(cast('1' as char)) union all select '1'"#)
+        .sort()
+        .check(["1", "31"]);
     // Fix a bug that the column length field returned to client is
     // incorrect using MySQL prepare protocol.
     for (sql, fields) in [
@@ -57,7 +70,11 @@ fn test_union_issue() {
         ("insert into t1 values (?)", 0),
         ("update t1 set id = ?", 0),
     ] {
-        let prepared = tk.session().node_conn().prepare_general(sql).expect("prepare");
+        let prepared = tk
+            .session()
+            .node_conn()
+            .prepare_general(sql)
+            .expect("prepare");
         assert_eq!(prepared.result_fields().len(), fields, "{sql}");
     }
     // 31530
@@ -87,7 +104,8 @@ fn test_issue50393() {
     tk.must_exec("create table t2 (a blob)");
     tk.must_exec("insert into t1 values (0xC2A0)");
     tk.must_exec("insert into t2 values (0xC2)");
-    tk.must_query("select count(*) from t1,t2 where t1.a like concat(\"%\",t2.a,\"%\")").check(["1"]);
+    tk.must_query("select count(*) from t1,t2 where t1.a like concat(\"%\",t2.a,\"%\")")
+        .check(["1"]);
 }
 
 /// Go `TestIssue52978`.
@@ -98,7 +116,8 @@ fn test_issue52978() {
     tk.must_exec("drop table if exists t");
     tk.must_exec("create table t (a int)");
     tk.must_exec("insert into t values (-1790816583),(2049821819), (-1366665321), (536581933), (-1613686445)");
-    tk.must_query("select min(truncate(cast(-26340 as double), ref_11.a)) as c3 from t as ref_11;").check(["-26340"]);
+    tk.must_query("select min(truncate(cast(-26340 as double), ref_11.a)) as c3 from t as ref_11;")
+        .check(["-26340"]);
     tk.must_exec("drop table if exists t");
 }
 
@@ -174,9 +193,14 @@ fn test_issue30289() {
     tk.must_exec("drop table if exists t");
     tk.must_exec("create table t(a int)");
     let _fp = tidb_failpoint::enable_for_test(fp_name, "return(true)");
-    for hash_join_v2 in ["set tidb_hash_join_version = legacy", "set tidb_hash_join_version = optimized"] {
+    for hash_join_v2 in [
+        "set tidb_hash_join_version = legacy",
+        "set tidb_hash_join_version = optimized",
+    ] {
         tk.must_exec(hash_join_v2);
-        let err = tk.exec_to_err("select /*+ hash_join(t1) */ * from t t1 join t t2 on t1.a=t2.a").expect("an error");
+        let err = tk
+            .exec_to_err("select /*+ hash_join(t1) */ * from t t1 join t t2 on t1.a=t2.a")
+            .expect("an error");
         assert_eq!(err.message, "issue30289 build return error");
     }
 }
@@ -190,9 +214,14 @@ fn test_issue51998() {
     tk.must_exec("drop table if exists t");
     tk.must_exec("create table t(a int)");
     let _fp = tidb_failpoint::enable_for_test(fp_name, "return(true)");
-    for hash_join_v2 in ["set tidb_hash_join_version = legacy", "set tidb_hash_join_version = optimized"] {
+    for hash_join_v2 in [
+        "set tidb_hash_join_version = legacy",
+        "set tidb_hash_join_version = optimized",
+    ] {
         tk.must_exec(hash_join_v2);
-        let err = tk.exec_to_err("select /*+ hash_join(t1) */ * from t t1 join t t2 on t1.a=t2.a").expect("an error");
+        let err = tk
+            .exec_to_err("select /*+ hash_join(t1) */ * from t t1 join t t2 on t1.a=t2.a")
+            .expect("an error");
         assert_eq!(err.message, "issue51998 build return error");
     }
 }
@@ -208,8 +237,10 @@ fn test_fix_31038() {
     tk.must_exec("drop table if exists t123");
     tk.must_exec("create table t123 (id int);");
     {
-        let _disabled =
-            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/disable-collect-execution", "return(true)");
+        let _disabled = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/store/copr/disable-collect-execution",
+            "return(true)",
+        );
         tk.must_query("select * from t123;");
     }
     tk.must_exec("set @@tidb_enable_collect_execution_info=1");

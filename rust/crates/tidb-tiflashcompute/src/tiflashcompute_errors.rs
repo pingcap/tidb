@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `util/tiflashcompute.errTopoFetcher` (`pkg/util/tiflashcompute/topo_fetcher.go:50`).
 pub static ERR_TOPO_FETCHER: LazyLock<TerrorError> =

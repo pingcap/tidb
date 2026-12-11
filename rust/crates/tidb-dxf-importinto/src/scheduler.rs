@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tidb_br::utils::register::{RegisterEtcd, RegisterTaskType, TaskRegister};
-use tidb_ingestor_ingestctrl::tikv_mode::{new_tikv_mode_switcher, TikvModeSwitcher, DEFAULT_SWITCH_TIKV_MODE_INTERVAL};
+use tidb_ingestor_ingestctrl::tikv_mode::{
+    new_tikv_mode_switcher, TikvModeSwitcher, DEFAULT_SWITCH_TIKV_MODE_INTERVAL,
+};
 
 use tidb_dxf::*;
 use tidb_dxf_scheduler::{BaseScheduler, Scheduler};
@@ -62,7 +64,10 @@ impl TaskInfo {
     /// Go `taskInfo.register`: refreshes the registration every
     /// `refreshTaskTTLInterval`; a failure is only logged.
     fn register(&mut self, logger: &tidb_logutil::Logger) {
-        if self.last_register_time.is_some_and(|t| t.elapsed() < REFRESH_TASK_TTL_INTERVAL) {
+        if self
+            .last_register_time
+            .is_some_and(|t| t.elapsed() < REFRESH_TASK_TTL_INTERVAL)
+        {
             return;
         }
         if self.task_register.is_none() {
@@ -78,7 +83,10 @@ impl TaskInfo {
                 &self.task_id.to_string(),
             ));
         }
-        let register = self.task_register.as_mut().expect("the register is set above");
+        let register = self
+            .task_register
+            .as_mut()
+            .expect("the register is set above");
         match register.register_task_once() {
             Ok(()) => logger.info("register task to pd or refresh lease success", &[]),
             Err(e) => logger.warn("register task failed", &[str_field("error", e)]),
@@ -171,11 +179,18 @@ fn with_retry(
                 })
             };
             let task_manager = sch.get_task_mgr_for_accessing_import_job();
-            let result = if new_txn { task_manager.with_new_txn(ctx, &mut run) } else { task_manager.with_new_session(&mut run) };
+            let result = if new_txn {
+                task_manager.with_new_txn(ctx, &mut run)
+            } else {
+                task_manager.with_new_session(&mut run)
+            };
             (true, result)
         },
     );
-    result.map_err(|e| last.take().unwrap_or_else(|| Arc::new(std::io::Error::other(e.to_string()))))
+    result.map_err(|e| {
+        last.take()
+            .unwrap_or_else(|| Arc::new(std::io::Error::other(e.to_string())))
+    })
 }
 
 /// Go `writePreparedChunkMap`: the chunk map to the sort store, so the task
@@ -211,17 +226,23 @@ impl ImportScheduler {
     fn update_current_task(&self, task: &Task) {
         if self.curr_task_id.swap(task.base.id, Ordering::SeqCst) != task.base.id {
             if let Ok(meta) = TaskMeta::from_json(&task.meta) {
-                self.disable_tikv_import_mode
-                    .store(meta.plan.disable_tikv_import_mode || meta.plan.is_raft_kv2, Ordering::SeqCst);
+                self.disable_tikv_import_mode.store(
+                    meta.plan.disable_tikv_import_mode || meta.plan.is_raft_kv2,
+                    Ordering::SeqCst,
+                );
             }
         }
     }
 
     /// The mode switcher over the store's import client.
     fn tikv_mode_switcher(&self) -> Option<impl TikvModeSwitcher> {
-        let client = crate::import_store().ok().and_then(|s| s.import_client().ok());
+        let client = crate::import_store()
+            .ok()
+            .and_then(|s| s.import_client().ok());
         if client.is_none() {
-            self.base.get_logger().warn("get tikv mode switcher failed", &[]);
+            self.base
+                .get_logger()
+                .warn("get tikv mode switcher failed", &[]);
         }
         client.map(new_tikv_mode_switcher)
     }
@@ -231,10 +252,14 @@ impl ImportScheduler {
     /// time out), refreshed every `DefaultSwitchTiKVModeInterval`.
     fn switch_tikv_mode(&self, ctx: &Context, task: &Task) {
         self.update_current_task(task);
-        if self.disable_tikv_import_mode.load(Ordering::SeqCst) || !Self::is_importing_2_tikv(task) {
+        if self.disable_tikv_import_mode.load(Ordering::SeqCst) || !Self::is_importing_2_tikv(task)
+        {
             return;
         }
-        let due = || lock(&self.last_switch_time).is_none_or(|t| t.elapsed() >= DEFAULT_SWITCH_TIKV_MODE_INTERVAL);
+        let due = || {
+            lock(&self.last_switch_time)
+                .is_none_or(|t| t.elapsed() >= DEFAULT_SWITCH_TIKV_MODE_INTERVAL)
+        };
         if !due() {
             return;
         }
@@ -242,7 +267,9 @@ impl ImportScheduler {
         if !due() {
             return;
         }
-        let Some(switcher) = self.tikv_mode_switcher() else { return };
+        let Some(switcher) = self.tikv_mode_switcher() else {
+            return;
+        };
         switcher.to_import_mode(ctx, &[]);
         *lock(&self.last_switch_time) = Some(Instant::now());
     }
@@ -254,7 +281,9 @@ impl ImportScheduler {
             return;
         }
         let _guard = lock(&self.mu);
-        let Some(switcher) = self.tikv_mode_switcher() else { return };
+        let Some(switcher) = self.tikv_mode_switcher() else {
+            return;
+        };
         switcher.to_normal_mode(ctx, &[]);
         // Clear it, so the next task can switch TiKV mode again.
         *lock(&self.last_switch_time) = None;
@@ -280,23 +309,38 @@ impl ImportScheduler {
     }
 
     fn global_sort(&self) -> bool {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0
     }
 
     fn source_step(&self) -> Step {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .1
     }
 
     /// Go `getTaskMgrForAccessingImportJob`: the import job is stored in the
     /// task's keyspace, so a scheduler running for a user keyspace (from the
     /// SYSTEM keyspace) reaches it through the task runtime's sessions.
     fn get_task_mgr_for_accessing_import_job(&self) -> &dyn SessionExecutor {
-        let task_ks_task_mgr = self.task_ks_task_mgr.get_or_init(|| match &self.base.param.task_runtime {
-            Some(runtime) if tidb_kv::is_user_keyspace(crate::job::kernel_type(), &runtime.store_keyspace()) => {
-                Some(Arc::new(tidb_dxf_storage::TaskManager::new(runtime.sys_session_pool())))
-            }
-            _ => None,
-        });
+        let task_ks_task_mgr =
+            self.task_ks_task_mgr
+                .get_or_init(|| match &self.base.param.task_runtime {
+                    Some(runtime)
+                        if tidb_kv::is_user_keyspace(
+                            crate::job::kernel_type(),
+                            &runtime.store_keyspace(),
+                        ) =>
+                    {
+                        Some(Arc::new(tidb_dxf_storage::TaskManager::new(
+                            runtime.sys_session_pool(),
+                        )))
+                    }
+                    _ => None,
+                });
         match task_ks_task_mgr {
             Some(task_manager) => task_manager.as_ref(),
             None => &self.base,
@@ -305,11 +349,18 @@ impl ImportScheduler {
 
     /// Go `startJob`.
     fn start_job(&self, ctx: &Context, meta: &TaskMeta, step: &str) -> Result<(), Error> {
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/importinto/syncBeforeJobStarted", &mut meta.job_id.clone());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/dxf/importinto/syncBeforeJobStarted",
+            &mut meta.job_id.clone(),
+        );
         let result = with_retry(self, ctx, false, &mut |se| {
-            importer_job::start_job(ctx, se.sql_executor().as_ref(), meta.job_id, step).map_err(crate::driver)
+            importer_job::start_job(ctx, se.sql_executor().as_ref(), meta.job_id, step)
+                .map_err(crate::driver)
         });
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/importinto/syncAfterJobStarted", &mut ());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/dxf/importinto/syncAfterJobStarted",
+            &mut (),
+        );
         result
     }
 
@@ -329,57 +380,89 @@ impl ImportScheduler {
             self.base.get_logger(),
             |ctx| {
                 let mut retryable = true;
-                let result = self.get_task_mgr_for_accessing_import_job().with_new_session(&mut |se| {
-                    let job = match importer_job::get_job(ctx, se.sql_executor().as_ref(), meta.job_id, "", true) {
-                        Ok(job) => job,
-                        Err(e) => {
-                            // Only if another client deleted it.
-                            let e = crate::driver(e);
-                            if tidb_exeerrors::ERR_LOAD_DATA_JOB_NOT_FOUND.equal(Some(e.as_ref() as &(dyn std::error::Error + 'static))) {
-                                retryable = false;
+                let result = self
+                    .get_task_mgr_for_accessing_import_job()
+                    .with_new_session(&mut |se| {
+                        let job = match importer_job::get_job(
+                            ctx,
+                            se.sql_executor().as_ref(),
+                            meta.job_id,
+                            "",
+                            true,
+                        ) {
+                            Ok(job) => job,
+                            Err(e) => {
+                                // Only if another client deleted it.
+                                let e = crate::driver(e);
+                                if tidb_exeerrors::ERR_LOAD_DATA_JOB_NOT_FOUND
+                                    .equal(Some(e.as_ref() as &(dyn std::error::Error + 'static)))
+                                {
+                                    retryable = false;
+                                }
+                                last = Some(e.clone());
+                                return Err(storage_err(e));
                             }
+                        };
+                        if job.is_cancelled() {
+                            retryable = false;
+                            let e = plain(format!("import job {} cancelled by user", job.id));
                             last = Some(e.clone());
                             return Err(storage_err(e));
                         }
-                    };
-                    if job.is_cancelled() {
-                        retryable = false;
-                        let e = plain(format!("import job {} cancelled by user", job.id));
-                        last = Some(e.clone());
-                        return Err(storage_err(e));
-                    }
-                    Ok(())
-                });
+                        Ok(())
+                    });
                 (retryable, result)
             },
         );
-        result.map_err(|e| last.take().unwrap_or_else(|| Arc::new(std::io::Error::other(e.to_string()))))
+        result.map_err(|e| {
+            last.take()
+                .unwrap_or_else(|| Arc::new(std::io::Error::other(e.to_string())))
+        })
     }
 
     /// Go `updatePreparedJobInfo`.
-    fn update_prepared_job_info(&self, ctx: &Context, job_id: i64, plan: &tidb_executor_importer::Plan) -> Result<(), Error> {
+    fn update_prepared_job_info(
+        &self,
+        ctx: &Context,
+        job_id: i64,
+        plan: &tidb_executor_importer::Plan,
+    ) -> Result<(), Error> {
         with_retry(self, ctx, false, &mut |se| {
-            importer_job::update_job_prepared_info(ctx, se.sql_executor().as_ref(), job_id, plan.total_file_size, &plan.format)
-                .map_err(crate::driver)
+            importer_job::update_job_prepared_info(
+                ctx,
+                se.sql_executor().as_ref(),
+                job_id,
+                plan.total_file_size,
+                &plan.format,
+            )
+            .map_err(crate::driver)
         })
     }
 
     /// Go `job2Step`.
     fn job_2_step(&self, ctx: &Context, meta: &TaskMeta, step: &str) -> Result<(), Error> {
         with_retry(self, ctx, false, &mut |se| {
-            importer_job::job_2_step(ctx, se.sql_executor().as_ref(), meta.job_id, step).map_err(crate::driver)
+            importer_job::job_2_step(ctx, se.sql_executor().as_ref(), meta.job_id, step)
+                .map_err(crate::driver)
         })
     }
 
     /// Go `checkImportTableEmpty` (`ddl.CheckImportIntoTableIsEmpty`).
     fn check_import_table_empty(&self, _ctx: &Context, meta: &TaskMeta) -> Result<(), Error> {
-        let table = meta.plan.table_info.as_ref().ok_or_else(|| plain("import plan has no table info"))?;
-        let empty = crate::import_store()?.table_is_empty(table).map_err(plain)?;
+        let table = meta
+            .plan
+            .table_info
+            .as_ref()
+            .ok_or_else(|| plain("import plan has no table info"))?;
+        let empty = crate::import_store()?
+            .table_is_empty(table)
+            .map_err(plain)?;
         if empty {
             return Ok(());
         }
         Err(crate::driver(tidb_driver_error::DriverError::from(
-            tidb_exeerrors::ERR_LOAD_DATA_PRE_CHECK_FAILED.fast_gen_by_args(&["target table is not empty".into()]),
+            tidb_exeerrors::ERR_LOAD_DATA_PRE_CHECK_FAILED
+                .fast_gen_by_args(&["target table is not empty".into()]),
         )))
     }
 
@@ -393,18 +476,35 @@ impl ImportScheduler {
             // Go `statsstorage.UpdateStatsMeta` at the transaction's start
             // TS; a failure is only logged.
             let _ = update_stats_meta(ctx, se, table_id, rows);
-            importer_job::finish_job(ctx, se.sql_executor().as_ref(), meta.job_id, Some(&meta.summary))
-                .map_err(crate::driver)
+            importer_job::finish_job(
+                ctx,
+                se.sql_executor().as_ref(),
+                meta.job_id,
+                Some(&meta.summary),
+            )
+            .map_err(crate::driver)
         })
     }
 
     /// Go `failJob`.
-    fn fail_job(&self, ctx: &Context, task: &Task, meta: &TaskMeta, error_msg: &str) -> Result<(), Error> {
+    fn fail_job(
+        &self,
+        ctx: &Context,
+        task: &Task,
+        meta: &TaskMeta,
+        error_msg: &str,
+    ) -> Result<(), Error> {
         self.switch_tikv_2_normal_mode(ctx, task);
         self.unregister_task(task);
         with_retry(self, ctx, false, &mut |se| {
-            importer_job::fail_job(ctx, se.sql_executor().as_ref(), meta.job_id, error_msg, Some(&meta.summary))
-                .map_err(crate::driver)
+            importer_job::fail_job(
+                ctx,
+                se.sql_executor().as_ref(),
+                meta.job_id,
+                error_msg,
+                Some(&meta.summary),
+            )
+            .map_err(crate::driver)
         })
     }
 
@@ -413,7 +513,8 @@ impl ImportScheduler {
         self.switch_tikv_2_normal_mode(ctx, task);
         self.unregister_task(task);
         with_retry(self, ctx, false, &mut |se| {
-            importer_job::cancel_job(ctx, se.sql_executor().as_ref(), meta.job_id).map_err(crate::driver)
+            importer_job::cancel_job(ctx, se.sql_executor().as_ref(), meta.job_id)
+                .map_err(crate::driver)
         })
     }
 
@@ -422,7 +523,9 @@ impl ImportScheduler {
         if tidb_config_kerneltype::is_next_gen() {
             return;
         }
-        let Some(table) = meta.plan.table_info.as_ref() else { return };
+        let Some(table) = meta.plan.table_info.as_ref() else {
+            return;
+        };
         if meta.plan.db_id == 0 || table.id == 0 {
             return;
         }
@@ -441,21 +544,34 @@ impl ImportScheduler {
         if let Err(e) = result {
             self.base.get_logger().warn(
                 "alter table mode to normal failure",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(e.to_string()))],
+                &[tidb_log::Field::new(
+                    "error",
+                    tidb_log::Value::Str(e.to_string()),
+                )],
             );
         }
     }
 }
 
 /// Go `statsstorage.UpdateStatsMeta` of one unlocked table's delta.
-fn update_stats_meta(ctx: &Context, se: &dyn SessionContext, table_id: i64, rows: i64) -> tidb_dxf_storage::Result<()> {
+fn update_stats_meta(
+    ctx: &Context,
+    se: &dyn SessionContext,
+    table_id: i64,
+    rows: i64,
+) -> tidb_dxf_storage::Result<()> {
     let start_ts = tidb_dxf_storage::exec_sql(ctx, se, "select @@tidb_current_ts", &[])?
         .first()
         .and_then(|r| r.first())
         .and_then(|d| d.sql_string().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or_default();
-    tidb_dxf_storage::exec_sql(ctx, se, &format!("select * from mysql.stats_meta where table_id in ({table_id}) for update"), &[])?;
+    tidb_dxf_storage::exec_sql(
+        ctx,
+        se,
+        &format!("select * from mysql.stats_meta where table_id in ({table_id}) for update"),
+        &[],
+    )?;
     let sql = format!(
         "insert into mysql.stats_meta (version, table_id, modify_count, count) values ({start_ts}, {table_id}, {rows}, {rows}) \
          on duplicate key update version = values(version), modify_count = modify_count + values(modify_count), \
@@ -469,8 +585,13 @@ impl Scheduler for ImportScheduler {
         let task = self.base.get_task();
         let meta = TaskMeta::from_json(&task.meta)
             .map_err(|e| plain(format!("unmarshal task meta failed: {e}")))?;
-        *self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            (!meta.plan.cloud_storage_uri.is_empty(), get_step_of_encode(&meta.plan));
+        *self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (
+            !meta.plan.cloud_storage_uri.is_empty(),
+            get_step_of_encode(&meta.plan),
+        );
         self.base.init()
     }
     fn schedule_task(&self) {
@@ -496,7 +617,9 @@ fn update_task_summary(
     p: &LogicalPlan,
 ) -> Result<(), Error> {
     match next_step {
-        IMPORT_STEP_ENCODE_AND_SORT | IMPORT_STEP_IMPORT | IMPORT_STEP_QUERY => meta.summary.encode_summary = p.summary.get(),
+        IMPORT_STEP_ENCODE_AND_SORT | IMPORT_STEP_IMPORT | IMPORT_STEP_QUERY => {
+            meta.summary.encode_summary = p.summary.get()
+        }
         IMPORT_STEP_MERGE_SORT => meta.summary.merge_summary = p.summary.get(),
         IMPORT_STEP_WRITE_AND_INGEST => meta.summary.ingest_summary = p.summary.get(),
         IMPORT_STEP_COLLECT_CONFLICTS => meta.summary.collect_conflicts_summary = p.summary.get(),
@@ -533,8 +656,14 @@ fn update_task_summary(
 
 /// Go `GenerateExecID` of a server info JSON: `ip:port`.
 fn exec_id_of(info: &serde_json::Value) -> String {
-    let ip = info.get("ip").and_then(serde_json::Value::as_str).unwrap_or_default();
-    let port = info.get("listening_port").and_then(serde_json::Value::as_u64).unwrap_or_default();
+    let ip = info
+        .get("ip")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    let port = info
+        .get("listening_port")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default();
     if ip.contains(':') {
         format!("[{ip}]:{port}")
     } else {
@@ -561,7 +690,11 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
         node_cnt: usize,
         next_step: Step,
     ) -> Result<Vec<Vec<u8>>, Error> {
-        let node_cnt = if tidb_config_kerneltype::is_next_gen() { task.base.max_node_count } else { node_cnt as isize };
+        let node_cnt = if tidb_config_kerneltype::is_next_gen() {
+            task.base.max_node_count
+        } else {
+            node_cnt as isize
+        };
         let mut meta = TaskMeta::from_json(&task.meta)?;
         if !tidb_config_kerneltype::is_next_gen() && task.base.step == STEP_INIT {
             self.check_import_table_empty(ctx, &meta)?;
@@ -571,43 +704,71 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
         let mut previous = std::collections::HashMap::new();
         match next_step {
             IMPORT_STEP_IMPORT | IMPORT_STEP_ENCODE_AND_SORT | IMPORT_STEP_QUERY => {
-                let step = if global_sort { importer_job::JOB_STEP_GLOBAL_SORTING } else { importer_job::JOB_STEP_IMPORTING };
+                let step = if global_sort {
+                    importer_job::JOB_STEP_GLOBAL_SORTING
+                } else {
+                    importer_job::JOB_STEP_IMPORTING
+                };
                 self.start_job(ctx, &meta, step)?;
             }
             IMPORT_STEP_MERGE_SORT => {
-                let metas = h.get_previous_subtask_metas(task.base.id, source_step).map_err(|e| Arc::new(e) as Error)?;
+                let metas = h
+                    .get_previous_subtask_metas(task.base.id, source_step)
+                    .map_err(|e| Arc::new(e) as Error)?;
                 previous.insert(source_step, metas);
             }
             IMPORT_STEP_WRITE_AND_INGEST => {
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/importinto/failWhenDispatchWriteIngestSubtask").is_some() {
+                if tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/dxf/importinto/failWhenDispatchWriteIngestSubtask",
+                )
+                .is_some()
+                {
                     return Err(plain("injected error"));
                 }
                 // The merge sort may skip a group, so the encode metas are
                 // needed too.
-                let encoded = h.get_previous_subtask_metas(task.base.id, source_step).map_err(|e| Arc::new(e) as Error)?;
-                let merged =
-                    h.get_previous_subtask_metas(task.base.id, IMPORT_STEP_MERGE_SORT).map_err(|e| Arc::new(e) as Error)?;
+                let encoded = h
+                    .get_previous_subtask_metas(task.base.id, source_step)
+                    .map_err(|e| Arc::new(e) as Error)?;
+                let merged = h
+                    .get_previous_subtask_metas(task.base.id, IMPORT_STEP_MERGE_SORT)
+                    .map_err(|e| Arc::new(e) as Error)?;
                 previous.insert(source_step, encoded);
                 previous.insert(IMPORT_STEP_MERGE_SORT, merged);
                 self.job_2_step(ctx, &meta, importer_job::JOB_STEP_IMPORTING)?;
             }
             IMPORT_STEP_COLLECT_CONFLICTS | IMPORT_STEP_CONFLICT_RESOLUTION => {
-                for step in [source_step, IMPORT_STEP_MERGE_SORT, IMPORT_STEP_WRITE_AND_INGEST] {
-                    let metas = h.get_previous_subtask_metas(task.base.id, step).map_err(|e| Arc::new(e) as Error)?;
+                for step in [
+                    source_step,
+                    IMPORT_STEP_MERGE_SORT,
+                    IMPORT_STEP_WRITE_AND_INGEST,
+                ] {
+                    let metas = h
+                        .get_previous_subtask_metas(task.base.id, step)
+                        .map_err(|e| Arc::new(e) as Error)?;
                     previous.insert(step, metas);
                 }
                 self.job_2_step(ctx, &meta, importer_job::JOB_STEP_RESOLVING_CONFLICTS)?;
             }
             IMPORT_STEP_POST_PROCESS => {
                 self.switch_tikv_2_normal_mode(ctx, task);
-                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/dxf/importinto/clearLastSwitchTime", |_| {
-                    *lock(&self.last_switch_time) = None;
-                });
+                tidb_failpoint::inject(
+                    "github.com/pingcap/tidb/pkg/dxf/importinto/clearLastSwitchTime",
+                    |_| {
+                        *lock(&self.last_switch_time) = None;
+                    },
+                );
                 self.job_2_step(ctx, &meta, importer_job::JOB_STEP_VALIDATING)?;
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/importinto/failWhenDispatchPostProcessSubtask").is_some() {
+                if tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/dxf/importinto/failWhenDispatchPostProcessSubtask",
+                )
+                .is_some()
+                {
                     return Err(plain("injected error after ImportStepImport"));
                 }
-                let metas = h.get_previous_subtask_metas(task.base.id, source_step).map_err(|e| Arc::new(e) as Error)?;
+                let metas = h
+                    .get_previous_subtask_metas(task.base.id, source_step)
+                    .map_err(|e| Arc::new(e) as Error)?;
                 let conflicts = h
                     .get_previous_subtask_metas(task.base.id, IMPORT_STEP_COLLECT_CONFLICTS)
                     .map_err(|e| Arc::new(e) as Error)?;
@@ -628,10 +789,13 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
             ..Default::default()
         };
         let mut logical = LogicalPlan::default();
-        tidb_dxf_planner::LogicalPlan::from_task_meta(&mut logical, &task.meta).map_err(crate::planner::unbox)?;
-        let physical =
-            tidb_dxf_planner::LogicalPlan::to_physical_plan(&logical, &plan_ctx).map_err(crate::planner::unbox)?;
-        let metas = physical.to_subtask_metas(&plan_ctx, next_step).map_err(crate::planner::unbox)?;
+        tidb_dxf_planner::LogicalPlan::from_task_meta(&mut logical, &task.meta)
+            .map_err(crate::planner::unbox)?;
+        let physical = tidb_dxf_planner::LogicalPlan::to_physical_plan(&logical, &plan_ctx)
+            .map_err(crate::planner::unbox)?;
+        let metas = physical
+            .to_subtask_metas(&plan_ctx, next_step)
+            .map_err(crate::planner::unbox)?;
         update_task_summary(h, task, &mut meta, next_step, &logical)?;
         Ok(metas)
     }
@@ -655,7 +819,12 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
     /// Go `GetEligibleInstances`.
     fn get_eligible_instances(&self, _: &Context, task: &Task) -> Result<Vec<String>, Error> {
         let meta = TaskMeta::from_json(&task.meta)?;
-        Ok(meta.eligible_instances.unwrap_or_default().iter().map(exec_id_of).collect())
+        Ok(meta
+            .eligible_instances
+            .unwrap_or_default()
+            .iter()
+            .map(exec_id_of)
+            .collect())
     }
 
     /// Go `IsRetryableErr`.
@@ -679,7 +848,8 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
     /// Go `OnPrepare`: a next-gen global-sort import lists its files, sizes
     /// its resources and splits its chunks here, after submission.
     fn on_prepare(&self, ctx: &Context, _: &dyn TaskHandle, task: &mut Task) -> Result<(), Error> {
-        let mut meta = TaskMeta::from_json(&task.meta).map_err(|e| plain(format!("unmarshal task meta failed: {e}")))?;
+        let mut meta = TaskMeta::from_json(&task.meta)
+            .map_err(|e| plain(format!("unmarshal task meta failed: {e}")))?;
         self.check_import_job_not_cancelled(ctx, &meta)?;
         self.start_job(ctx, &meta, importer_job::JOB_STEP_PREPARING)?;
         let mut controller = crate::planner::build_controller_for_plan(&meta.plan, &meta.stmt)?;
@@ -688,12 +858,17 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
             controller.init_data_files(ctx).map_err(crate::driver)?;
             controller.check_import_data_size().map_err(crate::driver)?;
             let keyspace = crate::import_store()?.keyspace();
-            controller.cal_resource_params(ctx, &keyspace).map_err(crate::driver)?;
+            controller
+                .cal_resource_params(ctx, &keyspace)
+                .map_err(crate::driver)?;
             self.update_prepared_job_info(ctx, meta.job_id, &controller.plan)?;
             // Go keeps the old behavior here: the CSV-only options are not
             // used for another detected format anyway.
             if is_auto_detecting_format && controller.plan.format != "csv" {
-                controller.plan.check_non_csv_format_options().map_err(crate::driver)?;
+                controller
+                    .plan
+                    .check_non_csv_format_options()
+                    .map_err(crate::driver)?;
             }
             controller.set_execute_node_cnt(controller.plan.max_node_cnt);
             let chunk_map = controller.populate_chunks(ctx).map_err(plain)?;
@@ -706,7 +881,10 @@ impl tidb_dxf_scheduler::Extension for ImportScheduler {
         task.meta = meta.to_json();
         task.base.required_slots = controller.plan.thread_cnt as isize;
         task.base.max_node_count = controller.plan.max_node_cnt as isize;
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/importinto/afterPrepare", task);
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/dxf/importinto/afterPrepare",
+            task,
+        );
         Ok(())
     }
 

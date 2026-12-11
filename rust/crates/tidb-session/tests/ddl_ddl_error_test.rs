@@ -47,7 +47,10 @@ fn test_table_error() {
     }
     // Table exists, so creating table is failed.
     tk.must_exec("create table test.t2(a int)");
-    tk.must_get_err_code("create table test.t2(a int)", tidb_errno::errcode::ErrTableExists);
+    tk.must_get_err_code(
+        "create table test.t2(a int)",
+        tidb_errno::errcode::ErrTableExists,
+    );
 }
 
 /// Go `TestForeignKeyError`.
@@ -95,10 +98,22 @@ fn test_column_error() {
         tk.must_exec_to_err("alter table t drop column aa, drop column ab");
     }
 
-    tk.must_get_err_code("alter table t add column c int after c5", tidb_errno::errcode::ErrBadField);
-    tk.must_get_err_code("alter table t drop column c5", tidb_errno::errcode::ErrCantDropFieldOrKey);
-    tk.must_get_err_code("alter table t add column c int after c5, add column d int", tidb_errno::errcode::ErrBadField);
-    tk.must_get_err_code("alter table t drop column ab, drop column c5", tidb_errno::errcode::ErrCantDropFieldOrKey);
+    tk.must_get_err_code(
+        "alter table t add column c int after c5",
+        tidb_errno::errcode::ErrBadField,
+    );
+    tk.must_get_err_code(
+        "alter table t drop column c5",
+        tidb_errno::errcode::ErrCantDropFieldOrKey,
+    );
+    tk.must_get_err_code(
+        "alter table t add column c int after c5, add column d int",
+        tidb_errno::errcode::ErrBadField,
+    );
+    tk.must_get_err_code(
+        "alter table t drop column ab, drop column c5",
+        tidb_errno::errcode::ErrCantDropFieldOrKey,
+    );
 }
 
 /// Go `TestCreateDatabaseError`: CREATE DATABASE takes no schema ID from

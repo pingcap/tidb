@@ -16,8 +16,8 @@
 
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_driver_error::ExecError;
-use tidb_planner_util::handle_cols::HandleCols;
 use tidb_kv::Handle;
+use tidb_planner_util::handle_cols::HandleCols;
 
 use crate::exec::{ChunkResult, MergeWriterStats, ResultWriter, RowOpType};
 use crate::merge::err;
@@ -50,7 +50,13 @@ pub trait TargetTable {
     ///
     /// # Errors
     /// The write failed.
-    fn update_record(&mut self, handle: &Handle, old_row: &[Datum], new_row: &[Datum], touched: &[bool]) -> Result<(), ExecError>;
+    fn update_record(
+        &mut self,
+        handle: &Handle,
+        old_row: &[Datum],
+        new_row: &[Datum],
+        touched: &[bool],
+    ) -> Result<(), ExecError>;
     /// Go `RemoveRecord(tableCtx, txn, handle, oldRow)`.
     ///
     /// # Errors
@@ -93,7 +99,9 @@ pub(crate) fn build_table_result_writer<'a>(
         return Err(err("target table has no writable columns"));
     }
     if table.public_col_count() != writable_cols.len() {
-        return Err(err("Exec does not support target table with non-public writable columns"));
+        return Err(err(
+            "Exec does not support target table with non-public writable columns",
+        ));
     }
     let mut col_ids = Vec::with_capacity(writable_cols.len());
     // Row buffers and touched flags use writable ordinals as physical column offsets.
@@ -146,15 +154,22 @@ pub(crate) fn build_table_result_writer<'a>(
         }
         let writable_idx = output_to_writable[output_col_id as usize];
         if writable_idx < 0 {
-            return Err(err(format!("agg output col id {output_col_id} does not map to target writable columns")));
+            return Err(err(format!(
+                "agg output col id {output_col_id} does not map to target writable columns"
+            )));
         }
         if !seen_writable[writable_idx as usize] {
             seen_writable[writable_idx as usize] = true;
             agg_writable_ids.push(writable_idx as usize);
         }
     }
-    let writable_field_types: Vec<FieldType> = writable_cols.iter().map(|col| col.field_type.clone()).collect();
-    let non_agg_writable_ids = (0..writable_cols.len()).filter(|&idx| !seen_writable[idx]).collect();
+    let writable_field_types: Vec<FieldType> = writable_cols
+        .iter()
+        .map(|col| col.field_type.clone())
+        .collect();
+    let non_agg_writable_ids = (0..writable_cols.len())
+        .filter(|&idx| !seen_writable[idx])
+        .collect();
     let n = writable_cols.len();
     Ok(TableResultWriter {
         table,
@@ -171,7 +186,11 @@ pub(crate) fn build_table_result_writer<'a>(
 
 impl ResultWriter for TableResultWriter<'_> {
     /// Go `WriteChunk`.
-    fn write_chunk(&mut self, result: &ChunkResult, stats: &mut MergeWriterStats) -> Result<(), ExecError> {
+    fn write_chunk(
+        &mut self,
+        result: &ChunkResult,
+        stats: &mut MergeWriterStats,
+    ) -> Result<(), ExecError> {
         stats.chunks += 1;
         stats.row_ops += result.row_ops.len() as i64;
         if result.row_ops.is_empty() {
@@ -180,7 +199,11 @@ impl ResultWriter for TableResultWriter<'_> {
         self.validate_chunk_result(result)?;
 
         let insert_size_hint_step = self.table.shard_allocate_step().max(1) as usize;
-        let mut insert_remain = result.row_ops.iter().filter(|op| op.tp == RowOpType::Insert).count();
+        let mut insert_remain = result
+            .row_ops
+            .iter()
+            .filter(|op| op.tp == RowOpType::Insert)
+            .count();
         let mut insert_ordinal = 0;
         let zone = self.table.time_zone();
 
@@ -214,7 +237,12 @@ impl ResultWriter for TableResultWriter<'_> {
                         .handle_cols
                         .build_handle(&zone, result.input.get_row(op.row_idx))
                         .map_err(|e| err(format!("{e:?}")))?;
-                    self.table.update_record(&handle, &self.old_row, &self.new_row, &self.touched)?;
+                    self.table.update_record(
+                        &handle,
+                        &self.old_row,
+                        &self.new_row,
+                        &self.touched,
+                    )?;
                 }
                 RowOpType::Delete => {
                     stats.delete_rows += 1;
@@ -246,7 +274,13 @@ impl TableResultWriter<'_> {
             fn add_record(&mut self, _: &[Datum], _: usize) -> Result<(), ExecError> {
                 Ok(())
             }
-            fn update_record(&mut self, _: &Handle, _: &[Datum], _: &[Datum], _: &[bool]) -> Result<(), ExecError> {
+            fn update_record(
+                &mut self,
+                _: &Handle,
+                _: &[Datum],
+                _: &[Datum],
+                _: &[bool],
+            ) -> Result<(), ExecError> {
                 Ok(())
             }
             fn remove_record(&mut self, _: &Handle, _: &[Datum]) -> Result<(), ExecError> {
@@ -265,7 +299,9 @@ impl TableResultWriter<'_> {
         let n = agg_writable_ids.len();
         Self {
             table: Box::new(NoTable),
-            handle_cols: tidb_planner_util::handle_cols::new_int_handle_cols(tidb_expr::column::Column::default()),
+            handle_cols: tidb_planner_util::handle_cols::new_int_handle_cols(
+                tidb_expr::column::Column::default(),
+            ),
             writable_col_ids: Vec::new(),
             writable_field_types: Vec::new(),
             non_agg_writable_ids: Vec::new(),
@@ -304,7 +340,8 @@ impl TableResultWriter<'_> {
                 update_candidate_cnt += 1;
             }
         }
-        if result.update_touched_bitmap.len() != update_candidate_cnt * result.update_touched_stride {
+        if result.update_touched_bitmap.len() != update_candidate_cnt * result.update_touched_stride
+        {
             return Err(err(format!(
                 "update touched bitmap size mismatch, bitmap_len={} expected={}",
                 result.update_touched_bitmap.len(),
@@ -320,7 +357,9 @@ impl TableResultWriter<'_> {
                 )));
             }
             if result.computed_cols[col_id].is_none() {
-                return Err(err(format!("agg computed col {col_id} is nil in chunk result")));
+                return Err(err(format!(
+                    "agg computed col {col_id} is nil in chunk result"
+                )));
             }
         }
         Ok(())
@@ -330,7 +369,11 @@ impl TableResultWriter<'_> {
     fn build_delete_row(&mut self, result: &ChunkResult, row_idx: usize) {
         let row = result.input.get_row(row_idx);
         for (writable_idx, &col_id) in self.writable_col_ids.iter().enumerate() {
-            row.datum_with_buffer(col_id, &self.writable_field_types[writable_idx], &mut self.old_row[writable_idx]);
+            row.datum_with_buffer(
+                col_id,
+                &self.writable_field_types[writable_idx],
+                &mut self.old_row[writable_idx],
+            );
         }
     }
 
@@ -339,12 +382,20 @@ impl TableResultWriter<'_> {
         let row = result.input.get_row(row_idx);
         for &writable_idx in &self.non_agg_writable_ids {
             let col_id = self.writable_col_ids[writable_idx];
-            row.datum_with_buffer(col_id, &self.writable_field_types[writable_idx], &mut self.new_row[writable_idx]);
+            row.datum_with_buffer(
+                col_id,
+                &self.writable_field_types[writable_idx],
+                &mut self.new_row[writable_idx],
+            );
         }
         for &writable_idx in &self.agg_writable_ids {
             let col_id = self.writable_col_ids[writable_idx];
             let computed = result.computed_cols[col_id].as_ref().expect("validated");
-            computed.datum_with_buffer(row_idx, &self.writable_field_types[writable_idx], &mut self.new_row[writable_idx]);
+            computed.datum_with_buffer(
+                row_idx,
+                &self.writable_field_types[writable_idx],
+                &mut self.new_row[writable_idx],
+            );
         }
     }
 
@@ -352,7 +403,11 @@ impl TableResultWriter<'_> {
     fn build_update_rows(&mut self, result: &ChunkResult, row_idx: usize) {
         let row = result.input.get_row(row_idx);
         for (writable_idx, &col_id) in self.writable_col_ids.iter().enumerate() {
-            row.datum_with_buffer(col_id, &self.writable_field_types[writable_idx], &mut self.old_row[writable_idx]);
+            row.datum_with_buffer(
+                col_id,
+                &self.writable_field_types[writable_idx],
+                &mut self.old_row[writable_idx],
+            );
         }
         for &writable_idx in &self.non_agg_writable_ids {
             self.new_row[writable_idx] = self.old_row[writable_idx].clone();
@@ -360,12 +415,21 @@ impl TableResultWriter<'_> {
         for &writable_idx in &self.agg_writable_ids {
             let col_id = self.writable_col_ids[writable_idx];
             let computed = result.computed_cols[col_id].as_ref().expect("validated");
-            computed.datum_with_buffer(row_idx, &self.writable_field_types[writable_idx], &mut self.new_row[writable_idx]);
+            computed.datum_with_buffer(
+                row_idx,
+                &self.writable_field_types[writable_idx],
+                &mut self.new_row[writable_idx],
+            );
         }
     }
 
     /// Go `buildTouchedFromBitmap`.
-    pub(crate) fn build_touched_from_bitmap(&mut self, bitmap: &[u8], stride: usize, update_ordinal: usize) -> bool {
+    pub(crate) fn build_touched_from_bitmap(
+        &mut self,
+        bitmap: &[u8],
+        stride: usize,
+        update_ordinal: usize,
+    ) -> bool {
         self.touched.iter_mut().for_each(|touched| *touched = false);
         if stride == 0 {
             return false;

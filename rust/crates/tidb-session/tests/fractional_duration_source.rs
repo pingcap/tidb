@@ -11,7 +11,10 @@ fn microsecond_fields() {
     let mut session = Session::new();
 
     assert_eq!(
-        try_sql(&mut session, "select time_format('10:20:30.123456', '%H %i %s %f')"),
+        try_sql(
+            &mut session,
+            "select time_format('10:20:30.123456', '%H %i %s %f')"
+        ),
         "s:10 20 30 123456"
     );
 
@@ -20,7 +23,10 @@ fn microsecond_fields() {
     assert!(kept.contains("fsp: 1"), "{kept}");
 
     assert_eq!(
-        try_sql(&mut session, "select extract(microsecond from '10:20:30.123456')"),
+        try_sql(
+            &mut session,
+            "select extract(microsecond from '10:20:30.123456')"
+        ),
         "i:123456"
     );
 }

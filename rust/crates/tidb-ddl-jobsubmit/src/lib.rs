@@ -22,6 +22,8 @@ use tidb_jemalloc as _;
 use std::collections::BTreeSet;
 use std::fmt;
 
+use tidb_goruntime::go_runtime::GoSharedSlice;
+use tidb_kv::transaction::BufferMutation;
 use tidb_meta::{key, value};
 use tidb_metadef::MAX_USER_GLOBAL_ID;
 use tidb_model::ActionType;
@@ -39,8 +41,6 @@ use tidb_model::JobVersion;
 use tidb_model::PartitionInfo;
 use tidb_model::TableInfo;
 use tidb_model::TraceInfo;
-use tidb_goruntime::go_runtime::GoSharedSlice;
-use tidb_kv::transaction::BufferMutation;
 
 use tidb_infoschema::cluster_catalog::MetaSnapshot;
 
@@ -177,14 +177,18 @@ fn truncate_table_args(spec: &JobSpec) -> GoShared<tidb_model::TruncateTableArgs
     }
 }
 
-fn create_materialized_view_log_args(spec: &JobSpec) -> GoShared<tidb_model::CreateMaterializedViewLogArgs> {
+fn create_materialized_view_log_args(
+    spec: &JobSpec,
+) -> GoShared<tidb_model::CreateMaterializedViewLogArgs> {
     match &spec.args {
         JobArgsValue::CreateMaterializedViewLog(Some(args)) => args.clone(),
         _ => panic!("Go JobSpec.Args is not *model.CreateMaterializedViewLogArgs"),
     }
 }
 
-fn create_materialized_view_args(spec: &JobSpec) -> GoShared<tidb_model::CreateMaterializedViewArgs> {
+fn create_materialized_view_args(
+    spec: &JobSpec,
+) -> GoShared<tidb_model::CreateMaterializedViewArgs> {
     match &spec.args {
         JobArgsValue::CreateMaterializedView(Some(args)) => args.clone(),
         _ => panic!("Go JobSpec.Args is not *model.CreateMaterializedViewArgs"),
@@ -192,7 +196,9 @@ fn create_materialized_view_args(spec: &JobSpec) -> GoShared<tidb_model::CreateM
 }
 
 /// The table a materialized view or MV log job creates.
-fn cutover_args(spec: &JobSpec) -> GoShared<tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs> {
+fn cutover_args(
+    spec: &JobSpec,
+) -> GoShared<tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs> {
     match &spec.args {
         JobArgsValue::RefreshMaterializedViewCompleteOutOfPlaceCutover(Some(args)) => args.clone(),
         _ => panic!("job args are not *model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs"),
@@ -201,9 +207,15 @@ fn cutover_args(spec: &JobSpec) -> GoShared<tidb_model::RefreshMaterializedViewC
 
 fn materialized_table(spec: &JobSpec) -> GoShared<TableInfo> {
     if spec.job.type_ == ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG {
-        create_materialized_view_log_args(spec).read().table_info.clone()
+        create_materialized_view_log_args(spec)
+            .read()
+            .table_info
+            .clone()
     } else {
-        create_materialized_view_args(spec).read().table_info.clone()
+        create_materialized_view_args(spec)
+            .read()
+            .table_info
+            .clone()
     }
     .expect("nil TableInfo")
 }
@@ -228,7 +240,8 @@ pub fn get_required_gid_count(specs: &[JobSpec]) -> usize {
                     count += 1;
                 }
             }
-            ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG | ActionType::ACTION_CREATE_MATERIALIZED_VIEW => {
+            ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG
+            | ActionType::ACTION_CREATE_MATERIALIZED_VIEW => {
                 count += table_id_count(&materialized_table(spec).read());
             }
             ActionType::ACTION_CREATE_VIEW
@@ -340,7 +353,8 @@ pub fn assign_g_ids_for_jobs(specs: &mut [JobSpec], ids: &[i64]) {
                     args.write().new_mlog_id = allocator.next();
                 }
             }
-            ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG | ActionType::ACTION_CREATE_MATERIALIZED_VIEW => {
+            ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG
+            | ActionType::ACTION_CREATE_MATERIALIZED_VIEW => {
                 let table = materialized_table(spec);
                 if !spec.id_allocated {
                     allocator.assign_table(&table);
@@ -668,7 +682,6 @@ pub fn prepare_spec_for_submit(
     Ok(())
 }
 
-
 fn string_for_ids(ids: impl IntoIterator<Item = i64>) -> String {
     ids.into_iter()
         .map(|id| id.to_string())
@@ -728,11 +741,12 @@ pub fn job_2_table_ids(spec: &JobSpec) -> String {
         (ActionType::ACTION_TRUNCATE_TABLE, JobArgsValue::TruncateTable(Some(args))) => {
             format!("{},{}", spec.job.table_id, args.read().new_table_id.get())
         }
-        (ActionType::ACTION_CREATE_MATERIALIZED_VIEW, JobArgsValue::CreateMaterializedView(Some(args)))
-            if !args.read().mlog_table_ids.is_empty() =>
-        {
-            string_for_ids(std::iter::once(spec.job.table_id).chain(args.read().mlog_table_ids.iter().copied()))
-        }
+        (
+            ActionType::ACTION_CREATE_MATERIALIZED_VIEW,
+            JobArgsValue::CreateMaterializedView(Some(args)),
+        ) if !args.read().mlog_table_ids.is_empty() => string_for_ids(
+            std::iter::once(spec.job.table_id).chain(args.read().mlog_table_ids.iter().copied()),
+        ),
         (
             ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
             JobArgsValue::RefreshMaterializedViewCompleteOutOfPlaceCutover(Some(args)),
@@ -747,12 +761,21 @@ pub fn job_2_table_ids(spec: &JobSpec) -> String {
             }
             string_for_ids(ids)
         }
-        (ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG, JobArgsValue::CreateMaterializedViewLog(Some(args))) => {
+        (
+            ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG,
+            JobArgsValue::CreateMaterializedViewLog(Some(args)),
+        ) => {
             let base_table_id = args
                 .read()
                 .table_info
                 .as_ref()
-                .and_then(|table| table.read().materialized_view_log.as_ref().map(|log| log.read().base_table_id))
+                .and_then(|table| {
+                    table
+                        .read()
+                        .materialized_view_log
+                        .as_ref()
+                        .map(|log| log.read().base_table_id)
+                })
                 .unwrap_or(0);
             if base_table_id > 0 {
                 string_for_ids([spec.job.table_id, base_table_id])
@@ -828,7 +851,9 @@ pub fn insert_ddl_jobs_2_table(
     execute: &mut dyn FnMut(&str) -> Result<(), tidb_terror::MysqlError>,
     specs: &mut [JobSpec],
 ) -> Result<(), JobSubmitError> {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockAddBatchDDLJobsErr").is_some_and(|val| val.bool()) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockAddBatchDDLJobsErr")
+        .is_some_and(|val| val.bool())
+    {
         return Err(JobSubmitError::Other("mockAddBatchDDLJobsErr".to_owned()));
     }
     if specs.is_empty() {
@@ -1071,9 +1096,11 @@ mod tests {
 
     #[test]
     fn alter_table_mode_noop_and_invalid_match_go() {
-        assert!(build_alter_table_mode_job(0, 0, &target(TableMode::IMPORT, TableMode::IMPORT))
-        .unwrap()
-        .is_none());
+        assert!(
+            build_alter_table_mode_job(0, 0, &target(TableMode::IMPORT, TableMode::IMPORT))
+                .unwrap()
+                .is_none()
+        );
         let error =
             build_alter_table_mode_job(0, 0, &target(TableMode::IMPORT, TableMode::RESTORE))
                 .unwrap_err();
@@ -1250,10 +1277,7 @@ mod tests {
         assert_eq!(table.job.id, 14);
 
         let mut allocated = create_table_spec(2, true);
-        assert_eq!(
-            get_required_gid_count(std::slice::from_ref(&allocated)),
-            1
-        );
+        assert_eq!(get_required_gid_count(std::slice::from_ref(&allocated)), 1);
         assign_g_ids_for_jobs(std::slice::from_mut(&mut allocated), &[15]);
         assert_eq!(allocated.job.table_id, 501);
         assert_eq!(allocated.job.id, 15);
@@ -1392,10 +1416,7 @@ mod tests {
         assert_eq!(table.job.id, 74);
 
         let mut partitions = truncate_spec(ActionType::ACTION_TRUNCATE_TABLE_PARTITION, 2, false);
-        assert_eq!(
-            get_required_gid_count(std::slice::from_ref(&partitions)),
-            3
-        );
+        assert_eq!(get_required_gid_count(std::slice::from_ref(&partitions)), 3);
         assign_g_ids_for_jobs(std::slice::from_mut(&mut partitions), &[81, 82, 83]);
         let args = truncate_table_args(&partitions);
         assert_eq!(args.read().new_table_id.get(), 0);

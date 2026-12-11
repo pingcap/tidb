@@ -18,14 +18,14 @@
 //! compile error until someone gives it a code and a message. TiDB's
 //! executor and the coprocessor (`toPBError`) both answer through it.
 
+use crate::expression_errors as expression;
 use tidb_charset::charset_errors as charset;
 use tidb_datatype::collate_errors as collate;
-use crate::expression_errors as expression;
 use tidb_datatype::types_errors as types;
-use tidb_terror::MysqlError;
-use tidb_mysql::errors::SqlError;
-use tidb_terror::TerrorError;
 use tidb_hack::GoToLower;
+use tidb_mysql::errors::SqlError;
+use tidb_terror::MysqlError;
+use tidb_terror::TerrorError;
 
 use crate::{EvalError, JsonError, SequenceEvalError};
 
@@ -125,8 +125,9 @@ impl ToTerror for JsonError {
             JsonError::InvalidPathArrayCell => {
                 types::ERR_INVALID_JSON_PATH_ARRAY_CELL.gen_with_stack_by_args(&[])
             }
-            JsonError::BadOneOrAllArg { function } => types::ERR_JSON_BAD_ONE_OR_ALL_ARG
-                .gen_with_stack_by_args(&[(*function).into()]),
+            JsonError::BadOneOrAllArg { function } => {
+                types::ERR_JSON_BAD_ONE_OR_ALL_ARG.gen_with_stack_by_args(&[(*function).into()])
+            }
             JsonError::DocumentTooDeep => {
                 types::ERR_JSON_DOCUMENT_TOO_DEEP.gen_with_stack_by_args(&[])
             }

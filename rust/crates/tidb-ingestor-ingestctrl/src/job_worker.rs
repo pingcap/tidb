@@ -1,8 +1,8 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ingestor/ingestctrl/job_worker.go`.
 use crate::{
+    region_job::{get_next_stage_on_ingest_error, JobStage, RegionJob, TiKVWriteResult},
     Error, Result,
-    region_job::{JobStage, RegionJob, TiKVWriteResult, get_next_stage_on_ingest_error},
 };
 use std::time::Duration;
 use tidb_gocontext::Context;
@@ -273,14 +273,12 @@ mod tests {
             assert_eq!(output.len(), if case == 1 || case == 6 { 3 } else { 1 });
             match case {
                 0 | 2 => assert_eq!(output[0].stage, JobStage::Ingested),
-                1 => assert!(
-                    ERR_NO_LEADER.equal(
-                        output[0]
-                            .last_retryable_error
-                            .as_ref()
-                            .map(|e| e as &dyn std::error::Error)
-                    )
-                ),
+                1 => assert!(ERR_NO_LEADER.equal(
+                    output[0]
+                        .last_retryable_error
+                        .as_ref()
+                        .map(|e| e as &dyn std::error::Error)
+                )),
                 3 => {
                     assert_eq!(output[0].stage, JobStage::Wrote);
                     assert!(output[0].last_retryable_error.is_none());
@@ -290,14 +288,12 @@ mod tests {
                     assert_eq!(output[0].stage, JobStage::RegionScanned);
                     assert_eq!(output[0].region.as_ref().unwrap().region.id, 123);
                 }
-                6 => assert!(
-                    ERR_KV_NOT_LEADER.equal(
-                        output[0]
-                            .last_retryable_error
-                            .as_ref()
-                            .map(|e| e as &dyn std::error::Error)
-                    )
-                ),
+                6 => assert!(ERR_KV_NOT_LEADER.equal(
+                    output[0]
+                        .last_retryable_error
+                        .as_ref()
+                        .map(|e| e as &dyn std::error::Error)
+                )),
                 _ => {}
             }
         }
@@ -357,13 +353,11 @@ mod tests {
             let job = jobs.pop().unwrap();
             if rescan {
                 assert_eq!(job.retry_count, 0);
-                assert!(
-                    ERR_KV_NOT_LEADER.equal(
-                        job.last_retryable_error
-                            .as_ref()
-                            .map(|e| e as &dyn std::error::Error)
-                    )
-                );
+                assert!(ERR_KV_NOT_LEADER.equal(
+                    job.last_retryable_error
+                        .as_ref()
+                        .map(|e| e as &dyn std::error::Error)
+                ));
                 worker.handle_task(job, &mut |job| jobs.push(job)).unwrap();
                 assert_eq!(jobs[0].stage, JobStage::Ingested);
             } else {

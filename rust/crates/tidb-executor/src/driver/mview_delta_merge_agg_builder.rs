@@ -22,19 +22,19 @@ use std::sync::Arc;
 use tidb_datatype::{Datum, FieldType, FieldTypeFlags, SessionTimeZone};
 use tidb_driver_error::ExecError;
 use tidb_executor_mviewdeltamergeagg::{
-    Mapping, MinMaxBatchBuildRequest, MinMaxBatchExecBuilder, MinMaxRecomputeExec, MinMaxRecomputeSpec,
-    MinMaxRecomputeStrategy, TargetColumn, TargetTable,
+    Mapping, MinMaxBatchBuildRequest, MinMaxBatchExecBuilder, MinMaxRecomputeExec,
+    MinMaxRecomputeSpec, MinMaxRecomputeStrategy, TargetColumn, TargetTable,
 };
 use tidb_expr::constant::Constant;
 use tidb_expr::expression::Expression;
 use tidb_expression_aggregation::{names, AggFuncDesc, AggFunctionMode, BaseFuncDesc};
 use tidb_planner::mview::{AggKind, BuildResult};
 
-use tidb_planner::common_plans::MViewFullUpdateLookup as FullUpdateLookup;
 use super::DriverError;
 use crate::TableEntry;
 use crate::WithStatementStore as _;
 use tidb_infoschema::SessionExtendedInfoSchema;
+use tidb_planner::common_plans::MViewFullUpdateLookup as FullUpdateLookup;
 
 fn plain(message: impl Into<String>) -> DriverError {
     DriverError::Exec(ExecError::internal(message.into()))
@@ -107,12 +107,18 @@ pub(crate) fn build_mview_delta_merge_agg_mappings(
             let name = mview_delta_merge_agg_func_name(info.kind);
             let arg = mview_delta_merge_agg_arg_expr(info, source_field_types)?;
             let ret_type = match info.kind {
-                AggKind::CountStar | AggKind::Count => FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+                AggKind::CountStar | AggKind::Count => {
+                    FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
+                }
                 _ => source_field_types[delta + info.mv_offset].clone(),
             };
             Ok(Mapping {
                 agg_func: Some(AggFuncDesc {
-                    base: BaseFuncDesc { name: name.to_owned(), args: vec![arg], ret_type },
+                    base: BaseFuncDesc {
+                        name: name.to_owned(),
+                        args: vec![arg],
+                        ret_type,
+                    },
                     mode: AggFunctionMode::Complete,
                     has_distinct: false,
                     order_by_items: Vec::new(),
@@ -143,13 +149,20 @@ fn build_mview_delta_merge_min_max_result_col_by_mview_offset(
             continue;
         }
         if result_col_by_offset.insert(info.mv_offset, None).is_some() {
-            return Err(plain(format!("MViewDeltaMerge has duplicate min/max agg mview offset {}", info.mv_offset)));
+            return Err(plain(format!(
+                "MViewDeltaMerge has duplicate min/max agg mview offset {}",
+                info.mv_offset
+            )));
         }
     }
     if result_col_by_offset.is_empty() {
         return Ok(result_col_by_offset);
     }
-    for (result_col_idx, &mview_offset) in lookup.map_or(&[][..], |lookup| &lookup.output_mv_offsets).iter().enumerate() {
+    for (result_col_idx, &mview_offset) in lookup
+        .map_or(&[][..], |lookup| &lookup.output_mv_offsets)
+        .iter()
+        .enumerate()
+    {
         if mview_offset >= build.mv_column_count {
             return Err(plain(format!(
                 "MViewDeltaMerge full-update output mview offset {mview_offset} at result col {result_col_idx} out of range [0,{})",
@@ -182,9 +195,14 @@ struct MViewDeltaMergeMinMaxBatchExecBuilder {
 }
 
 impl MinMaxBatchExecBuilder for MViewDeltaMergeMinMaxBatchExecBuilder {
-    fn build(&self, req: &MinMaxBatchBuildRequest) -> Result<Box<dyn tidb_executor_internal_exec::Executor>, ExecError> {
+    fn build(
+        &self,
+        req: &MinMaxBatchBuildRequest,
+    ) -> Result<Box<dyn tidb_executor_internal_exec::Executor>, ExecError> {
         if req.lookup_keys.is_empty() {
-            return Err(ExecError::internal("MViewDeltaMerge min/max batch builder requires non-empty lookup keys"));
+            return Err(ExecError::internal(
+                "MViewDeltaMerge min/max batch builder requires non-empty lookup keys",
+            ));
         }
         for (i, key) in req.lookup_keys.iter().enumerate() {
             if key.keys.len() != self.key_cnt {
@@ -195,10 +213,12 @@ impl MinMaxBatchExecBuilder for MViewDeltaMergeMinMaxBatchExecBuilder {
                 )));
             }
         }
-        self.reader.build_executor_for_index_join(tidb_executor_join::index_lookup::IndexJoinProbes {
-            keys: req.lookup_keys.iter().map(|key| key.keys.clone()).collect(),
-            ..Default::default()
-        })
+        self.reader.build_executor_for_index_join(
+            tidb_executor_join::index_lookup::IndexJoinProbes {
+                keys: req.lookup_keys.iter().map(|key| key.keys.clone()).collect(),
+                ..Default::default()
+            },
+        )
     }
 }
 
@@ -213,18 +233,25 @@ pub(crate) fn build_mview_delta_merge_min_max_recompute(
     if agg_mappings.is_empty() {
         return Ok(None);
     }
-    let result_col_by_offset = build_mview_delta_merge_min_max_result_col_by_mview_offset(build, lookup)?;
+    let result_col_by_offset =
+        build_mview_delta_merge_min_max_result_col_by_mview_offset(build, lookup)?;
     if result_col_by_offset.is_empty() {
         return Ok(None);
     }
     let (Some(lookup), Some(reader)) = (lookup, reader) else {
-        return Err(plain("MViewDeltaMerge min/max recompute requires full-update inner source"));
+        return Err(plain(
+            "MViewDeltaMerge min/max recompute requires full-update inner source",
+        ));
     };
     if lookup.inner_column_count() == 0 {
-        return Err(plain("MViewDeltaMerge min/max recompute requires positive full-update inner column count"));
+        return Err(plain(
+            "MViewDeltaMerge min/max recompute requires positive full-update inner column count",
+        ));
     }
     if build.group_key_mv_offsets.is_empty() {
-        return Err(plain("MViewDeltaMerge min/max recompute requires non-empty group key offsets"));
+        return Err(plain(
+            "MViewDeltaMerge min/max recompute requires non-empty group key offsets",
+        ));
     }
     if lookup.key_off2_idx_off().len() != build.group_key_mv_offsets.len() {
         return Err(plain(format!(
@@ -296,7 +323,11 @@ pub(crate) fn build_mview_delta_merge_min_max_recompute(
     }
     Ok(Some(MinMaxRecomputeExec {
         key_input_col_ids,
-        key_result_col_idxes: lookup.key_result_col_idxes.iter().map(|&idx| idx as i64).collect(),
+        key_result_col_idxes: lookup
+            .key_result_col_idxes
+            .iter()
+            .map(|&idx| idx as i64)
+            .collect(),
         batch_builder: Some(Box::new(MViewDeltaMergeMinMaxBatchExecBuilder {
             reader,
             key_cnt: build.group_key_mv_offsets.len(),
@@ -325,13 +356,22 @@ impl<'a> SessionTargetTable<'a> {
         mlog: Option<&'a std::cell::RefCell<tidb_table::tables::mview_log::MLogTable>>,
     ) -> Self {
         let zone = tidb_exprctx::Columns::time_zone(ctx);
-        Self { catalog, database, name, ctx, mlog, zone }
+        Self {
+            catalog,
+            database,
+            name,
+            ctx,
+            mlog,
+            zone,
+        }
     }
 
     fn kv(&mut self) -> Result<&mut tidb_table::tables::TableCommon, ExecError> {
         match self.catalog.get_rows_mut_in(self.database, self.name) {
             Some(TableEntry::Kv(kv)) => Ok(Arc::make_mut(kv)),
-            _ => Err(ExecError::internal("table storage changed during FAST refresh")),
+            _ => Err(ExecError::internal(
+                "table storage changed during FAST refresh",
+            )),
         }
     }
 }
@@ -343,9 +383,15 @@ fn write_error(error: impl std::fmt::Debug) -> ExecError {
 /// The table layer's handle of a `kv.Handle`.
 fn table_handle(handle: &tidb_kv::Handle) -> Result<tidb_table::tables::TableHandle, ExecError> {
     match handle {
-        tidb_kv::Handle::Int(_) => Ok(tidb_table::tables::TableHandle::Int(handle.int_value().expect("an int handle"))),
-        tidb_kv::Handle::Common(common) => Ok(tidb_table::tables::TableHandle::Common(common.encoded().to_vec())),
-        tidb_kv::Handle::Partition(_) => Err(ExecError::internal("MViewDeltaMerge does not write partition handles")),
+        tidb_kv::Handle::Int(_) => Ok(tidb_table::tables::TableHandle::Int(
+            handle.int_value().expect("an int handle"),
+        )),
+        tidb_kv::Handle::Common(common) => Ok(tidb_table::tables::TableHandle::Common(
+            common.encoded().to_vec(),
+        )),
+        tidb_kv::Handle::Partition(_) => Err(ExecError::internal(
+            "MViewDeltaMerge does not write partition handles",
+        )),
     }
 }
 
@@ -378,14 +424,22 @@ impl TargetTable for SessionTargetTable<'_> {
         let ctx = self.ctx;
         self.kv()?
             .with_statement_store(ctx, |table, store| {
-                table.insert_row_with_row_id_checked(store, row, None, reserve_auto_id_hint as u64, ctx, true)
+                table.insert_row_with_row_id_checked(
+                    store,
+                    row,
+                    None,
+                    reserve_auto_id_hint as u64,
+                    ctx,
+                    true,
+                )
             })
             .map_err(write_error)?;
         if let Some(mlog) = self.mlog {
             let mut store = crate::statement_store(ctx);
             let mut mlog = mlog.borrow_mut();
             let had_removed_conflict = mlog.take_removed_conflict();
-            mlog.add_record(&mut *store, row, false, had_removed_conflict, true, ctx).map_err(write_error)?;
+            mlog.add_record(&mut *store, row, false, had_removed_conflict, true, ctx)
+                .map_err(write_error)?;
         }
         Ok(())
     }
@@ -400,26 +454,43 @@ impl TargetTable for SessionTargetTable<'_> {
         let ctx = self.ctx;
         let handle = table_handle(handle)?;
         self.kv()?
-            .with_statement_store(ctx, |table, store| table.update_row_with_old_context(store, &handle, Some(old_row), new_row, ctx))
+            .with_statement_store(ctx, |table, store| {
+                table.update_row_with_old_context(store, &handle, Some(old_row), new_row, ctx)
+            })
             .map_err(write_error)?;
         if let Some(mlog) = self.mlog {
             let mut store = crate::statement_store(ctx);
             mlog.borrow_mut()
-                .update_record(&mut *store, old_row, new_row, &|offset| touched.get(offset).copied().unwrap_or(false), true, ctx)
+                .update_record(
+                    &mut *store,
+                    old_row,
+                    new_row,
+                    &|offset| touched.get(offset).copied().unwrap_or(false),
+                    true,
+                    ctx,
+                )
                 .map_err(write_error)?;
         }
         Ok(())
     }
 
-    fn remove_record(&mut self, handle: &tidb_kv::Handle, old_row: &[Datum]) -> Result<(), ExecError> {
+    fn remove_record(
+        &mut self,
+        handle: &tidb_kv::Handle,
+        old_row: &[Datum],
+    ) -> Result<(), ExecError> {
         let ctx = self.ctx;
         let handle = table_handle(handle)?;
         self.kv()?
-            .with_statement_store(ctx, |table, store| table.delete_row_with_old_context(store, &handle, old_row, ctx))
+            .with_statement_store(ctx, |table, store| {
+                table.delete_row_with_old_context(store, &handle, old_row, ctx)
+            })
             .map_err(write_error)?;
         if let Some(mlog) = self.mlog {
             let mut store = crate::statement_store(ctx);
-            mlog.borrow_mut().remove_record(&mut *store, old_row, ctx).map_err(write_error)?;
+            mlog.borrow_mut()
+                .remove_record(&mut *store, old_row, ctx)
+                .map_err(write_error)?;
         }
         Ok(())
     }

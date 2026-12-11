@@ -25,8 +25,8 @@ use tidb_proto::resource_manager as rmpb;
 use crate::checker::Checker;
 use crate::flusher::BatchFlusher;
 use crate::record::{
-    gen_batch_delete_watch_by_id_stmt, gen_batch_insert_watch_stmt, gen_runaway_queries_stmt, null_time,
-    QuarantineRecord, Record, RecordKey,
+    gen_batch_delete_watch_by_id_stmt, gen_batch_insert_watch_stmt, gen_runaway_queries_stmt,
+    null_time, QuarantineRecord, Record, RecordKey,
 };
 use crate::syncer::{Syncer, WATCH_SYNC_INTERVAL, WATCH_SYNC_OVERLAP};
 use crate::ttlcache::{Cache, EvictionReason};
@@ -72,14 +72,20 @@ struct RecordChannels {
 
 impl RecordChannels {
     fn lock(&self) -> std::sync::MutexGuard<'_, RecordQueues> {
-        self.queues.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Go `rm.staleQuarantineRecord <- record`: blocks while full.
     fn send_stale(&self, record: QuarantineRecord) {
         let mut queues = self.lock();
-        while queues.stale_quarantine_record.len() >= MAX_WATCH_RECORD_CHANNEL_SIZE && !queues.exit {
-            queues = self.writable.wait(queues).unwrap_or_else(std::sync::PoisonError::into_inner);
+        while queues.stale_quarantine_record.len() >= MAX_WATCH_RECORD_CHANNEL_SIZE && !queues.exit
+        {
+            queues = self
+                .writable
+                .wait(queues)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         queues.stale_quarantine_record.push_back(record);
         drop(queues);
@@ -97,7 +103,12 @@ struct ActiveGroups {
 impl ActiveGroups {
     /// Go `loadOrStoreActiveCounter`.
     fn load_or_store_active_counter(&self, name: &str) -> Arc<AtomicI64> {
-        if let Some(counter) = self.groups.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(name) {
+        if let Some(counter) = self
+            .groups
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+        {
             return Arc::clone(counter);
         }
         self.any_registered.store(true, Ordering::Release);
@@ -157,13 +168,19 @@ pub struct ExitSignal {
 impl ExitSignal {
     /// Go `close(exit)`.
     pub fn close(&self) {
-        *self.closed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        *self
+            .closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         self.wake.notify_all();
     }
 
     /// Waits up to `timeout`; whether the channel is closed.
     pub fn wait(&self, timeout: Duration) -> bool {
-        let closed = self.closed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let closed = self
+            .closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (closed, _) = self
             .wake
             .wait_timeout_while(closed, timeout, |closed| !*closed)
@@ -173,7 +190,10 @@ impl ExitSignal {
 
     /// Whether the channel is closed.
     pub fn is_closed(&self) -> bool {
-        *self.closed.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self
+            .closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -195,14 +215,18 @@ impl Manager {
         {
             let active_group = Arc::clone(&active_group);
             watch_list.on_insertion(move |record: &QuarantineRecord| {
-                active_group.load_or_store_active_counter(&record.resource_group_name).fetch_add(1, Ordering::SeqCst);
+                active_group
+                    .load_or_store_active_counter(&record.resource_group_name)
+                    .fetch_add(1, Ordering::SeqCst);
             });
         }
         {
             let active_group = Arc::clone(&active_group);
             let channels = Arc::clone(&channels);
             watch_list.on_eviction(move |_reason: EvictionReason, record: &QuarantineRecord| {
-                active_group.load_or_store_active_counter(&record.resource_group_name).fetch_sub(1, Ordering::SeqCst);
+                active_group
+                    .load_or_store_active_counter(&record.resource_group_name)
+                    .fetch_sub(1, Ordering::SeqCst);
                 if record.id == 0 {
                     return;
                 }
@@ -243,11 +267,14 @@ impl Manager {
         let mut watch_flush_interval = WATCH_RECORD_FLUSH_INTERVAL;
         let mut gc_interval = RUNAWAY_RECORD_GC_INTERVAL;
         let batch_size = flush_threshold();
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/resourcegroup/runaway/FastRunawayGC", |_| {
-            runaway_flush_interval = Duration::from_millis(50);
-            watch_flush_interval = Duration::from_millis(50);
-            gc_interval = Duration::from_millis(200);
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/resourcegroup/runaway/FastRunawayGC",
+            |_| {
+                runaway_flush_interval = Duration::from_millis(50);
+                watch_flush_interval = Duration::from_millis(50);
+                gc_interval = Duration::from_millis(200);
+            },
+        );
         let mut runaway_record_flusher = BatchFlusher::new(
             "runaway-record",
             runaway_flush_interval,
@@ -313,7 +340,9 @@ impl Manager {
                     next_gc += gc_interval;
                 }
                 let manager = Arc::clone(self);
-                std::thread::spawn(move || manager.delete_expired_rows(RUNAWAY_RECORD_EXPIRED_DURATION));
+                std::thread::spawn(move || {
+                    manager.delete_expired_rows(RUNAWAY_RECORD_EXPIRED_DURATION)
+                });
                 continue;
             }
             let deadline = [
@@ -393,7 +422,11 @@ impl Manager {
         exceed_cause: &str,
     ) {
         let now = now.with_timezone(&Utc);
-        let end_time = if ttl.is_zero() { null_time() } else { now + chrono::Duration::from_std(ttl).unwrap_or_default() };
+        let end_time = if ttl.is_zero() {
+            null_time()
+        } else {
+            now + chrono::Duration::from_std(ttl).unwrap_or_default()
+        };
         let record = QuarantineRecord {
             id: 0,
             resource_group_name: resource_group_name.to_owned(),
@@ -422,7 +455,11 @@ impl Manager {
         let key = record.get_record_key();
         // A pre-check: a key is rarely added twice.
         let item = self.get_watch_from_watch_list(&key);
-        let lock = || self.query_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lock = || {
+            self.query_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
         if force {
             let _guard = lock();
             if let Some(item) = item {
@@ -504,7 +541,11 @@ impl Manager {
         convict: &str,
     ) -> Option<(rmpb::RunawayAction, String, String)> {
         let item = self.get_watch_from_watch_list(&format!("{resource_group_name}/{convict}"))?;
-        Some((item.action, item.get_switch_group_name().to_owned(), item.get_exceed_cause().to_owned()))
+        Some((
+            item.action,
+            item.get_switch_group_name().to_owned(),
+            item.get_exceed_cause().to_owned(),
+        ))
     }
 
     /// Go `getActiveWatchCount`.
@@ -526,7 +567,11 @@ impl Manager {
     /// # Errors
     /// Whatever reading the system tables reports.
     pub fn update_new_and_done_watch(&self) -> Result<(), String> {
-        let mut state = self.runaway_syncer.mu.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self
+            .runaway_syncer
+            .mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         if let Some(last) = state.last_sync_time {
             Syncer::sync_interval_observe(now.duration_since(last).as_secs_f64());
@@ -546,7 +591,9 @@ impl Manager {
         if !self.runaway_syncer.check_watch_table_exist() {
             return Ok(());
         }
-        let records = self.runaway_syncer.scan_new_records_in_range(&mut state.new_watch_reader)?;
+        let records = self
+            .runaway_syncer
+            .scan_new_records_in_range(&mut state.new_watch_reader)?;
         for record in records {
             self.add_watch(record);
         }
@@ -561,7 +608,9 @@ impl Manager {
         if !self.runaway_syncer.check_watch_done_table_exist() {
             return Ok(());
         }
-        let done_records = self.runaway_syncer.scan_new_records_in_range(&mut state.deletion_watch_reader)?;
+        let done_records = self
+            .runaway_syncer
+            .scan_new_records_in_range(&mut state.deletion_watch_reader)?;
         for record in done_records {
             self.remove_watch(&record);
         }
@@ -589,9 +638,15 @@ impl Manager {
     /// Go `removeWatch`: removes the item a done-watch row names, when the
     /// cached item is that record.
     fn remove_watch(&self, record: &QuarantineRecord) {
-        let _guard = self.query_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self
+            .query_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = record.get_record_key();
-        if self.get_watch_from_watch_list(&key).is_some_and(|item| item.id == record.id) {
+        if self
+            .get_watch_from_watch_list(&key)
+            .is_some_and(|item| item.id == record.id)
+        {
             self.watch_list.delete(&key);
         }
     }
@@ -606,7 +661,10 @@ impl Manager {
         plan_digest: &str,
         start_time: DateTime<Local>,
     ) -> Option<Arc<Checker>> {
-        let group = match self.resource_group_ctl.get_resource_group(resource_group_name) {
+        let group = match self
+            .resource_group_ctl
+            .get_resource_group(resource_group_name)
+        {
             Ok(Some(group)) => group,
             Ok(None) => {
                 tidb_logutil::bg_logger().warn("cannot setup up runaway checker", &[]);
@@ -624,10 +682,13 @@ impl Manager {
         if plan_digest.is_empty() {
             return None;
         }
-        if group.runaway_settings.is_none() && self.get_active_watch_count(resource_group_name) == 0 {
+        if group.runaway_settings.is_none() && self.get_active_watch_count(resource_group_name) == 0
+        {
             return None;
         }
-        tidb_metrics::server::TIDB_SERVER_QUERY_RUNAWAY_CHECK.with_label_values(&[resource_group_name, "hit", ""]).inc();
+        tidb_metrics::server::TIDB_SERVER_QUERY_RUNAWAY_CHECK
+            .with_label_values(&[resource_group_name, "hit", ""])
+            .inc();
         Some(Arc::new(Checker::new(
             Arc::clone(self),
             resource_group_name,

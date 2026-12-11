@@ -164,46 +164,46 @@
 //!   recursion flag are all there now. The two fields that stay narrowed
 //!   (`ConsumerCount` and `limitLP`) are named in [`cte`]'s own narrowings.
 
+pub mod admin_check;
 pub mod aggregation;
-pub mod analyze;
 #[cfg(test)]
 mod aggregation_tests;
+pub mod analyze;
+pub mod calc_found_rows;
 pub mod catalog;
 pub mod create_view;
-pub mod calc_found_rows;
 pub mod cte;
 pub mod delete_pruning;
 pub mod dml_source;
 mod dml_targets;
-pub mod update_targets;
-mod update_build;
 mod dml_visits;
-pub mod insert;
-pub mod insert_on_duplicate;
-pub mod insert_values;
-pub mod single_update;
-pub mod ordered_list;
-pub mod generated_assignments;
 pub mod expand;
 pub mod field_name;
 pub mod from;
-pub mod admin_check;
+pub mod generated_assignments;
 pub mod handle_col_helper;
+mod import_into;
+pub mod insert;
+pub mod insert_on_duplicate;
+pub mod insert_values;
 pub mod marker;
 pub mod only_full_group_by;
+pub mod ordered_list;
 mod projection_group_check;
+pub mod set;
 pub mod set_opr;
 #[cfg(test)]
 mod set_opr_tests;
-#[cfg(test)]
-mod tests;
-pub mod set;
 mod show;
-pub mod stmt_build;
-mod import_into;
 #[cfg(test)]
 mod show_tests;
+pub mod single_update;
+pub mod stmt_build;
 mod summary_time_range;
+#[cfg(test)]
+mod tests;
+mod update_build;
+pub mod update_targets;
 pub mod visit_info;
 pub mod window;
 #[cfg(test)]
@@ -216,41 +216,40 @@ use tidb_datatype::{
     Datum, FieldName, FieldNameMetadata, FieldType, FieldTypeCode, FieldTypeFlags,
     IdentifierMetadata, SessionTimeZone,
 };
-use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
+use tidb_expression_aggregation::ByItems;
 
-use tidb_expr::expr_util::normal_form::into_cnf_items;
-use tidb_expr::expression::Expression;
 use crate::expression_rewriter::leave::rewrite_expr_resolved;
 use tidb_expr::column_resolver::ColumnResolver;
+use tidb_expr::expr_util::normal_form::into_cnf_items;
+use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_exprctx::EvalError;
 
-use tidb_planner_core_base::ColumnIdAllocator;
 use crate::expression_rewriter::{
-    ClauseCode, CompareOp, ExprRewriterPlanCtx, ExpressionRewriter,
-    RewriteError, RewriterEnv, RewriterHints, RewriterSessionFlags, ScalarSubqueryOutcome,
-    SubQueryCtx,
+    ClauseCode, CompareOp, ExprRewriterPlanCtx, ExpressionRewriter, RewriteError, RewriterEnv,
+    RewriterHints, RewriterSessionFlags, ScalarSubqueryOutcome, SubQueryCtx,
 };
+use tidb_planner_core_base::ColumnIdAllocator;
+use tidb_planner_core_base::{PlanError, PlanIdAllocator};
 use tidb_planner_core_operator_logicalop::data_source::{
-    DataSource, DataSourceIndexHint, DataSourceIndexMergeHint, EXTRA_HANDLE_ID,
-    PREFER_TIFLASH, PREFER_TIKV,
+    DataSource, DataSourceIndexHint, DataSourceIndexMergeHint, EXTRA_HANDLE_ID, PREFER_TIFLASH,
+    PREFER_TIKV,
 };
 use tidb_planner_core_operator_logicalop::limit::LogicalLimit;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
-use tidb_planner_core_rule::flags;
 use tidb_planner_core_operator_logicalop::selection::LogicalSelection;
 use tidb_planner_core_operator_logicalop::sort::LogicalSort;
 use tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual;
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
-use tidb_planner_core_base::{PlanError, PlanIdAllocator};
+use tidb_planner_core_rule::flags;
 
-use tidb_infoschema::table_source::TableSource;
 use handle_col_helper::{HandleColHelper, HandleColMap, HandleCols};
 use marker::{MarkerKind, PlanMarker};
 use only_full_group_by::inner_from_parentheses_and_unary_plus;
+use tidb_infoschema::table_source::TableSource;
 
 /// Go `model.ExtraPhysTblID` (`meta/model/table.go:43`).
 pub const EXTRA_PHYS_TBL_ID: i64 = -3;
@@ -726,7 +725,8 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     pub session_ctx: Option<&'a dyn stmt_build::SessionPlanContext>,
     /// Go `SessionVars.RaiseWarningWhenMPPEnforced`'s sink. `None` raises
     /// nothing, as a builder without a session.
-    pub mpp_warning_sink: Option<&'a dyn tidb_planner_core_operator_physicalop::enforce::MppWarningSink>,
+    pub mpp_warning_sink:
+        Option<&'a dyn tidb_planner_core_operator_physicalop::enforce::MppWarningSink>,
     /// Go `StmtCtx.TiFlashEngineRemovedDueToStrictSQLMode`.
     pub tiflash_engine_removed_due_to_strict_sql_mode: bool,
     /// Go `evalFieldDefaultValue`, installed by the executor. `None` keeps a
@@ -977,8 +977,14 @@ pub(crate) fn update_commit_ts_refs(update: &tidb_ast::UpdateStmt) -> BTreeSet<S
         let mut value = assignment.value.clone();
         aggregation::visit_exprs(&mut value, &mut |node| {
             if let Expr::Column(path) = node {
-                if path.last().is_some_and(|name| tidb_hack::go_to_lower(name.clone()) == EXTRA_COMMIT_TS_NAME) {
-                    let table = if path.len() >= 2 { tidb_hack::go_to_lower(path[path.len() - 2].clone()) } else { String::new() };
+                if path.last().is_some_and(|name| {
+                    tidb_hack::go_to_lower(name.clone()) == EXTRA_COMMIT_TS_NAME
+                }) {
+                    let table = if path.len() >= 2 {
+                        tidb_hack::go_to_lower(path[path.len() - 2].clone())
+                    } else {
+                        String::new()
+                    };
                     refs.insert(table);
                 }
             }
@@ -1142,18 +1148,26 @@ impl tidb_expr::column_resolver::MatchAgainstPlanCtx for PlanScopeResolver<'_> {
 
     fn alternative_logical_plan_fts_like_fallback(&self) -> bool {
         self.alternative_logical_plan_signals()
-            .is_some_and(|signals| signals.fts_like_fallback.load(std::sync::atomic::Ordering::Acquire))
+            .is_some_and(|signals| {
+                signals
+                    .fts_like_fallback
+                    .load(std::sync::atomic::Ordering::Acquire)
+            })
     }
 
     fn mark_predicate_match(&self) {
         if let Some(signals) = self.alternative_logical_plan_signals() {
-            signals.predicate_match.store(true, std::sync::atomic::Ordering::Release);
+            signals
+                .predicate_match
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
     fn mark_non_viable_fts_match(&self) {
         if let Some(signals) = self.alternative_logical_plan_signals() {
-            signals.non_viable_fts_match.store(true, std::sync::atomic::Ordering::Release);
+            signals
+                .non_viable_fts_match
+                .store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -1168,7 +1182,8 @@ impl tidb_expr::column_resolver::MatchAgainstPlanCtx for PlanScopeResolver<'_> {
 /// a parenthesis, an AND, an OR or a NOT (Go `inDirectMatchBooleanContext`).
 fn direct_match_nodes(expr: &Expr, nodes: &mut Vec<*const Expr>) {
     match expr {
-        Expr::Paren(inner) | Expr::Unary(tidb_ast::UnaryOp::Not | tidb_ast::UnaryOp::NotKeyword, inner) => {
+        Expr::Paren(inner)
+        | Expr::Unary(tidb_ast::UnaryOp::Not | tidb_ast::UnaryOp::NotKeyword, inner) => {
             direct_match_nodes(inner, nodes);
         }
         Expr::Binary(tidb_ast::BinaryOp::LogicAnd | tidb_ast::BinaryOp::LogicOr, lhs, rhs) => {
@@ -1377,7 +1392,10 @@ impl<'a> PlanScopeResolver<'a> {
     /// Resolves names through `index` where it covers them (Go
     /// `expressionRewriter.findFieldName`).
     #[must_use]
-    pub const fn with_field_name_index(mut self, index: Option<&'a tidb_expr::FieldNameIndex>) -> Self {
+    pub const fn with_field_name_index(
+        mut self,
+        index: Option<&'a tidb_expr::FieldNameIndex>,
+    ) -> Self {
         self.name_index = index;
         self
     }
@@ -1609,11 +1627,13 @@ impl ColumnResolver for PlanScopeResolver<'_> {
     /// clause reported as the ORDER clause.
     fn unknown_column_error(&self, path: &[String]) -> EvalError {
         if self.over_union_all && path.len() > 1 {
-            return EvalError::Conversion(tidb_plannererrors::ERR_TABLENAME_NOT_ALLOWED_HERE.gen_with_stack_by_args(&[
-                path[path.len() - 2].clone().into(),
-                "SELECT".into(),
-                self.clause_message.into(),
-            ]));
+            return EvalError::Conversion(
+                tidb_plannererrors::ERR_TABLENAME_NOT_ALLOWED_HERE.gen_with_stack_by_args(&[
+                    path[path.len() - 2].clone().into(),
+                    "SELECT".into(),
+                    self.clause_message.into(),
+                ]),
+            );
         }
         let clause = if self.clause_message == ClauseCode::GlobalOrderBy.message() {
             ClauseCode::OrderBy.message()
@@ -1647,7 +1667,9 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         self.warning_context
     }
 
-    fn match_against_plan_ctx(&self) -> Option<&dyn tidb_expr::column_resolver::MatchAgainstPlanCtx> {
+    fn match_against_plan_ctx(
+        &self,
+    ) -> Option<&dyn tidb_expr::column_resolver::MatchAgainstPlanCtx> {
         self.match_against_scope.as_ref().map(|_| self as _)
     }
 
@@ -2119,16 +2141,14 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         if name.names.original_table.original.is_empty() {
             // Go `table.ErrNoDefaultValue.GenWithStackByArgs(name.ColName)`:
             // a column some expression computed has no default.
-            return Err(EvalError::Conversion(
-                tidb_terror::TerrorError::registered(
-                    tidb_terror::TerrorClass::Table,
-                    tidb_terror::TerrorCode::new(1364),
-                    format!(
-                        "Field '{}' doesn't have a default value",
-                        name.names.column.original
-                    ),
+            return Err(EvalError::Conversion(tidb_terror::TerrorError::registered(
+                tidb_terror::TerrorClass::Table,
+                tidb_terror::TerrorCode::new(1364),
+                format!(
+                    "Field '{}' doesn't have a default value",
+                    name.names.column.original
                 ),
-            ));
+            )));
         }
         let database = if name.names.database.original.is_empty() {
             self.source.current_database()
@@ -2194,11 +2214,11 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         let mut handler = tidb_hint::QBHintHandler::build_query(&mut query);
         for warning in handler.take_warnings() {
             self.ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            warning.code,
-            warning.message.clone(),
-            warning.identity,
-        ));
+                tidb_context::WarningLevel::Warning,
+                warning.code,
+                warning.message.clone(),
+                warning.identity,
+            ));
         }
         self.qb_hint_state = Some(handler.new_build_state());
         self.qb_hint_handler = Some(handler);
@@ -2220,11 +2240,11 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             }
             for warning in handler.take_warnings() {
                 self.ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            warning.code,
-            warning.message.clone(),
-            warning.identity,
-        ));
+                    tidb_context::WarningLevel::Warning,
+                    warning.code,
+                    warning.message.clone(),
+                    warning.identity,
+                ));
             }
         }
     }
@@ -2246,39 +2266,39 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             || current_table_hints
                 .iter()
                 .any(|hint| hint.lower_name() == "straight_join");
-        let (parsed_plan_hints, subquery_hint_flags, hint_warnings) =
-            tidb_hint::parse_plan_hints(
-                &current_table_hints,
-                select_offset,
-                self.source.current_database(),
-                self.qb_hint_handler
-                    .as_ref()
-                    .expect("hint handler is initialized at the query root"),
-                straight_join_order,
-                self.sub_query_ctx == SubQueryCtx::In,
-                self.sub_query_ctx == SubQueryCtx::Exists,
-                self.sub_query_ctx == SubQueryCtx::NotHandlingSubquery,
-            );
+        let (parsed_plan_hints, subquery_hint_flags, hint_warnings) = tidb_hint::parse_plan_hints(
+            &current_table_hints,
+            select_offset,
+            self.source.current_database(),
+            self.qb_hint_handler
+                .as_ref()
+                .expect("hint handler is initialized at the query root"),
+            straight_join_order,
+            self.sub_query_ctx == SubQueryCtx::In,
+            self.sub_query_ctx == SubQueryCtx::Exists,
+            self.sub_query_ctx == SubQueryCtx::NotHandlingSubquery,
+        );
         for warning in hint_warnings {
             self.ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            warning.code,
-            warning.message.clone(),
-            warning.identity,
-        ));
+                tidb_context::WarningLevel::Warning,
+                warning.code,
+                warning.message.clone(),
+                warning.identity,
+            ));
         }
         self.sub_query_hint_flags |= subquery_hint_flags;
         // Go resolves conflicting aggregation hints only when the aggregate
         // is physicalized (`LogicalAggregation.ResetHintIfConflicted`).
         let current_hints = RewriterHints::from_plan_hints(&parsed_plan_hints);
         let current_plan_hints = std::sync::Arc::new(std::sync::RwLock::new(parsed_plan_hints));
-        let current_join_hints = std::sync::Arc::new(tidb_planner_util::misc::JoinHints::from_plan_hints(
-            std::sync::Arc::clone(&current_plan_hints),
-            select_offset,
-            self.source.current_database(),
-            self.advanced_join_hint,
-            std::sync::Arc::clone(&self.select_block_as_names),
-        ));
+        let current_join_hints =
+            std::sync::Arc::new(tidb_planner_util::misc::JoinHints::from_plan_hints(
+                std::sync::Arc::clone(&current_plan_hints),
+                select_offset,
+                self.source.current_database(),
+                self.advanced_join_hint,
+                std::sync::Arc::clone(&self.select_block_as_names),
+            ));
         let current_index_merge_hints =
             index_merge_hints_from_plan(&current_plan_hints.read().unwrap());
         let (current_index_hints, current_no_lookup_hints) =
@@ -2433,14 +2453,8 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         let over_union_all = self
             .rewriting_over_union_all
             .replace(matches!(plan, LogicalPlan::UnionAll(_)));
-        let rewritten = self.rewrite_scalar_with_scope(
-            expr,
-            &schema,
-            names,
-            full_schema,
-            full_names,
-            markers,
-        );
+        let rewritten =
+            self.rewrite_scalar_with_scope(expr, &schema, names, full_schema, full_names, markers);
         self.rewriting_over_union_all.set(over_union_all);
         let rewritten = rewritten?;
         check_not_multi_column_row(&rewritten)?;
@@ -2740,7 +2754,8 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             SubqueryKind::Exists => {
                 // Go reads `np.Schema().Columns[0]`, which panics on the
                 // schema-less dual `popExistsSubPlan` leaves.
-                let (Some(column), [id]) = (schema.columns.first(), evaluated.column_ids.as_slice())
+                let (Some(column), [id]) =
+                    (schema.columns.first(), evaluated.column_ids.as_slice())
                 else {
                     return Err(PlanError::internal(format!(
                         "runtime error: index out of range [0] with length {}",
@@ -2817,7 +2832,11 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 };
                 self.connectives.push(matches!(
                     expr,
-                    Expr::Paren(_) | Expr::Binary(tidb_ast::BinaryOp::LogicAnd | tidb_ast::BinaryOp::LogicOr, ..)
+                    Expr::Paren(_)
+                        | Expr::Binary(
+                            tidb_ast::BinaryOp::LogicAnd | tidb_ast::BinaryOp::LogicOr,
+                            ..
+                        )
                 ));
                 // Go's `expressionRewriter` lowers a direct subquery, a
                 // quantified comparison, an IN, and an EXISTS into an Apply or
@@ -3190,7 +3209,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             }
             _ => {
                 dual.base.base.set_schema(plan.schema().cloned());
-                dual.base.base.set_output_names(plan.output_names().to_vec());
+                dual.base
+                    .base
+                    .set_output_names(plan.output_names().to_vec());
             }
         }
         dual
@@ -3335,7 +3356,11 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                         // EXPLAIN, the `ScalarSubQueryExpr`) onto `ctxStack`;
                         // `buildSelection` folds a constant only after every
                         // conjunct is rewritten (`logical_plan_builder.go:1386`).
-                        conditions.push(self.evaluate_subquery(&inner, SubqueryKind::Exists, *not)?);
+                        conditions.push(self.evaluate_subquery(
+                            &inner,
+                            SubqueryKind::Exists,
+                            *not,
+                        )?);
                         Ok((outer, true))
                     }
                 }
@@ -3484,7 +3509,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let context = self.resolve_ctx.read();
                 context.table_name(&table).and_then(|named| {
                     let database = named.db_info.as_ref()?.read().name.lowercase().to_owned();
-                    let table = named.table_info.as_ref()?.read().name.lowercase().to_owned();
+                    let table = named
+                        .table_info
+                        .as_ref()?
+                        .read()
+                        .name
+                        .lowercase()
+                        .to_owned();
                     Some((database, table))
                 })
             };
@@ -3510,29 +3541,54 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             update_targets::collect_tables(right, &mut refs);
         }
         // Each reference with its table (none for a CTE), base name and alias.
-        let resolved: Vec<(Option<tidb_model::GoShared<tidb_model::TableInfo>>, &TableRef)> = refs
+        let resolved: Vec<(
+            Option<tidb_model::GoShared<tidb_model::TableInfo>>,
+            &TableRef,
+        )> = refs
             .into_iter()
-            .map(|table| (self.resolve_ctx.read().table_name(table).and_then(|named| named.table_info.clone()), table))
+            .map(|table| {
+                (
+                    self.resolve_ctx
+                        .read()
+                        .table_name(table)
+                        .and_then(|named| named.table_info.clone()),
+                    table,
+                )
+            })
             .collect();
-        let check = |info: &Option<tidb_model::GoShared<tidb_model::TableInfo>>, name: &str| match info {
-            Some(info) => crate::util::check_mview_updatable(&crate::util::MViewSessionVars::of(self.ctx), &info.read(), name, "SELECT"),
-            None => Ok(()),
-        };
+        let check =
+            |info: &Option<tidb_model::GoShared<tidb_model::TableInfo>>, name: &str| match info {
+                Some(info) => crate::util::check_mview_updatable(
+                    &crate::util::MViewSessionVars::of(self.ctx),
+                    &info.read(),
+                    name,
+                    "SELECT",
+                ),
+                None => Ok(()),
+            };
         let check_all = || {
-            resolved
-                .iter()
-                .try_for_each(|(info, table)| check(info, table.name.last().map_or("", String::as_str)))
+            resolved.iter().try_for_each(|(info, table)| {
+                check(info, table.name.last().map_or("", String::as_str))
+            })
         };
         let of = &select.lock.as_ref().expect("a locking SELECT").of;
         if of.is_empty() {
             return check_all();
         }
-        let base_matches = |table: &TableRef, name: &str| table.name.last().is_some_and(|base| tidb_hack::go_to_lower(base) == name);
+        let base_matches = |table: &TableRef, name: &str| {
+            table
+                .name
+                .last()
+                .is_some_and(|base| tidb_hack::go_to_lower(base) == name)
+        };
         let mut targets = Vec::with_capacity(of.len());
         for target in of {
             let (schema, name) = match target.as_slice() {
                 [name] => (None, tidb_hack::go_to_lower(name)),
-                [schema, name] => (Some(tidb_hack::go_to_lower(schema)), tidb_hack::go_to_lower(name)),
+                [schema, name] => (
+                    Some(tidb_hack::go_to_lower(schema)),
+                    tidb_hack::go_to_lower(name),
+                ),
                 _ => return Ok(()),
             };
             let matched = match &schema {
@@ -3542,20 +3598,38 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         _ => tidb_hack::go_to_lower(self.source.current_database()),
                     };
                     database == *schema
-                        && table.alias.as_deref().map_or_else(|| base_matches(table, &name), |alias| tidb_hack::go_to_lower(alias) == name)
+                        && table.alias.as_deref().map_or_else(
+                            || base_matches(table, &name),
+                            |alias| tidb_hack::go_to_lower(alias) == name,
+                        )
                 }),
                 None => resolved
                     .iter()
-                    .find(|(_, table)| table.alias.as_deref().is_some_and(|alias| tidb_hack::go_to_lower(alias) == name))
-                    .or_else(|| resolved.iter().find(|(_, table)| table.alias.is_none() && base_matches(table, &name)))
-                    .or_else(|| resolved.iter().find(|(_, table)| table.alias.is_some() && base_matches(table, &name))),
+                    .find(|(_, table)| {
+                        table
+                            .alias
+                            .as_deref()
+                            .is_some_and(|alias| tidb_hack::go_to_lower(alias) == name)
+                    })
+                    .or_else(|| {
+                        resolved
+                            .iter()
+                            .find(|(_, table)| table.alias.is_none() && base_matches(table, &name))
+                    })
+                    .or_else(|| {
+                        resolved
+                            .iter()
+                            .find(|(_, table)| table.alias.is_some() && base_matches(table, &name))
+                    }),
             };
             let Some((info, _)) = matched else {
                 return Ok(());
             };
             targets.push((info, target.last().map_or("", String::as_str)));
         }
-        targets.iter().try_for_each(|(info, name)| check(info, name))?;
+        targets
+            .iter()
+            .try_for_each(|(info, name)| check(info, name))?;
         if targets.iter().all(|(info, _)| info.is_none()) {
             return check_all();
         }
@@ -3566,8 +3640,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // Go `preprocessor.Enter`'s TableSource arm.
         if let Some(sample) = &table_ref.sample {
             let refusal = match sample.method {
-                Some(tidb_ast::SampleMethod::Region) => (sample.expr.is_some() || sample.repeatable.is_some())
-                    .then_some("REGIONS sampling does not support sample size or REPEATABLE"),
+                Some(tidb_ast::SampleMethod::Region) => (sample.expr.is_some()
+                    || sample.repeatable.is_some())
+                .then_some("REGIONS sampling does not support sample size or REPEATABLE"),
                 _ => Some("Only supports REGIONS sampling method"),
             };
             if let Some(message) = refusal {
@@ -3628,9 +3703,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // view has no index: an SQL index hint naming one is an error.
             if let Some(index) = table_ref.hints.iter().flat_map(|hint| &hint.indexes).next() {
                 return Err(PlanError::from(
-                    tidb_plannererrors::ERR_KEY_DOES_NOT_EXIST.gen_with_stack_by_args(
-                        &[(index.clone()).into(), (view.view_name.clone()).into()],
-                    ),
+                    tidb_plannererrors::ERR_KEY_DOES_NOT_EXIST.gen_with_stack_by_args(&[
+                        (index.clone()).into(),
+                        (view.view_name.clone()).into(),
+                    ]),
                 ));
             }
             if table_ref.sample.is_some() {
@@ -3709,7 +3785,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if !self.building_view_stack.is_empty() && !self.is_create_view {
             if let Some(info) = &table.table_info {
                 let info = info.read();
-                self.table_mode_check_tables.push((info.name.original().to_owned(), info.mode));
+                self.table_mode_check_tables
+                    .push((info.name.original().to_owned(), info.mode));
             }
         }
         self.append_select_visit(&db_name, &table.table_name());
@@ -3732,10 +3809,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if table.is_memory_table {
             if table_ref.sample.is_some() {
                 return Err(PlanError::from(
-                    tidb_expr::expression_errors::ERR_INVALID_TABLE_SAMPLE
-                        .gen_with_stack_by_args(&[
-                            "Unsupported TABLESAMPLE in virtual tables".into(),
-                        ]),
+                    tidb_expr::expression_errors::ERR_INVALID_TABLE_SAMPLE.gen_with_stack_by_args(
+                        &["Unsupported TABLESAMPLE in virtual tables".into()],
+                    ),
                 ));
             }
             return Ok(self.build_mem_table(&db_name, &table, table_ref.alias.as_deref()));
@@ -3743,7 +3819,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // Go master `buildDataSource`: `CheckMViewReadable` under the
         // table's visible name.
         if let Some(info) = &table.table_info {
-            crate::util::check_mview_readable(&crate::util::MViewSessionVars::of(self.ctx), &info.read(), table_ref.alias.as_deref().unwrap_or(&table_name))?;
+            crate::util::check_mview_readable(
+                &crate::util::MViewSessionVars::of(self.ctx),
+                &info.read(),
+                table_ref.alias.as_deref().unwrap_or(&table_name),
+            )?;
         }
 
         // Go: under dynamic pruning, a partitioned table without global
@@ -3769,11 +3849,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     .any(|name| partition_name_matches(name, partition))
                 {
                     return Err(PlanError::from(
-                        tidb_table::table_errors::ERR_UNKNOWN_PARTITION
-                            .gen_with_stack_by_args(&[
-                                tidb_mysql::to_lowercase(&(partition)).into(),
-                                (&table.table_name()).into(),
-                            ]),
+                        tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[
+                            tidb_mysql::to_lowercase(&(partition)).into(),
+                            (&table.table_name()).into(),
+                        ]),
                     ));
                 }
             }
@@ -3790,14 +3869,19 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `:5102` "Try to substitute generate column only if there is an index
         // on generate column." Go master walks the possible paths, so a
         // hypothetical expression index counts (c09f6278deb).
-        if table.table_indices().iter().chain(&hypo_indexes).any(|index| {
-            index.read().is_public()
-                && index.read().columns.iter_deref().any(|index_column| {
-                    table
-                        .column_at(index_column.read().offset as usize)
-                        .is_some_and(|column| column.read().is_virtual_generated())
-                })
-        }) {
+        if table
+            .table_indices()
+            .iter()
+            .chain(&hypo_indexes)
+            .any(|index| {
+                index.read().is_public()
+                    && index.read().columns.iter_deref().any(|index_column| {
+                        table
+                            .column_at(index_column.read().offset as usize)
+                            .is_some_and(|column| column.read().is_virtual_generated())
+                    })
+            })
+        {
             self.opt_flag |= flags::GC_SUBSTITUTE;
         }
         let as_name = table_ref.alias.clone();
@@ -3887,7 +3971,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 source_column.read().state != tidb_model::SchemaState::PUBLIC,
                 source_column.read().hidden,
             );
-            let mut column = Column::new(self.column_ids.alloc(), source_column.read().field_type.clone());
+            let mut column = Column::new(
+                self.column_ids.alloc(),
+                source_column.read().field_type.clone(),
+            );
             column.id = source_column.read().id;
             // Go `buildDataSource` sets `Column.OrigName` from the PRE-alias
             // `FieldName` (`logical_plan_builder.go:5259`) and
@@ -3936,7 +4023,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     self.rewrite_scalar(&expression, &generated_schema, &names, &no_markers);
                 self.allow_build_cast_array.set(original);
                 let expression = Some(Box::new(expression?));
-                generated_schema.columns[offset].virtual_expr.clone_from(&expression);
+                generated_schema.columns[offset]
+                    .virtual_expr
+                    .clone_from(&expression);
                 schema_columns[offset].virtual_expr = expression;
             }
         }
@@ -4033,7 +4122,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut handle_map = HandleColMap::new();
         handle_map.insert(
             table.table_id(),
-            self.plan_handle_cols(table, &handle_cols, handle_is_int).into_iter().collect(),
+            self.plan_handle_cols(table, &handle_cols, handle_is_int)
+                .into_iter()
+                .collect(),
         );
         self.handle_helper.push_map(handle_map);
 
@@ -4067,7 +4158,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `isPointGetConvertableSchema`.
         let dml_reads_non_public_columns = self.in_update_or_delete_stmt
             && if self.in_delete_stmt {
-                delete_pruning::delete_read_keeps_non_public_column(table, self.delete_prune_has_fk.unwrap_or(false))
+                delete_pruning::delete_read_keeps_non_public_column(
+                    table,
+                    self.delete_prune_has_fk.unwrap_or(false),
+                )
             } else {
                 table
                     .table
@@ -4198,14 +4292,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         data_source.index_merge_hints = kept_index_merge_hints;
         // "remain tikv access path to generate point get acceess path if
         // existed", Go issue 39543.
-        let is_for_update_read_in_explicit_txn = self.is_for_update_read && self.ctx.txn_is_explicit();
+        let is_for_update_read_in_explicit_txn =
+            self.is_for_update_read && self.ctx.txn_is_explicit();
         // "Skip storage engine check for CreateView."
         if !is_for_update_read_in_explicit_txn && !self.can_expand_ast {
             let isolation_read = crate::access_path::IsolationRead {
                 tikv: self.tikv_in_isolation_read,
                 tiflash: self.tiflash_in_isolation_read,
                 value: self.isolation_read_engines_value.clone(),
-                tiflash_engine_removed_due_to_strict_sql_mode: self.tiflash_engine_removed_due_to_strict_sql_mode,
+                tiflash_engine_removed_due_to_strict_sql_mode: self
+                    .tiflash_engine_removed_due_to_strict_sql_mode,
             };
             crate::access_path::filter_path_by_isolation_read(
                 &mut paths,
@@ -4220,10 +4316,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // missing one too."
         if self.ctx.enable_alternative_logical_plans()
             && (is_for_update_read_in_explicit_txn
-                || !paths.iter().any(tidb_planner_util::path::AccessPath::is_tiflash_path))
+                || !paths
+                    .iter()
+                    .any(tidb_planner_util::path::AccessPath::is_tiflash_path))
         {
             if let Some(signals) = self.ctx.alternative_logical_plan_signals() {
-                signals.missing_tiflash_path.store(true, std::sync::atomic::Ordering::Release);
+                signals
+                    .missing_tiflash_path
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
         }
         data_source.public_enumerated_paths = public_paths;
@@ -4231,7 +4331,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         self.set_preferred_store_type(&mut data_source);
         if data_source.prefer_store_type != 0 {
             if let Some(signals) = self.ctx.alternative_logical_plan_signals() {
-                signals.has_store_type_hint.store(true, std::sync::atomic::Ordering::Release);
+                signals
+                    .has_store_type_hint
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
         }
 
@@ -4273,10 +4375,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             self.base(tidb_planner_core_operator_logicalop::LogicalUnionScan::TYPE),
             handle_cols,
         );
-        union_scan
-            .base
-            .base
-            .set_schema(child.schema().cloned());
+        union_scan.base.base.set_schema(child.schema().cloned());
         union_scan.base.set_children(vec![child]);
         Ok(LogicalPlan::UnionScan(union_scan))
     }
@@ -4300,7 +4399,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut plan_hints = plan_hints.write().unwrap();
 
         if let Some(hinted) = plan_hints.prefer_tikv(Some(&table)) {
-            if data_source.all_possible_access_paths.iter().any(|path| !path.is_tiflash_path()) {
+            if data_source
+                .all_possible_access_paths
+                .iter()
+                .any(|path| !path.is_tiflash_path())
+            {
                 data_source.prefer_store_type |= PREFER_TIKV;
                 self.raise_mpp_warning(&format!(
                     "MPP mode may be blocked because you have set a hint to read table `{}` from TiKV.",
@@ -4380,11 +4483,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Option<HandleCols> {
         use tidb_planner_util::handle_cols::{CommonHandleCols, IntHandleCols};
         if handle_is_int {
-            return handle_cols.first().map(|col| HandleCols::Int(IntHandleCols { col: col.clone() }));
+            return handle_cols
+                .first()
+                .map(|col| HandleCols::Int(IntHandleCols { col: col.clone() }));
         }
         let tbl_info = table.table_info.clone()?;
         let idx_info = tidb_table::tables::scan_from_infos::find_primary_index(&tbl_info.read())?;
-        Some(HandleCols::Common(CommonHandleCols { tbl_info, idx_info, columns: handle_cols.to_vec() }))
+        Some(HandleCols::Common(CommonHandleCols {
+            tbl_info,
+            idx_info,
+            columns: handle_cols.to_vec(),
+        }))
     }
 
     fn table_field_name(
@@ -4769,9 +4878,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     expanded.extend(Self::unfold_wild_star(path, schema, names));
                 }
                 SelectField::Expr { expr, alias } => expanded.push(ProjectionField {
-                    default_name: Some(field_name::default_field_display_name(
-                        fields, index, expr,
-                    )),
+                    default_name: Some(field_name::default_field_display_name(fields, index, expr)),
                     window_spec_column: false,
                     expr: expr.clone(),
                     column_reference: matches!(
@@ -4830,17 +4937,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let list = Self::unfold_wild_star(path, wildcard_schema, wildcard_names);
                     if list.is_empty() {
                         return Err(PlanError::from(
-                            tidb_plannererrors::ERR_BAD_TABLE.gen_with_stack_by_args(
-                                &[(path.last().map(String::as_str).unwrap_or("")).into()],
-                            ),
+                            tidb_plannererrors::ERR_BAD_TABLE.gen_with_stack_by_args(&[(path
+                                .last()
+                                .map(String::as_str)
+                                .unwrap_or(""))
+                            .into()]),
                         ));
                     }
                     expanded.extend(list);
                 }
                 SelectField::Expr { expr, alias } => expanded.push(ProjectionField {
-                    default_name: Some(field_name::default_field_display_name(
-                        fields, index, expr,
-                    )),
+                    default_name: Some(field_name::default_field_display_name(fields, index, expr)),
                     window_spec_column: false,
                     expr: expr.clone(),
                     column_reference: matches!(
@@ -5084,11 +5191,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // instead of scanning them for every column reference in the fields
         // (`defer` restores the enclosing projection's index).
         let input_names = rewriter_names(&plan);
-        let index = (fields.len() >= PROJ_NAME_INDEX_THRESHOLD && input_names.len() >= PROJ_NAME_INDEX_THRESHOLD)
+        let index = (fields.len() >= PROJ_NAME_INDEX_THRESHOLD
+            && input_names.len() >= PROJ_NAME_INDEX_THRESHOLD)
             .then(|| tidb_expr::FieldNameIndex::new(input_names));
         let old_proj_name_index = std::mem::replace(&mut self.proj_name_index, index);
-        let result =
-            self.build_projection_fields(plan, fields, markers, order_by_range, expand_generate_column);
+        let result = self.build_projection_fields(
+            plan,
+            fields,
+            markers,
+            order_by_range,
+            expand_generate_column,
+        );
         self.proj_name_index = old_proj_name_index;
         result
     }
@@ -5436,11 +5549,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         .filter(|column| !(column.is_hidden && column.virtual_expr.is_some()))
                         .ok_or_else(|| {
                             PlanError::from(
-                                tidb_plannererrors::ERR_UNKNOWN_COLUMN
-                                    .gen_with_stack_by_args(&[
-                                        tidb_hack::go_to_lower(position.to_string()).into(),
-                                        "order clause".into(),
-                                    ]),
+                                tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                                    tidb_hack::go_to_lower(position.to_string()).into(),
+                                    "order clause".into(),
+                                ]),
                             )
                         })?;
                     let mut column = column.clone();
@@ -5500,8 +5612,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let is_enum_set = built.static_type().is_some_and(|ft| {
                         matches!(
                             ft.code(),
-                            tidb_datatype::FieldTypeCode::Enum
-                                | tidb_datatype::FieldTypeCode::Set
+                            tidb_datatype::FieldTypeCode::Enum | tidb_datatype::FieldTypeCode::Set
                         )
                     });
                     if is_enum_set {
@@ -5530,17 +5641,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         )?;
                         // go sets CoercibilityExplicit plus the cast's own
                         // charset/collation on the casted node.
-                        tidb_expr::collation_derive::set_explicit_collation(
-                            &mut built,
-                            collation,
-                        );
+                        tidb_expr::collation_derive::set_explicit_collation(&mut built, collation);
                     } else {
                         // For constants and scalar functions the collation
                         // sets in place (go mutates the arg's FieldType).
-                        tidb_expr::collation_derive::set_explicit_collation(
-                            &mut built,
-                            collation,
-                        );
+                        tidb_expr::collation_derive::set_explicit_collation(&mut built, collation);
                     }
                 }
             }
@@ -5777,11 +5882,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let mut handler = tidb_hint::QBHintHandler::build_dml_source(&mut source);
             for warning in handler.take_warnings() {
                 self.ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            warning.code,
-            warning.message.clone(),
-            warning.identity,
-        ));
+                    tidb_context::WarningLevel::Warning,
+                    warning.code,
+                    warning.message.clone(),
+                    warning.identity,
+                ));
             }
             self.qb_hint_state = Some(handler.new_build_state());
             self.qb_hint_handler = Some(handler);
@@ -5837,7 +5942,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
 
         if self.allocate_delete_root {
-            self.dml_root = Some(tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(self.plan_ids, "Delete", 0));
+            self.dml_root = Some(
+                tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
+                    self.plan_ids,
+                    "Delete",
+                    0,
+                ),
+            );
             if let Some(on_delete_root) = self.on_delete_root {
                 on_delete_root();
             }
@@ -5859,11 +5970,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 self.dml_keep = Some(pairs);
             }
         }
-        let (keep_mask, drafts) = match self
-            .delete_multi
-            .take()
-            .and_then(|input| self.prune_and_build_col_position_info_for_delete(&input, &source_schema, &source_names))
-        {
+        let (keep_mask, drafts) = match self.delete_multi.take().and_then(|input| {
+            self.prune_and_build_col_position_info_for_delete(&input, &source_schema, &source_names)
+        }) {
             Some((mask, drafts)) => (Some(mask), drafts),
             None => (None, Vec::new()),
         };
@@ -5946,9 +6055,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 builder.update_commit_ts_refs = update_commit_ts_refs(update);
                 let (mut plan, _) = builder.build_dml_source_in_block(select, wrap_lock)?;
                 builder.cur_clause = ClauseCode::FieldList;
-                let assignments = builder.resolve_single_update_assignments(update, allow_write_row_id)?;
+                let assignments =
+                    builder.resolve_single_update_assignments(update, allow_write_row_id)?;
                 let mut expressions = Vec::with_capacity(assignments.len());
-                for value in assignments.iter().map(|assignment| assignment.value.as_ref()) {
+                for value in assignments
+                    .iter()
+                    .map(|assignment| assignment.value.as_ref())
+                {
                     let Some(value) = value else {
                         expressions.push(None);
                         continue;
@@ -5976,7 +6089,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     pub fn statement_block_as_names(&self) -> Vec<(String, String)> {
         let names = self.select_block_as_names.read().unwrap();
         (0..=self.next_qb_offset)
-            .map(|offset| (String::new(), names.get(&offset).cloned().unwrap_or_default()))
+            .map(|offset| {
+                (
+                    String::new(),
+                    names.get(&offset).cloned().unwrap_or_default(),
+                )
+            })
             .collect()
     }
 
@@ -6050,12 +6168,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if self.building_recursive_part_for_cte {
             if select.distinct {
                 return Err(PlanError::from(
-                    tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(
-                        &[
-                            "SELECT DISTINCT in recursive query block of Common Table Expression"
-                                .into(),
-                        ],
-                    ),
+                    tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&[
+                        "SELECT DISTINCT in recursive query block of Common Table Expression"
+                            .into(),
+                    ]),
                 ));
             }
             if (!select.order_by.is_empty() || select.limit.is_some())
@@ -6236,8 +6352,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
 
         if let Some(lock) = &select.lock {
-            use tidb_planner_core_operator_logicalop::SelectLockType;
             use tidb_ast::{LockKind, LockWait};
+            use tidb_planner_core_operator_logicalop::SelectLockType;
             let lock_type = match (lock.kind, lock.wait) {
                 (LockKind::Update, LockWait::Default) => SelectLockType::ForUpdate,
                 (LockKind::Update, LockWait::NoWait) => SelectLockType::ForUpdateNoWait,
@@ -6258,7 +6374,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             let (schema, names) = snapshot_schema_and_names(&plan);
             plan = self.build_select_lock(
                 plan,
-                tidb_planner_core_operator_logicalop::lock::SelectLockInfo { lock_type, wait_sec, tables: lock.of.clone() },
+                tidb_planner_core_operator_logicalop::lock::SelectLockInfo {
+                    lock_type,
+                    wait_sec,
+                    tables: lock.of.clone(),
+                },
             )?;
             if lock.of.is_empty() {
                 if let Some(from) = &select.from {
@@ -6285,7 +6405,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                                 && other.names.database.lower == name.names.database.lower
                                 && !other.names.original_table.lower.is_empty()
                         })
-                        .map_or_else(|| name.names.original_table.clone(), |other| other.names.original_table.clone())
+                        .map_or_else(
+                            || name.names.original_table.clone(),
+                            |other| other.names.original_table.clone(),
+                        )
                 };
                 for target in &lock.of {
                     // Go checkLockClauseTables: alias, unaliased name, then
@@ -6318,17 +6441,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             } else {
                                 return None;
                             };
-                            let table_id = operator.tbl_id2_handle.iter().find_map(
-                                |(id, handles)| {
+                            let table_id =
+                                operator.tbl_id2_handle.iter().find_map(|(id, handles)| {
                                     handles
                                         .iter()
                                         .any(|handle| {
-                                            (0..handle.num_cols())
-                                                .any(|i| handle.get_col(i).unique_id == column.unique_id)
+                                            (0..handle.num_cols()).any(|i| {
+                                                handle.get_col(i).unique_id == column.unique_id
+                                            })
                                         })
                                         .then_some(*id)
-                                },
-                            )?;
+                                })?;
                             Some((rank, position, table_id, name, !direct && aliased))
                         })
                         .min_by_key(|(rank, position, ..)| (*rank, *position));
@@ -6341,11 +6464,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             continue;
                         }
                         return Err(PlanError::from(
-                            tidb_plannererrors::ERR_UNKNOWN_TABLE
-                                .gen_with_stack_by_args(&[
-                                    (target.join(".")).into(),
-                                    "locking clause".into(),
-                                ]),
+                            tidb_plannererrors::ERR_UNKNOWN_TABLE.gen_with_stack_by_args(&[
+                                (target.join(".")).into(),
+                                "locking clause".into(),
+                            ]),
                         ));
                     };
                     table_ids.insert(table_id);

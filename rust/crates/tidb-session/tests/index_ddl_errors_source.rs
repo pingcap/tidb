@@ -31,7 +31,9 @@ fn rows(session: &mut Session, sql: &str) -> String {
 }
 
 fn setup(session: &mut Session) {
-    session.run("create table t (a int primary key, b int)").unwrap();
+    session
+        .run("create table t (a int primary key, b int)")
+        .unwrap();
     session.run("alter table t add index kb (b)").unwrap();
 }
 

@@ -20,7 +20,9 @@ use tidb_datatype::Datum;
 use tidb_proto::resource_manager as rmpb;
 use tidb_sqlescape::SqlArg;
 
-use crate::record::{gen_batch_delete_watch_by_id_stmt, gen_runaway_queries_stmt, null_time, Param};
+use crate::record::{
+    gen_batch_delete_watch_by_id_stmt, gen_runaway_queries_stmt, null_time, Param,
+};
 use crate::*;
 
 #[derive(Default)]
@@ -30,7 +32,11 @@ impl FakeGroups {
     fn put(&self, name: &str, settings: Option<rmpb::RunawaySettings>) {
         self.0.lock().unwrap().insert(
             name.to_owned(),
-            rmpb::ResourceGroup { name: name.to_owned(), runaway_settings: settings, ..Default::default() },
+            rmpb::ResourceGroup {
+                name: name.to_owned(),
+                runaway_settings: settings,
+                ..Default::default()
+            },
         );
     }
 }
@@ -131,7 +137,11 @@ impl InfoCache for NoTables {
     fn table_exists(&self, _schema: &str, _table: &str) -> bool {
         false
     }
-    fn table_by_name(&self, _schema: &str, _table: &str) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
+    fn table_by_name(
+        &self,
+        _schema: &str,
+        _table: &str,
+    ) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
         None
     }
 }
@@ -159,7 +169,11 @@ fn manager(groups: Arc<FakeGroups>) -> (Arc<Manager>, Arc<RecordingPool>) {
 
 fn settings(action: rmpb::RunawayAction, processed_keys: i64) -> rmpb::RunawaySettings {
     rmpb::RunawaySettings {
-        rule: Some(rmpb::RunawayRule { exec_elapsed_time_ms: 0, processed_keys, request_unit: 0 }),
+        rule: Some(rmpb::RunawayRule {
+            exec_elapsed_time_ms: 0,
+            processed_keys,
+            request_unit: 0,
+        }),
         action: action as i32,
         watch: None,
         switch_group_name: String::new(),
@@ -211,7 +225,10 @@ fn record_statements_follow_gos_text() {
     );
     assert_eq!(watch.get_action_string(), "SwitchGroup(rg2)");
     assert_eq!(watch.get_record_key(), "rg1/sd");
-    assert!(matches!(Param::Time(null_time()).as_arg(), SqlArg::Time(None)));
+    assert!(matches!(
+        Param::Time(null_time()).as_arg(),
+        SqlArg::Time(None)
+    ));
 }
 
 /// Go `checkThresholds`: `return(true)` makes each response's processed keys
@@ -221,17 +238,39 @@ fn check_thresholds_failpoint_sets_keys_and_the_deadline_error() {
     let groups = Arc::new(FakeGroups::default());
     groups.put("rg1", Some(settings(rmpb::RunawayAction::Kill, 100)));
     let (manager, _) = manager(Arc::clone(&groups));
-    let checker = manager.derive_checker("rg1", "select 1", "sd", "pd", Local::now()).expect("settings derive a checker");
+    let checker = manager
+        .derive_checker("rg1", "select 1", "sd", "pd", Local::now())
+        .expect("settings derive a checker");
     {
-        let _keys = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/resourcegroup/runaway/checkThresholds", "return(true)");
-        let error = checker.check_thresholds(None, 1, None).expect("100 keys reach the threshold");
-        assert!(error.to_string().contains("ProcessedKeys = 100(100)"), "{error}");
+        let _keys = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/resourcegroup/runaway/checkThresholds",
+            "return(true)",
+        );
+        let error = checker
+            .check_thresholds(None, 1, None)
+            .expect("100 keys reach the threshold");
+        assert!(
+            error.to_string().contains("ProcessedKeys = 100(100)"),
+            "{error}"
+        );
     }
-    let unlimited = manager.derive_checker("rg1", "select 2", "sd2", "pd2", Local::now()).expect("a checker");
+    let unlimited = manager
+        .derive_checker("rg1", "select 2", "sd2", "pd2", Local::now())
+        .expect("a checker");
     unlimited.reset_total_processed_keys();
-    let _deadline = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/resourcegroup/runaway/checkThresholds", "return(60)");
-    let error = unlimited.check_thresholds(None, 0, None).expect("the injected deadline");
-    assert!(error.to_string().contains("Coprocessor task terminated due to exceeding the deadline"), "{error}");
+    let _deadline = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/resourcegroup/runaway/checkThresholds",
+        "return(60)",
+    );
+    let error = unlimited
+        .check_thresholds(None, 0, None)
+        .expect("the injected deadline");
+    assert!(
+        error
+            .to_string()
+            .contains("Coprocessor task terminated due to exceeding the deadline"),
+        "{error}"
+    );
 }
 
 /// Go `CheckThresholds` / `exceedsThresholds`: processed keys accumulate over
@@ -242,10 +281,14 @@ fn processed_keys_threshold_kills_and_marks_once() {
     let groups = Arc::new(FakeGroups::default());
     groups.put("rg1", Some(settings(rmpb::RunawayAction::Kill, 100)));
     let (manager, _) = manager(Arc::clone(&groups));
-    let checker = manager.derive_checker("rg1", "select 1", "sd", "pd", Local::now()).expect("settings derive a checker");
+    let checker = manager
+        .derive_checker("rg1", "select 1", "sd", "pd", Local::now())
+        .expect("settings derive a checker");
     assert!(checker.check_thresholds(None, 60, None).is_none());
     assert_eq!(checker.check_action(), rmpb::RunawayAction::NoneAction);
-    let error = checker.check_thresholds(None, 40, None).expect("the threshold is reached");
+    let error = checker
+        .check_thresholds(None, 40, None)
+        .expect("the threshold is reached");
     assert_eq!(
         error.to_string(),
         "[executor:8253]Query execution was interrupted, identified as runaway query [ProcessedKeys = 100(100)]"
@@ -256,9 +299,13 @@ fn processed_keys_threshold_kills_and_marks_once() {
     assert!(checker.before_cop_request(&mut context).is_err());
     checker.reset_total_processed_keys();
     // No plan: no checker; no settings and no watch: no checker.
-    assert!(manager.derive_checker("rg1", "select 1", "sd", "", Local::now()).is_none());
+    assert!(manager
+        .derive_checker("rg1", "select 1", "sd", "", Local::now())
+        .is_none());
     groups.put("plain", None);
-    assert!(manager.derive_checker("plain", "select 1", "sd", "pd", Local::now()).is_none());
+    assert!(manager
+        .derive_checker("plain", "select 1", "sd", "pd", Local::now())
+        .is_none());
 }
 
 /// Go `BeforeExecutor` over the watch list: a manual KILL watch quarantines
@@ -283,7 +330,9 @@ fn watch_list_actions_apply_before_the_executor() {
     };
     manager.add_watch(watch("select 1", rmpb::RunawayAction::Kill, ""));
     assert_eq!(manager.get_active_watch_count("rg1"), 1);
-    let checker = manager.derive_checker("rg1", "select 1", "sd", "pd", Local::now()).expect("an active watch");
+    let checker = manager
+        .derive_checker("rg1", "select 1", "sd", "pd", Local::now())
+        .expect("an active watch");
     let error = checker.before_executor().unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -295,13 +344,17 @@ fn watch_list_actions_apply_before_the_executor() {
     switch.id = 2;
     manager.add_watch(switch);
     assert_eq!(manager.get_active_watch_count("rg1"), 1);
-    let checker = manager.derive_checker("rg1", "select 1", "sd", "pd", Local::now()).unwrap();
+    let checker = manager
+        .derive_checker("rg1", "select 1", "sd", "pd", Local::now())
+        .unwrap();
     assert_eq!(checker.before_executor().unwrap(), "rg2");
     // A switch to a group that does not exist keeps the group.
     let mut missing = watch("select 2", rmpb::RunawayAction::SwitchGroup, "nope");
     missing.id = 3;
     manager.add_watch(missing);
-    let checker = manager.derive_checker("rg1", "select 2", "sd2", "pd2", Local::now()).unwrap();
+    let checker = manager
+        .derive_checker("rg1", "select 2", "sd2", "pd2", Local::now())
+        .unwrap();
     assert_eq!(checker.before_executor().unwrap(), "");
     assert_eq!(manager.get_watch_list().len(), 2);
 }
@@ -317,17 +370,34 @@ fn cooldown_and_switch_group_rewrite_the_request() {
     groups.put("rg_switch", Some(switch));
     groups.put("rg2", None);
     let (manager, _) = manager(Arc::clone(&groups));
-    let checker = manager.derive_checker("rg1", "select 1", "sd", "pd", Local::now()).unwrap();
+    let checker = manager
+        .derive_checker("rg1", "select 1", "sd", "pd", Local::now())
+        .unwrap();
     // Not yet runaway: the request is unchanged.
     let mut context = tidb_proto::kvrpcpb::Context::default();
     checker.before_cop_request(&mut context).unwrap();
     assert!(context.resource_control_context.is_none());
     assert!(checker.check_thresholds(None, 5, None).is_none());
     checker.before_cop_request(&mut context).unwrap();
-    assert_eq!(context.resource_control_context.as_ref().unwrap().override_priority, 1);
-    let checker = manager.derive_checker("rg_switch", "select 1", "sd", "pd", Local::now()).unwrap();
+    assert_eq!(
+        context
+            .resource_control_context
+            .as_ref()
+            .unwrap()
+            .override_priority,
+        1
+    );
+    let checker = manager
+        .derive_checker("rg_switch", "select 1", "sd", "pd", Local::now())
+        .unwrap();
     assert!(checker.check_thresholds(None, 5, None).is_none());
     let mut context = tidb_proto::kvrpcpb::Context::default();
     checker.before_cop_request(&mut context).unwrap();
-    assert_eq!(context.resource_control_context.unwrap().resource_group_name, "rg2");
+    assert_eq!(
+        context
+            .resource_control_context
+            .unwrap()
+            .resource_group_name,
+        "rg2"
+    );
 }

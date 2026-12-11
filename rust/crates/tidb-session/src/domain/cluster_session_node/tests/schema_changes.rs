@@ -2,16 +2,14 @@
 //! executor's reports, warnings and refusals to the client. DDL that runs
 //! is tested on the in-process cluster (`unistore_cop/session_schema_changes.rs`).
 
-use tidb_ddl::real_tikv_ddl::ClusterDdlReport;
 use super::super::*;
 use super::node_fixture::*;
 use crate::domain::configured_user_store::ConfiguredUserStore;
-use tidb_ddl::real_tikv_ddl::cluster_ddl_error;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_datatype::Datum;
 use tidb_ddl::real_tikv_ddl::classify_session_ddl_commit_error;
-
-
+use tidb_ddl::real_tikv_ddl::cluster_ddl_error;
+use tidb_ddl::real_tikv_ddl::ClusterDdlReport;
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 /// Supplies the authority's report without reimplementing its DDL planner.
 /// The session must preserve every warning, irrespective of report variant.
@@ -35,7 +33,9 @@ impl ClusterDdl for ReportDdl {
         _: tidb_ddl::OnExist,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute persisted jobs"))
+        Err(SqlQueryError::unknown(
+            "the mock catalog writer does not execute persisted jobs",
+        ))
     }
 
     fn create_table_with_info(
@@ -46,7 +46,9 @@ impl ClusterDdl for ReportDdl {
         _: tidb_ddl::CreateTableConfig,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute persisted jobs"))
+        Err(SqlQueryError::unknown(
+            "the mock catalog writer does not execute persisted jobs",
+        ))
     }
 
     fn batch_create_table_with_info(
@@ -56,7 +58,9 @@ impl ClusterDdl for ReportDdl {
         _: tidb_ddl::CreateTableConfig,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute persisted jobs"))
+        Err(SqlQueryError::unknown(
+            "the mock catalog writer does not execute persisted jobs",
+        ))
     }
 
     fn create_placement_policy_with_info(
@@ -65,7 +69,9 @@ impl ClusterDdl for ReportDdl {
         _: tidb_ddl::OnExist,
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("the mock catalog writer does not execute persisted jobs"))
+        Err(SqlQueryError::unknown(
+            "the mock catalog writer does not execute persisted jobs",
+        ))
     }
 
     fn update_table_replica_info(
@@ -212,7 +218,10 @@ impl ClusterDdl for ReportDdl {
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
         assert!(unlock_tables.is_empty(), "these tests take no table lock");
-        Ok(ClusterDdlReport::AlreadySatisfied { detail: "no table is locked".into(), warnings: Vec::new() })
+        Ok(ClusterDdlReport::AlreadySatisfied {
+            detail: "no table is locked".into(),
+            warnings: Vec::new(),
+        })
     }
 
     fn cleanup_table_lock(
@@ -503,7 +512,11 @@ fn ddl_reports_preserve_warning_order_levels_and_statement_lifetime() {
             expected: Expected::AlterTable(vec!["t".to_owned()]),
             report: ClusterDdlReport::AlreadySatisfied {
                 detail: "no change".to_owned(),
-                warnings: vec![tidb_context::SqlWarn::with_code(Warning, 8200, message.clone())],
+                warnings: vec![tidb_context::SqlWarn::with_code(
+                    Warning,
+                    8200,
+                    message.clone(),
+                )],
             },
         }),
     );
@@ -716,7 +729,10 @@ impl ClusterDdl for UndeterminedDdl {
         _: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
         assert!(unlock_tables.is_empty(), "these tests take no table lock");
-        Ok(ClusterDdlReport::AlreadySatisfied { detail: "no table is locked".into(), warnings: Vec::new() })
+        Ok(ClusterDdlReport::AlreadySatisfied {
+            detail: "no table is locked".into(),
+            warnings: Vec::new(),
+        })
     }
 
     fn cleanup_table_lock(
@@ -949,10 +965,7 @@ fn full_cluster_ddl_keeps_a_region_backoff_error_coded_on_the_wire() {
         tikv_client::error::StaticError::RegionUnavailable,
     ));
     let query_error = cluster_ddl_error(classify_session_ddl_commit_error(61, lock_error));
-    assert_eq!(
-        query_error.code,
-        tidb_errno::errcode::ErrRegionUnavailable
-    );
+    assert_eq!(query_error.code, tidb_errno::errcode::ErrRegionUnavailable);
     assert_query_error_packet(
         &query_error,
         tidb_errno::errcode::ErrRegionUnavailable,
@@ -1015,9 +1028,8 @@ fn a_catalog_refusal_carries_the_code_mysql_clients_switch_on() {
     assert_eq!(message, "Can't create database 'dup'; database exists");
 
     let (code, message) = coded(DdlPlanError::from(
-        tidb_infoschema::infoschema_errors::ERR_TABLE_DROP_EXISTS.gen_with_stack_by_args(&[
-            format!("{}.{}", ("s".to_owned()), ("t".to_owned())).into(),
-        ]),
+        tidb_infoschema::infoschema_errors::ERR_TABLE_DROP_EXISTS
+            .gen_with_stack_by_args(&[format!("{}.{}", ("s".to_owned()), ("t".to_owned())).into()]),
     ));
     assert_eq!(code, 1051);
     assert_eq!(message, "Unknown table 's.t'");
@@ -1039,8 +1051,7 @@ fn a_catalog_refusal_carries_the_code_mysql_clients_switch_on() {
     assert_eq!(message, "Duplicate column name 'a'");
 
     let (code, message) = coded(DdlPlanError::from(
-        tidb_dbterror::ERR_DUP_KEY_NAME
-            .gen_with_stack_by_args(&[("ix".to_owned()).into()]),
+        tidb_dbterror::ERR_DUP_KEY_NAME.gen_with_stack_by_args(&[("ix".to_owned()).into()]),
     ));
     assert_eq!(code, 1061);
     assert_eq!(message, "Duplicate key name 'ix'");
@@ -1066,10 +1077,12 @@ fn commit_survives_a_schema_move_under_the_transaction() {
         .control_transaction("BEGIN")
         .expect("begin");
     let statement = session
-        .node_conn().prepare_general("UPDATE t SET v = 90 WHERE id = 9")
+        .node_conn()
+        .prepare_general("UPDATE t SET v = 90 WHERE id = 9")
         .expect("prepare");
     session
-        .node_conn().execute_general(&statement, &[])
+        .node_conn()
+        .execute_general(&statement, &[])
         .expect("update inside the transaction");
 
     // The reloader's shape: a Go peer's DDL bumps the cluster catalog while

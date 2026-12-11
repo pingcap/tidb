@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `util/hint.ErrWarnConflictingHint` (`pkg/util/hint/hint.go:1275`).
 pub static ERR_WARN_CONFLICTING_HINT: LazyLock<TerrorError> =

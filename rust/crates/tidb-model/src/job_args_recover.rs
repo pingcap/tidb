@@ -141,7 +141,9 @@ impl<'de> Deserialize<'de> for RecoverSchemaInfo {
         let mut take = |key: &str| fields.remove(key).filter(|value| !value.is_null());
         // From text: the metadata keeps raw JSON members, which only a
         // text deserializer can hand over.
-        fn decode<T: DeserializeOwned, E: serde::de::Error>(value: serde_json::Value) -> Result<T, E> {
+        fn decode<T: DeserializeOwned, E: serde::de::Error>(
+            value: serde_json::Value,
+        ) -> Result<T, E> {
             serde_json::from_str(&value.to_string()).map_err(E::custom)
         }
         let mut info = Self::default();
@@ -173,10 +175,18 @@ impl<'de> Deserialize<'de> for RecoverSchemaInfo {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RecoverArgs {
     /// What is recovered; RECOVER TABLE carries one table.
-    #[serde(rename = "recover_info", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "recover_info",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub recover_info: Option<GoShared<RecoverSchemaInfo>>,
     /// Go `recoverCheckFlag*`: whether GC was on when the job began.
-    #[serde(rename = "check_flag", default, skip_serializing_if = "crate::serde_helpers::is_zero_i64")]
+    #[serde(
+        rename = "check_flag",
+        default,
+        skip_serializing_if = "crate::serde_helpers::is_zero_i64"
+    )]
     pub check_flag: i64,
     /// Used during runtime (Go `json:"-"`).
     #[serde(skip)]
@@ -223,15 +233,24 @@ impl JobArgs for RecoverArgs {
         let mut decoder = V1Decoder::new(job)?;
         let recover_info = if job.type_ == ActionType::ACTION_RECOVER_TABLE {
             let table = GoField::<Option<GoShared<RecoverTableInfo>>>::default();
-            decoder.decode(&table, model_type("RecoverTableInfo", GoTypeKind::Struct).pointer_to())?;
+            decoder.decode(
+                &table,
+                model_type("RecoverTableInfo", GoTypeKind::Struct).pointer_to(),
+            )?;
             RecoverSchemaInfo {
                 recover_table_infos: Some(table.get().into_iter().collect()),
                 ..RecoverSchemaInfo::default()
             }
         } else {
             let schema = GoField::<Option<GoShared<RecoverSchemaInfo>>>::default();
-            decoder.decode(&schema, model_type("RecoverSchemaInfo", GoTypeKind::Struct).pointer_to())?;
-            schema.get().map(|schema| schema.read().clone()).unwrap_or_default()
+            decoder.decode(
+                &schema,
+                model_type("RecoverSchemaInfo", GoTypeKind::Struct).pointer_to(),
+            )?;
+            schema
+                .get()
+                .map(|schema| schema.read().clone())
+                .unwrap_or_default()
         };
         let check_flag = GoField::<i64>::default();
         decoder.decode(&check_flag, builtin_type("int64", GoTypeKind::Int64))?;

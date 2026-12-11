@@ -517,8 +517,14 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), later.cancelled())
             .await
             .expect("the scope ends at its parent's deadline");
-        assert!(matches!(scope.err(), Some(crate::Error::ContextDeadlineExceeded)));
-        assert!(matches!(later.err(), Some(crate::Error::ContextDeadlineExceeded)));
+        assert!(matches!(
+            scope.err(),
+            Some(crate::Error::ContextDeadlineExceeded)
+        ));
+        assert!(matches!(
+            later.err(),
+            Some(crate::Error::ContextDeadlineExceeded)
+        ));
         assert!(parent.err().is_none());
 
         let open = parent.with_deadline(std::time::Instant::now() + Duration::from_secs(60));

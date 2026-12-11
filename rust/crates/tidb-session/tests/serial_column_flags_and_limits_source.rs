@@ -18,7 +18,7 @@
 //! lock (directly or through `update_global_config`), because the limits it
 //! observes are process-wide config other serial tests mutate.
 
-use crate::support::testkit::{TestKit, serial, update_global_config};
+use crate::support::testkit::{serial, update_global_config, TestKit};
 use tidb_datatype::FieldType;
 use tidb_executor::StmtOutput;
 
@@ -134,9 +134,7 @@ fn unsupported_collations_answer_ddl_1273_on_every_statement_kind() {
         let error = tk.must_get_err_code(sql, 1273);
         assert_eq!(
             error.message,
-            format!(
-                "Unsupported collation when new collation is enabled: '{collation}'"
-            )
+            format!("Unsupported collation when new collation is enabled: '{collation}'")
         );
     }
 }
@@ -157,12 +155,18 @@ fn enum_set_member_length_limit_follows_the_config_switch() {
     let mut tk = TestKit::new();
     // Go's default EnableEnumLengthLimit refuses 301-byte members.
     let error = tk.must_get_err_code(&format!("create table t1 (a enum('{long}'))"), 3505);
-    assert_eq!(error.message, "Too long enumeration/set value for column a.");
+    assert_eq!(
+        error.message,
+        "Too long enumeration/set value for column a."
+    );
 
     tk.must_exec("create table t2 (id int)");
     // Go applies the same limit to ALTER TABLE ADD.
     let error = tk.must_get_err_code(&format!("alter table t2 add a enum('{long}')"), 3505);
-    assert_eq!(error.message, "Too long enumeration/set value for column a.");
+    assert_eq!(
+        error.message,
+        "Too long enumeration/set value for column a."
+    );
 
     tidb_config::config_tree::config::update_global(|conf| conf.enable_enum_length_limit = false);
     // Go stores the long member while the limit is disabled.

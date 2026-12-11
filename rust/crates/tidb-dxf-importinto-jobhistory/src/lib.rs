@@ -2,13 +2,13 @@
 //! Go `pkg/dxf/importinto/jobhistory`: history-only IMPORT INTO diagnostics.
 
 // Every test binary runs on jemalloc, as the server binary does.
-#[cfg(test)]
-use tidb_jemalloc as _;
 use std::collections::BTreeMap;
 use tidb_datatype::Datum;
 use tidb_dxf::*;
 use tidb_dxf_importinto_taskkey as taskkey;
 use tidb_dxf_storage::{Result, StorageError, TaskManager};
+#[cfg(test)]
+use tidb_jemalloc as _;
 use tidb_sqlescape::SqlArg;
 
 /// Go `Duration`.

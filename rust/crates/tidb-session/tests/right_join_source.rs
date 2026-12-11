@@ -9,8 +9,12 @@ use crate::support::tagged_nullable_integer_rows as rows;
 fn setup(session: &mut Session) {
     session.run("create table l (id int, lv int)").unwrap();
     session.run("create table r (id int, rv int)").unwrap();
-    session.run("insert into l values (1, 10), (2, 20)").unwrap();
-    session.run("insert into r values (1, 100), (3, 300)").unwrap();
+    session
+        .run("insert into l values (1, 10), (2, 20)")
+        .unwrap();
+    session
+        .run("insert into r values (1, 100), (3, 300)")
+        .unwrap();
 }
 
 #[test]

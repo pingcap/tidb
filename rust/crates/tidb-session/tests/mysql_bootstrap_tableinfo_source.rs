@@ -68,16 +68,9 @@ fn lower(create_sql: &str) -> TableInfo {
     let DdlStmt::CreateTable(create) = ddl.as_ref() else {
         panic!("a metadef statement is a CREATE TABLE");
     };
-    build_table_info_from_ast(
-        create,
-        "utf8mb4",
-        "utf8mb4_bin",
-        &int_only_context(),
-        false,
-    )
-    .expect("a bootstrap CREATE TABLE is admitted")
+    build_table_info_from_ast(create, "utf8mb4", "utf8mb4_bin", &int_only_context(), false)
+        .expect("a bootstrap CREATE TABLE is admitted")
 }
-
 
 #[test]
 fn the_corpus_is_the_whole_bootstrap_table_list() {
@@ -268,14 +261,9 @@ fn bootstrap_mode_none_is_not_replaced_by_the_live_ddl_mode() {
 
     // Classic bootstrap deliberately uses ModeNone, so this still runs the
     // ordinary BLOB/TEXT default checker but takes its non-strict warning arm.
-    let bootstrap = build_table_info_from_ast(
-        create,
-        "utf8mb4",
-        "utf8mb4_bin",
-        &int_only_context(),
-        false,
-    )
-    .expect("ModeNone admits bootstrap's empty LONGTEXT default");
+    let bootstrap =
+        build_table_info_from_ast(create, "utf8mb4", "utf8mb4_bin", &int_only_context(), false)
+            .expect("ModeNone admits bootstrap's empty LONGTEXT default");
     let priv_column = bootstrap
         .columns
         .iter_deref()

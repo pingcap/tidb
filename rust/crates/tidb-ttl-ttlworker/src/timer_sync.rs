@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use tidb_ast::CiString;
 use tidb_logutil::bg_logger;
 use tidb_metrics::server::TIDB_SERVER_TTL_EVENT_COUNT;
-use tidb_model::{GoShared, PartitionDefinition, TableInfo, TTLInfo};
+use tidb_model::{GoShared, PartitionDefinition, TTLInfo, TableInfo};
 use tidb_timer::client::{
     with_key_prefix, with_set_enable, with_set_sched_expr, with_set_tags, TimerClient,
 };
@@ -30,7 +30,9 @@ use tidb_timer::error::TimerError;
 use tidb_timer::go_time::{GoTime, SECOND};
 use tidb_timer::timer::{SchedPolicyType, TimerRecord, TimerSpec};
 use tidb_ttl::cache::table::PhysicalTable;
-use tidb_ttl::cache::ttlstatus::{row_to_table_status, select_from_ttl_table_status_with_id, TableStatus};
+use tidb_ttl::cache::ttlstatus::{
+    row_to_table_status, select_from_ttl_table_status_with_id, TableStatus,
+};
 use tidb_ttl_client::context::Context;
 
 use crate::session::{with_session, SessionPool};
@@ -62,7 +64,9 @@ fn timer_ctx() -> tidb_timer::store::Context {
 
 /// Go `metrics.TTLSyncTimerCounter.Inc()`.
 fn inc_sync_timer_counter() {
-    TIDB_SERVER_TTL_EVENT_COUNT.with_label_values(&["sync_one_timer"]).inc();
+    TIDB_SERVER_TTL_EVENT_COUNT
+        .with_label_values(&["sync_one_timer"])
+        .inc();
 }
 
 /// The job a manually triggered timer ran, once known: Go's returned
@@ -82,7 +86,10 @@ pub struct TtlTimersSyncer {
 }
 
 /// Go `NewTTLTimerSyncer`.
-pub fn new_ttl_timer_syncer(pool: Arc<dyn SessionPool>, cli: Arc<dyn TimerClient>) -> TtlTimersSyncer {
+pub fn new_ttl_timer_syncer(
+    pool: Arc<dyn SessionPool>,
+    cli: Arc<dyn TimerClient>,
+) -> TtlTimersSyncer {
     TtlTimersSyncer {
         pool,
         cli,
@@ -110,7 +117,11 @@ impl TtlTimersSyncer {
 
     /// Go `ManualTriggerTTLTimer`: triggers a job for a physical table and
     /// returns a function answering the job id once it has started.
-    pub fn manual_trigger_ttl_timer(&mut self, ctx: &Context, tbl: &PhysicalTable) -> Result<ManualTriggerWait> {
+    pub fn manual_trigger_ttl_timer(
+        &mut self,
+        ctx: &Context,
+        tbl: &PhysicalTable,
+    ) -> Result<ManualTriggerWait> {
         let mut timer_id = String::new();
         let mut req_id = String::new();
         let pool = Arc::clone(&self.pool);
@@ -138,7 +149,9 @@ impl TtlTimersSyncer {
                 return Err(err.to_string());
             }
 
-            let timer = cli.get_timer_by_id(&timer_ctx(), &timer_id).map_err(|err| err.to_string())?;
+            let timer = cli
+                .get_timer_by_id(&timer_ctx(), &timer_id)
+                .map_err(|err| err.to_string())?;
 
             if timer.manual_request.manual_request_id != req_id {
                 return Err("manual request failed to trigger, request not found".to_owned());
@@ -147,7 +160,8 @@ impl TtlTimersSyncer {
             if timer.is_manual_requesting() {
                 let timeout = timer.manual_request.manual_timeout;
                 if timeout > 0
-                    && GoTime::now().sub(&timer.manual_request.manual_request_time) > timeout + 5 * SECOND
+                    && GoTime::now().sub(&timer.manual_request.manual_request_time)
+                        > timeout + 5 * SECOND
                 {
                     return Err("manual request timeout".to_owned());
                 }
@@ -162,7 +176,11 @@ impl TtlTimersSyncer {
             let mut found = false;
             with_session(pool.as_ref(), &mut |se| {
                 let rows = se
-                    .execute_sql(&ctx, "select 1 from mysql.tidb_ttl_job_history where job_id=%?", &[str_arg(&job_id)])
+                    .execute_sql(
+                        &ctx,
+                        "select 1 from mysql.tidb_ttl_job_history where job_id=%?",
+                        &[str_arg(&job_id)],
+                    )
                     .map_err(|err| err.to_string())?;
                 found = !rows.is_empty();
                 Ok(())
@@ -200,15 +218,23 @@ impl TtlTimersSyncer {
         self.last_sync_time = (self.now_func)();
         self.last_sync_ver = is.schema_meta_version();
         if since(&self.last_pull_timers) > FULL_REFRESH_TIMERS_CACHE_INTERVAL {
-            TIDB_SERVER_TTL_EVENT_COUNT.with_label_values(&["full_refresh_timers"]).inc();
-            let timers = match self.cli.get_timers(&timer_ctx(), &[with_key_prefix(TIMER_KEY_PREFIX)]) {
+            TIDB_SERVER_TTL_EVENT_COUNT
+                .with_label_values(&["full_refresh_timers"])
+                .inc();
+            let timers = match self
+                .cli
+                .get_timers(&timer_ctx(), &[with_key_prefix(TIMER_KEY_PREFIX)])
+            {
                 Ok(timers) => timers,
                 Err(err) => {
                     bg_logger().warn("failed to pull timers", &[field("error", err.to_string())]);
                     return;
                 }
             };
-            self.key2_timers = timers.into_iter().map(|timer| (timer.spec.key.clone(), timer)).collect();
+            self.key2_timers = timers
+                .into_iter()
+                .map(|timer| (timer.spec.key.clone(), timer))
+                .collect();
             self.last_pull_timers = (self.now_func)();
         }
 
@@ -243,7 +269,10 @@ impl TtlTimersSyncer {
                 match self.cli.delete_timer(&timer_ctx(), &timer_id) {
                     Err(err) => bg_logger().error(
                         "failed to delete timer",
-                        &[field("error", err.to_string()), field("timerID", timer_id.clone())],
+                        &[
+                            field("error", err.to_string()),
+                            field("timerID", timer_id.clone()),
+                        ],
                     ),
                     Ok(_) => {
                         self.key2_timers.remove(&key);
@@ -251,10 +280,16 @@ impl TtlTimersSyncer {
                 }
             } else if timer.spec.enable {
                 inc_sync_timer_counter();
-                if let Err(err) = self.cli.update_timer(&timer_ctx(), &timer_id, &[with_set_enable(false)]) {
+                if let Err(err) =
+                    self.cli
+                        .update_timer(&timer_ctx(), &timer_id, &[with_set_enable(false)])
+                {
                     bg_logger().error(
                         "failed to disable timer",
-                        &[field("error", err.to_string()), field("timerID", timer_id.clone())],
+                        &[
+                            field("error", err.to_string()),
+                            field("timerID", timer_id.clone()),
+                        ],
                     );
                 }
 
@@ -264,7 +299,10 @@ impl TtlTimersSyncer {
                     }
                     Err(err) => bg_logger().error(
                         "failed to get timer",
-                        &[field("error", err.to_string()), field("timerID", timer_id.clone())],
+                        &[
+                            field("error", err.to_string()),
+                            field("timerID", timer_id.clone()),
+                        ],
                     ),
                     Ok(timer) => {
                         self.key2_timers.insert(key, timer);
@@ -275,12 +313,25 @@ impl TtlTimersSyncer {
     }
 
     /// Go `syncTimersForTable`.
-    fn sync_timers_for_table(&mut self, ctx: &Context, se: &Session, schema: &CiString, tbl_info: &GoShared<TableInfo>) -> Vec<String> {
-        let definitions = tbl_info.read().partition.as_ref().map(|partition| partition.read().definitions.snapshot());
+    fn sync_timers_for_table(
+        &mut self,
+        ctx: &Context,
+        se: &Session,
+        schema: &CiString,
+        tbl_info: &GoShared<TableInfo>,
+    ) -> Vec<String> {
+        let definitions = tbl_info
+            .read()
+            .partition
+            .as_ref()
+            .map(|partition| partition.read().definitions.snapshot());
         let Some(defs) = definitions else {
             let key = build_timer_key(&tbl_info.read(), None);
             if let Err(err) = self.sync_one_timer(ctx, se, schema, tbl_info, None, false) {
-                bg_logger().error("failed to syncOneTimer", &[field("error", err), field("key", key.clone())]);
+                bg_logger().error(
+                    "failed to syncOneTimer",
+                    &[field("error", err), field("key", key.clone())],
+                );
             }
             return vec![key];
         };
@@ -289,8 +340,12 @@ impl TtlTimersSyncer {
         for partition in &defs {
             let key = build_timer_key(&tbl_info.read(), Some(partition));
             keys.push(key.clone());
-            if let Err(err) = self.sync_one_timer(ctx, se, schema, tbl_info, Some(partition), false) {
-                bg_logger().error("failed to syncOneTimer", &[field("error", err), field("key", key)]);
+            if let Err(err) = self.sync_one_timer(ctx, se, schema, tbl_info, Some(partition), false)
+            {
+                bg_logger().error(
+                    "failed to syncOneTimer",
+                    &[field("error", err), field("key", key)],
+                );
             }
         }
         keys
@@ -419,22 +474,38 @@ impl TtlTimersSyncer {
             return Err(err.to_string());
         }
 
-        let timer = self.cli.get_timer_by_id(&timer_ctx(), &timer.id).map_err(|err| err.to_string())?;
-        self.key2_timers.insert(timer.spec.key.clone(), timer.clone());
+        let timer = self
+            .cli
+            .get_timer_by_id(&timer_ctx(), &timer.id)
+            .map_err(|err| err.to_string())?;
+        self.key2_timers
+            .insert(timer.spec.key.clone(), timer.clone());
         Ok(timer)
     }
 }
 
 fn ttl_info_of(tbl_info: &TableInfo) -> TTLInfo {
-    tbl_info.ttl_info.as_ref().map(|ttl| ttl.read().clone()).unwrap_or_default()
+    tbl_info
+        .ttl_info
+        .as_ref()
+        .map(|ttl| ttl.read().clone())
+        .unwrap_or_default()
 }
 
 /// Go `getTimerTags`.
-pub fn get_timer_tags(schema: &CiString, tbl_info: &TableInfo, partition: Option<&PartitionDefinition>) -> Vec<String> {
+pub fn get_timer_tags(
+    schema: &CiString,
+    tbl_info: &TableInfo,
+    partition: Option<&PartitionDefinition>,
+) -> Vec<String> {
     let db_tag = format!("db={}", schema.original());
     let tbl_tag = format!("table={}", tbl_info.name.original());
     match partition {
-        Some(partition) => vec![db_tag, tbl_tag, format!("partition={}", partition.name.original())],
+        Some(partition) => vec![
+            db_tag,
+            tbl_tag,
+            format!("partition={}", partition.name.original()),
+        ],
         None => vec![db_tag, tbl_tag],
     }
 }
@@ -459,12 +530,19 @@ fn get_ttl_table_status(
 ) -> Result<Option<TableStatus>> {
     let pid = partition.map_or(tbl_info.id, |partition| partition.id);
     let (sql, args) = select_from_ttl_table_status_with_id(pid);
-    let args: Vec<_> = args.into_iter().map(tidb_datatype::Datum::new_int).collect();
-    let rows = se.execute_sql(ctx, &sql, &args).map_err(|err| err.to_string())?;
+    let args: Vec<_> = args
+        .into_iter()
+        .map(tidb_datatype::Datum::new_int)
+        .collect();
+    let rows = se
+        .execute_sql(ctx, &sql, &args)
+        .map_err(|err| err.to_string())?;
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    row_to_table_status(row).map(Some).map_err(|err| err.to_string())
+    row_to_table_status(row)
+        .map(Some)
+        .map_err(|err| err.to_string())
 }
 
 /// Go `getTTLSchedulePolicy`: the timer's schedule policy and expression.

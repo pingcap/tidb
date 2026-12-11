@@ -19,11 +19,11 @@
 //! `logicalop.AddSelection` / `Conds2TableDual`. The rule list and the rules
 //! themselves are the planner's `rule` module (Go `core` and `core/rule`).
 
-use tidb_planner_core_base::PlanCacheMarker;
 use tidb_expr::expr_util::builder::FunctionBuilder;
 use tidb_expr::expr_util::predicates::{is_const_null, maybe_over_optimized_4_plan_cache};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
+use tidb_planner_core_base::PlanCacheMarker;
 
 use tidb_planner_core_base::{PlanError, PlanIdAllocator};
 
@@ -283,7 +283,6 @@ pub trait HintWarningSink {
     fn set_hint_warning_from_error(&self, code: u16, message: &str);
 }
 
-
 /// Go `recordUsedItemStatsStatus` (`cardinality/trace.go`): the statement's
 /// ledger of the column and index statistics an estimate read.
 pub trait UsedStatsRecorder {
@@ -305,7 +304,10 @@ pub trait UsedStatsRecorder {
     /// Go `StatementContext.GetUsedStatsInfo(false).GetUsedInfo(physicalTableID)`:
     /// the statement's entry itself, which a scan keeps as its
     /// `UsedStatsInfo`.
-    fn used_info(&self, _physical_table_id: i64) -> Option<tidb_stmtctx::used_stats::SharedUsedStatsInfo> {
+    fn used_info(
+        &self,
+        _physical_table_id: i64,
+    ) -> Option<tidb_stmtctx::used_stats::SharedUsedStatsInfo> {
         None
     }
 }
@@ -347,8 +349,12 @@ pub fn apply_predicate_simplification(
     propagate_constant: bool,
     valid: Option<&dyn Fn(&Expression) -> bool>,
 ) -> Vec<Expression> {
-    ctx.predicate_simplifier
-        .apply_predicate_simplification(ctx, predicates, propagate_constant, valid)
+    ctx.predicate_simplifier.apply_predicate_simplification(
+        ctx,
+        predicates,
+        propagate_constant,
+        valid,
+    )
 }
 
 /// Go `ruleutil.ApplyPredicateSimplificationForJoin(...,
@@ -377,14 +383,15 @@ pub fn apply_predicate_simplification_for_join(
     propagate_constant: bool,
     valid: Option<&dyn Fn(&Expression) -> bool>,
 ) -> Vec<Expression> {
-    ctx.predicate_simplifier.apply_predicate_simplification_for_join(
-        ctx,
-        predicates,
-        left_schema,
-        right_schema,
-        propagate_constant,
-        valid,
-    )
+    ctx.predicate_simplifier
+        .apply_predicate_simplification_for_join(
+            ctx,
+            predicates,
+            left_schema,
+            right_schema,
+            propagate_constant,
+            valid,
+        )
 }
 
 /// Go `IsConstFalse(sc, cond)`'s decidable half: a constant that converts to
@@ -487,7 +494,10 @@ pub fn add_selection(
 pub trait StatisticsLoadRequester {
     /// Requests the collected items before later logical rules and physical
     /// enumeration read their statistics.
-    fn request(&self, usage: &tidb_stats::table_statistics::ColumnStatsUsage) -> Result<(), PlanError>;
+    fn request(
+        &self,
+        usage: &tidb_stats::table_statistics::ColumnStatsUsage,
+    ) -> Result<(), PlanError>;
 
     /// Waits at Go `SyncWaitStatsLoadPoint`, after the intervening logical
     /// rules have had a chance to run while the workers load in parallel.

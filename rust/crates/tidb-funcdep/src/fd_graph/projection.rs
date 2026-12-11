@@ -16,8 +16,8 @@
 //! through removed intermediates and substitutes surviving equivalents.
 
 use super::FdSet;
-use tidb_intset::FastIntSet;
 use std::collections::HashMap;
+use tidb_intset::FastIntSet;
 
 impl FdSet {
     /// Combine dependency sets using Go's normalizing insertion rules.

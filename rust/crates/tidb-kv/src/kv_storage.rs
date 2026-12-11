@@ -18,9 +18,7 @@
 //! them; packages below it read and write meta through them, as Go's
 //! `meta/autoid` does through `kv.Storage`.
 
-use crate::transaction::{
-    BufferMutation,
-};
+use crate::transaction::BufferMutation;
 
 /// The rows served by one snapshot region.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,10 +92,17 @@ pub trait Transaction: Send {
     /// A write into the transaction's MemBuffer with its flags and
     /// assertion (Go `GetMemBuffer().SetWithFlags` / `SetAssertion`, as the
     /// table layer writes).
-    fn stage(&mut self, mutation: BufferMutation) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+    fn stage(
+        &mut self,
+        mutation: BufferMutation,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
     /// Go `kv.Mutator.Set`.
-    fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    fn set(
+        &mut self,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.stage(BufferMutation::set(key, value)?)
     }
 
@@ -109,7 +114,10 @@ pub trait Transaction: Send {
     /// Go `Commit(ctx)` of what the MemBuffer holds, then `CommitTS()`. The
     /// error is Go's: callers test it with [`crate::is_txn_retryable_error`]
     /// and the other `pkg/kv` predicates, as Go's do.
-    fn commit(self: Box<Self>, call: &tidb_gocontext::Context) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
+    fn commit(
+        self: Box<Self>,
+        call: &tidb_gocontext::Context,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Go `Rollback`.
     fn rollback(self: Box<Self>) -> Result<(), crate::Error>;

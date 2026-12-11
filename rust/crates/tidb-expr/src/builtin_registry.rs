@@ -33,7 +33,6 @@
 //! `builtinFunc`). [`crate::new_function`] names the consequence for return
 //! types as an explicit narrowing.
 
-
 /// The arity contract Go stores in `baseFunctionClass` (`builtin.go:583`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FunctionArity {

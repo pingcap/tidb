@@ -54,7 +54,14 @@ pub trait DaemonPdClient: Send + Sync {
     ///
     /// # Errors
     /// PD's error.
-    fn set_gc_barrier(&self, ctx: &Context, keyspace_id: u32, barrier_id: &str, barrier_ts: u64, ttl: Duration) -> Result<(), String>;
+    fn set_gc_barrier(
+        &self,
+        ctx: &Context,
+        keyspace_id: u32,
+        barrier_id: &str,
+        barrier_ts: u64,
+        ttl: Duration,
+    ) -> Result<(), String>;
 }
 
 /// Go `DaemonParam`: supplies dependencies without exposing the scheduler
@@ -74,22 +81,32 @@ pub struct DaemonParam {
 pub type DaemonFactory = Arc<dyn Fn(DaemonParam) -> Option<Box<dyn Daemon>> + Send + Sync>;
 
 /// Go `daemonFactories`, with what this package's `init`s register.
-pub(crate) static DAEMON_FACTORIES: LazyLock<RwLock<BTreeMap<String, DaemonFactory>>> = LazyLock::new(|| {
-    let mut factories: BTreeMap<String, DaemonFactory> = BTreeMap::new();
-    // Go `orphan_data_daemon.go`'s `init`.
-    factories.insert("orphan-data-cleaner".to_owned(), Arc::new(crate::orphan_data_daemon::new_orphan_data_daemon));
-    RwLock::new(factories)
-});
+pub(crate) static DAEMON_FACTORIES: LazyLock<RwLock<BTreeMap<String, DaemonFactory>>> =
+    LazyLock::new(|| {
+        let mut factories: BTreeMap<String, DaemonFactory> = BTreeMap::new();
+        // Go `orphan_data_daemon.go`'s `init`.
+        factories.insert(
+            "orphan-data-cleaner".to_owned(),
+            Arc::new(crate::orphan_data_daemon::new_orphan_data_daemon),
+        );
+        RwLock::new(factories)
+    });
 
 /// Go `RegisterDaemon`: registers scheduler-side background maintenance at
 /// startup.
 pub fn register_daemon(name: &str, factory: DaemonFactory) {
-    DAEMON_FACTORIES.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.to_owned(), factory);
+    DAEMON_FACTORIES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(name.to_owned(), factory);
 }
 
 /// Go `getDaemonFactories`: a copy of the registered factories.
 pub(crate) fn get_daemon_factories() -> BTreeMap<String, DaemonFactory> {
-    DAEMON_FACTORIES.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    DAEMON_FACTORIES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// Go `RunPeriodic`: invokes `f` immediately and then on every interval

@@ -1207,17 +1207,22 @@ pub(crate) fn add_materialized_view_log_columns<S: MetaSnapshot>(
     store_count: usize,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
-    let position = after.map_or(tidb_ast::ColumnPosition::First, |after| tidb_ast::ColumnPosition::After(after.to_owned()));
+    let position = after.map_or(tidb_ast::ColumnPosition::First, |after| {
+        tidb_ast::ColumnPosition::After(after.to_owned())
+    });
     let (schema, mlog) = (schema.to_owned(), mlog.to_owned());
     let add = |snapshot: &mut S, base: &tidb_model::ColumnInfo| {
-        let field_type = tidb_ddl_build::materialized_view::field_type_for_materialized_view_log_column(base);
+        let field_type =
+            tidb_ddl_build::materialized_view::field_type_for_materialized_view_log_column(base);
         add_column::add_column_with_info(
             snapshot,
             &catalog,
             &schema,
             &mlog,
             &false,
-            &Box::new(tidb_ddl_build::materialized_view::built_type_column_def(base.name.original())),
+            &Box::new(tidb_ddl_build::materialized_view::built_type_column_def(
+                base.name.original(),
+            )),
             Some(&field_type),
             &position,
             &DdlStatementContext(context.clone()),
@@ -1252,6 +1257,18 @@ pub(crate) fn add_materialized_view_log_columns<S: MetaSnapshot>(
     if specs.is_empty() {
         return Ok(None);
     }
-    let job = multi_schema::build_multi_schema_job(&catalog, &schema, &mlog, specs, context.as_ref(), store_count)?;
-    submit_built_job(snapshot, Some(AddIndexSubmission::Job(Box::new(job), Vec::new())), start_ts, upgrading)
+    let job = multi_schema::build_multi_schema_job(
+        &catalog,
+        &schema,
+        &mlog,
+        specs,
+        context.as_ref(),
+        store_count,
+    )?;
+    submit_built_job(
+        snapshot,
+        Some(AddIndexSubmission::Job(Box::new(job), Vec::new())),
+        start_ts,
+        upgrading,
+    )
 }

@@ -13,22 +13,22 @@
 // limitations under the License.
 
 #[allow(unused_imports)]
-use tidb_table::partition_metadata::partition_spec_from_metadata;
-#[allow(unused_imports)]
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 #[allow(unused_imports)]
-use tidb_table::generated_column::TableColumnResolver;
-#[allow(unused_imports)]
-#[allow(unused_imports)]
-use tidb_table::partition_routing::{PartitionKind, PartitionExpr, RangeBound, RangeColumnBound};
-#[allow(unused_imports)]
-use tidb_terror::MysqlError;
+use tidb_ddl_build::table_partition::*;
 #[allow(unused_imports)]
 use tidb_hack::GoCaseCompare;
 #[allow(unused_imports)]
 use tidb_hack::GoToLower;
 #[allow(unused_imports)]
-use tidb_ddl_build::table_partition::*;
+use tidb_table::generated_column::TableColumnResolver;
+#[allow(unused_imports)]
+use tidb_table::partition_metadata::partition_spec_from_metadata;
+#[allow(unused_imports)]
+#[allow(unused_imports)]
+use tidb_table::partition_routing::{PartitionExpr, PartitionKind, RangeBound, RangeColumnBound};
+#[allow(unused_imports)]
+use tidb_terror::MysqlError;
 
 /// The two halves of partitioning must agree. `build_partition_metadata`
 /// renders a clause into the TEXT Go stores; `partition_spec_from_metadata`
@@ -192,7 +192,10 @@ fn an_empty_key_clause_resolves_the_key_go_resolves() {
     };
     let names = ["id", "id1"];
     let index = |name: &str, unique: bool, offsets: Vec<usize>| {
-        let columns = offsets.iter().map(|offset| names[*offset]).collect::<Vec<_>>();
+        let columns = offsets
+            .iter()
+            .map(|offset| names[*offset])
+            .collect::<Vec<_>>();
         index_info(name, unique, false, &columns)
     };
 

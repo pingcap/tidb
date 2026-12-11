@@ -274,7 +274,11 @@ impl JsonLayoutCache {
     }
 
     fn get_depth(&self, range: &Range<usize>) -> Option<usize> {
-        self.depths.get()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(range)
+        self.depths
+            .get()?
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(range)
     }
 
     fn previous<T>(
@@ -315,7 +319,10 @@ impl JsonLayoutCache {
                 .clear();
         }
         if let Some(depths) = self.depths.get_mut() {
-            depths.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            depths
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
         }
     }
 }
@@ -349,7 +356,8 @@ impl RetainedBytes {
             Self::Vec(slice) => {
                 assert!(range.start <= range.end && range.end <= slice.range.len());
                 let start = slice.range.start;
-                let value = GoString::from_shared_vec(slice.owner, start + range.start..start + range.end);
+                let value =
+                    GoString::from_shared_vec(slice.owner, start + range.start..start + range.end);
                 StringDatum::from_go_string(value, collation)
             }
             Self::Frozen(bytes) => StringDatum::from_shared_bytes(bytes.slice(range), collation),
@@ -438,7 +446,10 @@ impl SharedBytes {
 
     /// Shares `bytes` without copying; see [`Backing::Frozen`].
     pub(crate) fn from_bytes(bytes: bytes::Bytes) -> Self {
-        Self::frozen(FrozenBytes::Raw { bytes, compacted: false })
+        Self::frozen(FrozenBytes::Raw {
+            bytes,
+            compacted: false,
+        })
     }
 
     pub(crate) fn from_string_bytes(bytes: Arc<bytes::Bytes>, range: Range<usize>) -> Self {
@@ -637,7 +648,11 @@ impl SharedBytes {
             return Some(vectors.read(range));
         }
         let bytes = bytes.bytes();
-        if bytes[range.clone()].as_ptr().align_offset(align_of::<f32>()) == 0 {
+        if bytes[range.clone()]
+            .as_ptr()
+            .align_offset(align_of::<f32>())
+            == 0
+        {
             return Some(VectorFloat32::from_shared_encoded(bytes.slice(range)));
         }
         None
@@ -671,7 +686,11 @@ impl SharedBytes {
         Some(layout)
     }
 
-    pub(crate) fn cached_json_depth(&self, data: &[u8], range: Range<usize>) -> Result<usize, BinaryJSONError> {
+    pub(crate) fn cached_json_depth(
+        &self,
+        data: &[u8],
+        range: Range<usize>,
+    ) -> Result<usize, BinaryJSONError> {
         let cell = &data[range.clone()];
         if self.is_shared() {
             return BinaryJSON::get_encoded_elem_depth(cell, || self.known_json_layout(&range));
@@ -694,8 +713,12 @@ impl SharedBytes {
         };
         // A depth read only validates framing. Other operations must still
         // obtain a fully checked layout from the other cache.
-        cache.depths.get_or_init(Default::default).lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner).insert(range, depth);
+        cache
+            .depths
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(range, depth);
         Ok(depth)
     }
 
@@ -720,7 +743,10 @@ impl SharedBytes {
             Backing::Shared(backing) => Self::read_shared(backing)
                 .capacity()
                 .saturating_sub(self.start),
-            Backing::Frozen(FrozenBytes::Raw { bytes, compacted: true }) => bytes.len() - self.start,
+            Backing::Frozen(FrozenBytes::Raw {
+                bytes,
+                compacted: true,
+            }) => bytes.len() - self.start,
             Backing::Frozen(FrozenBytes::RelocatedRaw(bytes)) => bytes.len(),
             Backing::Frozen(FrozenBytes::String { capacity_end, .. }) if *capacity_end != 0 => {
                 capacity_end - self.start
@@ -830,7 +856,9 @@ impl SharedBytes {
                     *compacted = true;
                 }
             }
-            Backing::Frozen(FrozenBytes::String { capacity_end: end, .. }) => {
+            Backing::Frozen(FrozenBytes::String {
+                capacity_end: end, ..
+            }) => {
                 *end = capacity_end;
             }
             Backing::Frozen(FrozenBytes::Vector(owner))
@@ -1010,7 +1038,10 @@ impl SharedBytes {
     /// The capacity Go's `append` of `additional` bytes to these leaves.
     fn appended_capacity(&self, additional: usize) -> usize {
         let capacity = self.capacity();
-        let needed = self.len.checked_add(additional).expect("SharedBytes length overflow");
+        let needed = self
+            .len
+            .checked_add(additional)
+            .expect("SharedBytes length overflow");
         if needed <= capacity {
             return capacity;
         }
@@ -1318,7 +1349,9 @@ impl SharedBytes {
                         Backing::Retained { bytes, .. } => {
                             destination.extend_from_slice(&bytes[start..end])
                         }
-                        Backing::Frozen(bytes) => destination.extend_from_slice(&bytes.bytes()[start..end]),
+                        Backing::Frozen(bytes) => {
+                            destination.extend_from_slice(&bytes.bytes()[start..end])
+                        }
                         Backing::Shared(backing) => {
                             let bytes = Self::read_shared(backing);
                             destination.extend_from_slice(&bytes[start..end]);
@@ -1512,7 +1545,9 @@ impl SharedBytes {
         }
 
         match &self.backing {
-            Backing::Owned(_) | Backing::Retained { .. } => unreachable!("owned backing returned above"),
+            Backing::Owned(_) | Backing::Retained { .. } => {
+                unreachable!("owned backing returned above")
+            }
             Backing::Shared(backing) => match backing.try_write() {
                 Ok(mut bytes) => return update(&mut bytes, start),
                 Err(TryLockError::Poisoned(poisoned)) => {
@@ -1539,14 +1574,20 @@ impl SharedBytes {
         clear_retained_json_bytes(&mut self.json_layouts);
         let mut replacement = Vec::with_capacity(capacity);
         match &self.backing {
-            Backing::Frozen(FrozenBytes::Raw { bytes, compacted: true }) => {
+            Backing::Frozen(FrozenBytes::Raw {
+                bytes,
+                compacted: true,
+            }) => {
                 replacement.extend_from_slice(&bytes[self.start..]);
             }
             Backing::Frozen(FrozenBytes::RelocatedRaw(bytes)) => {
                 replacement.extend_from_slice(&bytes[self.start..self.start + self.len]);
                 replacement.extend_from_slice(&bytes[self.len..]);
             }
-            Backing::Frozen(FrozenBytes::String { bytes, capacity_end }) if *capacity_end != 0 => {
+            Backing::Frozen(FrozenBytes::String {
+                bytes,
+                capacity_end,
+            }) if *capacity_end != 0 => {
                 replacement.extend_from_slice(&bytes[self.start..*capacity_end]);
             }
             Backing::Frozen(FrozenBytes::Gathered(bytes)) => {
@@ -1800,8 +1841,8 @@ mod tests {
             .collect();
         let source_aligned = new.as_ptr().addr().wrapping_neg() % 64;
         for width in [
-            1024, 2048, 3072, 4094, 4095, 4096, 4097, 5120, 6143, 6144, 7168, 8191, 8192,
-            8193, 8194,
+            1024, 2048, 3072, 4094, 4095, 4096, 4097, 5120, 6143, 6144, 7168, 8191, 8192, 8193,
+            8194,
         ] {
             for (retained, source_shift, destination_shift) in
                 [(false, 0, 0), (true, 0, 0), (true, 1, 17), (true, 16, 0)]
@@ -1832,7 +1873,10 @@ mod tests {
         let original = bytes.get_string(0..8);
         bytes.reset();
         bytes.extend_from_slice(b"xy");
-        assert!(matches!(&bytes.backing, Backing::Retained { tail: Some(_), .. }));
+        assert!(matches!(
+            &bytes.backing,
+            Backing::Retained { tail: Some(_), .. }
+        ));
 
         let partial = bytes.get_string(0..2);
         bytes.extend_from_slice(b"z");
@@ -1850,7 +1894,10 @@ mod tests {
         bytes.reset();
         bytes.extend_from_slice(b"xy");
         bytes.extend_from_slice(b"123456");
-        assert!(matches!(&bytes.backing, Backing::Retained { tail: None, .. }));
+        assert!(matches!(
+            &bytes.backing,
+            Backing::Retained { tail: None, .. }
+        ));
         assert_eq!(bytes.read().as_ref(), b"xy123456");
         assert_eq!(original.as_bytes(), b"abcdefgh");
     }

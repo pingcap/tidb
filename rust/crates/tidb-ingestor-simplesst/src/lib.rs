@@ -36,8 +36,8 @@ pub use onefile_writer::{
     MAX_UPLOAD_PART_COUNT,
 };
 pub use util::{
-    get_all_file_names, walk_files, get_max_overlapping, get_read_range_from_props, remove_duplicates,
-    Endpoint, EndpointTp,
+    get_all_file_names, get_max_overlapping, get_read_range_from_props, remove_duplicates,
+    walk_files, Endpoint, EndpointTp,
 };
 pub use writer::*;
 
@@ -122,7 +122,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Go `tErr.Args()` of an `ErrFoundDuplicateKeys` anywhere in `error`'s
 /// chain: the duplicated key and its value.
 #[must_use]
-pub fn duplicate_key_and_value<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<(&'a [u8], &'a [u8])> {
+pub fn duplicate_key_and_value<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<(&'a [u8], &'a [u8])> {
     let mut cause = Some(error);
     while let Some(error) = cause {
         if let Some(Error::FoundDuplicateKeys { key, value, .. }) = error.downcast_ref::<Error>() {

@@ -70,7 +70,9 @@ impl SessionSql<'_> {
                 })
             })
             .collect();
-        Ok(Some(Box::new(tidb_sqlexec::SimpleRecordSet::new(fields, rows, 1024))))
+        Ok(Some(Box::new(tidb_sqlexec::SimpleRecordSet::new(
+            fields, rows, 1024,
+        ))))
     }
 }
 
@@ -97,9 +99,14 @@ struct SessionServerInfo(Option<std::sync::Arc<tidb_domain_serverinfo::serverinf
 
 impl replayer::ServerInfoSource for SessionServerInfo {
     fn get_server_info(&self) -> Result<replayer::ServerInfo, replayer::PlanReplayerError> {
-        let syncer = self.0.as_ref().ok_or_else(|| replayer::PlanReplayerError::Other("the server info syncer is not set up".to_owned()))?;
+        let syncer = self.0.as_ref().ok_or_else(|| {
+            replayer::PlanReplayerError::Other("the server info syncer is not set up".to_owned())
+        })?;
         let info = syncer.get_local_server_info();
-        Ok(replayer::ServerInfo { ip: info.static_info.ip.clone(), port: info.static_info.port as u64 })
+        Ok(replayer::ServerInfo {
+            ip: info.static_info.ip.clone(),
+            port: info.static_info.port as u64,
+        })
     }
 }
 
@@ -122,7 +129,8 @@ impl tidb_sqlexec::RestrictedSqlExecutor for SessionSql<'_> {
         context: &dyn tidb_sqlexec::ExecutionContext,
         statement: &tidb_ast::Stmt,
         options: &[tidb_sqlexec::OptionFuncAlias],
-    ) -> Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>), tidb_sqlexec::SqlExecError> {
+    ) -> Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>), tidb_sqlexec::SqlExecError>
+    {
         let sql = String::from_utf8(statement.original_text().to_vec())?;
         self.exec_restricted_sql(context, options, &sql, &[])
     }
@@ -133,8 +141,11 @@ impl tidb_sqlexec::RestrictedSqlExecutor for SessionSql<'_> {
         options: &[tidb_sqlexec::OptionFuncAlias],
         sql: &str,
         arguments: &[tidb_sqlescape::SqlArg<'_>],
-    ) -> Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>), tidb_sqlexec::SqlExecError> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    ) -> Result<(Vec<Vec<Datum>>, Vec<tidb_resolve::ResultFieldRef>), tidb_sqlexec::SqlExecError>
+    {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .execute_restricted_sql(context, options, sql, arguments)
     }
 }
@@ -183,13 +194,17 @@ impl replayer::ExtractSchemaSource for CatalogSource {
     }
 
     fn is_view(&self, db: &str, table: &str) -> bool {
-        self.table(db, table).is_some_and(|table| table.read().is_view())
+        self.table(db, table)
+            .is_some_and(|table| table.read().is_view())
     }
 
     fn view_select_stmt(&self, db: &str, table: &str) -> Option<String> {
         let table = self.table(db, table)?;
         let table = table.read();
-        table.view.as_ref().map(|view| view.read().select_stmt.clone())
+        table
+            .view
+            .as_ref()
+            .map(|view| view.read().select_stmt.clone())
     }
 
     fn foreign_keys(&self, db: &str, table: &str) -> Vec<(String, String)> {
@@ -202,7 +217,10 @@ impl replayer::ExtractSchemaSource for CatalogSource {
             .iter_deref()
             .map(|fk| {
                 let fk = fk.read();
-                (fk.ref_schema.lowercase().to_owned(), fk.ref_table.lowercase().to_owned())
+                (
+                    fk.ref_schema.lowercase().to_owned(),
+                    fk.ref_table.lowercase().to_owned(),
+                )
             })
             .collect()
     }
@@ -224,7 +242,8 @@ struct ViewParser;
 
 impl replayer::ExtractViewParser for ViewParser {
     fn parse(&self, sql: &str) -> Result<tidb_ast::Stmt, replayer::PlanReplayerError> {
-        tidb_parser::parse(sql).map_err(|error| replayer::PlanReplayerError::Other(error.compatibility_message(sql)))
+        tidb_parser::parse(sql)
+            .map_err(|error| replayer::PlanReplayerError::Other(error.compatibility_message(sql)))
     }
 }
 
@@ -238,19 +257,23 @@ impl replayer::StatsDumpSource for StatsSource {
         table: &str,
     ) -> Result<Option<(Vec<String>, Vec<String>)>, replayer::PlanReplayerError> {
         match &self.0 {
-            Some(service) => service
-                .plan_replayer_stats_mem(db, table)
-                .map_err(|error| replayer::PlanReplayerError::Other(error.to_mysql_error().message)),
+            Some(service) => service.plan_replayer_stats_mem(db, table).map_err(|error| {
+                replayer::PlanReplayerError::Other(error.to_mysql_error().message)
+            }),
             None => Ok(None),
         }
     }
 
-    fn stats_json_for_table(&self, db: &str, table: &str) -> Result<String, replayer::PlanReplayerError> {
-        let error = |error: DriverError| replayer::PlanReplayerError::Other(error.to_mysql_error().message);
-        let service = self
-            .0
-            .as_ref()
-            .ok_or_else(|| replayer::PlanReplayerError::Other("this node has no statistics to dump".to_owned()))?;
+    fn stats_json_for_table(
+        &self,
+        db: &str,
+        table: &str,
+    ) -> Result<String, replayer::PlanReplayerError> {
+        let error =
+            |error: DriverError| replayer::PlanReplayerError::Other(error.to_mysql_error().message);
+        let service = self.0.as_ref().ok_or_else(|| {
+            replayer::PlanReplayerError::Other("this node has no statistics to dump".to_owned())
+        })?;
         let json = service.plan_replayer_stats_json(db, table).map_err(error)?;
         // Go `json.Marshal(jsonTbl)`.
         serde_json::to_string(&json).map_err(|e| replayer::PlanReplayerError::Other(e.to_string()))
@@ -301,7 +324,11 @@ impl replayer::PresignSource for LocalPresign {
 struct ArchiveWriter(tidb_replayer::zip::ZipWriter<Vec<u8>>);
 
 impl replayer::DumpArchiveWriter for ArchiveWriter {
-    fn create_file(&mut self, name: &str, contents: &[u8]) -> Result<(), replayer::PlanReplayerError> {
+    fn create_file(
+        &mut self,
+        name: &str,
+        contents: &[u8],
+    ) -> Result<(), replayer::PlanReplayerError> {
         self.0
             .create_file(name, contents)
             .map_err(|error| replayer::PlanReplayerError::Other(error.to_string()))
@@ -319,9 +346,14 @@ impl Session {
     ) -> Result<(), replayer::PlanReplayerError> {
         let catalog = CatalogSource(
             self.with_catalog_mut(|catalog| Ok(catalog.clone()))
-                .map_err(|error| replayer::PlanReplayerError::Other(error.to_mysql_error().message))?,
+                .map_err(|error| {
+                    replayer::PlanReplayerError::Other(error.to_mysql_error().message)
+                })?,
         );
-        let stats = StatsSource(self.domain_services().map(|services| (services.stats)(self)));
+        let stats = StatsSource(
+            self.domain_services()
+                .map(|services| (services.stats)(self)),
+        );
         let presign = LocalPresign(tidb_planner_extstore::get_global_ext_storage().ok());
         let variables = self.plan_replayer_sys_var_registry();
         let mut archive = ArchiveWriter(tidb_replayer::zip::ZipWriter::new(Vec::new()));
@@ -350,7 +382,11 @@ impl Session {
         };
         let write = zf.write(&bytes).and_then(|_| zf.close());
         if let Err(error) = write {
-            close_error = if close_error.is_empty() { error.to_string() } else { format!("{close_error},{error}") };
+            close_error = if close_error.is_empty() {
+                error.to_string()
+            } else {
+                format!("{close_error},{error}")
+            };
         }
         let mut records = outcome.records;
         let error_message = match (&outcome.error, close_error.is_empty()) {
@@ -374,10 +410,18 @@ impl Session {
         let values = tidb_variable::sysvar::sys_vars()
             .into_iter()
             .map(|definition| {
-                (definition.name.to_owned(), self.vars.get_system(definition.name).map_err(|error| error.to_string()))
+                (
+                    definition.name.to_owned(),
+                    self.vars
+                        .get_system(definition.name)
+                        .map_err(|error| error.to_string()),
+                )
             })
             .collect();
-        replayer::PlanReplayerSessionVars { current_db: self.current_database().to_owned(), values }
+        replayer::PlanReplayerSessionVars {
+            current_db: self.current_database().to_owned(),
+            values,
+        }
     }
 
     /// Go `dumpVariables`' registry walk for this (the dumping) session.
@@ -402,7 +446,10 @@ impl Session {
 
     /// Go `domain.GetDomain(sctx).GetPlanReplayerHandle()`.
     fn plan_replayer_handle(&self) -> Option<std::sync::Arc<PlanReplayerHandle>> {
-        self.domain_services()?.domain.upgrade()?.plan_replayer_handle()
+        self.domain_services()?
+            .domain
+            .upgrade()?
+            .plan_replayer_handle()
     }
 
     /// Go `insertPlanReplayerStatus` on the dumping session's restricted
@@ -420,11 +467,12 @@ impl Session {
             Some(handle) => handle
                 .collector
                 .collect_plan_replayer_task()
-                .map_err(|error| DriverError::Mysql(tidb_terror::MysqlError::unknown(error.to_string()))),
+                .map_err(|error| {
+                    DriverError::Mysql(tidb_terror::MysqlError::unknown(error.to_string()))
+                }),
             None => Ok(()),
         }
     }
-
 }
 
 /// Go `planReplayerTaskDumpWorker`'s dumping half: the archive Go's
@@ -432,17 +480,25 @@ impl Session {
 /// `DumpPlanReplayerInfo` runs on a worker session.
 pub struct PlanReplayerWorkerDumper {
     open_session: Box<dyn Fn() -> Result<Session, String> + Send + Sync>,
-    files: std::sync::Mutex<std::collections::HashMap<String, Box<dyn tidb_replayer::WriteCloser + Send>>>,
+    files: std::sync::Mutex<
+        std::collections::HashMap<String, Box<dyn tidb_replayer::WriteCloser + Send>>,
+    >,
 }
 
 impl PlanReplayerWorkerDumper {
     /// A dumper whose worker sessions `open_session` opens.
     pub fn new(open_session: impl Fn() -> Result<Session, String> + Send + Sync + 'static) -> Self {
-        Self { open_session: Box::new(open_session), files: std::sync::Mutex::default() }
+        Self {
+            open_session: Box::new(open_session),
+            files: std::sync::Mutex::default(),
+        }
     }
 
     fn take_file(&self, file_name: &str) -> Option<Box<dyn tidb_replayer::WriteCloser + Send>> {
-        self.files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(file_name)
+        self.files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(file_name)
     }
 }
 
@@ -452,7 +508,8 @@ impl replayer::PlanReplayerDumper for PlanReplayerWorkerDumper {
         is_capture: bool,
         is_continues_capture: bool,
     ) -> Result<String, replayer::PlanReplayerError> {
-        let storage = tidb_planner_extstore::get_global_ext_storage().map_err(replayer::PlanReplayerError::Other)?;
+        let storage = tidb_planner_extstore::get_global_ext_storage()
+            .map_err(replayer::PlanReplayerError::Other)?;
         let (file, file_name) = tidb_replayer::generate_plan_replayer_file(
             storage.as_ref(),
             is_capture,
@@ -466,11 +523,14 @@ impl replayer::PlanReplayerDumper for PlanReplayerWorkerDumper {
         Ok(file_name)
     }
 
-    fn dump_plan_replayer_info(&self, task: &replayer::PlanReplayerDumpTask) -> Result<(), replayer::PlanReplayerError> {
+    fn dump_plan_replayer_info(
+        &self,
+        task: &replayer::PlanReplayerDumpTask,
+    ) -> Result<(), replayer::PlanReplayerError> {
         let file_name = task.file_name.clone().unwrap_or_default();
-        let mut zf = self
-            .take_file(&file_name)
-            .ok_or_else(|| replayer::PlanReplayerError::Other(format!("plan replayer: no file {file_name}")))?;
+        let mut zf = self.take_file(&file_name).ok_or_else(|| {
+            replayer::PlanReplayerError::Other(format!("plan replayer: no file {file_name}"))
+        })?;
         let mut session = (self.open_session)().map_err(replayer::PlanReplayerError::Other)?;
         let mut task = task.clone();
         session.dump_plan_replayer_info(&mut task, zf.as_mut())
@@ -488,22 +548,32 @@ pub struct ExtractWorkerSession {
 impl ExtractWorkerSession {
     /// A worker whose session `open_session` opens.
     pub fn new(open_session: impl Fn() -> Result<Session, String> + Send + Sync + 'static) -> Self {
-        Self { open_session: Box::new(open_session) }
+        Self {
+            open_session: Box::new(open_session),
+        }
     }
 }
 
 impl tidb_domain::extract::ExtractSessionContext for ExtractWorkerSession {
     fn with_seams(
         &mut self,
-        run: &mut dyn FnMut(&tidb_domain::extract::ExtractSeams<'_>) -> Result<String, replayer::PlanReplayerError>,
+        run: &mut dyn FnMut(
+            &tidb_domain::extract::ExtractSeams<'_>,
+        ) -> Result<String, replayer::PlanReplayerError>,
     ) -> Result<String, replayer::PlanReplayerError> {
         let mut session = (self.open_session)().map_err(replayer::PlanReplayerError::Other)?;
         let catalog = CatalogSource(
             session
                 .with_catalog_mut(|catalog| Ok(catalog.clone()))
-                .map_err(|error| replayer::PlanReplayerError::Other(error.to_mysql_error().message))?,
+                .map_err(|error| {
+                    replayer::PlanReplayerError::Other(error.to_mysql_error().message)
+                })?,
         );
-        let stats = StatsSource(session.domain_services().map(|services| (services.stats)(&session)));
+        let stats = StatsSource(
+            session
+                .domain_services()
+                .map(|services| (services.stats)(&session)),
+        );
         let variables = session.plan_replayer_sys_var_registry();
         let session_vars = session.plan_replayer_session_vars();
         let sql = SessionSql(std::sync::Mutex::new(&mut session));
@@ -571,7 +641,11 @@ impl tidb_executor::plan_replayer::PlanReplayerSession for Session {
         self.vars.last_plan_replayer_token = token;
     }
 
-    fn exec_restricted_sql(&mut self, source: &str, sql: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn exec_restricted_sql(
+        &mut self,
+        source: &str,
+        sql: &str,
+    ) -> Result<Vec<Vec<Datum>>, DriverError> {
         Session::exec_restricted_sql(self, source, sql)
     }
 
@@ -580,13 +654,16 @@ impl tidb_executor::plan_replayer::PlanReplayerSession for Session {
     }
 
     fn parse_plan_replayer_sql(&mut self, sql: &str) -> Result<(), String> {
-        ResetContextOfStmt::parse_statement(self, sql).map(drop).map_err(|error| error.error_string())
+        ResetContextOfStmt::parse_statement(self, sql)
+            .map(drop)
+            .map_err(|error| error.error_string())
     }
 }
 
 impl tidb_executor::exec_stmt_observation::PlanReplayerCapture for Session {
     fn plan_replayer_capture_tasks(&self) -> Option<Vec<tidb_replayer::PlanReplayerTaskKey>> {
-        self.plan_replayer_handle().map(|handle| handle.collector.get_tasks())
+        self.plan_replayer_handle()
+            .map(|handle| handle.collector.get_tasks())
     }
 
     fn send_plan_replayer_task(&self, task: replayer::PlanReplayerDumpTask) {

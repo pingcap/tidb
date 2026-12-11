@@ -12,12 +12,18 @@ fn popcount_null_and_promotion() {
 
     // 7 -> 3 bits; 0 -> 0; -1 -> all 64 bits of the two's complement.
     assert_eq!(
-        try_sql(&mut session, "select bit_count(7), bit_count(0), bit_count(-1)"),
+        try_sql(
+            &mut session,
+            "select bit_count(7), bit_count(0), bit_count(-1)"
+        ),
         "i:3|i:0|i:64"
     );
 
     // NULL date -> NULL string.
-    assert_eq!(try_sql(&mut session, "select date_format(null, '%Y')"), "Null");
+    assert_eq!(
+        try_sql(&mut session, "select date_format(null, '%Y')"),
+        "Null"
+    );
 
     // IFNULL promotes to the string type, so the comparison is textual.
     assert_eq!(try_sql(&mut session, "select ifnull(1, 'x') = '1'"), "i:1");

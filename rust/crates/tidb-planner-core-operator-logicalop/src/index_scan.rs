@@ -43,8 +43,8 @@ use tidb_expr::schema::Schema;
 
 use crate::data_source::DataSource;
 use crate::BaseLogicalPlan;
-use tidb_planner_property::SortItem;
 use tidb_planner_core_base::PossiblePropertiesInfo;
+use tidb_planner_property::SortItem;
 
 /// Go `logicalop.LogicalIndexScan` (`logical_index_scan.go:32`).
 #[derive(Clone, Debug, Default)]

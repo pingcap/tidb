@@ -14,12 +14,12 @@
 
 use super::tests::{eq_on, join_of, join_with_memory, run};
 use super::{ExecError, JoinKind};
-use tidb_executor_internal_exec::Executor;
-use tidb_variable::mem_quota::StatementMemory;
-use tidb_vardef::OomAction;
 use crate::merge_join_plan::{MergeJoinKey, MergeJoinPlan};
 use std::sync::Arc;
 use tidb_datatype::Datum;
+use tidb_executor_internal_exec::Executor;
+use tidb_vardef::OomAction;
+use tidb_variable::mem_quota::StatementMemory;
 
 /// The same fixture shape as the hash differential test -- duplicate keys
 /// on both sides, keys present on one side only, and NULL keys -- but
@@ -46,7 +46,9 @@ fn sorted_fixture(n: i64, modulus: i64, nulls: bool) -> Vec<Vec<Datum>> {
     rows
 }
 
-fn large_duplicate_group_merge(memory: StatementMemory) -> super::JoinExec<tidb_exprctx::NoColumns> {
+fn large_duplicate_group_merge(
+    memory: StatementMemory,
+) -> super::JoinExec<tidb_exprctx::NoColumns> {
     let left = vec![vec![Datum::Int(1), Datum::Int(0)]];
     let right: Vec<Vec<Datum>> = (0..5000)
         .map(|value| vec![Datum::Int(1), Datum::Int(value)])

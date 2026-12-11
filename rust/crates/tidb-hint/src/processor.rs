@@ -289,9 +289,10 @@ pub fn contain_table_hint_in_stmt_node(statement: &Stmt, hint_name: &str) -> boo
 // name, keeping Go's simple Unicode mappings for non-ASCII spellings.
 #[inline]
 fn matches_lower_name(written: &str, key: &str) -> bool {
-    let (Some((&first, rest)), Some((&expected, key_rest))) =
-        (written.as_bytes().split_first(), key.as_bytes().split_first())
-    else {
+    let (Some((&first, rest)), Some((&expected, key_rest))) = (
+        written.as_bytes().split_first(),
+        key.as_bytes().split_first(),
+    ) else {
         return written.is_empty() && key.is_empty();
     };
     if !first.is_ascii() {
@@ -645,14 +646,31 @@ mod tests {
     #[test]
     fn hint_name_comparison_agrees_with_go_lowercase() {
         let parts = [
-            "", "AS", "i", "İ", "ı", "ſ", "K", "Σ", "𐐀", "😀", "\u{10ff80}", "\u{10ffc3}\u{10ffa9}",
+            "",
+            "AS",
+            "i",
+            "İ",
+            "ı",
+            "ſ",
+            "K",
+            "Σ",
+            "𐐀",
+            "😀",
+            "\u{10ff80}",
+            "\u{10ffc3}\u{10ffa9}",
         ];
         for prefix in parts {
             for suffix in parts {
                 let written = format!("{prefix}{suffix}");
                 let lower = tidb_mysql::to_lowercase(&written);
                 let longer = format!("{lower}a");
-                for key in [lower.as_str(), written.as_str(), longer.as_str(), prefix, suffix] {
+                for key in [
+                    lower.as_str(),
+                    written.as_str(),
+                    longer.as_str(),
+                    prefix,
+                    suffix,
+                ] {
                     assert_eq!(
                         matches_lower_name(&written, key),
                         lower == key,

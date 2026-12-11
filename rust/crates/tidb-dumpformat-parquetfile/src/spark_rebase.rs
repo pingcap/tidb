@@ -47,12 +47,19 @@ impl AppVersion {
         let at = lower.find(" version")?;
         let app = created_by[..at].trim().to_lowercase();
         let rest = created_by[at + " version".len()..].trim_start();
-        let version_text: String = rest.chars().take_while(|c| !c.is_whitespace() && *c != '(').collect();
+        let version_text: String = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != '(')
+            .collect();
         let mut parts = version_text.split(['.', '-']).map(|p| {
             let digits: String = p.chars().take_while(char::is_ascii_digit).collect();
             digits.parse::<i64>().unwrap_or(0)
         });
-        let version = (parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+        let version = (
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+        );
         Some(Self { app, version })
     }
 
@@ -100,7 +107,12 @@ fn rebase_index(time_zone_id: &str) -> Option<(u32, u16)> {
 
 /// Go `sparkRebaseTimeZoneID`: the zone to rebase in, or empty when the
 /// file needs no rebase.
-fn spark_rebase_time_zone_id(info: &FileInfo<'_>, cutoff: (i64, i64, i64), legacy_key: &str, fallback: &str) -> String {
+fn spark_rebase_time_zone_id(
+    info: &FileInfo<'_>,
+    cutoff: (i64, i64, i64),
+    legacy_key: &str,
+    fallback: &str,
+) -> String {
     let mut legacy = info.find(legacy_key).is_some();
     if !legacy {
         legacy = spark_version_from_metadata(info).is_some_and(|v| v.less_than(cutoff));
@@ -123,9 +135,13 @@ fn spark_rebase_time_zone_id(info: &FileInfo<'_>, cutoff: (i64, i64, i64), legac
 /// Go `time.Date(year, month, day, 0, 0, 0, 0, UTC).Unix()`, normalizing an
 /// out-of-range day the way Go does.
 fn unix_seconds_of_date(year: i64, month: i64, day: i64) -> i64 {
-    let first = chrono::NaiveDate::from_ymd_opt(year as i32, month as u32, 1).expect("a valid month");
+    let first =
+        chrono::NaiveDate::from_ymd_opt(year as i32, month as u32, 1).expect("a valid month");
     let date = first + chrono::Duration::days(day - 1);
-    date.and_hms_opt(0, 0, 0).expect("midnight").and_utc().timestamp()
+    date.and_hms_opt(0, 0, 0)
+        .expect("midnight")
+        .and_utc()
+        .timestamp()
 }
 
 /// Go `julianDayNumberToDate`.
@@ -166,7 +182,12 @@ const LEGACY_TIMESTAMP_REBASE_CUTOFF_MICROS: i64 = -2_208_988_800_000_000;
 
 impl SparkRebaseMicrosLookup {
     /// Go `sparkRebaseMicrosFromMetadata`.
-    pub(crate) fn from_metadata(info: &FileInfo<'_>, cutoff: (i64, i64, i64), legacy_key: &str, fallback: &str) -> Result<Self, String> {
+    pub(crate) fn from_metadata(
+        info: &FileInfo<'_>,
+        cutoff: (i64, i64, i64),
+        legacy_key: &str,
+        fallback: &str,
+    ) -> Result<Self, String> {
         let tz = spark_rebase_time_zone_id(info, cutoff, legacy_key, fallback);
         if tz.is_empty() {
             return Ok(Self::default());
@@ -176,11 +197,14 @@ impl SparkRebaseMicrosLookup {
 
     /// Go `newSparkRebaseMicrosLookup`.
     fn new(time_zone_id: &str) -> Result<Self, String> {
-        let (offset, length) = rebase_index(time_zone_id)
-            .ok_or_else(|| format!("unknown Spark legacy timestamp rebase timezone {time_zone_id:?}"))?;
+        let (offset, length) = rebase_index(time_zone_id).ok_or_else(|| {
+            format!("unknown Spark legacy timestamp rebase timezone {time_zone_id:?}")
+        })?;
         let (offset, length) = (offset as usize, length as usize);
         if length == 0 {
-            return Err(format!("empty Spark legacy timestamp rebase table for timezone {time_zone_id:?}"));
+            return Err(format!(
+                "empty Spark legacy timestamp rebase table for timezone {time_zone_id:?}"
+            ));
         }
         Ok(Self {
             time_zone_id: time_zone_id.to_owned(),
@@ -195,10 +219,17 @@ impl SparkRebaseMicrosLookup {
             return Ok(micros);
         }
         if self.switches.is_empty() {
-            return Err(format!("empty Spark legacy timestamp rebase table for timezone {:?}", self.time_zone_id));
+            return Err(format!(
+                "empty Spark legacy timestamp rebase table for timezone {:?}",
+                self.time_zone_id
+            ));
         }
         if micros < self.switches[0] {
-            return Ok(rebase_before_switch(micros, self.switches[0], self.diffs[0]));
+            return Ok(rebase_before_switch(
+                micros,
+                self.switches[0],
+                self.diffs[0],
+            ));
         }
         let mut i = self.switches.len();
         while i > 1 && micros < self.switches[i - 1] {
@@ -255,9 +286,16 @@ mod tests {
     fn app_version() {
         assert_eq!(
             AppVersion::parse("parquet-mr version 1.10.1 (build abc)"),
-            Some(AppVersion { app: "parquet-mr".into(), version: (1, 10, 1) })
+            Some(AppVersion {
+                app: "parquet-mr".into(),
+                version: (1, 10, 1)
+            })
         );
-        assert!(AppVersion::parse("spark version 2.4.0").unwrap().less_than(SPARK_DATETIME_REBASE_CUTOFF));
-        assert!(!AppVersion::parse("spark version 3.3.0").unwrap().less_than(SPARK_DATETIME_REBASE_CUTOFF));
+        assert!(AppVersion::parse("spark version 2.4.0")
+            .unwrap()
+            .less_than(SPARK_DATETIME_REBASE_CUTOFF));
+        assert!(!AppVersion::parse("spark version 3.3.0")
+            .unwrap()
+            .less_than(SPARK_DATETIME_REBASE_CUTOFF));
     }
 }

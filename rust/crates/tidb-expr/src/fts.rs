@@ -1055,8 +1055,9 @@ mod tests {
         let boolean = MatchModifier::BooleanMode;
 
         // Required terms are ANDed together.
-        let required = build_fts_to_i_like_expression(&NoColumns, &columns, "+alpha +beta", boolean)
-            .expect("two required terms translate");
+        let required =
+            build_fts_to_i_like_expression(&NoColumns, &columns, "+alpha +beta", boolean)
+                .expect("two required terms translate");
         assert_eq!(func_name_of(&required), "and");
         assert_eq!(patterns_of(&required), vec!["%alpha%", "%beta%"]);
 
@@ -1097,8 +1098,9 @@ mod tests {
     #[test]
     fn a_single_predicate_is_ifnull_over_ilike_with_an_escaped_pattern() {
         let columns = [varchar_column(0)];
-        let built = build_fts_to_i_like_expression(&NoColumns, &columns, "abc", MatchModifier::None)
-            .expect("a one-word MATCH translates");
+        let built =
+            build_fts_to_i_like_expression(&NoColumns, &columns, "abc", MatchModifier::None)
+                .expect("a one-word MATCH translates");
         assert_eq!(func_name_of(&built), "ifnull");
         let Expression::ScalarFunction(ifnull) = &built else {
             unreachable!()

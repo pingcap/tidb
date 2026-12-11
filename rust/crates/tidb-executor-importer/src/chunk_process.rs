@@ -7,7 +7,7 @@
 
 use std::sync::OnceLock;
 
-use crossbeam_channel::{Receiver, Sender, bounded, select_biased};
+use crossbeam_channel::{bounded, select_biased, Receiver, Sender};
 use tidb_datatype::Datum;
 use tidb_gocontext::Context;
 use tidb_lightning_backend::EngineWriter;
@@ -104,7 +104,9 @@ pub(crate) fn encode_kv_error(
     file: &str,
     offset: i64,
 ) -> tidb_terror::TerrorError {
-    tidb_lightning_common::errors::ERR_ENCODE_KV.wrap(cause).gen_with_stack_by_args(&[file.into(), offset.into()])
+    tidb_lightning_common::errors::ERR_ENCODE_KV
+        .wrap(cause)
+        .gen_with_stack_by_args(&[file.into(), offset.into()])
 }
 
 /// Go `rowToEncode`.
@@ -119,7 +121,10 @@ struct RowToEncode {
 /// Go `encodeReaderFn`: the next row, or `None` when the chunk is done.
 pub trait EncodeReader: Send {
     /// Reads the next row.
-    fn read_row(&mut self, ctx: &Context) -> Result<Option<(Vec<Datum>, i64, i64, i64)>, ChunkError>;
+    fn read_row(
+        &mut self,
+        ctx: &Context,
+    ) -> Result<Option<(Vec<Datum>, i64, i64, i64)>, ChunkError>;
 }
 
 /// Go `parserEncodeReader`: rows of a file chunk up to `end_offset`.
@@ -133,7 +138,10 @@ pub struct ParserEncodeReader<'a> {
 }
 
 impl EncodeReader for ParserEncodeReader<'_> {
-    fn read_row(&mut self, _ctx: &Context) -> Result<Option<(Vec<Datum>, i64, i64, i64)>, ChunkError> {
+    fn read_row(
+        &mut self,
+        _ctx: &Context,
+    ) -> Result<Option<(Vec<Datum>, i64, i64, i64)>, ChunkError> {
         let (read_pos, _) = self.parser.pos();
         if read_pos >= self.end_offset {
             return Ok(None);
@@ -145,7 +153,11 @@ impl EncodeReader for ParserEncodeReader<'_> {
             Err(CsvError::Eof) => return Ok(None),
             Err(e) => {
                 let cause = std::sync::Arc::new(TextError(e.to_string()));
-                return Err(ChunkError(std::sync::Arc::new(encode_kv_error(cause, &self.filename, read_pos))));
+                return Err(ChunkError(std::sync::Arc::new(encode_kv_error(
+                    cause,
+                    &self.filename,
+                    read_pos,
+                ))));
             }
         }
         let last = self.parser.last_row();
@@ -175,12 +187,19 @@ impl QueryChunkEncodeReader {
     /// Go `queryRowEncodeReader`.
     #[must_use]
     pub fn new(chunk_ch: Receiver<QueryChunk>) -> Self {
-        Self { chunk_ch, rows: std::vec::IntoIter::default(), row_id: 0 }
+        Self {
+            chunk_ch,
+            rows: std::vec::IntoIter::default(),
+            row_id: 0,
+        }
     }
 }
 
 impl EncodeReader for QueryChunkEncodeReader {
-    fn read_row(&mut self, ctx: &Context) -> Result<Option<(Vec<Datum>, i64, i64, i64)>, ChunkError> {
+    fn read_row(
+        &mut self,
+        ctx: &Context,
+    ) -> Result<Option<(Vec<Datum>, i64, i64, i64)>, ChunkError> {
         loop {
             if let Some(row) = self.rows.next() {
                 self.row_id += 1;
@@ -229,7 +248,8 @@ impl EncodedKvGroupBatch {
                 self.group_checksum.update_one_data_kv(&pair);
                 self.data_kvs.push(pair);
             } else {
-                let index_id = tidb_tablecodec::table_key::decode_index_id(&pair.key).map_err(|e| format!("{e:?}"))?;
+                let index_id = tidb_tablecodec::table_key::decode_index_id(&pair.key)
+                    .map_err(|e| format!("{e:?}"))?;
                 self.group_checksum.update_one_index_kv(index_id, &pair);
                 self.index_kvs.entry(index_id).or_default().push(pair);
             }
@@ -291,10 +311,25 @@ impl<'a> ChunkProcessor<'a> {
 
     /// Go `baseChunkProcessor.Process`: the chunk's merged KV checksum is
     /// added to `group_checksum`.
-    pub fn process(self, ctx: &Context, group_checksum: &mut KvGroupChecksum) -> Result<(), ChunkError> {
+    pub fn process(
+        self,
+        ctx: &Context,
+        group_checksum: &mut KvGroupChecksum,
+    ) -> Result<(), ChunkError> {
         let (eg_ctx, cancel) = Context::with_cancel(ctx);
         let (tx, rx) = bounded(MAX_KV_QUEUE_SIZE);
-        let Self { chunk_name, mut reader, mut offset, encoder, keyspace, data_writer, index_writer, collector, min_deliver_bytes, min_deliver_row_cnt } = self;
+        let Self {
+            chunk_name,
+            mut reader,
+            mut offset,
+            encoder,
+            keyspace,
+            data_writer,
+            index_writer,
+            collector,
+            min_deliver_bytes,
+            min_deliver_row_cnt,
+        } = self;
         let mut chunk_checksum = KvGroupChecksum::with_keyspace(keyspace);
         let first_error = OnceLock::new();
         let record_error = |error| {
@@ -309,7 +344,9 @@ impl<'a> ChunkProcessor<'a> {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     deliver_loop(deliver_ctx, &rx, data_writer, index_writer)
                 }));
-                if let Err(error) = result.unwrap_or_else(|_| Err("deliver loop panicked".to_owned().into())) {
+                if let Err(error) =
+                    result.unwrap_or_else(|_| Err("deliver loop panicked".to_owned().into()))
+                {
                     record_error(error);
                 }
             });
@@ -349,11 +386,14 @@ fn encode_loop(
     min_deliver_row_cnt: usize,
     group_checksum: &mut KvGroupChecksum,
 ) -> Result<(), ChunkError> {
-    let mut row_batch: Vec<tidb_lightning_backend_kv::Pairs> = Vec::with_capacity(min_deliver_row_cnt);
+    let mut row_batch: Vec<tidb_lightning_backend_kv::Pairs> =
+        Vec::with_capacity(min_deliver_row_cnt);
     let mut row_batch_byte_size = 0u64;
     let mut curr_offset = 0i64;
     let mut row_number = 0usize;
-    let mut record_send_reset = |row_batch: &mut Vec<tidb_lightning_backend_kv::Pairs>, curr_offset: i64| -> Result<(), String> {
+    let mut record_send_reset = |row_batch: &mut Vec<tidb_lightning_backend_kv::Pairs>,
+                                 curr_offset: i64|
+     -> Result<(), String> {
         if row_batch.is_empty() {
             return Ok(());
         }
@@ -379,9 +419,16 @@ fn encode_loop(
         Ok(())
     };
     loop {
-        let Some((row, row_id, end_offset, start_pos)) = reader.read_row(ctx)? else { break };
+        let Some((row, row_id, end_offset, start_pos)) = reader.read_row(ctx)? else {
+            break;
+        };
         row_number += 1;
-        let data = RowToEncode { row, row_id, end_offset, start_pos };
+        let data = RowToEncode {
+            row,
+            row_id,
+            end_offset,
+            start_pos,
+        };
         let kvs = encoder.encode(&data.row, data.row_id);
         curr_offset = data.end_offset;
         let kvs = kvs.map_err(|e| {
@@ -406,7 +453,11 @@ fn encode_loop(
 }
 
 /// Go `dataDeliver.sendEncodedData`.
-fn send(ctx: &Context, tx: &Sender<EncodedKvGroupBatch>, batch: EncodedKvGroupBatch) -> Result<(), String> {
+fn send(
+    ctx: &Context,
+    tx: &Sender<EncodedKvGroupBatch>,
+    batch: EncodedKvGroupBatch,
+) -> Result<(), String> {
     let done = ctx.done();
     select_biased! {
         recv(done) -> _ => Err(context_error(ctx)),
@@ -417,7 +468,9 @@ fn send(ctx: &Context, tx: &Sender<EncodedKvGroupBatch>, batch: EncodedKvGroupBa
 }
 
 fn context_error(ctx: &Context) -> String {
-    ctx.err().expect("the context signalled cancellation").to_string()
+    ctx.err()
+        .expect("the context signalled cancellation")
+        .to_string()
 }
 
 /// Go `dataDeliver.deliverLoop`.
@@ -437,16 +490,25 @@ fn deliver_loop(
             },
         };
         data_writer
-            .append_rows(ctx, &[], tidb_lightning_backend::Rows::Pairs(batch.data_kvs))
+            .append_rows(
+                ctx,
+                &[],
+                tidb_lightning_backend::Rows::Pairs(batch.data_kvs),
+            )
             .map_err(|e| ChunkError(std::sync::Arc::new(e)))?;
         index_writer
-            .append_rows(ctx, &[], tidb_lightning_backend::Rows::Grouped(batch.index_kvs))
+            .append_rows(
+                ctx,
+                &[],
+                tidb_lightning_backend::Rows::Grouped(batch.index_kvs),
+            )
             .map_err(|e| ChunkError(std::sync::Arc::new(e)))?;
     }
 }
 
 /// Go `WriterFactory`: the global-sort writer of an index.
-pub type WriterFactory = Box<dyn FnMut(i64) -> Result<tidb_ingestor_simplesst::Writer, String> + Send>;
+pub type WriterFactory =
+    Box<dyn FnMut(i64) -> Result<tidb_ingestor_simplesst::Writer, String> + Send>;
 
 /// Go `IndexRouteWriter`: with global sort, routes each index KV to its
 /// index's writer, made on first use.
@@ -459,7 +521,10 @@ impl IndexRouteWriter {
     /// Go `NewIndexRouteWriter`.
     #[must_use]
     pub fn new(writer_factory: WriterFactory) -> Self {
-        Self { writers: std::collections::HashMap::new(), writer_factory }
+        Self {
+            writers: std::collections::HashMap::new(),
+            writer_factory,
+        }
     }
 }
 
@@ -481,9 +546,10 @@ impl EngineWriter for IndexRouteWriter {
             for item in kvs {
                 let writer = match self.writers.entry(index_id) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert((self.writer_factory)(index_id).map_err(tidb_lightning_backend::Error::other)?)
-                    }
+                    std::collections::hash_map::Entry::Vacant(e) => e.insert(
+                        (self.writer_factory)(index_id)
+                            .map_err(tidb_lightning_backend::Error::other)?,
+                    ),
                 };
                 writer
                     .write_row(ctx, &item.key, &item.val)
@@ -498,11 +564,20 @@ impl EngineWriter for IndexRouteWriter {
     }
 
     /// Go `Close`: closes every writer, returning the first failure.
-    fn close(&mut self, ctx: &Context) -> tidb_lightning_backend::Result<tidb_lightning_backend::ChunkFlushStatus> {
+    fn close(
+        &mut self,
+        ctx: &Context,
+    ) -> tidb_lightning_backend::Result<tidb_lightning_backend::ChunkFlushStatus> {
         let mut first_err = None;
         for writer in self.writers.values_mut() {
             if let Err(e) = writer.close(ctx) {
-                tidb_log::error("close index writer failed", &[tidb_log::Field::new("error", tidb_log::Value::Str(e.to_string()))]);
+                tidb_log::error(
+                    "close index writer failed",
+                    &[tidb_log::Field::new(
+                        "error",
+                        tidb_log::Value::Str(e.to_string()),
+                    )],
+                );
                 first_err.get_or_insert(e);
             }
         }

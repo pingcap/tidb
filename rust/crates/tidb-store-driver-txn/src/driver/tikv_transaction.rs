@@ -35,18 +35,18 @@
 
 use std::sync::Arc;
 
-use tikv_client::transaction::{MutationAssertion, MutationOptions, Transaction};
 use crate::transaction::TikvTxn;
+use tikv_client::transaction::{MutationAssertion, MutationOptions, Transaction};
 use tikv_client::PdClient;
 use tikv_client::TimestampExt;
 
-use tidb_kv::batch_getter::GetOptions;
-use crate::driver::mem_buffer::MemBufferDriver;
-use tidb_kv::StagingHandle;
-use crate::driver::tikv_mem_buffer::{TikvMemBufferBackend, TikvMemBufferError};
-use tidb_kv::key_flags::AssertionState;
-use tidb_kv::{AssertionOp, FlagsOp, Key, KeyFlags};
 use crate::driver::mem_buffer::MemBufferBackend;
+use crate::driver::mem_buffer::MemBufferDriver;
+use crate::driver::tikv_mem_buffer::{TikvMemBufferBackend, TikvMemBufferError};
+use tidb_kv::batch_getter::GetOptions;
+use tidb_kv::key_flags::AssertionState;
+use tidb_kv::StagingHandle;
+use tidb_kv::{AssertionOp, FlagsOp, Key, KeyFlags};
 
 /// Error surface of the transaction driver: a buffer-level failure or a
 /// client-engine failure, kept distinct so callers can classify retries the
@@ -114,7 +114,9 @@ where
     F: std::future::Future<Output = tikv_client::Result<T>> + 'a,
 {
     let span = tidb_tracing::current_span();
-    kv_txn.block_on(move |transaction| tidb_kv::rpc::trace::with_span_ctx(span, operation(transaction)))
+    kv_txn.block_on(move |transaction| {
+        tidb_kv::rpc::trace::with_span_ctx(span, operation(transaction))
+    })
 }
 
 impl<PdC: PdClient> TikvTxn<PdC> {
@@ -269,8 +271,11 @@ impl<PdC: PdClient> TikvTxn<PdC> {
                         );
                         // The client's commit state machine is large; keep it
                         // off the stack of the thread that blocks on it.
-                        tikv_client::trace::with_trace_context(context, Box::pin(transaction.commit()))
-                            .await
+                        tikv_client::trace::with_trace_context(
+                            context,
+                            Box::pin(transaction.commit()),
+                        )
+                        .await
                     }
                     None => Box::pin(transaction.commit()).await,
                 }
@@ -353,10 +358,7 @@ impl<PdC: PdClient> TikvTxn<PdC> {
         }
         Ok(())
     }
-
-
 }
-
 
 /// The Go error an engine failure is. client-go's backoffer returns the
 /// longest-slept config's sentinel; for a PD region lookup that is
@@ -372,12 +374,14 @@ pub(crate) fn go_error(error: TikvTransactionError) -> Box<dyn std::error::Error
                 }
             ) =>
         {
-            Box::new(tikv_client::Error::PdServerTimeout(tikv_client::error::new_pd_server_timeout(
-                &retry.to_string(),
-            )))
+            Box::new(tikv_client::Error::PdServerTimeout(
+                tikv_client::error::new_pd_server_timeout(&retry.to_string()),
+            ))
         }
         TikvTransactionError::Client(error) => Box::new(error),
-        TikvTransactionError::Buffer(crate::driver::tikv_mem_buffer::TikvMemBufferError::Kv(error)) => Box::new(error),
+        TikvTransactionError::Buffer(crate::driver::tikv_mem_buffer::TikvMemBufferError::Kv(
+            error,
+        )) => Box::new(error),
         TikvTransactionError::Buffer(error) => Box::new(error),
     }
 }
@@ -622,7 +626,8 @@ mod tests {
         };
         let error = tikv_client::Error::External(Box::new(schema.clone()));
         assert_eq!(
-            tidb_terror::root_cause(&error).downcast_ref::<tidb_kv::transaction::SchemaLeaseError>(),
+            tidb_terror::root_cause(&error)
+                .downcast_ref::<tidb_kv::transaction::SchemaLeaseError>(),
             Some(&schema)
         );
         assert!(tidb_terror::error_equal(Some(&error), Some(&schema)));
@@ -643,11 +648,22 @@ mod tests {
     #[test]
     fn a_shared_lock_lost_key_error_is_err_shared_lock_lost() {
         let error = go(tikv_client::Error::KeyError(Box::new(KeyError {
-            shared_lock_lost: Some(SharedLockLost { key: b"primary".to_vec(), start_ts: 42 }),
+            shared_lock_lost: Some(SharedLockLost {
+                key: b"primary".to_vec(),
+                start_ts: 42,
+            }),
             ..KeyError::default()
         })));
-        assert!(tidb_kv::ERR_SHARED_LOCK_LOST.equal(Some(&*error)), "{error}");
-        assert!(error.to_string().contains(&tikv_client::redact::key(b"primary")), "{error}");
+        assert!(
+            tidb_kv::ERR_SHARED_LOCK_LOST.equal(Some(&*error)),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&tikv_client::redact::key(b"primary")),
+            "{error}"
+        );
         assert!(error.to_string().contains("txnStartTS=42"), "{error}");
     }
 
@@ -661,18 +677,25 @@ mod tests {
 
         // Table 28, handle 20.
         let key = b"t\x80\x00\x00\x00\x00\x00\x00\x1c_r\x80\x00\x00\x00\x00\x00\x00\x14".to_vec();
-        let error = go(tikv_client::Error::WriteConflict(tikv_client::error::WriteConflictError {
-            conflict: WriteConflict {
-                start_ts: 10,
-                conflict_ts: 11,
-                conflict_commit_ts: 12,
-                key: key.clone(),
-                primary: key,
-                reason: Reason::Optimistic as i32,
-                ..WriteConflict::default()
+        let error = go(tikv_client::Error::WriteConflict(
+            tikv_client::error::WriteConflictError {
+                conflict: WriteConflict {
+                    start_ts: 10,
+                    conflict_ts: 11,
+                    conflict_commit_ts: 12,
+                    key: key.clone(),
+                    primary: key,
+                    reason: Reason::Optimistic as i32,
+                    ..WriteConflict::default()
+                },
             },
-        }));
-        let Some(crate::txn_error::TransactionError::WriteConflict { conflict, redaction, .. }) = error.downcast_ref() else {
+        ));
+        let Some(crate::txn_error::TransactionError::WriteConflict {
+            conflict,
+            redaction,
+            ..
+        }) = error.downcast_ref()
+        else {
             panic!("write conflict identity lost: {error}");
         };
         let args = crate::txn_error::new_write_conflict_args(conflict, *redaction);
@@ -709,14 +732,23 @@ mod tests {
                 }),
                 ..Default::default()
             });
-            let error = go(tikv_client::Error::ExtractedErrors(vec![tikv_client::Error::MultipleKeyErrors(vec![error])]));
+            let error = go(tikv_client::Error::ExtractedErrors(vec![
+                tikv_client::Error::MultipleKeyErrors(vec![error]),
+            ]));
             let failed = tikv_client::error::chain(&*error)
                 .find_map(|e| e.downcast_ref::<tikv_client::error::AssertionFailedError>())
                 .unwrap_or_else(|| panic!("assertion identity lost: {error}"));
             let failed = &failed.assertion_failed;
             assert_eq!(failed.key, [0xab, 0xcd]);
             assert_eq!(failed.assertion, assertion);
-            assert_eq!((failed.start_ts, failed.existing_start_ts, failed.existing_commit_ts), (42, 7, 11));
+            assert_eq!(
+                (
+                    failed.start_ts,
+                    failed.existing_start_ts,
+                    failed.existing_commit_ts
+                ),
+                (42, 7, 11)
+            );
         }
     }
 
@@ -726,12 +758,14 @@ mod tests {
     #[test]
     fn a_pd_rpc_backoff_exhaustion_is_pd_server_timeout() {
         let exhausted = || {
-            tikv_client::Error::RegionLookupRetry(Box::new(tikv_client::retry::RetryError::Exhausted {
-                max_sleep_ms: 20_000,
-                terminal: Some(tikv_client::retry::RetryTerminal::PdServerTimeout),
-                reason: "pd region lookup backoff exhausted".to_owned(),
-                recent_errors: Vec::new(),
-            }))
+            tikv_client::Error::RegionLookupRetry(Box::new(
+                tikv_client::retry::RetryError::Exhausted {
+                    max_sleep_ms: 20_000,
+                    terminal: Some(tikv_client::retry::RetryTerminal::PdServerTimeout),
+                    reason: "pd region lookup backoff exhausted".to_owned(),
+                    recent_errors: Vec::new(),
+                },
+            ))
         };
         let error = go(exhausted());
         assert!(error.to_string().starts_with("[tikv:9001]"), "{error}");
@@ -742,11 +776,18 @@ mod tests {
     #[test]
     fn a_cancelled_region_lookup_retry_stays_unconverted() {
         let cancelled = || {
-            tikv_client::Error::RegionLookupRetry(Box::new(tikv_client::retry::RetryError::Cancelled {
-                reason: "context cancelled".to_owned(),
-            }))
+            tikv_client::Error::RegionLookupRetry(Box::new(
+                tikv_client::retry::RetryError::Cancelled {
+                    reason: "context cancelled".to_owned(),
+                },
+            ))
         };
         let error = go(cancelled());
-        assert!(tidb_terror::root_cause(&*error).downcast_ref::<tidb_terror::TerrorError>().is_none(), "{error}");
+        assert!(
+            tidb_terror::root_cause(&*error)
+                .downcast_ref::<tidb_terror::TerrorError>()
+                .is_none(),
+            "{error}"
+        );
     }
 }

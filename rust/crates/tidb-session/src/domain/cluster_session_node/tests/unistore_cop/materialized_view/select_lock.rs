@@ -32,7 +32,10 @@ fn next_conn_id() -> u64 {
 /// Go `tk.MustGetErrCode`.
 fn must_get_err_code(tk: &mut Session, sql: &str, code: u16) {
     let answered = answer(tk, sql);
-    assert!(answered.starts_with(&format!("ERR {code} ")), "{sql}: {answered}");
+    assert!(
+        answered.starts_with(&format!("ERR {code} ")),
+        "{sql}: {answered}"
+    );
 }
 
 /// Go `tk.MustQuery(sql)`.
@@ -76,34 +79,73 @@ fn test_m_view_select_lock() {
         ],
     );
 
-    for (name, table, key) in [("mv", "mv_lock", "a"), ("mlog", "`$mlog$t_lock`", "_tidb_rowid")] {
+    for (name, table, key) in [
+        ("mv", "mv_lock", "a"),
+        ("mlog", "`$mlog$t_lock`", "_tidb_rowid"),
+    ] {
         let point_sql = format!("select * from {table} where {key} = 1");
         let batch_sql = format!("select * from {table} where {key} in (1, 2)");
-        let explain = |tk: &mut Session, sql: &str| super::refresh::go_check(tk, &format!("explain format = 'brief' {sql}")).join("\n");
+        let explain = |tk: &mut Session, sql: &str| {
+            super::refresh::go_check(tk, &format!("explain format = 'brief' {sql}")).join("\n")
+        };
         assert!(explain(&mut tk, &point_sql).contains("Point_Get"), "{name}");
-        assert!(explain(&mut tk, &batch_sql).contains("Batch_Point_Get"), "{name}");
+        assert!(
+            explain(&mut tk, &batch_sql).contains("Batch_Point_Get"),
+            "{name}"
+        );
         must_query(&mut tk, &point_sql);
         must_query(&mut tk, &batch_sql);
 
-        for lock in ["for update", "for update nowait", "for update wait 1", "for share", "for share nowait", "lock in share mode"] {
+        for lock in [
+            "for update",
+            "for update nowait",
+            "for update wait 1",
+            "for share",
+            "for share nowait",
+            "lock in share mode",
+        ] {
             for access in [
                 format!("select * from {table}"),
                 point_sql.clone(),
                 batch_sql.clone(),
                 format!("select m.* from {table} m where m.{key} = 1"),
             ] {
-                must_get_err_code(&mut tk, &format!("{access} {lock}"), ERR_NON_UPDATABLE_TABLE);
+                must_get_err_code(
+                    &mut tk,
+                    &format!("{access} {lock}"),
+                    ERR_NON_UPDATABLE_TABLE,
+                );
             }
         }
 
         // "join_lock_targets"
         must_exec_all(&mut tk, &["begin pessimistic"]);
         let join_sql = format!("select n.a from t_lock n join {table} m on n.a = m.a");
-        must_get_err_code(&mut tk, &format!("{join_sql} for update"), ERR_NON_UPDATABLE_TABLE);
-        must_get_err_code(&mut tk, &format!("{join_sql} for update of m"), ERR_NON_UPDATABLE_TABLE);
-        must_get_err_code(&mut tk, &format!("{join_sql} for update of n, m"), ERR_NON_UPDATABLE_TABLE);
-        must_get_err_code(&mut tk, &format!("{join_sql} for update of m, missing"), ERR_UNKNOWN_TABLE);
-        assert_eq!(vec!["1", "2"], sorted(&mut tk, &format!("{join_sql} for update of n")), "{name}");
+        must_get_err_code(
+            &mut tk,
+            &format!("{join_sql} for update"),
+            ERR_NON_UPDATABLE_TABLE,
+        );
+        must_get_err_code(
+            &mut tk,
+            &format!("{join_sql} for update of m"),
+            ERR_NON_UPDATABLE_TABLE,
+        );
+        must_get_err_code(
+            &mut tk,
+            &format!("{join_sql} for update of n, m"),
+            ERR_NON_UPDATABLE_TABLE,
+        );
+        must_get_err_code(
+            &mut tk,
+            &format!("{join_sql} for update of m, missing"),
+            ERR_UNKNOWN_TABLE,
+        );
+        assert_eq!(
+            vec!["1", "2"],
+            sorted(&mut tk, &format!("{join_sql} for update of n")),
+            "{name}"
+        );
         must_exec_all(&mut tk, &["rollback"]);
 
         // "query_block_lock_targets"
@@ -134,15 +176,30 @@ fn test_m_view_select_lock() {
         // "shared_lock_promotion"
         must_exec_all(&mut tk, &["set tidb_enable_shared_lock_promotion = on"]);
         for lock in ["for share", "for share nowait", "lock in share mode"] {
-            must_get_err_code(&mut tk, &format!("{point_sql} {lock}"), ERR_NON_UPDATABLE_TABLE);
+            must_get_err_code(
+                &mut tk,
+                &format!("{point_sql} {lock}"),
+                ERR_NON_UPDATABLE_TABLE,
+            );
         }
         must_exec_all(&mut tk, &["set tidb_enable_shared_lock_promotion = off"]);
 
         // "pessimistic_transaction"
         must_exec_all(&mut tk, &["begin pessimistic"]);
-        must_get_err_code(&mut tk, &format!("{point_sql} for update"), ERR_NON_UPDATABLE_TABLE);
-        must_get_err_code(&mut tk, &format!("{batch_sql} for update"), ERR_NON_UPDATABLE_TABLE);
-        assert_eq!(vec!["1 10"], super::refresh::go_check(&mut tk, "select * from t_lock where a = 1 for update"));
+        must_get_err_code(
+            &mut tk,
+            &format!("{point_sql} for update"),
+            ERR_NON_UPDATABLE_TABLE,
+        );
+        must_get_err_code(
+            &mut tk,
+            &format!("{batch_sql} for update"),
+            ERR_NON_UPDATABLE_TABLE,
+        );
+        assert_eq!(
+            vec!["1 10"],
+            super::refresh::go_check(&mut tk, "select * from t_lock where a = 1 for update")
+        );
         must_exec_all(&mut tk, &["rollback"]);
 
         // "prepared_statement"
@@ -182,13 +239,32 @@ fn test_m_view_select_lock() {
             must_exec_all(&mut probe, &["use test", "set tidb_mview_enable = on"]);
             set_maintenance(&mut probe, true);
             let mut check_lock_scope = |reader: &mut Session, cache_hit: bool| {
-                assert_eq!(vec!["1 1", "2 2"], sorted(reader, "execute lock_scope_stmt using @p"), "{name}");
-                assert_eq!(cache_hit, found_in_plan_cache(reader), "{name} instance={instance_cache}");
+                assert_eq!(
+                    vec!["1 1", "2 2"],
+                    sorted(reader, "execute lock_scope_stmt using @p"),
+                    "{name}"
+                );
+                assert_eq!(
+                    cache_hit,
+                    found_in_plan_cache(reader),
+                    "{name} instance={instance_cache}"
+                );
                 // The user transaction must lock the ordinary target and leave MV/MLog rows available.
                 must_exec_all(&mut probe, &["begin pessimistic"]);
-                assert_eq!(vec!["1", "2"], sorted(&mut probe, &format!("select a from {table} for update nowait")), "{name}");
+                assert_eq!(
+                    vec!["1", "2"],
+                    sorted(
+                        &mut probe,
+                        &format!("select a from {table} for update nowait")
+                    ),
+                    "{name}"
+                );
                 must_exec_all(&mut probe, &["rollback", "begin pessimistic"]);
-                must_get_err_code(&mut probe, "select * from t_lock for update nowait", ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET);
+                must_get_err_code(
+                    &mut probe,
+                    "select * from t_lock for update nowait",
+                    ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET,
+                );
                 must_exec_all(&mut probe, &["rollback"]);
             };
             let mut reader = new_reader();
@@ -204,7 +280,10 @@ fn test_m_view_select_lock() {
             }
             set_maintenance(&mut probe, false);
         }
-        must_exec_all(&mut tk, &["set global tidb_enable_instance_plan_cache = off"]);
+        must_exec_all(
+            &mut tk,
+            &["set global tidb_enable_instance_plan_cache = off"],
+        );
 
         // "internal_maintenance"
         set_maintenance(&mut tk, true);
@@ -238,7 +317,14 @@ fn test_m_view_select_lock() {
             }],
         );
         let mut reader = super::create::new_mview_test_kit(&stack, next_conn_id());
-        must_exec_all(&mut reader, &["use test", "set tidb_enable_prepared_plan_cache = on", "set @p = 0"]);
+        must_exec_all(
+            &mut reader,
+            &[
+                "use test",
+                "set tidb_enable_prepared_plan_cache = on",
+                "set @p = 0",
+            ],
+        );
         let mut probe = super::create::new_mview_test_kit(&stack, next_conn_id());
         must_exec_all(&mut probe, &["use test"]);
         for (case, clause, locks) in [
@@ -252,9 +338,18 @@ fn test_m_view_select_lock() {
             );
             for execution in 0..3 {
                 must_exec_all(&mut reader, &["begin pessimistic"]);
-                assert_eq!(vec!["1 1", "2 2"], sorted(&mut reader, "execute lock_targets using @p"), "{case}");
-                assert_eq!(execution > 0, found_in_plan_cache(&mut reader), "{case} instance={instance_cache} execution={execution}");
-                for (table_index, table) in ["t_lock_left", "t_lock_right"].into_iter().enumerate() {
+                assert_eq!(
+                    vec!["1 1", "2 2"],
+                    sorted(&mut reader, "execute lock_targets using @p"),
+                    "{case}"
+                );
+                assert_eq!(
+                    execution > 0,
+                    found_in_plan_cache(&mut reader),
+                    "{case} instance={instance_cache} execution={execution}"
+                );
+                for (table_index, table) in ["t_lock_left", "t_lock_right"].into_iter().enumerate()
+                {
                     must_exec_all(&mut probe, &["begin pessimistic"]);
                     let sql = format!("select * from {table} for update nowait");
                     if locks[table_index] {

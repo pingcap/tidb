@@ -13,9 +13,7 @@ fn setup(session: &mut Session) {
         .run("set global tidb_enable_check_constraint = on")
         .unwrap();
     session
-        .run(
-            "create table t (id int primary key, j json, check (json_valid(j)))",
-        )
+        .run("create table t (id int primary key, j json, check (json_valid(j)))")
         .unwrap();
 }
 
@@ -25,7 +23,10 @@ fn json_valid_check_and_cast_order() {
     setup(&mut session);
 
     // A valid document lands and satisfies the CHECK.
-    assert_eq!(try_sql(&mut session, "insert into t values (1, '{\"a\": 1}')"), "affected 1");
+    assert_eq!(
+        try_sql(&mut session, "insert into t values (1, '{\"a\": 1}')"),
+        "affected 1"
+    );
 
     // An invalid document refuses at the JSON CAST (3140) — the CHECK never
     // sees it because the value never becomes a JSON at all.

@@ -18,8 +18,8 @@
 use std::io::Write;
 
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_datatype::EvalType;
+use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_planner::explain::LineFieldsInfo;
 
 use crate::driver::RecordSet;
@@ -80,7 +80,11 @@ impl SelectIntoExec {
             .create_new(true)
             .open(&self.file_name);
         let file = file.map_err(|error| {
-            driver_unknown(format!("open {}: {}", self.file_name, go_errno_text(&error)))
+            driver_unknown(format!(
+                "open {}: {}",
+                self.file_name,
+                go_errno_text(&error)
+            ))
         })?;
         self.writer = Some(std::io::BufWriter::new(file));
         self.line_buf = Vec::with_capacity(1024);
@@ -92,7 +96,11 @@ impl SelectIntoExec {
     /// Go `SelectIntoExec.Next` over the target's record set: every chunk is
     /// dumped until the target is drained, its rows added to the statement's
     /// affected rows (`StmtCtx.AddAffectedRows`).
-    pub fn next(&mut self, child: &mut RecordSet, ctx: &crate::StmtContext) -> Result<(), DriverError> {
+    pub fn next(
+        &mut self,
+        child: &mut RecordSet,
+        ctx: &crate::StmtContext,
+    ) -> Result<(), DriverError> {
         let columns: Vec<FieldType> = child.columns().iter().map(|(_, ty)| ty.clone()).collect();
         let mut chk = child.new_chunk();
         loop {
@@ -159,7 +167,10 @@ impl SelectIntoExec {
                 // if field is enclosed, we only escape line terminator,
                 // otherwise both field and line terminator will be escaped
                 escape = true;
-            } else if escape_line_terminator && !lines_terminated_by.is_empty() && b == lines_terminated_by[0] {
+            } else if escape_line_terminator
+                && !lines_terminated_by.is_empty()
+                && b == lines_terminated_by[0]
+            {
                 escape = true;
             }
             if escape {
@@ -175,10 +186,11 @@ impl SelectIntoExec {
     /// escaping and enclosure.
     fn dump_to_outfile(&mut self, chk: &Chunk, cols: &[FieldType]) -> Result<(), DriverError> {
         let info = self.line_fields_info.clone();
-        let (enclose_flag, enclose_byte, enclose_opt) = match info.fields_enclosed_by.as_bytes().first() {
-            Some(&byte) => (true, byte, info.fields_opt_enclosed),
-            None => (false, 0, false),
-        };
+        let (enclose_flag, enclose_byte, enclose_opt) =
+            match info.fields_enclosed_by.as_bytes().first() {
+                Some(&byte) => (true, byte, info.fields_opt_enclosed),
+                None => (false, 0, false),
+            };
         let escaped_by = info.fields_escaped_by.as_bytes();
         let enclosed_by = info.fields_enclosed_by.as_bytes();
         let lines_terminated_by = info.lines_terminated_by.as_bytes();
@@ -213,7 +225,8 @@ impl SelectIntoExec {
             self.line_buf.extend_from_slice(starting_by);
             for (j, col) in cols.iter().enumerate() {
                 if j != 0 {
-                    self.line_buf.extend_from_slice(info.fields_terminated_by.as_bytes());
+                    self.line_buf
+                        .extend_from_slice(info.fields_terminated_by.as_bytes());
                 }
                 if row.is_null(j) {
                     self.line_buf.extend_from_slice(&null_term);
@@ -221,7 +234,8 @@ impl SelectIntoExec {
                 }
                 let et = col.eval_type();
                 let is_bit = col.code() == FieldTypeCode::Bit;
-                let keep_vector_literal = et == EvalType::VectorFloat32 && optional_enclosure_starts_line_terminator;
+                let keep_vector_literal =
+                    et == EvalType::VectorFloat32 && optional_enclosure_starts_line_terminator;
                 // "LOAD DATA treats an escaped N alone or an unquoted NULL as
                 // SQL NULL."
                 let enclose_bit_null_marker = is_bit
@@ -246,23 +260,37 @@ impl SelectIntoExec {
                     | FieldTypeCode::Int24
                     | FieldTypeCode::Long
                     | FieldTypeCode::Year => {
-                        self.field_buf.extend_from_slice(row.get_int64(j).to_string().as_bytes());
+                        self.field_buf
+                            .extend_from_slice(row.get_int64(j).to_string().as_bytes());
                     }
                     FieldTypeCode::LongLong => {
                         if col.has_flag(FieldTypeFlags::UNSIGNED) {
-                            self.field_buf.extend_from_slice(row.get_uint64(j).to_string().as_bytes());
+                            self.field_buf
+                                .extend_from_slice(row.get_uint64(j).to_string().as_bytes());
                         } else {
-                            self.field_buf.extend_from_slice(row.get_int64(j).to_string().as_bytes());
+                            self.field_buf
+                                .extend_from_slice(row.get_int64(j).to_string().as_bytes());
                         }
                     }
                     FieldTypeCode::Float => {
-                        dump_real_outfile(&mut self.real_buf, &mut self.field_buf, f64::from(row.get_float32(j)), col);
+                        dump_real_outfile(
+                            &mut self.real_buf,
+                            &mut self.field_buf,
+                            f64::from(row.get_float32(j)),
+                            col,
+                        );
                     }
                     FieldTypeCode::Double => {
-                        dump_real_outfile(&mut self.real_buf, &mut self.field_buf, row.get_float64(j), col);
+                        dump_real_outfile(
+                            &mut self.real_buf,
+                            &mut self.field_buf,
+                            row.get_float64(j),
+                            col,
+                        );
                     }
                     FieldTypeCode::NewDecimal => {
-                        self.field_buf.extend_from_slice(&row.get_my_decimal(j).to_string_bytes());
+                        self.field_buf
+                            .extend_from_slice(&row.get_my_decimal(j).to_string_bytes());
                     }
                     FieldTypeCode::String
                     | FieldTypeCode::VarString
@@ -275,7 +303,8 @@ impl SelectIntoExec {
                     }
                     FieldTypeCode::Bit => self.field_buf.extend_from_slice(&row.get_bytes(j)),
                     FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp => {
-                        self.field_buf.extend_from_slice(row.get_time(j).to_string().as_bytes());
+                        self.field_buf
+                            .extend_from_slice(row.get_time(j).to_string().as_bytes());
                     }
                     FieldTypeCode::Duration => {
                         self.field_buf.extend_from_slice(
@@ -283,13 +312,16 @@ impl SelectIntoExec {
                         );
                     }
                     FieldTypeCode::Enum => {
-                        self.field_buf.extend_from_slice(row.get_enum(j).to_string().as_bytes());
+                        self.field_buf
+                            .extend_from_slice(row.get_enum(j).to_string().as_bytes());
                     }
                     FieldTypeCode::Set => {
-                        self.field_buf.extend_from_slice(row.get_set(j).to_string().as_bytes());
+                        self.field_buf
+                            .extend_from_slice(row.get_set(j).to_string().as_bytes());
                     }
                     FieldTypeCode::Json => {
-                        self.field_buf.extend_from_slice(row.get_json(j).to_string().as_bytes());
+                        self.field_buf
+                            .extend_from_slice(row.get_json(j).to_string().as_bytes());
                     }
                     FieldTypeCode::VectorFloat32 => {
                         self.field_buf
@@ -308,8 +340,8 @@ impl SelectIntoExec {
                     let escape_line_terminator = !is_vector_or_bit || !self.enclosed;
                     // "Doubling an enclosed BIT 'N' avoids the LOAD DATA NULL
                     // marker."
-                    let mut double_enclosure =
-                        self.enclosed && (et == EvalType::VectorFloat32 || (is_bit && enclose_byte == b'N'));
+                    let mut double_enclosure = self.enclosed
+                        && (et == EvalType::VectorFloat32 || (is_bit && enclose_byte == b'N'));
                     let mut enclosure = enclosed_by;
                     if is_bit && bit_enclosure_needs_literal {
                         double_enclosure = self.enclosed;
@@ -318,7 +350,12 @@ impl SelectIntoExec {
                         }
                     }
                     let field = std::mem::take(&mut self.field_buf);
-                    let escaped = self.escape_field(&field, enclosure, escape_line_terminator, double_enclosure);
+                    let escaped = self.escape_field(
+                        &field,
+                        enclosure,
+                        escape_line_terminator,
+                        double_enclosure,
+                    );
                     self.field_buf = field;
                     self.line_buf.extend_from_slice(&escaped);
                 } else {
@@ -328,7 +365,8 @@ impl SelectIntoExec {
                     self.line_buf.push(enclose_byte);
                 }
             }
-            self.line_buf.extend_from_slice(info.lines_terminated_by.as_bytes());
+            self.line_buf
+                .extend_from_slice(info.lines_terminated_by.as_bytes());
             self.writer
                 .as_mut()
                 .expect("SelectIntoExec writes after Open")

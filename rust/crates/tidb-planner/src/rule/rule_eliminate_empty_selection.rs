@@ -36,8 +36,8 @@
 //! [`fold_owned`] keeps a selection rather than dropping one, which is the
 //! direction that keeps a filter in the plan.
 
-use tidb_planner_core_operator_logicalop::base_arms;
 use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::base_arms;
 
 use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewrite};
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};

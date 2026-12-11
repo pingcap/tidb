@@ -23,19 +23,19 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod key_ranges;
-pub mod range_diagnostics;
-pub mod mpp_probe;
-pub mod region_location;
-pub mod copr_cache;
-pub mod cop_store;
-pub mod coprocessor_request;
-pub mod read_bytes_ema;
-pub mod region_task;
-pub mod response_channel;
-pub mod cop_paging;
-pub mod query_transport;
 pub mod batch_cop_tasks;
 pub mod batch_coprocessor;
 pub mod cop_client;
+pub mod cop_paging;
+pub mod cop_store;
+pub mod copr_cache;
+pub mod coprocessor_request;
+pub mod key_ranges;
 pub mod mpp_client;
+pub mod mpp_probe;
+pub mod query_transport;
+pub mod range_diagnostics;
+pub mod read_bytes_ema;
+pub mod region_location;
+pub mod region_task;
+pub mod response_channel;

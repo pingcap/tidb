@@ -17,27 +17,26 @@
 use std::time::Duration;
 
 use prost::Message;
+use tidb_copr::cop_paging::CopPagingState;
+use tidb_copr::cop_paging::ReadEngineGeneration;
 use tidb_copr::cop_paging::{
     build_tikv_unary_request, decode_tikv_unary_response, CopReadTaskRuntime,
 };
-use tidb_copr::cop_paging::CopPagingState;
-use tidb_kv::Priority;
-use tidb_copr::cop_paging::ReadEngineGeneration;
 use tidb_copr::region_task::RegionTaskEpoch;
 use tidb_copr::region_task::RegionTaskPeer;
 use tidb_copr::region_task::RegionTaskTopology;
 use tidb_kv::KeyRange;
-use tidb_kv::PartitionedKeyRanges;
 use tidb_kv::KvRequestMetadata;
-use tidb_kv::StoreType;
-use tidb_kv::RequestType;
-use tidb_kv::RequestSource;
+use tidb_kv::PartitionedKeyRanges;
+use tidb_kv::Priority;
 use tidb_kv::ReplicaReadType;
-use tidb_proto::{
-    CoprocessorResponse, KvrpcLockInfo, KvrpcRequestOrigin, RegionError,
-    StoreBatchTaskResponse,
-};
+use tidb_kv::RequestSource;
+use tidb_kv::RequestType;
+use tidb_kv::StoreType;
 use tidb_kv::{ClientReplicaReadType, EndpointType, TraceInfo};
+use tidb_proto::{
+    CoprocessorResponse, KvrpcLockInfo, KvrpcRequestOrigin, RegionError, StoreBatchTaskResponse,
+};
 
 fn range(start: &str, end: &str) -> KeyRange {
     KeyRange {
@@ -50,7 +49,8 @@ fn metadata() -> KvRequestMetadata {
     let mut metadata = KvRequestMetadata::default();
     metadata.request_type = RequestType::Dag;
     metadata.data = Some((&b"dag"[..]).into());
-    metadata.key_ranges = Some(PartitionedKeyRanges::new_non_partitioned(vec![range("a", "z")]).into());
+    metadata.key_ranges =
+        Some(PartitionedKeyRanges::new_non_partitioned(vec![range("a", "z")]).into());
     metadata.keep_order = true;
     metadata.cacheable = true;
     metadata.store_type = StoreType::TiKv;

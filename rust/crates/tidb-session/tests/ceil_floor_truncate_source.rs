@@ -15,12 +15,18 @@ fn rounding_direction_edges() {
         rows(&mut session, "select ceil(1.2), ceil(-1.2), ceil(2)"),
         "i:2|i:-1|i:2"
     );
-    assert_eq!(rows(&mut session, "select floor(1.8), floor(-1.8)"), "i:1|i:-2");
+    assert_eq!(
+        rows(&mut session, "select floor(1.8), floor(-1.8)"),
+        "i:1|i:-2"
+    );
 
     // truncate(1.999, 1) = 1.9, truncate(-1.999, 1) = -1.9, both DECIMAL;
     // negative decimal places zero out integer positions.
     assert_eq!(
-        rows(&mut session, "select truncate(1.999, 1), truncate(-1.999, 1), truncate(123, -2)"),
+        rows(
+            &mut session,
+            "select truncate(1.999, 1), truncate(-1.999, 1), truncate(123, -2)"
+        ),
         "d:1.9|d:-1.9|i:100"
     );
 }

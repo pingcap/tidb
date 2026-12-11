@@ -225,7 +225,9 @@ impl ExplainExec {
                     break;
                 }
                 Err(payload) => {
-                    drain_error = Some(ExplainError::analyze(tidb_goruntime::recovered::sprint(payload.as_ref())));
+                    drain_error = Some(ExplainError::analyze(tidb_goruntime::recovered::sprint(
+                        payload.as_ref(),
+                    )));
                     break;
                 }
             }
@@ -291,7 +293,9 @@ fn open_child(child: &mut dyn AnalyzeExecutor) -> Result<(), ExplainError> {
     match catch_unwind(AssertUnwindSafe(|| child.open())) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(ExplainError::analyze(error)),
-        Err(payload) => Err(ExplainError::analyze(tidb_goruntime::recovered::sprint(payload.as_ref()))),
+        Err(payload) => Err(ExplainError::analyze(tidb_goruntime::recovered::sprint(
+            payload.as_ref(),
+        ))),
     }
 }
 
@@ -299,7 +303,9 @@ fn close_child(child: &mut dyn AnalyzeExecutor) -> Result<(), ExplainError> {
     match catch_unwind(AssertUnwindSafe(|| child.close())) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(ExplainError::analyze(error)),
-        Err(payload) => Err(ExplainError::analyze(tidb_goruntime::recovered::sprint(payload.as_ref()))),
+        Err(payload) => Err(ExplainError::analyze(tidb_goruntime::recovered::sprint(
+            payload.as_ref(),
+        ))),
     }
 }
 

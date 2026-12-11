@@ -49,7 +49,10 @@ fn test_starter_bootstrap_file_validation_and_rendering() {
     assert_eq!(bootstrap_file.upgrades[1].version, 3);
     assert_eq!(bootstrap_file.bootstrap_sql_blocks.len(), 1);
     assert_eq!(bootstrap_file.upgrades[1].sql_blocks.len(), 1);
-    assert_eq!(render_starter_bootstrap_sql("SELECT '<keyspace>.root'"), r"SELECT 'ks\'name.root'");
+    assert_eq!(
+        render_starter_bootstrap_sql("SELECT '<keyspace>.root'"),
+        r"SELECT 'ks\'name.root'"
+    );
 }
 
 /// Go `TestStarterBootstrapFileValidationErrors`, plus Go's
@@ -57,18 +60,46 @@ fn test_starter_bootstrap_file_validation_and_rendering() {
 #[test]
 fn test_starter_bootstrap_file_validation_errors() {
     for (name, bootstrap_file, err) in [
-        ("unknown field", r#"{"version": 1, "bootstrap": [], "extra": []}"#, r#"unknown field "extra""#),
-        ("invalid version", r#"{"version": 0}"#, "bootstrap file version must be greater than 0"),
-        ("duplicate upgrade", r#"{"version": 2, "upgrades": [{"version": 2}, {"version": 2}]}"#, "duplicated upgrade version 2"),
+        (
+            "unknown field",
+            r#"{"version": 1, "bootstrap": [], "extra": []}"#,
+            r#"unknown field "extra""#,
+        ),
+        (
+            "invalid version",
+            r#"{"version": 0}"#,
+            "bootstrap file version must be greater than 0",
+        ),
+        (
+            "duplicate upgrade",
+            r#"{"version": 2, "upgrades": [{"version": 2}, {"version": 2}]}"#,
+            "duplicated upgrade version 2",
+        ),
         (
             "upgrade past bootstrap file version",
             r#"{"version": 2, "upgrades": [{"version": 3}]}"#,
             "upgrades[0].version 3 is greater than bootstrap file version 2",
         ),
-        ("unknown placeholder", r#"{"version": 1, "bootstrap": ["SELECT '<tenant>'"]}"#, r#"bootstrap[0] uses unsupported placeholder "<tenant>""#),
-        ("empty sql block", r#"{"version": 1, "bootstrap": [" "]}"#, "bootstrap[0] must not be empty"),
-        ("second object", r#"{"version": 1} {"version": 2}"#, "bootstrap file must contain a single JSON object"),
-        ("upgrade version", r#"{"version": 2, "upgrades": [{"version": 0}]}"#, "upgrades[0].version must be greater than 0"),
+        (
+            "unknown placeholder",
+            r#"{"version": 1, "bootstrap": ["SELECT '<tenant>'"]}"#,
+            r#"bootstrap[0] uses unsupported placeholder "<tenant>""#,
+        ),
+        (
+            "empty sql block",
+            r#"{"version": 1, "bootstrap": [" "]}"#,
+            "bootstrap[0] must not be empty",
+        ),
+        (
+            "second object",
+            r#"{"version": 1} {"version": 2}"#,
+            "bootstrap file must contain a single JSON object",
+        ),
+        (
+            "upgrade version",
+            r#"{"version": 2, "upgrades": [{"version": 0}]}"#,
+            "upgrades[0].version must be greater than 0",
+        ),
     ] {
         let error = parse_starter_bootstrap_file(bootstrap_file.as_bytes()).unwrap_err();
         assert!(error.contains(err), "{name}: {error}");
@@ -84,7 +115,11 @@ fn test_starter_bootstrap_file_load_noop_outside_starter() {
     }
     let _restore = RestoreConfig(get_global_config());
     let dir = tempfile::tempdir().unwrap();
-    let missing = dir.path().join("missing.json").to_string_lossy().into_owned();
+    let missing = dir
+        .path()
+        .join("missing.json")
+        .to_string_lossy()
+        .into_owned();
     update_global(|conf| conf.starter_params.bootstrap_file = missing);
 
     assert_eq!(load_starter_bootstrap_file().unwrap(), None);
@@ -120,28 +155,53 @@ fn test_starter_bootstrap_file_load_in_starter() {
 #[test]
 fn test_starter_privilege_reset_metadata_state() {
     let map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
-        pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
     };
     let markers = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
-        pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
     };
     let b = BRANCH_RESET_DONE_KEY;
     let r = RESTORE_RESET_DONE_KEY;
     for (name, config, pending_markers) in [
         ("ordinary keyspace", map(&[]), markers(&[])),
-        ("restore pending", map(&[(r, "False")]), markers(&[(r, "False")])),
+        (
+            "restore pending",
+            map(&[(r, "False")]),
+            markers(&[(r, "False")]),
+        ),
         ("restore complete", map(&[(r, "true")]), markers(&[])),
-        ("branch pending", map(&[(b, "False")]), markers(&[(b, "False")])),
+        (
+            "branch pending",
+            map(&[(b, "False")]),
+            markers(&[(b, "False")]),
+        ),
         ("branch complete", map(&[(b, "true")]), markers(&[])),
-        ("branch complete and restore pending", map(&[(b, "true"), (r, "False")]), markers(&[(r, "False")])),
-        ("branch and restore pending", map(&[(b, "False"), (r, "false")]), markers(&[(b, "False"), (r, "false")])),
+        (
+            "branch complete and restore pending",
+            map(&[(b, "true"), (r, "False")]),
+            markers(&[(r, "False")]),
+        ),
+        (
+            "branch and restore pending",
+            map(&[(b, "False"), (r, "false")]),
+            markers(&[(b, "False"), (r, "false")]),
+        ),
     ] {
         let (state, pending) = parse_privilege_reset(&config).unwrap();
         assert_eq!(pending, !pending_markers.is_empty(), "{name}");
         assert_eq!(state.pending_markers, pending_markers, "{name}");
     }
     let error = parse_privilege_reset(&map(&[(r, "invalid")])).unwrap_err();
-    assert!(error.contains("invalid starter privilege reset marker"), "{error}");
+    assert!(
+        error.contains("invalid starter privilege reset marker"),
+        "{error}"
+    );
 }
 
 /// Go `pendingUpgrades`: only the upgrades after the stored version, in
@@ -153,7 +213,11 @@ fn test_starter_bootstrap_file_pending_upgrades() {
     )
     .unwrap();
     let versions = |stored| -> Vec<i64> {
-        bootstrap_file.pending_upgrades(stored).iter().map(|upgrade| upgrade.version).collect()
+        bootstrap_file
+            .pending_upgrades(stored)
+            .iter()
+            .map(|upgrade| upgrade.version)
+            .collect()
     };
     assert_eq!(versions(0), [1, 2, 3]);
     assert_eq!(versions(1), [2, 3]);

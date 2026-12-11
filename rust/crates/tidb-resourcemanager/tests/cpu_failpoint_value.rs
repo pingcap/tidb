@@ -26,7 +26,11 @@ use tidb_resourcemanager_util::{Component, MockGPool};
 
 #[test]
 fn test_failpoint_cpu_value() {
-    tidb_failpoint::enable("github.com/pingcap/tidb/pkg/util/cgroup/GetCgroupCPUErr", "return").unwrap();
+    tidb_failpoint::enable(
+        "github.com/pingcap/tidb/pkg/util/cgroup/GetCgroupCPUErr",
+        "return",
+    )
+    .unwrap();
     let observer = tidb_cpu::Observer::new();
     let exit = Arc::new(AtomicBool::new(false));
     let mut workers = Vec::new();

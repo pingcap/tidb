@@ -113,7 +113,10 @@ pub fn loaded_hist_coll_for_test(
     coll.pseudo = pseudo;
     for (id, columns) in index_columns {
         if let Some(first) = columns.first() {
-            coll.col_unique_id_to_idx_ids.entry(*first).or_default().push(id);
+            coll.col_unique_id_to_idx_ids
+                .entry(*first)
+                .or_default()
+                .push(id);
         }
         coll.idx_to_col_unique_ids.insert(id, columns);
     }
@@ -124,7 +127,8 @@ pub fn loaded_hist_coll_for_test(
 }
 
 fn read<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl HistCollExt for HistColl {
@@ -181,7 +185,9 @@ impl HistCollExt for HistColl {
         let code = column
             .info
             .as_ref()
-            .map_or(FieldTypeCode::Unspecified, |info| info.read().field_type.code());
+            .map_or(FieldTypeCode::Unspecified, |info| {
+                info.read().field_type.code()
+            });
         Some(RowSizeColumnStats::new(
             RowSizeType::from_field_type_code(code),
             column.histogram.tot_col_size,
@@ -240,7 +246,9 @@ impl HistCollExt for HistColl {
     }
 
     fn mv_index_columns(&self, index_id: i64) -> &[tidb_expr::column::Column] {
-        self.mv_idx_to_columns.get(&index_id).map_or(&[], Vec::as_slice)
+        self.mv_idx_to_columns
+            .get(&index_id)
+            .map_or(&[], Vec::as_slice)
     }
 
     fn index_range_policy(&self, index_id: i64) -> IndexRangePolicy {
@@ -271,13 +279,23 @@ impl HistCollExt for HistColl {
         let mut ndvs = BTreeMap::new();
         self.for_each_index(|id, index| {
             let columns = self.index_columns(id);
-            let declared = index.info.as_ref().map_or(0, |info| info.read().columns.len());
+            let declared = index
+                .info
+                .as_ref()
+                .map_or(0, |info| info.read().columns.len());
             // `Idx2ColUniqueIDs` may hold only a prefix of the index columns,
             // or more: the appended handle columns -- one for an int handle,
             // possibly several for a common handle (Go master f994e8da277)
             // -- which are ignored.
-            if index.histogram.ndv > 0 && !columns.is_empty() && declared > 0 && columns.len() >= declared {
-                ndvs.insert(id, (columns[..declared].to_vec(), index.histogram.ndv as f64));
+            if index.histogram.ndv > 0
+                && !columns.is_empty()
+                && declared > 0
+                && columns.len() >= declared
+            {
+                ndvs.insert(
+                    id,
+                    (columns[..declared].to_vec(), index.histogram.ndv as f64),
+                );
             }
             false
         });
@@ -311,7 +329,10 @@ impl HistCollExt for HistColl {
                 continue;
             }
             let mut index_columns = self.index_columns(id).to_vec();
-            let declared = index.info.as_ref().map_or(0, |info| info.read().columns.len());
+            let declared = index
+                .info
+                .as_ref()
+                .map_or(0, |info| info.read().columns.len());
             if index_columns.len() != declared || index_columns.len() != columns.len() {
                 continue;
             }
@@ -607,13 +628,17 @@ fn source_min(left: f64, right: f64) -> f64 {
             0.0
         };
     }
-    if left < right { left } else { right }
+    if left < right {
+        left
+    } else {
+        right
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{loaded_hist_coll_for_test, HistCollExt as _, StatsInfo};
     use super::GroupNdv;
+    use super::{loaded_hist_coll_for_test, HistCollExt as _, StatsInfo};
     use tidb_expr::column::Column;
 
     fn column_stats(ndv: i64) -> tidb_stats::column::Column {
@@ -656,7 +681,10 @@ mod tests {
         let hist_coll = loaded_hist_coll_for_test(true, 100, 0, [(7, column_stats(10))], []);
         let profile = StatsInfo::new(100.0, [(7, 80.0)]).with_hist_coll(hist_coll);
 
-        for derived in [profile.scale_with(0.5, 1.0, proportional), profile.derive_limit_stats(10.0)] {
+        for derived in [
+            profile.scale_with(0.5, 1.0, proportional),
+            profile.derive_limit_stats(10.0),
+        ] {
             let retained = derived.hist_coll().expect("Go retains HistColl");
             assert!(retained.pseudo);
             assert_eq!(retained.realtime_count, 100);
@@ -671,7 +699,10 @@ mod tests {
             100,
             0,
             [],
-            [(11, index_stats(11, 1, 2), vec![7, 8]), (4, index_stats(4, 1, 1), vec![7])],
+            [
+                (11, index_stats(11, 1, 2), vec![7, 8]),
+                (4, index_stats(4, 1, 1), vec![7]),
+            ],
         );
 
         assert_eq!(hist_coll.index_ids_for_column(7), [4, 11]);
@@ -724,7 +755,11 @@ mod tests {
             false,
             1000,
             0,
-            [(1, column_stats(10)), (2, column_stats(20)), (3, column_stats(0))],
+            [
+                (1, column_stats(10)),
+                (2, column_stats(20)),
+                (3, column_stats(0)),
+            ],
             [
                 (4, index_stats(4, 50, 2), vec![2, 1]),
                 (5, index_stats(5, 99, 1), vec![1]),

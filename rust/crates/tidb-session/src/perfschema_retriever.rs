@@ -39,7 +39,10 @@ impl PerfSchemaRetriever {
     pub(crate) fn new(session: &crate::Session) -> Self {
         Self {
             variables: session.variables_state(),
-            registry: session.process.as_ref().map(|guard| guard.registry().clone()),
+            registry: session
+                .process
+                .as_ref()
+                .map(|guard| guard.registry().clone()),
             connection_id: session.vars.connection_id.unwrap_or(0),
             login_user: session.vars.login_user.clone(),
             topology: session.cluster_topology.clone(),
@@ -73,14 +76,16 @@ impl PerfSchemaContext for StatementPerfSchema<'_> {
     }
 
     fn session_manager(&self) -> Option<Arc<dyn tidb_sessmgr::processinfo::SessionManager>> {
-        self.retriever
-            .registry
-            .clone()
-            .map(|registry| Arc::new(registry) as Arc<dyn tidb_sessmgr::processinfo::SessionManager>)
+        self.retriever.registry.clone().map(|registry| {
+            Arc::new(registry) as Arc<dyn tidb_sessmgr::processinfo::SessionManager>
+        })
     }
 
     fn get_data_from_session_variables(&self) -> Result<Vec<Vec<Datum>>, String> {
-        self.retriever.variables.get_data_from_session_variables().map_err(|error| error.to_string())
+        self.retriever
+            .variables
+            .get_data_from_session_variables()
+            .map_err(|error| error.to_string())
     }
 
     fn get_store_server_info(&self) -> Result<Vec<ClusterServer>, String> {
@@ -110,8 +115,12 @@ impl PerfSchemaContext for StatementPerfSchema<'_> {
 impl MemTableRetriever for PerfSchemaRetriever {
     fn serves(&self, read: &MemTableRead) -> bool {
         !read.is_cluster_scan
-            && read.db_name.go_lower_eq(tidb_infoschema_perfschema::PERFORMANCE_SCHEMA)
-            && tidb_infoschema_perfschema::tables::fills_table(&read.table_name.to_ascii_lowercase())
+            && read
+                .db_name
+                .go_lower_eq(tidb_infoschema_perfschema::PERFORMANCE_SCHEMA)
+            && tidb_infoschema_perfschema::tables::fills_table(
+                &read.table_name.to_ascii_lowercase(),
+            )
     }
 
     fn retrieve(
@@ -120,7 +129,10 @@ impl MemTableRetriever for PerfSchemaRetriever {
         _catalog: &SessionExtendedInfoSchema,
         ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
-        let sctx = StatementPerfSchema { retriever: self, ctx };
+        let sctx = StatementPerfSchema {
+            retriever: self,
+            ctx,
+        };
         tidb_infoschema_perfschema::tables::get_rows(&read.table_name.to_ascii_lowercase(), &sctx)
             .map_err(|error| DriverError::Mysql(tidb_terror::MysqlError::unknown(error)))
     }

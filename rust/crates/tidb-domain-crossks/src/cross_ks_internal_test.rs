@@ -88,7 +88,14 @@ fn new_runtime_handle_test_manager(ks: &str) -> (Arc<TestManager>, Arc<TestSessi
     (manager, session)
 }
 fn expire(manager: &TestManager, ks: &str) {
-    manager.state.lock().unwrap().runtimes.get_mut(ks).unwrap().last_release_at =
+    manager
+        .state
+        .lock()
+        .unwrap()
+        .runtimes
+        .get_mut(ks)
+        .unwrap()
+        .last_release_at =
         Some(Instant::now() - CROSS_KS_RUNTIME_IDLE_TIMEOUT - Duration::from_secs(1));
 }
 
@@ -190,7 +197,11 @@ fn test_acquire_runtime_handle() {
             assert!(holders.contains(&format!("holderID-{i}")));
         }
         assert!(Arc::ptr_eq(
-            &entries["concurrent"].sess_mgr.as_ref().unwrap().sys_session_pool(),
+            &entries["concurrent"]
+                .sess_mgr
+                .as_ref()
+                .unwrap()
+                .sys_session_pool(),
             &session.pool
         ));
     }
@@ -267,7 +278,14 @@ fn test_runtime_handle_manager_close_closes_all_entries_regardless_of_idle_timeo
     let (manager, first) = new_runtime_handle_test_manager("first");
     let second = TestSessionManager::new("second");
     seed(&manager, "second", second.clone());
-    manager.state.lock().unwrap().runtimes.get_mut("first").unwrap().last_release_at = Some(Instant::now());
+    manager
+        .state
+        .lock()
+        .unwrap()
+        .runtimes
+        .get_mut("first")
+        .unwrap()
+        .last_release_at = Some(Instant::now());
     manager.close();
     assert!(manager.get_all_keyspace().is_empty());
     for session in [first, second] {
@@ -320,7 +338,9 @@ fn test_eager_runtime_release() {
     }
     // final release closes immediately and once
     let (manager, session) = new_runtime_handle_test_manager("ks-release-release");
-    let handle = manager.acquire("ks-release-release", "job-check", unused).unwrap();
+    let handle = manager
+        .acquire("ks-release-release", "job-check", unused)
+        .unwrap();
     handle.release(true);
     assert!(manager.get_all_keyspace().is_empty());
     assert_eq!(session.pool_close_count.load(Ordering::SeqCst), 1);
@@ -330,12 +350,18 @@ fn test_eager_runtime_release() {
 
     // eager release leaves a shared runtime available for reuse
     let (manager, session) = new_runtime_handle_test_manager("ks-release-mixed");
-    let ordinary = manager.acquire("ks-release-mixed", "ordinary", unused).unwrap();
-    let check = manager.acquire("ks-release-mixed", "job-check", unused).unwrap();
+    let ordinary = manager
+        .acquire("ks-release-mixed", "ordinary", unused)
+        .unwrap();
+    let check = manager
+        .acquire("ks-release-mixed", "job-check", unused)
+        .unwrap();
     check.release(true);
     assert_eq!(session.pool_close_count.load(Ordering::SeqCst), 0);
     ordinary.release(false);
-    assert!(manager.get_all_keyspace().contains(&"ks-release-mixed".to_owned()));
+    assert!(manager
+        .get_all_keyspace()
+        .contains(&"ks-release-mixed".to_owned()));
     assert_eq!(session.pool_close_count.load(Ordering::SeqCst), 0);
 
     // stale release cannot remove a replacement holder
@@ -344,9 +370,13 @@ fn test_eager_runtime_release() {
     let old_handle = manager.acquire(ks, "same-holder", unused).unwrap();
     manager.close_runtime(ks);
     let replacement = TestSessionManager::new(ks);
-    let new_handle = manager.acquire(ks, "same-holder", |_, _| Ok(replacement.clone())).unwrap();
+    let new_handle = manager
+        .acquire(ks, "same-holder", |_, _| Ok(replacement.clone()))
+        .unwrap();
     old_handle.release(true);
-    assert!(manager.state.lock().unwrap().runtimes[ks].active_holders.contains("same-holder"));
+    assert!(manager.state.lock().unwrap().runtimes[ks]
+        .active_holders
+        .contains("same-holder"));
     assert_eq!(replacement.pool_close_count.load(Ordering::SeqCst), 0);
     new_handle.release(false);
 
@@ -361,7 +391,10 @@ fn test_eager_runtime_release() {
     let closing_tx = Mutex::new(closing_tx);
     *session.on_close.lock().unwrap() = Some(Box::new(move || {
         let mgr = weak.upgrade().unwrap();
-        assert!(mgr.state.try_lock().is_ok(), "eager release must close the runtime outside the manager lock");
+        assert!(
+            mgr.state.try_lock().is_ok(),
+            "eager release must close the runtime outside the manager lock"
+        );
         closing_tx.lock().unwrap().send(()).unwrap();
         let _ = finish_rx.lock().unwrap().recv();
     }));
@@ -381,7 +414,9 @@ fn test_eager_runtime_release() {
         let first_close = scope.spawn(|| manager.close());
         let second_close = scope.spawn(|| manager.close());
         for _ in 0..2 {
-            waits_rx.recv_timeout(Duration::from_secs(5)).expect("shutdown waits for the eager teardown");
+            waits_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("shutdown waits for the eager teardown");
         }
         drop(finish_tx);
         releasing.join().unwrap();
@@ -440,16 +475,26 @@ fn test_runtime_shutdown_during_initialization() {
                     manager.get_or_create(ks, &create).map(drop)
                 }
             });
-            initializing_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            initializing_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
             let closed = scope.spawn(|| manager.close());
-            waits_rx.recv_timeout(Duration::from_secs(5)).expect("shutdown waits for the initializer");
-            assert!(!closed.is_finished(), "shutdown returned while a runtime was initializing");
+            waits_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("shutdown waits for the initializer");
+            assert!(
+                !closed.is_finished(),
+                "shutdown returned while a runtime was initializing"
+            );
             drop(finish_tx);
             let error = initialized.join().unwrap().unwrap_err();
             assert_eq!(error, ERR_MANAGER_CLOSED);
             closed.join().unwrap();
         });
-        assert!(!published_during_cleanup.load(Ordering::SeqCst), "an abandoned initializer must never publish its runtime");
+        assert!(
+            !published_during_cleanup.load(Ordering::SeqCst),
+            "an abandoned initializer must never publish its runtime"
+        );
         assert_eq!(runtime.pool_close_count.load(Ordering::SeqCst), 1);
         assert_eq!(runtime.store_close_count.load(Ordering::SeqCst), 1);
         assert!(manager.get_all_keyspace().is_empty());
@@ -476,8 +521,14 @@ fn test_runtime_keyspaces_progress_independently() {
                 Ok(TestSessionManager::new(ks) as Arc<dyn SessionManager<C>>)
             })
         });
-        initializing_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let other = manager.acquire("ks-other", "holder", |_, ks| Ok(TestSessionManager::new(ks))).unwrap();
+        initializing_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let other = manager
+            .acquire("ks-other", "holder", |_, ks| {
+                Ok(TestSessionManager::new(ks))
+            })
+            .unwrap();
         assert_eq!(other.store_keyspace(), "ks-other");
         // The blocked keyspace is not visible until it is published.
         assert_eq!(manager.get_all_keyspace(), ["ks-other"]);
@@ -519,16 +570,23 @@ fn test_runtime_initialization_failure_wakes_waiters() {
                 Err("injected initialization failure".to_owned())
             })
         });
-        initializing_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        initializing_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
         let waiter = scope.spawn(|| {
             manager.acquire(ks, "second", |_, ks| {
                 creates.fetch_add(1, Ordering::SeqCst);
                 Ok(TestSessionManager::new(ks) as Arc<dyn SessionManager<C>>)
             })
         });
-        waits_rx.recv_timeout(Duration::from_secs(5)).expect("the second acquirer waits for initialization");
+        waits_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the second acquirer waits for initialization");
         drop(finish_tx);
-        assert_eq!(failing.join().unwrap().err().unwrap(), "injected initialization failure");
+        assert_eq!(
+            failing.join().unwrap().err().unwrap(),
+            "injected initialization failure"
+        );
         waiter.join().unwrap().unwrap().release(false);
     });
     assert_eq!(creates.load(Ordering::SeqCst), 2);
@@ -580,16 +638,24 @@ fn test_runtime_retires_before_store_close() {
             closing_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("store close after workers have drained");
-            let canceled = scope.spawn(|| manager.acquire_with_context(&ctx, ks, "canceled", unused).err());
+            let canceled = scope.spawn(|| {
+                manager
+                    .acquire_with_context(&ctx, ks, "canceled", unused)
+                    .err()
+            });
             lookup_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("the cancelable acquire to wait for cleanup");
             cancel.cancel();
-            assert_eq!(canceled.join().unwrap().as_deref(), Some("context canceled"));
+            assert_eq!(
+                canceled.join().unwrap().as_deref(),
+                Some("context canceled")
+            );
             let visible = manager.get(ks);
             let looked_up = scope.spawn(|| {
                 let found = manager.get_or_create(ks, |_, _| {
-                    created_before_close.store(!store_closed.load(Ordering::SeqCst), Ordering::SeqCst);
+                    created_before_close
+                        .store(!store_closed.load(Ordering::SeqCst), Ordering::SeqCst);
                     Ok(new_runtime.clone() as Arc<dyn SessionManager<C>>)
                 });
                 (found, !store_closed.load(Ordering::SeqCst))
@@ -600,11 +666,23 @@ fn test_runtime_retires_before_store_close() {
             drop(finish_tx);
             closed.join().unwrap();
             let (found, returned_before_close) = looked_up.join().unwrap();
-            assert!(visible.is_none(), "a drained runtime must be hidden while its store closes");
+            assert!(
+                visible.is_none(),
+                "a drained runtime must be hidden while its store closes"
+            );
             let found = found.unwrap();
-            assert_eq!(Arc::as_ptr(&found) as *const (), Arc::as_ptr(&new_runtime) as *const ());
-            assert!(!created_before_close.load(Ordering::SeqCst), "replacement initialization must wait for store cleanup");
-            assert!(!returned_before_close, "GetOrCreate must wait for store cleanup");
+            assert_eq!(
+                Arc::as_ptr(&found) as *const (),
+                Arc::as_ptr(&new_runtime) as *const ()
+            );
+            assert!(
+                !created_before_close.load(Ordering::SeqCst),
+                "replacement initialization must wait for store cleanup"
+            );
+            assert!(
+                !returned_before_close,
+                "GetOrCreate must wait for store cleanup"
+            );
         });
         assert_eq!(session.pool_close_count.load(Ordering::SeqCst), 1);
         assert_eq!(session.store_close_count.load(Ordering::SeqCst), 1);
@@ -621,7 +699,10 @@ fn test_closed_manager_refuses_new_holders() {
     }
     let (manager, _session) = new_runtime_handle_test_manager("target");
     manager.state.lock().unwrap().closed = true;
-    assert_eq!(manager.acquire("target", "holder", unused).err().unwrap(), ERR_MANAGER_CLOSED);
+    assert_eq!(
+        manager.acquire("target", "holder", unused).err().unwrap(),
+        ERR_MANAGER_CLOSED
+    );
     assert!(manager.get_or_create("target", unused).is_ok());
 }
 
@@ -667,11 +748,20 @@ fn test_canceled_acquisition_leaves_runtimes_unchanged() {
     let ready = "ks-cancel-ready";
     let (manager, _session) = new_runtime_handle_test_manager(ready);
     let last_release_at = Instant::now() - Duration::from_secs(60);
-    manager.state.lock().unwrap().runtimes.get_mut(ready).unwrap().last_release_at = Some(last_release_at);
+    manager
+        .state
+        .lock()
+        .unwrap()
+        .runtimes
+        .get_mut(ready)
+        .unwrap()
+        .last_release_at = Some(last_release_at);
     let (ctx, cancel) = Context::with_cancel(&Context::background());
     cancel.cancel();
     for ks in [ready, "ks-cancel-missing"] {
-        let error = manager.acquire_with_context(&ctx, ks, "canceled", unused).err();
+        let error = manager
+            .acquire_with_context(&ctx, ks, "canceled", unused)
+            .err();
         assert_eq!(error.as_deref(), Some("context canceled"));
     }
     assert_eq!(manager.get_all_keyspace(), vec![ready.to_owned()]);
@@ -725,7 +815,9 @@ fn test_runtime_initialization_isolation() {
             });
             started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             let other = scope.spawn(|| {
-                manager.acquire("ready", "other", unused).map(|handle| handle.release(false))
+                manager
+                    .acquire("ready", "other", unused)
+                    .map(|handle| handle.release(false))
             });
             for _ in 0..500 {
                 if other.is_finished() {
@@ -733,21 +825,43 @@ fn test_runtime_initialization_isolation() {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(other.is_finished(), "unrelated keyspace acquire and release waited for cold initialization");
+            assert!(
+                other.is_finished(),
+                "unrelated keyspace acquire and release waited for cold initialization"
+            );
             other.join().unwrap().unwrap();
 
-            let canceled = scope.spawn(|| manager.acquire_with_context(&ctx, "cold", "canceled", &create).err());
-            waits_rx.recv_timeout(Duration::from_secs(5)).expect("same-keyspace waiter did not enter a cancelable wait");
+            let canceled = scope.spawn(|| {
+                manager
+                    .acquire_with_context(&ctx, "cold", "canceled", &create)
+                    .err()
+            });
+            waits_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("same-keyspace waiter did not enter a cancelable wait");
             cancel_waiter.cancel();
-            assert_eq!(canceled.join().unwrap().as_deref(), Some("context canceled"));
+            assert_eq!(
+                canceled.join().unwrap().as_deref(),
+                Some("context canceled")
+            );
 
-            let waiter = scope.spawn(|| manager.acquire("cold", "waiting", &create).map(|handle| handle.release(false)));
-            waits_rx.recv_timeout(Duration::from_secs(5)).expect("same-keyspace waiter did not enter a cancelable wait");
+            let waiter = scope.spawn(|| {
+                manager
+                    .acquire("cold", "waiting", &create)
+                    .map(|handle| handle.release(false))
+            });
+            waits_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("same-keyspace waiter did not enter a cancelable wait");
             if creator_canceled {
                 cancel_creator.cancel();
             }
             drop(finish_tx);
-            let expected = if creator_canceled { "context canceled" } else { ERR_NOT_EXIST };
+            let expected = if creator_canceled {
+                "context canceled"
+            } else {
+                ERR_NOT_EXIST
+            };
             assert_eq!(creator.join().unwrap().err().as_deref(), Some(expected));
             // A failed initialization is not shared, the next waiter retries it.
             waiter.join().unwrap().unwrap();

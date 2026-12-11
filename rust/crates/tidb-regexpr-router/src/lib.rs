@@ -23,12 +23,12 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use tidb_filter::{Filter, Rules};
-use tidb_table_filter::Table as FilterTable;
-use tidb_table_router::TableRule;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::RwLock;
+use tidb_filter::{Filter, Rules};
+use tidb_table_filter::Table as FilterTable;
+use tidb_table_router::TableRule;
 
 const MIN_CACHED_RULES: usize = 8;
 const MAX_CACHED_MATCHES: usize = 1024;
@@ -155,7 +155,10 @@ impl RouteTable {
             target,
             typ,
         });
-        self.matches.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+        self.matches
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         Ok(())
     }
 
@@ -216,10 +219,23 @@ impl RouteTable {
         }
         let (target_schema, target_table) = selected
             .first
-            .map(|i| (self.filters[i].target.schema.as_str(), self.filters[i].target.name.as_str()))
+            .map(|i| {
+                (
+                    self.filters[i].target.schema.as_str(),
+                    self.filters[i].target.name.as_str(),
+                )
+            })
             .unwrap_or_default();
-        let target_schema = if target_schema.is_empty() { schema } else { target_schema };
-        let target_table = if target_table.is_empty() { table } else { target_table };
+        let target_schema = if target_schema.is_empty() {
+            schema
+        } else {
+            target_schema
+        };
+        let target_table = if target_table.is_empty() {
+            table
+        } else {
+            target_table
+        };
         Ok((target_schema.to_owned(), target_table.to_owned()))
     }
 
@@ -248,7 +264,9 @@ impl RouteTable {
         let Some(index) = matched.table.first.or(matched.schema.first) else {
             return (Vec::new(), Vec::new());
         };
-        self.filters[index].raw_rule.extract_columns(schema, table, source)
+        self.filters[index]
+            .raw_rule
+            .extract_columns(schema, table, source)
     }
 
     fn multiple_rules_error(schema: &str, table: &str) -> RegExprRouterError {

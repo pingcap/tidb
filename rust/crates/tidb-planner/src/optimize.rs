@@ -134,17 +134,26 @@ pub const ALTERNATIVE_ROUNDS: [AlternativeRound; 8] = [
         // Go `shouldTryGreedyOutputRowsRound`.
         enabled: |ctx| {
             ctx.enable_alternative_logical_plans()
-                && ctx.alternative_logical_plan_signals().greedy_output_rows.load(Ordering::Acquire)
+                && ctx
+                    .alternative_logical_plan_signals()
+                    .greedy_output_rows
+                    .load(Ordering::Acquire)
                     == tidb_exprctx::context::AlternativeRoundState::ELIGIBLE
         },
         setup: |ctx| {
             let state = &ctx.alternative_logical_plan_signals().greedy_output_rows;
-            state.store(tidb_exprctx::context::AlternativeRoundState::ACTIVE, Ordering::Release);
+            state.store(
+                tidb_exprctx::context::AlternativeRoundState::ACTIVE,
+                Ordering::Release,
+            );
             // This round is enabled only when round 1 made it eligible.
             (
                 ctx.clone(),
                 Some(Box::new(move || {
-                    state.store(tidb_exprctx::context::AlternativeRoundState::ELIGIBLE, Ordering::Release)
+                    state.store(
+                        tidb_exprctx::context::AlternativeRoundState::ELIGIBLE,
+                        Ordering::Release,
+                    )
                 })),
             )
         },
@@ -744,7 +753,16 @@ pub fn build_logical_plan(
     parts: &BuilderParts<'_>,
     query: &tidb_ast::QueryStmt,
     building_view: Option<(&str, &str)>,
-) -> Result<(LogicalPlan, Option<LogicalPlan>, u64, Vec<VisitInfo>, Vec<(String, tidb_model::TableMode)>), PlanError> {
+) -> Result<
+    (
+        LogicalPlan,
+        Option<LogicalPlan>,
+        u64,
+        Vec<VisitInfo>,
+        Vec<(String, tidb_model::TableMode)>,
+    ),
+    PlanError,
+> {
     let ctx = parts.ctx;
     parts.build(Some(query), building_view, |builder| {
         let node = tidb_resolve::NodeW::new(query.clone());
@@ -754,7 +772,8 @@ pub fn build_logical_plan(
         builder.found_rows_stmt_ctx = Some(ctx.clone());
         let plan = match &node.node {
             tidb_ast::QueryStmt::Select(select)
-                if builder.should_calc_found_rows(select) && builder.building_view_stack.is_empty() =>
+                if builder.should_calc_found_rows(select)
+                    && builder.building_view_stack.is_empty() =>
             {
                 builder.prepare_query_node(&node);
                 builder.build_select_with_found_rows(select)?
@@ -844,7 +863,8 @@ pub fn build_and_optimize_logical_plan_round(
         // which Go builds without optimizing.
         if matches!(visits, BuildVisits::Check | BuildVisits::Cached) {
             for (table, mode) in &table_mode_check_tables {
-                tidb_infoschema::check_table_mode_is_normal(table, *mode).map_err(PlanError::from)?;
+                tidb_infoschema::check_table_mode_is_normal(table, *mode)
+                    .map_err(PlanError::from)?;
             }
         }
         *checked = true;
@@ -1228,7 +1248,7 @@ pub fn filter_sem_restricted_hints(stmt: &mut Stmt) -> Vec<String> {
 
 use crate::plan_cache::PlanCacheStmt;
 use crate::plan_cacheable_checker::{
-    MAX_NUM_PARAM, ParameterizedSelect, Refusal, get_param_sql_from_ast, parameterize_dml,
+    get_param_sql_from_ast, parameterize_dml, ParameterizedSelect, Refusal, MAX_NUM_PARAM,
 };
 use tidb_charset::Collation;
 use tidb_driver_error::DriverError;
@@ -1665,7 +1685,9 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
                 let plan = std::sync::Arc::new(
                     plan.with_sql(&parameterized.key)
                         .with_non_prepared_stats_tables()
-                        .with_exact_decimal_param_offsets(&parameterized.exact_decimal_param_offsets),
+                        .with_exact_decimal_param_offsets(
+                            &parameterized.exact_decimal_param_offsets,
+                        ),
                 );
                 let capacity = self.session_plan_cache_capacity();
                 self.non_prepared_plan_cache_mut().put(
@@ -1811,7 +1833,9 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
                 let plan = std::sync::Arc::new(
                     plan.with_sql(&parameterized.key)
                         .with_non_prepared_stats_tables()
-                        .with_exact_decimal_param_offsets(&parameterized.exact_decimal_param_offsets),
+                        .with_exact_decimal_param_offsets(
+                            &parameterized.exact_decimal_param_offsets,
+                        ),
                 );
                 let capacity = self.session_plan_cache_capacity();
                 self.non_prepared_plan_cache_mut().put(

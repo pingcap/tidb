@@ -22,8 +22,8 @@
 //! logins around it.
 
 use tidb_mysql::consts::{
-    AuthCachingSha2Password, AuthLDAPSASL, AuthLDAPSimple, AuthNativePassword, AuthSocket, AuthTiDBAuthToken,
-    AuthTiDBSM3Password,
+    AuthCachingSha2Password, AuthLDAPSASL, AuthLDAPSimple, AuthNativePassword, AuthSocket,
+    AuthTiDBAuthToken, AuthTiDBSM3Password,
 };
 
 use crate::{check_password_for_plugin, TlsPeerIdentity, UserPrivileges};
@@ -86,8 +86,14 @@ impl UserPrivileges<'_> {
         auth_conn: Option<&mut dyn tidb_extension::AuthConn>,
     ) -> (VerificationInfo, Result<(), VerificationError>) {
         let mut info = VerificationInfo::default();
-        let (user, host, username, response, salt, conn_state) =
-            (request.auth_user, request.auth_host, request.username, request.response, request.salt, request.conn_state);
+        let (user, host, username, response, salt, conn_state) = (
+            request.auth_user,
+            request.auth_host,
+            request.username,
+            request.response,
+            request.salt,
+            request.conn_state,
+        );
         let session_token = request.session_token;
         // Go `ConnectionVerification` from here. `checkSSL` runs on the
         // matched account's `mysql.global_priv` row before the password is
@@ -129,15 +135,21 @@ impl UserPrivileges<'_> {
                 return (info, Err(VerificationError::AccessDenied));
             }
             let token_string = String::from_utf8_lossy(&response[..response.len() - 1]);
-            let claims = match crate::tidb_auth_token::GLOBAL_JWKS.check_sig_with_retry(&token_string, 1) {
-                Ok(claims) => claims,
-                Err(error) => {
-                    tidb_logutil::bg_logger()
-                        .warn("verify JWT failed", &[tidb_log::Field::new("error", tidb_log::Value::Str(error))]);
-                    return (info, Err(VerificationError::AccessDenied));
-                }
-            };
-            let (auth_token_issuer, email) = self.handle.auth_token_record(user, host).unwrap_or_default();
+            let claims =
+                match crate::tidb_auth_token::GLOBAL_JWKS.check_sig_with_retry(&token_string, 1) {
+                    Ok(claims) => claims,
+                    Err(error) => {
+                        tidb_logutil::bg_logger().warn(
+                            "verify JWT failed",
+                            &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                        );
+                        return (info, Err(VerificationError::AccessDenied));
+                    }
+                };
+            let (auth_token_issuer, email) = self
+                .handle
+                .auth_token_record(user, host)
+                .unwrap_or_default();
             let record = crate::tidb_auth_token::AuthTokenRecord {
                 user,
                 email: &email,
@@ -148,16 +160,18 @@ impl UserPrivileges<'_> {
                 &record,
                 crate::tidb_auth_token::DEFAULT_TOKEN_LIFE,
             ) {
-                tidb_logutil::bg_logger()
-                    .warn("check claims failed", &[tidb_log::Field::new("error", tidb_log::Value::Str(error))]);
+                tidb_logutil::bg_logger().warn(
+                    "check claims failed",
+                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
+                );
                 return (info, Err(VerificationError::AccessDenied));
             }
         } else if plugin == AuthLDAPSASL {
             let Some(auth_conn) = auth_conn else {
                 return (info, Err(VerificationError::AccessDenied));
             };
-            if let Err(error) =
-                tidb_privilege_ldap::LDAP_SASL_AUTH_IMPL.auth_ldap_sasl(user, &primary, response, auth_conn)
+            if let Err(error) = tidb_privilege_ldap::LDAP_SASL_AUTH_IMPL
+                .auth_ldap_sasl(user, &primary, response, auth_conn)
             {
                 // though the pwd stores only `dn` for LDAP SASL, it could be
                 // unsafe to print it out. for example, someone may alter the
@@ -172,8 +186,8 @@ impl UserPrivileges<'_> {
                 return (info, Err(VerificationError::AccessDenied));
             }
         } else if plugin == AuthLDAPSimple {
-            if let Err(error) =
-                tidb_privilege_ldap::LDAP_SIMPLE_AUTH_IMPL.auth_ldap_simple(user, &primary, response)
+            if let Err(error) = tidb_privilege_ldap::LDAP_SIMPLE_AUTH_IMPL
+                .auth_ldap_simple(user, &primary, response)
             {
                 tidb_logutil::bg_logger().warn(
                     "verify through LDAP Simple failed",
@@ -252,7 +266,10 @@ impl UserPrivileges<'_> {
         // another session. Otherwise, the user cannot log in or execute
         // statements after migration.
         if !session_token {
-            match self.handle.check_password_expired(user, host, request.default_password_lifetime) {
+            match self
+                .handle
+                .check_password_expired(user, host, request.default_password_lifetime)
+            {
                 Ok(in_sandbox_mode) => info.in_sandbox_mode = in_sandbox_mode,
                 Err(_) => return (info, Err(VerificationError::PasswordExpired)),
             }

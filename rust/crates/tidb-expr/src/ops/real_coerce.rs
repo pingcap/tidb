@@ -278,7 +278,10 @@ pub(crate) fn raise_truncated_double(
     ctx: &dyn tidb_exprctx::context::Columns,
     text: &str,
 ) -> Result<(), EvalError> {
-    crate::expression_errors::handle_truncate(ctx, &format!("Truncated incorrect DOUBLE value: '{text}'"))
+    crate::expression_errors::handle_truncate(
+        ctx,
+        &format!("Truncated incorrect DOUBLE value: '{text}'"),
+    )
 }
 
 pub(super) fn real_compare(op: BinaryOp, a: f64, b: f64) -> Result<Datum, EvalError> {

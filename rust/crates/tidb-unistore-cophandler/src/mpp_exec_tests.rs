@@ -72,8 +72,16 @@ fn seed(store: &mut MvccStore, rows: &[(i64, i64, Option<&str>)]) {
         if let Some(c) = c {
             value.extend([Datum::Int(3), Datum::Bytes(c.as_bytes().to_vec())]);
         }
-        put(store, row_key(*a), tidb_codec::encode_value(&value).expect("row"));
-        put(store, index_key(&[Datum::Int(*b), Datum::Int(*a)]), b"0".to_vec());
+        put(
+            store,
+            row_key(*a),
+            tidb_codec::encode_value(&value).expect("row"),
+        );
+        put(
+            store,
+            index_key(&[Datum::Int(*b), Datum::Int(*a)]),
+            b"0".to_vec(),
+        );
     }
 }
 
@@ -114,7 +122,11 @@ fn table_scan(desc: bool) -> tipb::Executor {
         tp: Some(tipb::ExecType::TypeTableScan as i32),
         tbl_scan: Some(tipb::TableScan {
             table_id: Some(TABLE_ID),
-            columns: vec![column(1, 8, true), column(2, 8, false), column(3, 15, false)],
+            columns: vec![
+                column(1, 8, true),
+                column(2, 8, false),
+                column(3, 15, false),
+            ],
             desc: Some(desc),
             ..tipb::TableScan::default()
         }),
@@ -248,12 +260,18 @@ fn count_star(group_by_b: bool) -> tipb::Executor {
 
 fn table_range() -> coprocessor::KeyRange {
     let (start, end) = tidb_tablecodec::table_key::get_table_handle_key_range(TABLE_ID);
-    coprocessor::KeyRange { start: start.into(), end: end.into() }
+    coprocessor::KeyRange {
+        start: start.into(),
+        end: end.into(),
+    }
 }
 
 fn index_range() -> coprocessor::KeyRange {
     let (start, end) = tidb_tablecodec::get_table_index_key_range(TABLE_ID, INDEX_ID);
-    coprocessor::KeyRange { start: start.into(), end: end.into() }
+    coprocessor::KeyRange {
+        start: start.into(),
+        end: end.into(),
+    }
 }
 
 /// What the response reports: each executor's produced rows, the processed
@@ -332,7 +350,11 @@ fn ints(values: &[i64]) -> Vec<Datum> {
 fn an_index_scan_under_a_limit_reads_its_whole_chunk() {
     let mut store = MvccStore::new();
     seed_t(&mut store);
-    let answer = run(&mut store, vec![index_scan(), limit(3)], vec![index_range()]);
+    let answer = run(
+        &mut store,
+        vec![index_scan(), limit(3)],
+        vec![index_range()],
+    );
     assert_eq!(answer.produced, [6, 3]);
     assert_eq!(answer.processed_versions, 6);
     assert_eq!(answer.first_column, ints(&[1, 2, 3]));
@@ -343,7 +365,11 @@ fn an_index_scan_under_a_limit_reads_its_whole_chunk() {
 fn a_table_scan_under_a_limit_hands_up_its_whole_chunk() {
     let mut store = MvccStore::new();
     seed_t(&mut store);
-    let answer = run(&mut store, vec![table_scan(false), limit(3)], vec![table_range()]);
+    let answer = run(
+        &mut store,
+        vec![table_scan(false), limit(3)],
+        vec![table_range()],
+    );
     assert_eq!(answer.produced, [6, 3]);
     assert_eq!(answer.processed_versions, 6);
     assert_eq!(answer.first_column, ints(&[1, 2, 3]));
@@ -355,7 +381,11 @@ fn a_table_scan_under_a_limit_hands_up_its_whole_chunk() {
 fn a_top_n_counts_the_rows_it_consumes() {
     let mut store = MvccStore::new();
     seed_t(&mut store);
-    let answer = run(&mut store, vec![table_scan(false), top_n_by_c(2)], vec![table_range()]);
+    let answer = run(
+        &mut store,
+        vec![table_scan(false), top_n_by_c(2)],
+        vec![table_range()],
+    );
     assert_eq!(answer.produced, [6, 6]);
     assert_eq!(answer.processed_versions, 6);
     assert_eq!(answer.first_column, ints(&[6, 5]));
@@ -366,7 +396,11 @@ fn a_top_n_counts_the_rows_it_consumes() {
 fn a_selection_counts_the_rows_it_selects() {
     let mut store = MvccStore::new();
     seed_t(&mut store);
-    let answer = run(&mut store, vec![table_scan(false), c_greater_than("v")], vec![table_range()]);
+    let answer = run(
+        &mut store,
+        vec![table_scan(false), c_greater_than("v")],
+        vec![table_range()],
+    );
     assert_eq!(answer.produced, [6, 4]);
     assert_eq!(answer.processed_versions, 6);
     assert_eq!(answer.first_column, ints(&[1, 2, 3, 4]));
@@ -409,7 +443,11 @@ fn a_top_n_over_a_selection_counts_the_selected_rows() {
 fn an_aggregation_counts_its_groups() {
     let mut store = MvccStore::new();
     seed_t(&mut store);
-    let answer = run(&mut store, vec![index_scan(), count_star(false)], vec![index_range()]);
+    let answer = run(
+        &mut store,
+        vec![index_scan(), count_star(false)],
+        vec![index_range()],
+    );
     assert_eq!(answer.produced, [6, 1]);
     assert_eq!(answer.processed_versions, 6);
     assert_eq!(answer.first_column, ints(&[6]));
@@ -421,7 +459,11 @@ fn an_aggregation_counts_its_groups() {
 fn a_grouped_aggregation_over_many_chunks_counts_its_groups() {
     let mut store = MvccStore::new();
     seed_big(&mut store);
-    let answer = run(&mut store, vec![index_scan(), count_star(true)], vec![index_range()]);
+    let answer = run(
+        &mut store,
+        vec![index_scan(), count_star(true)],
+        vec![index_range()],
+    );
     assert_eq!(answer.produced, [200, 7]);
     assert_eq!(answer.processed_versions, 200);
 }
@@ -433,7 +475,11 @@ fn a_grouped_aggregation_over_many_chunks_counts_its_groups() {
 fn an_index_scan_under_a_limit_scans_its_whole_range_in_open() {
     let mut store = MvccStore::new();
     seed_big(&mut store);
-    let answer = run(&mut store, vec![index_scan(), limit(3)], vec![index_range()]);
+    let answer = run(
+        &mut store,
+        vec![index_scan(), limit(3)],
+        vec![index_range()],
+    );
     assert_eq!(answer.produced, [64, 3]);
     assert_eq!(answer.processed_versions, 200);
 }
@@ -462,7 +508,11 @@ fn an_index_range_scan_under_a_limit_reads_the_range() {
 fn a_table_scan_goroutine_runs_two_chunks_ahead_of_a_limit() {
     let mut store = MvccStore::new();
     seed_big(&mut store);
-    let answer = run(&mut store, vec![table_scan(false), limit(3)], vec![table_range()]);
+    let answer = run(
+        &mut store,
+        vec![table_scan(false), limit(3)],
+        vec![table_range()],
+    );
     assert_eq!(answer.produced, [64, 3]);
     assert_eq!(answer.processed_versions, 96);
 }
@@ -474,7 +524,11 @@ fn a_table_scan_goroutine_runs_two_chunks_ahead_of_a_limit() {
 fn a_table_scan_under_a_larger_limit_stops_where_the_goroutine_blocked() {
     let mut store = MvccStore::new();
     seed_big(&mut store);
-    let answer = run(&mut store, vec![table_scan(false), limit(40)], vec![table_range()]);
+    let answer = run(
+        &mut store,
+        vec![table_scan(false), limit(40)],
+        vec![table_range()],
+    );
     assert_eq!(answer.produced, [96, 40]);
     assert_eq!(answer.processed_versions, 96);
 }

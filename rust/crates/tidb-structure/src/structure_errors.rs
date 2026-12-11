@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `structure.ErrInvalidHashKeyFlag` (`pkg/structure/structure.go:25`).
 pub static ERR_INVALID_HASH_KEY_FLAG: LazyLock<TerrorError> =
@@ -75,9 +75,7 @@ mod go_class_code_tests {
             "structure::ERR_INVALID_LIST_META_DATA"
         );
         assert_eq!(
-            super::ERR_INVALID_LIST_META_DATA
-                .code()
-                .value(),
+            super::ERR_INVALID_LIST_META_DATA.code().value(),
             errcode::ErrInvalidListMetaData as isize,
             "structure::ERR_INVALID_LIST_META_DATA"
         );

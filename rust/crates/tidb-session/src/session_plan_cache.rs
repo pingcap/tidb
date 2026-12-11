@@ -14,15 +14,16 @@
 
 //! Session physical cache lifetime and Go's ADMIN FLUSH PLAN_CACHE policy.
 
-use tidb_executor::compiler::PreparedAstCompile;
 use crate::{DriverError, Session};
 use tidb_ast::AdminPlanCacheScope;
+use tidb_executor::compiler::PreparedAstCompile;
 
 impl Session {
     /// Installs the hosting domain's statistics handle (Go
     /// `domain.GetDomain(sctx).StatsHandle()`).
     pub fn set_stats_handle(&mut self, handle: std::sync::Arc<tidb_stats_handle::StatsHandle>) {
-        self.catalog.set_stats_handle(std::sync::Arc::clone(&handle));
+        self.catalog
+            .set_stats_handle(std::sync::Arc::clone(&handle));
         self.stats_handle = handle;
     }
 
@@ -45,8 +46,7 @@ impl Session {
     /// Install the hosting cluster's persisted InfoSchema version on the
     /// shared instance key; locally rebuilt catalog image IDs remain local.
     pub fn set_plan_cache_schema_version(&self, version: u64) {
-        self.plan_cache_rebuild
-            .set_instance_schema_version(version);
+        self.plan_cache_rebuild.set_instance_schema_version(version);
     }
 
     /// Close a binary-protocol prepared definition under the same policy as

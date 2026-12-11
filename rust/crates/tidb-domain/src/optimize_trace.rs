@@ -20,7 +20,11 @@
 /// ID.
 #[must_use]
 pub fn get_optimizer_trace_dir_name(instance_id: &str) -> String {
-    let instance_id = if instance_id.is_empty() { std::process::id().to_string() } else { instance_id.to_owned() };
+    let instance_id = if instance_id.is_empty() {
+        std::process::id().to_string()
+    } else {
+        instance_id.to_owned()
+    };
     format!("optimizer_trace/{instance_id}")
 }
 
@@ -30,7 +34,13 @@ mod tests {
 
     #[test]
     fn an_empty_instance_id_falls_back_to_the_process_id() {
-        assert_eq!(get_optimizer_trace_dir_name("tidb-1"), "optimizer_trace/tidb-1");
-        assert_eq!(get_optimizer_trace_dir_name(""), format!("optimizer_trace/{}", std::process::id()));
+        assert_eq!(
+            get_optimizer_trace_dir_name("tidb-1"),
+            "optimizer_trace/tidb-1"
+        );
+        assert_eq!(
+            get_optimizer_trace_dir_name(""),
+            format!("optimizer_trace/{}", std::process::id())
+        );
     }
 }

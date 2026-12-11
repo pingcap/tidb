@@ -254,7 +254,12 @@ impl LogicalPlan {
                         .columns
                         .iter()
                         .zip(&source.table_columns)
-                        .filter(|(metadata, _)| metadata.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
+                        .filter(|(metadata, _)| {
+                            metadata
+                                .read()
+                                .field_type
+                                .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)
+                        })
                         .map(|(_, column)| column.unique_id)
                         .collect::<Vec<_>>();
                     if !primary.is_empty() {
@@ -283,7 +288,11 @@ impl LogicalPlan {
                 add_condition_facts(context, &mut fds, &source.all_conds);
                 let mut declared_not_null = FastIntSet::default();
                 for (metadata, column) in source.columns.iter().zip(&source.table_columns) {
-                    if metadata.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL) {
+                    if metadata
+                        .read()
+                        .field_type
+                        .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
+                    {
                         declared_not_null.insert(column.unique_id);
                     }
                     if let Some(generated) = column.virtual_expr.as_deref() {
@@ -329,7 +338,9 @@ impl LogicalPlan {
                         Expression::Constant(_) => {
                             let mut expression = expression.clone();
                             let hash = expression.hash_code().to_vec();
-                            let id = fds.is_hash_code_registered(&hash).unwrap_or(output.unique_id);
+                            let id = fds
+                                .is_hash_code_registered(&hash)
+                                .unwrap_or(output.unique_id);
                             fds.register_unique_id(hash, id);
                             fds.add_constants(FastIntSet::new([id]));
                         }
@@ -342,7 +353,9 @@ impl LogicalPlan {
                                 }
                                 continue;
                             }
-                            let id = fds.is_hash_code_registered(&hash).unwrap_or(output.unique_id);
+                            let id = fds
+                                .is_hash_code_registered(&hash)
+                                .unwrap_or(output.unique_id);
                             fds.register_unique_id(hash, id);
                             let determinants = expression_determinants(&expression);
                             projected.union_with(&determinants);
@@ -351,7 +364,10 @@ impl LogicalPlan {
                             {
                                 expression_not_null.insert(id);
                             }
-                            fds.add_strict_functional_dependency(determinants, FastIntSet::new([id]));
+                            fds.add_strict_functional_dependency(
+                                determinants,
+                                FastIntSet::new([id]),
+                            );
                             if id != output.unique_id {
                                 fds.add_equivalence(
                                     FastIntSet::new([id]),
@@ -509,7 +525,10 @@ impl LogicalPlan {
                         left_fd.make_cartesian_product(&right_fd);
                         add_condition_facts(context, &mut left_fd, &conditions);
                         for (outer, inner) in correlated_equivalences {
-                            left_fd.add_equivalence(FastIntSet::new([outer]), FastIntSet::new([inner]));
+                            left_fd.add_equivalence(
+                                FastIntSet::new([outer]),
+                                FastIntSet::new([inner]),
+                            );
                         }
                         left_fd.not_null_cols.union_with(&right_fd.not_null_cols);
                         for (hash, id) in right_fd.hash_code_to_unique_id {
@@ -523,7 +542,10 @@ impl LogicalPlan {
                         add_not_null_facts(&mut left_fd, &conditions);
                         add_constant_facts(context, &mut left_fd, &apply.join.left_conditions);
                         for (outer, inner) in correlated_equivalences {
-                            left_fd.add_equivalence(FastIntSet::new([outer]), FastIntSet::new([inner]));
+                            left_fd.add_equivalence(
+                                FastIntSet::new([outer]),
+                                FastIntSet::new([inner]),
+                            );
                         }
                         left_fd
                     }
@@ -631,7 +653,10 @@ impl LogicalPlan {
                             {
                                 expression_not_null.insert(id);
                             }
-                            fds.add_strict_functional_dependency(determinants, FastIntSet::new([id]));
+                            fds.add_strict_functional_dependency(
+                                determinants,
+                                FastIntSet::new([id]),
+                            );
                         }
                         _ => {}
                     }
@@ -642,7 +667,10 @@ impl LogicalPlan {
                 if let Some(schema) = self.schema() {
                     for (function, output) in aggregation.agg_funcs.iter().zip(&schema.columns) {
                         if function.name() != AGG_FUNC_FIRST_ROW {
-                            fds.add_strict_functional_dependency(group_by.clone(), FastIntSet::new([output.unique_id]));
+                            fds.add_strict_functional_dependency(
+                                group_by.clone(),
+                                FastIntSet::new([output.unique_id]),
+                            );
                         }
                     }
                     if !aggregation.group_by_items.is_empty() {
@@ -685,15 +713,15 @@ impl LogicalPlan {
 mod tests {
     use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
-    use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
     use tidb_expr::column::{Column, CorrelatedColumn};
     use tidb_expr::constant::Constant;
     use tidb_expr::scalar_function::ScalarFunction;
+    use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
 
     use super::*;
     use crate::aggregation::LogicalAggregation;
     use crate::apply::LogicalApply;
-    use crate::data_source::{DataSource};
+    use crate::data_source::DataSource;
     use crate::join::LogicalJoin;
     use crate::projection::LogicalProjection;
     use crate::selection::LogicalSelection;
@@ -714,7 +742,10 @@ mod tests {
             name,
             FieldType::new(FieldTypeCode::LongLong),
             args,
-        ).unwrap().into_scalar_function().unwrap()
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap()
     }
 
     fn aggregate(name: &str, args: Vec<Expression>) -> AggFuncDesc {
@@ -737,7 +768,8 @@ mod tests {
         source.columns = ids
             .iter()
             .enumerate()
-            .map(|(index, _)| tidb_model::GoShared::new({
+            .map(|(index, _)| {
+                tidb_model::GoShared::new({
                     let mut info = tidb_model::ColumnInfo {
                         state: tidb_model::SchemaState::PUBLIC,
                         ..tidb_model::ColumnInfo::default()
@@ -749,7 +781,8 @@ mod tests {
                         info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
                     }
                     info
-                }))
+                })
+            })
             .collect();
         source.set_pk_is_handle(true);
         source.base.base.set_schema(Some(schema(ids)));
@@ -759,7 +792,10 @@ mod tests {
     fn keyless_data_source(ids: &[i64]) -> LogicalPlan {
         let mut source = DataSource::new(BaseLogicalPlan::default(), 1, "t");
         source.table_columns = ids.iter().copied().map(column).collect();
-        source.columns = ids.iter().map(|_| tidb_model::GoShared::new(tidb_model::ColumnInfo::default())).collect();
+        source.columns = ids
+            .iter()
+            .map(|_| tidb_model::GoShared::new(tidb_model::ColumnInfo::default()))
+            .collect();
         source.base.base.set_schema(Some(schema(ids)));
         LogicalPlan::DataSource(source)
     }
@@ -769,33 +805,33 @@ mod tests {
         source.table_columns = vec![column(1), column(2), column(3)];
         source.columns = vec![
             tidb_model::GoShared::new({
-                    let info = tidb_model::ColumnInfo {
-                        id: 1,
-                        name: tidb_ast::CiString::new("a"),
-                        state: tidb_model::SchemaState::PUBLIC,
-                        ..tidb_model::ColumnInfo::default()
-                    };
-                    info
-                }),
+                let info = tidb_model::ColumnInfo {
+                    id: 1,
+                    name: tidb_ast::CiString::new("a"),
+                    state: tidb_model::SchemaState::PUBLIC,
+                    ..tidb_model::ColumnInfo::default()
+                };
+                info
+            }),
             tidb_model::GoShared::new({
-                    let mut info = tidb_model::ColumnInfo {
-                        id: 2,
-                        name: tidb_ast::CiString::new("b"),
-                        state: tidb_model::SchemaState::PUBLIC,
-                        ..tidb_model::ColumnInfo::default()
-                    };
-                    info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
-                    info
-                }),
+                let mut info = tidb_model::ColumnInfo {
+                    id: 2,
+                    name: tidb_ast::CiString::new("b"),
+                    state: tidb_model::SchemaState::PUBLIC,
+                    ..tidb_model::ColumnInfo::default()
+                };
+                info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
+                info
+            }),
             tidb_model::GoShared::new({
-                    let info = tidb_model::ColumnInfo {
-                        id: 3,
-                        name: tidb_ast::CiString::new("c"),
-                        state: tidb_model::SchemaState::PUBLIC,
-                        ..tidb_model::ColumnInfo::default()
-                    };
-                    info
-                }),
+                let info = tidb_model::ColumnInfo {
+                    id: 3,
+                    name: tidb_ast::CiString::new("c"),
+                    state: tidb_model::SchemaState::PUBLIC,
+                    ..tidb_model::ColumnInfo::default()
+                };
+                info
+            }),
         ];
         source.set_table_indices(vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
             id: 1,
@@ -813,7 +849,8 @@ mod tests {
                     length: -1,
                     ..tidb_model::IndexColumn::default()
                 },
-            ].into(),
+            ]
+            .into(),
             unique: true,
             state: tidb_model::SchemaState::PUBLIC,
             ..tidb_model::IndexInfo::default()
@@ -838,15 +875,20 @@ mod tests {
         let mut join = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
         join.base.set_children(vec![left, right]);
         join.base.base.set_schema(Some(schema(&[1, 2, 10, 11])));
-        join.equal_conditions.push(tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "eq",
-            FieldType::new(FieldTypeCode::Tiny),
-            vec![
-                Expression::Column(column(1)),
-                Expression::Column(column(10)),
-            ],
-        ).unwrap().into_scalar_function().unwrap());
+        join.equal_conditions.push(
+            tidb_expr::new_function_base(
+                &tidb_exprctx::NoColumns,
+                "eq",
+                FieldType::new(FieldTypeCode::Tiny),
+                vec![
+                    Expression::Column(column(1)),
+                    Expression::Column(column(10)),
+                ],
+            )
+            .unwrap()
+            .into_scalar_function()
+            .unwrap(),
+        );
 
         let fd = LogicalPlan::Join(join).extract_fd();
         assert!(fd.closure_of_equivalence(&FastIntSet::new([1])).has(10));
@@ -918,8 +960,14 @@ mod tests {
             &expression,
             Some(&schema)
         ));
-        assert!(!tidb_planner_util::null_misc::is_null_rejected(&expression, 1));
-        assert!(!tidb_planner_util::null_misc::is_null_rejected(&expression, 2));
+        assert!(!tidb_planner_util::null_misc::is_null_rejected(
+            &expression,
+            1
+        ));
+        assert!(!tidb_planner_util::null_misc::is_null_rejected(
+            &expression,
+            2
+        ));
     }
 
     #[test]
@@ -960,19 +1008,27 @@ mod tests {
         };
         source.fd_latest_public_index_ids = Some(std::collections::BTreeSet::new());
         let latest_dropped = latest_dropped.extract_fd();
-        assert!(!latest_dropped.closure_of_lax(&FastIntSet::new([2, 3])).has(1));
+        assert!(!latest_dropped
+            .closure_of_lax(&FastIntSet::new([2, 3]))
+            .has(1));
 
         let mut lookup_failed = nullable_unique_source(true);
         let LogicalPlan::DataSource(source) = &mut lookup_failed else {
             unreachable!("helper returns a data source")
         };
         source.set_pk_is_handle(true);
-        source.columns[0].write().add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
-        source.columns[0].write().add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
+        source.columns[0]
+            .write()
+            .add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
+        source.columns[0]
+            .write()
+            .add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
         source.fd_latest_index_lookup_failed = true;
         let lookup_failed = lookup_failed.extract_fd();
         assert!(lookup_failed.in_closure(&FastIntSet::new([1]), &FastIntSet::new([2, 3])));
-        assert!(!lookup_failed.closure_of_lax(&FastIntSet::new([2, 3])).has(1));
+        assert!(!lookup_failed
+            .closure_of_lax(&FastIntSet::new([2, 3]))
+            .has(1));
         assert!(!lookup_failed.constant_cols().has(3));
     }
 

@@ -18,13 +18,13 @@ use tidb_ast::Stmt;
 use tidb_datatype::SessionTimeZone;
 use tidb_exprctx::ZonedNoColumns;
 
-use tidb_infoschema::table_source::TableSource;
-use tidb_infoschema::table_source::SourceTable;
 use super::PlanBuilder;
-use tidb_planner_core_base::ColumnIdAllocator;
 use crate::common_plans::Plan;
-use tidb_planner_core_operator_logicalop::LogicalPlan;
+use tidb_infoschema::table_source::SourceTable;
+use tidb_infoschema::table_source::TableSource;
+use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_planner_core_base::PlanIdAllocator;
+use tidb_planner_core_operator_logicalop::LogicalPlan;
 
 /// A catalog with no tables: the SHOW kinds tested here read none.
 struct NoTables;
@@ -121,15 +121,19 @@ fn show_tables_literal_like_is_extracted_not_selected() {
     let plan = builder
         .build_show(&parse_show("show tables like 'T%'", "test"))
         .expect("SHOW TABLES plans");
-    let Plan::Logical(plan) = plan else { panic!("a logical SHOW plan") };
+    let Plan::Logical(plan) = plan else {
+        panic!("a logical SHOW plan")
+    };
     assert_eq!(plan_shape(&plan), ["Show"]);
     assert_eq!(column_names(&plan), ["Tables_in_test (T%)"]);
-    let LogicalPlan::Show(show) = &plan else { unreachable!() };
-    let Some(extractor) = show
-        .extractor
-        .as_deref()
-        .and_then(|extractor| extractor.as_any().downcast_ref::<crate::show_predicate_extractor::ShowBaseExtractor>())
-    else {
+    let LogicalPlan::Show(show) = &plan else {
+        unreachable!()
+    };
+    let Some(extractor) = show.extractor.as_deref().and_then(|extractor| {
+        extractor
+            .as_any()
+            .downcast_ref::<crate::show_predicate_extractor::ShowBaseExtractor>()
+    }) else {
         panic!("the base extractor claimed the pattern");
     };
     assert_eq!(extractor.field_pattern, "t%");
@@ -144,10 +148,18 @@ fn show_where_selects_under_a_projection_and_variables_sort() {
     let plan = builder
         .build_show(&parse_show("show variables where variable_name = 'x'", ""))
         .expect("SHOW VARIABLES plans");
-    let Plan::Logical(plan) = plan else { panic!("a logical SHOW plan") };
-    assert_eq!(plan_shape(&plan), ["Sort", "Projection", "Selection", "Show"]);
+    let Plan::Logical(plan) = plan else {
+        panic!("a logical SHOW plan")
+    };
+    assert_eq!(
+        plan_shape(&plan),
+        ["Sort", "Projection", "Selection", "Show"]
+    );
     assert_eq!(column_names(&plan), ["Variable_name", "Value"]);
-    assert_ne!(builder.opt_flag & tidb_planner_core_rule::flags::ELIMINATE_PROJECTION, 0);
+    assert_ne!(
+        builder.opt_flag & tidb_planner_core_rule::flags::ELIMINATE_PROJECTION,
+        0
+    );
 }
 
 /// Go `buildShow`: SHOW WARNINGS has no extractor, so LIKE tests `Level`.
@@ -158,7 +170,9 @@ fn show_warnings_like_is_a_selection_on_the_first_column() {
     let plan = builder
         .build_show(&parse_show("show warnings like 'Note'", ""))
         .expect("SHOW WARNINGS plans");
-    let Plan::Logical(plan) = plan else { panic!("a logical SHOW plan") };
+    let Plan::Logical(plan) = plan else {
+        panic!("a logical SHOW plan")
+    };
     assert_eq!(plan_shape(&plan), ["Projection", "Selection", "Show"]);
     assert_eq!(column_names(&plan), ["Level", "Code", "Message"]);
 }

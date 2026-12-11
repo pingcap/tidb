@@ -117,7 +117,11 @@ impl TaskQueue {
 
     /// Go `grow`.
     fn grow(&mut self) {
-        let new_cap = if self.buf.is_empty() { 4 } else { self.buf.len() * 2 };
+        let new_cap = if self.buf.is_empty() {
+            4
+        } else {
+            self.buf.len() * 2
+        };
         let mut new_buf: Vec<Option<TaskRequest>> = (0..new_cap).map(|_| None).collect();
         let len = self.buf.len();
         for (i, slot) in new_buf.iter_mut().enumerate().take(self.size) {
@@ -179,7 +183,11 @@ impl TaskExecutor {
     /// Go `NewTaskExecutor`.
     #[must_use]
     pub fn new(max_concurrency: i64, timeout: i64) -> Arc<Self> {
-        let max_concurrency = if max_concurrency <= 0 { 1 } else { max_concurrency };
+        let max_concurrency = if max_concurrency <= 0 {
+            1
+        } else {
+            max_concurrency
+        };
         let (close_tx, close_rx) = bounded(0);
         Arc::new(Self {
             max_concurrency: AtomicI64::new(max_concurrency),
@@ -202,7 +210,12 @@ impl TaskExecutor {
     pub fn run(self: &Arc<Self>) -> bool {
         if self
             .lifecycle_state
-            .compare_exchange(TASK_EXECUTOR_STATE_INIT, TASK_EXECUTOR_STATE_RUNNING, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(
+                TASK_EXECUTOR_STATE_INIT,
+                TASK_EXECUTOR_STATE_RUNNING,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
             .is_err()
         {
             return false;
@@ -214,14 +227,17 @@ impl TaskExecutor {
 
     /// Go `setMaxConcurrency`.
     pub(crate) fn set_max_concurrency(self: &Arc<Self>, max_concurrency: i64) {
-        if max_concurrency <= 0 || self.lifecycle_state.load(Ordering::SeqCst) == TASK_EXECUTOR_STATE_CLOSED {
+        if max_concurrency <= 0
+            || self.lifecycle_state.load(Ordering::SeqCst) == TASK_EXECUTOR_STATE_CLOSED
+        {
             return;
         }
         let prev = self.max_concurrency.load(Ordering::SeqCst);
         if max_concurrency == prev {
             return;
         }
-        self.max_concurrency.store(max_concurrency, Ordering::SeqCst);
+        self.max_concurrency
+            .store(max_concurrency, Ordering::SeqCst);
         if max_concurrency > prev {
             self.start_workers(max_concurrency - prev);
             return;
@@ -240,7 +256,10 @@ impl TaskExecutor {
     }
 
     /// Go `SetBackpressureController`: `None` disables backpressure.
-    pub fn set_backpressure_controller(&self, controller: Option<Arc<dyn TaskBackpressureController>>) {
+    pub fn set_backpressure_controller(
+        &self,
+        controller: Option<Arc<dyn TaskBackpressureController>>,
+    ) {
         *self.backpressure.write().unwrap() = controller;
     }
 
@@ -248,13 +267,25 @@ impl TaskExecutor {
     pub fn submit(&self, name: impl Into<String>, task: TaskFn) -> bool {
         let mut queue = self.queue.lock().unwrap();
         if self.lifecycle_state.load(Ordering::SeqCst) == TASK_EXECUTOR_STATE_CLOSED {
-            self.metrics.counters.rejected_count.fetch_add(1, Ordering::SeqCst);
+            self.metrics
+                .counters
+                .rejected_count
+                .fetch_add(1, Ordering::SeqCst);
             return false;
         }
-        self.metrics.counters.submitted_count.fetch_add(1, Ordering::SeqCst);
-        self.metrics.gauges.waiting_count.fetch_add(1, Ordering::SeqCst);
+        self.metrics
+            .counters
+            .submitted_count
+            .fetch_add(1, Ordering::SeqCst);
+        self.metrics
+            .gauges
+            .waiting_count
+            .fetch_add(1, Ordering::SeqCst);
         self.tasks_wg.add(1);
-        queue.push(TaskRequest { name: name.into(), task });
+        queue.push(TaskRequest {
+            name: name.into(),
+            task,
+        });
         self.queue_cond.notify_one();
         true
     }
@@ -262,7 +293,11 @@ impl TaskExecutor {
     /// Go `Close`: true when this call closed the executor and waited for
     /// every worker and task.
     pub fn close(&self) -> bool {
-        if self.lifecycle_state.swap(TASK_EXECUTOR_STATE_CLOSED, Ordering::SeqCst) == TASK_EXECUTOR_STATE_CLOSED {
+        if self
+            .lifecycle_state
+            .swap(TASK_EXECUTOR_STATE_CLOSED, Ordering::SeqCst)
+            == TASK_EXECUTOR_STATE_CLOSED
+        {
             return false;
         }
         // Go `close(e.closeCh)`.
@@ -274,7 +309,10 @@ impl TaskExecutor {
             pending
         };
         if pending > 0 {
-            self.metrics.gauges.waiting_count.fetch_sub(pending, Ordering::SeqCst);
+            self.metrics
+                .gauges
+                .waiting_count
+                .fetch_sub(pending, Ordering::SeqCst);
             self.tasks_wg.add(-pending);
         }
         self.tasks_wg.wait();
@@ -330,15 +368,24 @@ impl TaskExecutor {
             let (blocked, delay) = self.should_backpressure();
             if blocked {
                 if !in_backpressure_wait {
-                    self.metrics.counters.backpressure_count.fetch_add(1, Ordering::SeqCst);
+                    self.metrics
+                        .counters
+                        .backpressure_count
+                        .fetch_add(1, Ordering::SeqCst);
                     in_backpressure_wait = true;
                 }
-                self.metrics.gauges.backpressure_blocked.fetch_add(1, Ordering::SeqCst);
+                self.metrics
+                    .gauges
+                    .backpressure_blocked
+                    .fetch_add(1, Ordering::SeqCst);
                 crossbeam_channel::select! {
                     recv(self.close_rx) -> _ => {}
                     recv(mvs_after(delay)) -> _ => {}
                 }
-                self.metrics.gauges.backpressure_blocked.fetch_sub(1, Ordering::SeqCst);
+                self.metrics
+                    .gauges
+                    .backpressure_blocked
+                    .fetch_sub(1, Ordering::SeqCst);
                 continue;
             }
             in_backpressure_wait = false;
@@ -349,7 +396,10 @@ impl TaskExecutor {
             }
             if let Some(req) = queue.pop() {
                 drop(queue);
-                self.metrics.gauges.waiting_count.fetch_sub(1, Ordering::SeqCst);
+                self.metrics
+                    .gauges
+                    .waiting_count
+                    .fetch_sub(1, Ordering::SeqCst);
                 return Some(req);
             }
         }
@@ -373,7 +423,14 @@ impl TaskExecutor {
         if !blocked {
             return (false, 0);
         }
-        (true, if delay <= 0 { DEFAULT_TASK_BACKPRESSURE_DELAY } else { delay })
+        (
+            true,
+            if delay <= 0 {
+                DEFAULT_TASK_BACKPRESSURE_DELAY
+            } else {
+                delay
+            },
+        )
     }
 
     /// Go `tryExitWorkerWithLock`: one worker exits while more run than the
@@ -385,7 +442,11 @@ impl TaskExecutor {
             if cur <= max_workers {
                 return false;
             }
-            if self.workers_count.compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            if self
+                .workers_count
+                .compare_exchange(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
                 return true;
             }
         }
@@ -393,12 +454,18 @@ impl TaskExecutor {
 
     /// Go `runTask`: one task with timeout handling and metrics.
     fn run_task(self: &Arc<Self>, name: String, task: TaskFn) {
-        self.metrics.gauges.running_count.fetch_add(1, Ordering::SeqCst);
+        self.metrics
+            .gauges
+            .running_count
+            .fetch_add(1, Ordering::SeqCst);
         let task_start = mvs_now();
         let timeout = self.timeout_nanos.load(Ordering::SeqCst);
         if timeout <= 0 {
             let result = safe_execute(&name, task);
-            self.metrics.gauges.running_count.fetch_sub(1, Ordering::SeqCst);
+            self.metrics
+                .gauges
+                .running_count
+                .fetch_sub(1, Ordering::SeqCst);
             self.finish_task(&result);
             return;
         }
@@ -454,9 +521,15 @@ impl TaskExecutor {
     /// Go `finishTask`: marks one task done and reports its result.
     fn finish_task(&self, result: &Result<(), String>) {
         self.tasks_wg.done();
-        self.metrics.counters.finished_count.fetch_add(1, Ordering::SeqCst);
+        self.metrics
+            .counters
+            .finished_count
+            .fetch_add(1, Ordering::SeqCst);
         if result.is_err() {
-            self.metrics.counters.failed_count.fetch_add(1, Ordering::SeqCst);
+            self.metrics
+                .counters
+                .failed_count
+                .fetch_add(1, Ordering::SeqCst);
         }
     }
 }
@@ -473,7 +546,10 @@ fn safe_execute(task_name: &str, task: TaskFn) -> Result<(), String> {
                 .unwrap_or_else(|| "unknown panic".to_owned());
             bg_logger().error(
                 "task panicked in executor",
-                &[Field::new("task", Value::Str(task_name.to_owned())), Field::new("panic", Value::Str(message.clone()))],
+                &[
+                    Field::new("task", Value::Str(task_name.to_owned())),
+                    Field::new("panic", Value::Str(message.clone())),
+                ],
             );
             Err(format!("task panicked, task={task_name}, panic={message}"))
         }

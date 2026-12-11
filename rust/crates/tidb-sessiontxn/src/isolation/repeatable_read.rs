@@ -15,13 +15,15 @@
 //! Go `pkg/sessiontxn/isolation/repeatable_read.go`.
 
 use super::txn_start_ts;
-use crate::{no_idea, retry_ready, StmtErrorAction, StmtErrorHandlePoint, TxnContext, TxnContextProvider};
-use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
-use tidb_planner_core_operator_physicalop::PhysicalPlan;
-use tidb_kv::cluster_storage::ClusterSnapshot;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use crate::{
+    no_idea, retry_ready, StmtErrorAction, StmtErrorHandlePoint, TxnContext, TxnContextProvider,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
+use tidb_kv::cluster_storage::ClusterSnapshot;
+use tidb_planner_core_operator_physicalop::PhysicalPlan;
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 /// Go `PessimisticRRTxnContextProvider`: reads at the start timestamp; a DML
 /// or locking read at a fresh for-update timestamp, resolved at its first
@@ -52,8 +54,15 @@ impl PessimisticRRTxnContextProvider {
         }
     }
 
-    fn retry_snapshot(&self, locking: bool) -> Option<Result<Box<dyn ClusterSnapshot>, SqlQueryError>> {
-        self.retry_ts.map(|ts| self.txn.snapshot_at_for(ts, locking).map_err(SqlQueryError::unknown))
+    fn retry_snapshot(
+        &self,
+        locking: bool,
+    ) -> Option<Result<Box<dyn ClusterSnapshot>, SqlQueryError>> {
+        self.retry_ts.map(|ts| {
+            self.txn
+                .snapshot_at_for(ts, locking)
+                .map_err(SqlQueryError::unknown)
+        })
     }
 }
 
@@ -100,7 +109,9 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
     ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
         let locking = cx.locking_read();
         self.retry_snapshot(locking).unwrap_or_else(|| {
-            self.txn.snapshot_for(locking).map_err(SqlQueryError::unknown)
+            self.txn
+                .snapshot_for(locking)
+                .map_err(SqlQueryError::unknown)
         })
     }
 
@@ -128,7 +139,9 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
     ) -> Option<std::sync::Arc<dyn tidb_sessionctx::TxnPlanAdvisor>> {
         Some(Arc::new(RRPlanAdvisor {
             future: crate::txn_future(&*self.txn),
-            optimize_for_not_fetching_latest_ts: Arc::clone(&self.optimize_for_not_fetching_latest_ts),
+            optimize_for_not_fetching_latest_ts: Arc::clone(
+                &self.optimize_for_not_fetching_latest_ts,
+            ),
         }))
     }
 
@@ -139,7 +152,8 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
     ) -> Result<(), SqlQueryError> {
         self.retry_ts = None;
         self.latest_for_update_ts = None;
-        self.optimize_for_not_fetching_latest_ts.store(false, Ordering::Release);
+        self.optimize_for_not_fetching_latest_ts
+            .store(false, Ordering::Release);
         Ok(())
     }
 
@@ -152,8 +166,11 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
     fn on_stmt_retry(&mut self, _cx: &mut dyn TxnContext) -> Result<(), SqlQueryError> {
         super::on_stmt_retry(&*self.txn);
         self.retry_ts = self.latest_for_update_ts;
-        self.optimize_for_not_fetching_latest_ts.store(false, Ordering::Release);
-        self.txn.retry_fair_locking().map_err(SqlQueryError::unknown)
+        self.optimize_for_not_fetching_latest_ts
+            .store(false, Ordering::Release);
+        self.txn
+            .retry_fair_locking()
+            .map_err(SqlQueryError::unknown)
     }
 
     /// Go `handleAfterPessimisticLockError`: a write conflict or a
@@ -176,7 +193,6 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
             StmtErrorHandlePoint::AfterQuery => no_idea(),
         }
     }
-
 }
 
 /// Go `updateForUpdateTS`: a fresh `CurrentVersion` becomes the
@@ -188,11 +204,14 @@ pub(crate) fn update_for_update_ts(
     latest: &mut Option<u64>,
 ) -> Result<(), SqlQueryError> {
     txn_start_ts(txn)?;
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/RequestTsoFromPD").is_some() {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/RequestTsoFromPD")
+        .is_some()
+    {
         cx.tso_counters().tso_request_count_inc();
     }
     let version = cx.current_version()?;
-    txn.set_for_update_ts(version).map_err(SqlQueryError::unknown)?;
+    txn.set_for_update_ts(version)
+        .map_err(SqlQueryError::unknown)?;
     *latest = Some(version);
     Ok(())
 }
@@ -213,8 +232,10 @@ impl tidb_sessionctx::TxnPlanAdvisor for RRPlanAdvisor {
         _insert_replace_or_on_duplicate: bool,
     ) -> bool {
         if let Some(plan) = plan.downcast_ref::<PhysicalPlan>() {
-            self.optimize_for_not_fetching_latest_ts
-                .store(not_need_get_latest_ts_from_pd(plan, false), Ordering::Release);
+            self.optimize_for_not_fetching_latest_ts.store(
+                not_need_get_latest_ts_from_pd(plan, false),
+                Ordering::Release,
+            );
         }
         false
     }
@@ -222,7 +243,10 @@ impl tidb_sessionctx::TxnPlanAdvisor for RRPlanAdvisor {
     fn advise_warmup(&self) {
         crate::advise_warmup(self.future.as_ref());
     }
-    fn prepare_txn_pipelined(&self, pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>) {
+    fn prepare_txn_pipelined(
+        &self,
+        pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>,
+    ) {
         crate::prepare_txn_pipelined(self.future.as_ref(), pipelined);
     }
 }
@@ -260,7 +284,9 @@ mod tests {
     #[derive(Default)]
     struct RecordingTxn {
         calls: std::sync::Arc<Mutex<Vec<String>>>,
-        source: std::sync::Arc<Mutex<Option<tidb_domain_core::cluster_transactions::ForUpdateTsSource>>>,
+        source: std::sync::Arc<
+            Mutex<Option<tidb_domain_core::cluster_transactions::ForUpdateTsSource>>,
+        >,
     }
 
     impl OpenClusterTransaction for RecordingTxn {
@@ -277,7 +303,10 @@ mod tests {
         fn set_resource_group_name(&self, _name: &str) -> Result<(), String> {
             Ok(())
         }
-        fn set_statement_assertion_level(&self, _level: tidb_proto::KvrpcAssertionLevel) -> Result<(), String> {
+        fn set_statement_assertion_level(
+            &self,
+            _level: tidb_proto::KvrpcAssertionLevel,
+        ) -> Result<(), String> {
             Ok(())
         }
         fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {
@@ -290,11 +319,17 @@ mod tests {
             Ok(())
         }
         fn set_for_update_ts(&self, timestamp: u64) -> Result<(), String> {
-            self.calls.lock().unwrap().push(format!("SetForUpdateTS({timestamp})"));
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("SetForUpdateTS({timestamp})"));
             Ok(())
         }
         fn retry_fair_locking(&self) -> Result<(), String> {
-            self.calls.lock().unwrap().push("RetryFairLocking".to_owned());
+            self.calls
+                .lock()
+                .unwrap()
+                .push("RetryFairLocking".to_owned());
             Ok(())
         }
         fn deferred_statement_snapshot(
@@ -371,7 +406,10 @@ mod tests {
         assert!(matches!(action, crate::StmtErrorAction::RetryReady));
         provider.on_stmt_retry(&mut cx).unwrap();
         assert_eq!(provider.retry_ts, Some(42));
-        assert_eq!(*calls.lock().unwrap(), ["SetForUpdateTS(42)", "RetryFairLocking"]);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["SetForUpdateTS(42)", "RetryFairLocking"]
+        );
     }
 
     /// Go `getForUpdateTs`: a fresh timestamp unless the plan advisor set

@@ -23,11 +23,11 @@
 //! is the literal Go-printed float64 value (or its exact bit-identical
 //! decimal literal), so equality assertions require zero drift.
 
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
+use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_stats::histogram::{
-    deep_slice, merge_histograms, value_to_bytes, Bucket, Histogram,
-    HistogramMergeError, OutOfRangeContext, TopNMergeEntry,
+    deep_slice, merge_histograms, value_to_bytes, Bucket, Histogram, HistogramMergeError,
+    OutOfRangeContext, TopNMergeEntry,
 };
 use tidb_stats::row_estimate::default_row_est;
 
@@ -83,7 +83,8 @@ fn int_histogram() -> Histogram {
             int_bucket(10, 19, 20, 3, 9),
             int_bucket(20, 29, 35, 1, 10),
             int_bucket(40, 49, 45, 5, 5),
-        ].into(),
+        ]
+        .into(),
         ..Default::default()
     }
 }
@@ -310,7 +311,8 @@ fn string_histogram() -> Histogram {
             str_bucket("apple", "cherry", 8, 2, 6),
             str_bucket("date", "kiwi", 18, 3, 7),
             str_bucket("lemon", "orange", 26, 4, 5),
-        ].into(),
+        ]
+        .into(),
         ..Default::default()
     }
 }
@@ -461,7 +463,8 @@ fn decimal_histogram() -> Histogram {
         buckets: vec![
             decimal_bucket("1.50", "10.25", 12, 2, 8),
             decimal_bucket("10.25", "99.99", 22, 3, 6),
-        ].into(),
+        ]
+        .into(),
         ..Default::default()
     }
 }
@@ -525,7 +528,8 @@ fn time_histogram() -> Histogram {
         buckets: vec![
             time_bucket("2020-01-01 00:00:00", "2020-06-01 00:00:00", 15, 2, 9),
             time_bucket("2020-06-01 00:00:00", "2021-01-01 00:00:00", 28, 3, 8),
-        ].into(),
+        ]
+        .into(),
         ..Default::default()
     }
 }
@@ -781,7 +785,12 @@ fn source_truncate_histogram_keeps_metadata_and_prefix() {
 #[test]
 fn truncated_bucket_views_detach_on_write_and_consume_only_the_prefix() {
     let mut original = source_merge_histogram(
-        &[(0, 1, 2, 1, 0), (2, 3, 4, 1, 0), (4, 5, 6, 1, 0), (6, 7, 8, 1, 0)],
+        &[
+            (0, 1, 2, 1, 0),
+            (2, 3, 4, 1, 0),
+            (4, 5, 6, 1, 0),
+            (6, 7, 8, 1, 0),
+        ],
         0,
     );
     let mut prefix = original.truncate(3);

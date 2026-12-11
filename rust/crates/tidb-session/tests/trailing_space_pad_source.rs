@@ -17,10 +17,16 @@ fn pad_space_semantics() {
     // CHAR(4): trailing spaces stripped on retrieval.
     session.run("create table t (v char(4))").unwrap();
     session.run("insert into t values ('a ')").unwrap();
-    assert_eq!(first(&mut session, "select count(*) from t where v = 'a'"), "Int(1)");
+    assert_eq!(
+        first(&mut session, "select count(*) from t where v = 'a'"),
+        "Int(1)"
+    );
 
     // VARCHAR: padded comparison still matches.
     session.run("create table t2 (v varchar(8))").unwrap();
     session.run("insert into t2 values ('a ')").unwrap();
-    assert_eq!(first(&mut session, "select count(*) from t2 where v = 'a'"), "Int(1)");
+    assert_eq!(
+        first(&mut session, "select count(*) from t2 where v = 'a'"),
+        "Int(1)"
+    );
 }

@@ -384,7 +384,11 @@ mod tests {
             .with_in_explain_stmt(true);
         explain.raise_warning_when_mpp_enforced("explain refusal");
         assert_eq!(
-            explain.take_warnings().iter().map(tidb_context::SqlWarn::parts).collect::<Vec<_>>(),
+            explain
+                .take_warnings()
+                .iter()
+                .map(tidb_context::SqlWarn::parts)
+                .collect::<Vec<_>>(),
             vec![(
                 tidb_context::WarningLevel::Warning,
                 1105,
@@ -397,7 +401,11 @@ mod tests {
         ordinary.raise_warning_when_mpp_enforced("ordinary refusal");
         assert!(ordinary.take_warnings().is_empty());
         assert_eq!(
-            ordinary.take_extra_warnings().iter().map(tidb_context::SqlWarn::parts).collect::<Vec<_>>(),
+            ordinary
+                .take_extra_warnings()
+                .iter()
+                .map(tidb_context::SqlWarn::parts)
+                .collect::<Vec<_>>(),
             vec![(
                 tidb_context::WarningLevel::Warning,
                 1105,

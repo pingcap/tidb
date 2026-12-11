@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 use tidb_datatype::Datum;
 
+use crate::{DriverError, SessionExtendedInfoSchema, TableEntry};
 use tidb_table::tables::TableCommon;
-use crate::{SessionExtendedInfoSchema, DriverError, TableEntry};
 
 /// The other table of an ongoing EXCHANGE PARTITION, resolved from the
 /// session's catalog before the written table is borrowed for the write.

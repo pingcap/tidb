@@ -14,16 +14,16 @@
 
 #![allow(missing_docs)]
 
+use tidb_context::WarningCollector;
+use tidb_copr::query_transport::{QueryOperation, QueryTransport};
+use tidb_copr::response_channel::ResponseChannel;
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_distsql::InjectedQueryRuntime;
 use tidb_distsql::KvRequestBuilder;
 use tidb_distsql::QueryResultContext;
-use tidb_copr::query_transport::{QueryOperation, QueryTransport};
-use tidb_copr::response_channel::ResponseChannel;
 use tidb_distsql::SelectInput;
-use tidb_kv::TransportRequest;
-use tidb_context::WarningCollector;
 use tidb_kv::StoreType;
+use tidb_kv::TransportRequest;
 
 struct OneResponse(Option<ResponseChannel<prost::bytes::Bytes>>);
 

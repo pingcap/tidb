@@ -32,23 +32,20 @@ pub fn reformat_errors(
             .unwrap_or_else(|_| format!("{old_value:?}"))
     };
     match error.code {
-        tidb_errno::errcode::WarnDataTruncated
-        | tidb_errno::errcode::ErrDataTooLong => tidb_terror::MysqlError::from_terror(
-            &tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack(format!(
-                "Data truncated for column '{old_column}', value is '{}'",
+        tidb_errno::errcode::WarnDataTruncated | tidb_errno::errcode::ErrDataTooLong => {
+            tidb_terror::MysqlError::from_terror(
+                &tidb_datatype::types_errors::ERR_TRUNCATED.gen_with_stack(format!(
+                    "Data truncated for column '{old_column}', value is '{}'",
+                    value()
+                )),
+            )
+        }
+        tidb_errno::errcode::ErrWarnDataOutOfRange => tidb_terror::MysqlError::from_terror(
+            &tidb_datatype::types_errors::ERR_WARN_DATA_OUT_OF_RANGE.gen_with_stack(format!(
+                "Out of range value for column '{old_column}', the value is '{}'",
                 value()
             )),
         ),
-        tidb_errno::errcode::ErrWarnDataOutOfRange => {
-            tidb_terror::MysqlError::from_terror(
-                &tidb_datatype::types_errors::ERR_WARN_DATA_OUT_OF_RANGE.gen_with_stack(
-                    format!(
-                        "Out of range value for column '{old_column}', the value is '{}'",
-                        value()
-                    ),
-                ),
-            )
-        }
         _ => error,
     }
 }

@@ -28,13 +28,13 @@ use tidb_stats_util::JsonTable;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
 
-use tidb_infoschema::cluster_catalog::load_info_schema;
 use crate::cluster_load_stats::{
     load_cluster_stats_target, resolve_cluster_load_stats, ClusterLoadStatsTarget,
     LoadedStatsTable, ResolvedClusterLoadStats,
 };
 use crate::save::MetaUpdate;
 use crate::stats_read_writer::{self, StatsSessionPool};
+use tidb_infoschema::cluster_catalog::load_info_schema;
 use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
 
 /// What durable LOAD STATS storage completed before cache refresh.

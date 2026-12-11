@@ -27,7 +27,10 @@ use tikv_client::pd_keyspace::is_keyspace_using_keyspace_level_gc;
 use tikv_client::proto::keyspacepb::{keyspace_meta, KeyspaceMeta, KeyspaceState};
 use tikv_client::proto::metapb;
 
-use crate::seams::{GcError, GcKvClient, GcPdClient, GcResult, GcRuleClient, GcSession, GcSessionFactory, GcStore, GcV2Manager};
+use crate::seams::{
+    GcError, GcKvClient, GcPdClient, GcResult, GcRuleClient, GcSession, GcSessionFactory, GcStore,
+    GcV2Manager,
+};
 use tidb_ddl::ddl_delete_range::DelRangeTask;
 
 pub(crate) const BOOLEAN_TRUE: &str = "true";
@@ -172,7 +175,6 @@ pub(crate) fn get_time_from_ts(ts: u64) -> DateTime<FixedOffset> {
 pub(crate) fn go_time_to_ts(time: DateTime<FixedOffset>) -> u64 {
     tikv_client::oracle::go_time_to_ts(std::time::SystemTime::from(time))
 }
-
 
 /// Go `time.Now().String()`: the wall clock and the monotonic reading.
 fn go_time_now_string() -> String {
@@ -762,8 +764,15 @@ impl GcJobContext {
     /// Go `checkPrepare`.
     fn check_prepare(&self) -> GcResult<(bool, u64)> {
         if !self.check_gc_enable()? {
-            let reason = if self.disable_gc { "disable-gc" } else { tidb_vardef::tidb_vars::TIDB_GC_ENABLE };
-            logger().warn("gc status is disabled.", &[category(), str_field("reason", reason)]);
+            let reason = if self.disable_gc {
+                "disable-gc"
+            } else {
+                tidb_vardef::tidb_vars::TIDB_GC_ENABLE
+            };
+            logger().warn(
+                "gc status is disabled.",
+                &[category(), str_field("reason", reason)],
+            );
             return Ok((false, 0));
         }
         let now = self.get_oracle_time()?;
@@ -953,7 +962,10 @@ impl GcJobContext {
         // The safe point is saved as a time, which drops the logical part of
         // the timestamp, so compare in that form or an unchanged safe point
         // would keep the worker working.
-        Ok(Some((get_time_from_ts(new_txn_safe_point), new_txn_safe_point)))
+        Ok(Some((
+            get_time_from_ts(new_txn_safe_point),
+            new_txn_safe_point,
+        )))
     }
 
     /// Go `advanceTxnSafePoint`: 0 when PD did not advance it.
@@ -1028,7 +1040,9 @@ impl GcJobContext {
     /// then as the new GC safe point (every snapshot at or above it stays
     /// consistent).
     pub(crate) fn run_gc_job(&self, safe_point: u64, concurrency: GcConcurrency) -> GcResult<()> {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/mockRunGCJobFail").is_some() {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/mockRunGCJobFail")
+            .is_some()
+        {
             return Err(GcError::new("mock failure of runGCJoB"));
         }
         let start = Instant::now();
@@ -1195,12 +1209,15 @@ impl GcJobContext {
             } else {
                 self.do_unsafe_destroy_range_request(&range.start_key, &range.end_key)
             };
-            let result =
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/ignoreDeleteRangeFailed").is_some() {
-                    Ok(Default::default())
-                } else {
-                    result
-                };
+            let result = if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/store/gcworker/ignoreDeleteRangeFailed",
+            )
+            .is_some()
+            {
+                Ok(Default::default())
+            } else {
+                result
+            };
             if let Err(error) = result {
                 logger().warn(
                     "delete range failed on range",
@@ -1233,7 +1250,9 @@ impl GcJobContext {
                 );
                 return;
             }
-            if let Err(error) = do_gc_affinity_groups(session.as_mut(), range, &gc_affinity_job_cache) {
+            if let Err(error) =
+                do_gc_affinity_groups(session.as_mut(), range, &gc_affinity_job_cache)
+            {
                 logger().warn(
                     "gc affinity groups failed on range",
                     &[
@@ -1538,7 +1557,10 @@ impl GcJobContext {
         // locks to resolve, while GC at a txn safe point keeps every
         // transaction with start ts >= the txn safe point valid.
         let mut scan_limit = tikv_client::tikv::GC_SCAN_LOCK_LIMIT;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/gcworker/lowScanLockLimit", |_| scan_limit = 3);
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/gcworker/lowScanLockLimit",
+            |_| scan_limit = 3,
+        );
         let runner = self.deps.kv.resolve_locks_runner(
             &runner_name,
             concurrency,
@@ -1548,16 +1570,22 @@ impl GcJobContext {
 
         let is_null_keyspace = keyspace_meta.is_none();
         let mut batch_size = LOAD_ALL_KEYSPACES_FOR_UNIFIED_GC_BATCH_SIZE;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/gcworker/overrideLoadKeyspacesBatchSize", |value| {
-            batch_size = u32::try_from(value.int()).unwrap_or_else(|_| {
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/gcworker/overrideLoadKeyspacesBatchSize",
+            |value| {
+                batch_size = u32::try_from(value.int()).unwrap_or_else(|_| {
                 panic!("invalid argument for failpoint overrideLoadKeyspacesBatchSize: expected integer, got {value:?}")
             });
-        });
+            },
+        );
         let mut batch_count = 0usize;
         // Go's deferred `InjectCall("getLoadKeyspacesBatchCount", n)`: tests
         // count the batches loaded.
         let record_batch_count = |mut count: usize| {
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/store/gcworker/getLoadKeyspacesBatchCount", &mut count);
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/store/gcworker/getLoadKeyspacesBatchCount",
+                &mut count,
+            );
         };
 
         let mut keyspace_batch = Vec::new();
@@ -1905,14 +1933,19 @@ impl GcJobContext {
     /// Go `doGCLabelRules`.
     pub(crate) fn do_gc_label_rules(&self, range: &DelRangeTask) -> GcResult<()> {
         let mut mocked = None;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJob", |val| {
-            let mut job = mock_job(range.job_id, tidb_model::ActionType::ACTION_DROP_TABLE, 0);
-            job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropTableArgs {
-                old_rule_ids: vec![val.string()],
-                ..Default::default()
-            })));
-            mocked = round_trip(job);
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJob",
+            |val| {
+                let mut job = mock_job(range.job_id, tidb_model::ActionType::ACTION_DROP_TABLE, 0);
+                job.fill_finished_args(Some(tidb_model::GoShared::new(
+                    tidb_model::DropTableArgs {
+                        old_rule_ids: vec![val.string()],
+                        ..Default::default()
+                    },
+                )));
+                mocked = round_trip(job);
+            },
+        );
         let mut history_job = match mocked {
             Some(job) => job,
             None => {
@@ -2074,16 +2107,26 @@ fn mock_history_job_for_gc(job_id: i64, val: &tidb_failpoint::Value) -> Option<t
     }
     let value = val.as_string()?;
     let job = if let Some(id) = value.strip_prefix("create-mv-rollback:") {
-        let mut job = mock_job(job_id, ActionType::ACTION_CREATE_MATERIALIZED_VIEW, id.parse().ok()?);
+        let mut job = mock_job(
+            job_id,
+            ActionType::ACTION_CREATE_MATERIALIZED_VIEW,
+            id.parse().ok()?,
+        );
         job.state = tidb_model::JobState::ROLLBACK_DONE;
         job
     } else if let Some((type_, id)) = value
         .strip_prefix("drop-mview:")
         .map(|id| (ActionType::ACTION_DROP_MATERIALIZED_VIEW, id))
-        .or_else(|| value.strip_prefix("drop-mlog:").map(|id| (ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG, id)))
+        .or_else(|| {
+            value
+                .strip_prefix("drop-mlog:")
+                .map(|id| (ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG, id))
+        })
     {
         let mut job = mock_job(job_id, type_, id.parse().ok()?);
-        job.fill_finished_args(Some(tidb_model::GoShared::new(tidb_model::DropTableArgs::default())));
+        job.fill_finished_args(Some(tidb_model::GoShared::new(
+            tidb_model::DropTableArgs::default(),
+        )));
         job
     } else if let Some(values) = value.strip_prefix("mview-cutover:") {
         let values: Vec<&str> = values.split(':').collect();
@@ -2096,7 +2139,11 @@ fn mock_history_job_for_gc(job_id: i64, val: &tidb_failpoint::Value) -> Option<t
             Some(id) => id.parse().ok()?,
             None => 0,
         };
-        let mut job = mock_job(job_id, ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER, old_mview_id);
+        let mut job = mock_job(
+            job_id,
+            ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
+            old_mview_id,
+        );
         let new_mlog_id: i64 = match values.get(3) {
             Some(id) => {
                 job.state = tidb_model::JobState::CANCELLED;
@@ -2130,32 +2177,52 @@ pub(crate) fn do_gc_affinity_groups(
     range: &DelRangeTask,
     gc_affinity_job_cache: &Mutex<HashMap<i64, Result<(), String>>>,
 ) -> GcResult<()> {
-    let mut cache = gc_affinity_job_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = gc_affinity_job_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(outcome) = cache.get(&range.job_id) {
         return outcome.clone().map_err(GcError::new);
     }
     let outcome = (|| -> GcResult<()> {
         let mut injected: (i64, Option<tidb_model::Job>) = (range.job_id, None);
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob", &mut injected);
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/store/gcworker/mockGCAffinityHistoryJob",
+            &mut injected,
+        );
         let history_job = match injected.1 {
             Some(job) => job,
             None => {
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC").is_some()
-                    || tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJob").is_some()
+                if tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC",
+                )
+                .is_some()
+                    || tidb_failpoint::eval(
+                        "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJob",
+                    )
+                    .is_some()
                 {
                     return Ok(());
                 }
-                session.history_job(range.job_id)?.ok_or_else(|| ddl_job_not_found(range.job_id))?
+                session
+                    .history_job(range.job_id)?
+                    .ok_or_else(|| ddl_job_not_found(range.job_id))?
             }
         };
-        let group_ids = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(&tidb_ddl_label::CodecV1, &history_job)
-            .map_err(GcError::new)?;
+        let group_ids = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(
+            &tidb_ddl_label::CodecV1,
+            &history_job,
+        )
+        .map_err(GcError::new)?;
         if group_ids.is_empty() {
             return Ok(());
         }
-        tidb_domain_affinity::delete_groups(&group_ids).map_err(|error| GcError::new(error.to_string()))
+        tidb_domain_affinity::delete_groups(&group_ids)
+            .map_err(|error| GcError::new(error.to_string()))
     })();
-    cache.insert(range.job_id, outcome.as_ref().map(|_| ()).map_err(ToString::to_string));
+    cache.insert(
+        range.job_id,
+        outcome.as_ref().map(|_| ()).map_err(ToString::to_string),
+    );
     outcome
 }
 
@@ -2169,9 +2236,12 @@ pub(crate) fn do_gc_placement_rules(
     use tidb_model::ActionType;
 
     let mut mocked = None;
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC", |val| {
-        mocked = mock_history_job_for_gc(range.job_id, &val);
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/store/gcworker/mockHistoryJobForGC",
+        |val| {
+            mocked = mock_history_job_for_gc(range.job_id, &val);
+        },
+    );
     let mut history_job = match mocked {
         Some(job) => job,
         None => session
@@ -2205,7 +2275,10 @@ pub(crate) fn do_gc_placement_rules(
         // Go master: the cutover's retired view and log, or a cancelled
         // cutover's unused replacement log.
         ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => {
-            let args = tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(&mut history_job)
+            let args =
+                tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(
+                    &mut history_job,
+                )
                 .map_err(decode_error)?
                 .ok_or_else(missing)?;
             let args = args.read();
@@ -2288,14 +2361,14 @@ pub(crate) fn do_gc_placement_rules(
 
 /// Go `getGCRules`: the ids of the rules whose key ranges are exactly the
 /// tables `ids`.
-pub fn get_gc_rules(
-    ids: &[i64],
-    rules: &HashMap<String, tidb_ddl_label::Rule>,
-) -> Vec<String> {
+pub fn get_gc_rules(ids: &[i64], rules: &HashMap<String, tidb_ddl_label::Rule>) -> Vec<String> {
     let mut old_ranges = HashSet::new();
     for &id in ids {
         let mut start_key = Vec::new();
-        tidb_codec::encode_bytes(&mut start_key, &tidb_tablecodec::table_key::gen_table_prefix(id));
+        tidb_codec::encode_bytes(
+            &mut start_key,
+            &tidb_tablecodec::table_key::gen_table_prefix(id),
+        );
         let mut end_key = Vec::new();
         tidb_codec::encode_bytes(
             &mut end_key,

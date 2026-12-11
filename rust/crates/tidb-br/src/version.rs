@@ -67,13 +67,17 @@ static MIN_TIKV_VERSION: LazyLock<Version> = LazyLock::new(|| tidb_go_semver::ne
 /// Go `incompatibleTiKVMajor3`.
 static INCOMPATIBLE_TIKV_MAJOR3: LazyLock<Version> = LazyLock::new(|| tidb_go_semver::new("3.1.0"));
 /// Go `incompatibleTiKVMajor4`.
-static INCOMPATIBLE_TIKV_MAJOR4: LazyLock<Version> = LazyLock::new(|| tidb_go_semver::new("4.0.0-rc.1"));
+static INCOMPATIBLE_TIKV_MAJOR4: LazyLock<Version> =
+    LazyLock::new(|| tidb_go_semver::new("4.0.0-rc.1"));
 /// Go `compatibleTiFlashMajor3`.
-static COMPATIBLE_TIFLASH_MAJOR3: LazyLock<Version> = LazyLock::new(|| tidb_go_semver::new("3.1.0"));
+static COMPATIBLE_TIFLASH_MAJOR3: LazyLock<Version> =
+    LazyLock::new(|| tidb_go_semver::new("3.1.0"));
 /// Go `compatibleTiFlashMajor4`.
-static COMPATIBLE_TIFLASH_MAJOR4: LazyLock<Version> = LazyLock::new(|| tidb_go_semver::new("4.0.0"));
+static COMPATIBLE_TIFLASH_MAJOR4: LazyLock<Version> =
+    LazyLock::new(|| tidb_go_semver::new("4.0.0"));
 /// Go `versionHash`.
-static VERSION_HASH: LazyLock<Regex> = LazyLock::new(|| Regex::new("-[0-9]+-g[0-9a-f]{7,}").unwrap());
+static VERSION_HASH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("-[0-9]+-g[0-9a-f]{7,}").unwrap());
 
 /// Go `checkpointSupportError`, set by [`check_version_for_br`].
 static CHECKPOINT_SUPPORT_ERROR: Mutex<Option<errors::Error>> = Mutex::new(None);
@@ -91,7 +95,11 @@ pub fn next_major_version() -> Version {
             v.bump_major();
             v
         }
-        Err(_) => Version { major: i64::MAX, pre_release: "nightly".into(), ..Version::default() },
+        Err(_) => Version {
+            major: i64::MAX,
+            pre_release: "nightly".into(),
+            ..Version::default()
+        },
     }
 }
 
@@ -105,7 +113,10 @@ fn remove_v_and_hash(v: &str) -> String {
 /// Go `engine.IsTiFlash`.
 #[must_use]
 pub fn is_tiflash(store: &metapb::Store) -> bool {
-    store.labels.iter().any(|l| l.key == "engine" && (l.value == "tiflash_compute" || l.value == "tiflash"))
+    store
+        .labels
+        .iter()
+        .any(|l| l.key == "engine" && (l.value == "tiflash_compute" || l.value == "tiflash"))
 }
 
 /// Go `checkTiFlashVersion`.
@@ -113,7 +124,10 @@ fn check_tiflash_version(store: &metapb::Store) -> Result<()> {
     let flash = tidb_go_semver::new_version(&remove_v_and_hash(&store.version)).map_err(|err| {
         errors::annotatef(
             &ERR_VERSION_MISMATCH,
-            format!("failed to parse TiFlash {} version {}, err {err}", store.peer_address, store.version),
+            format!(
+                "failed to parse TiFlash {} version {}, err {err}",
+                store.peer_address, store.version
+            ),
         )
     })?;
     if flash.major == 3 && flash.less_than(&COMPATIBLE_TIFLASH_MAJOR3) {
@@ -170,7 +184,10 @@ pub fn check_cluster_version(
         let tikv_version = tidb_go_semver::new_version(&tikv_version_string).map_err(|err| {
             errors::annotatef(
                 &ERR_VERSION_MISMATCH,
-                format!("{err}: TiKV node {} version {tikv_version_string} is invalid", s.address),
+                format!(
+                    "{err}: TiKV node {} version {tikv_version_string} is invalid",
+                    s.address
+                ),
             )
         })?;
         checker(s, &tikv_version)?;
@@ -179,7 +196,9 @@ pub fn check_cluster_version(
 }
 
 /// Go `CheckVersionForBackup`.
-pub fn check_version_for_backup(backup_version: Version) -> impl Fn(&metapb::Store, &Version) -> Result<()> {
+pub fn check_version_for_backup(
+    backup_version: Version,
+) -> impl Fn(&metapb::Store, &Version) -> Result<()> {
     move |_, ver| {
         if backup_version.major > ver.major && backup_version.major - ver.major > 1 {
             return Err(errors::annotatef(
@@ -217,7 +236,8 @@ pub fn check_version_for_br_pitr(s: &metapb::Store, tikv_version: &Version) -> R
             ),
         ));
     }
-    *PITR_SUPPORT_BATCH_KV_FILES.lock().unwrap() = !(tikv_version.major < 6 || (tikv_version.major == 6 && tikv_version.minor < 5));
+    *PITR_SUPPORT_BATCH_KV_FILES.lock().unwrap() =
+        !(tikv_version.major < 6 || (tikv_version.major == 6 && tikv_version.minor < 5));
     if br_version.major == 6 && br_version.minor == 1 {
         if tikv_version.major != 6 || tikv_version.minor != 1 {
             return Err(errors::annotatef(
@@ -324,7 +344,10 @@ pub fn check_version_for_br(s: &metapb::Store, tikv_version: &Version) -> Result
         )));
     }
     if build::git_branch() != "master" && tikv_version.compare(&br_version) > 0 {
-        tidb_log::warn(&format!("BR version is outdated, please consider use version {tikv_version} of BR"), &[]);
+        tidb_log::warn(
+            &format!("BR version is outdated, please consider use version {tikv_version} of BR"),
+            &[],
+        );
     }
     Ok(())
 }
@@ -333,11 +356,18 @@ pub fn check_version_for_br(s: &metapb::Store, tikv_version: &Version) -> Result
 ///
 /// # Errors
 /// A version outside `[min, max.major)`.
-pub fn check_version(component: &str, actual: &Version, min: &Version, max: &Version) -> Result<()> {
+pub fn check_version(
+    component: &str,
+    actual: &Version,
+    min: &Version,
+    max: &Version,
+) -> Result<()> {
     if actual.compare(min) < 0 {
         return Err(errors::annotatef(
             &ERR_VERSION_MISMATCH,
-            format!("{component} version too old, required to be in [{min}, {max}), found '{actual}'"),
+            format!(
+                "{component} version too old, required to be in [{min}, {max}), found '{actual}'"
+            ),
         ));
     }
     if actual.major >= max.major {
@@ -363,7 +393,10 @@ pub fn extract_tidb_version(version: &str) -> Result<Version> {
         3 | 4 => versions.len(),
         5 | 6 => versions.len() - 2,
         _ => {
-            return Err(errors::annotatef(&ERR_VERSION_MISMATCH, format!("not a valid TiDB version: {version}")));
+            return Err(errors::annotatef(
+                &ERR_VERSION_MISMATCH,
+                format!("not a valid TiDB version: {version}"),
+            ));
         }
     };
     let raw = versions[2..end].join("-");
@@ -378,7 +411,9 @@ pub fn extract_tidb_version(version: &str) -> Result<Version> {
 pub fn check_tidb_version(version_str: &str, min: &Version, max: &Version) -> Result<()> {
     let info = parse_server_info(version_str);
     if info.server_type != ServerType::TiDB {
-        return Err(errors::errorf(format!("server with version '{version_str}' is not TiDB")));
+        return Err(errors::errorf(format!(
+            "server with version '{version_str}' is not TiDB"
+        )));
     }
     check_version("TiDB", &info.server_version, min, max)
 }
@@ -387,8 +422,8 @@ pub fn check_tidb_version(version_str: &str, min: &Version, max: &Version) -> Re
 #[must_use]
 pub fn normalize_backup_version(version: &str) -> Option<Version> {
     let trimmed = version.trim();
-    let unquoted =
-        tidb_go_strconv::unquote_view(trimmed.as_bytes()).unwrap_or(Cow::Borrowed(trimmed.as_bytes()));
+    let unquoted = tidb_go_strconv::unquote_view(trimmed.as_bytes())
+        .unwrap_or(Cow::Borrowed(trimmed.as_bytes()));
     let unquoted = String::from_utf8_lossy(&unquoted);
     let normalized = unquoted.trim();
     match tidb_go_semver::new_version(normalized) {
@@ -396,7 +431,10 @@ pub fn normalize_backup_version(version: &str) -> Option<Version> {
         Err(err) => {
             tidb_log::warn(
                 "cannot parse backup version",
-                &[Field::new("version", Value::Str(normalized.to_owned())), Field::new("error", Value::Str(err))],
+                &[
+                    Field::new("version", Value::Str(normalized.to_owned())),
+                    Field::new("error", Value::Str(err)),
+                ],
             );
             None
         }
@@ -408,7 +446,11 @@ pub fn normalize_backup_version(version: &str) -> Option<Version> {
 /// # Errors
 /// The last [`check_version_for_br`]'s checkpoint error.
 pub fn check_checkpoint_support() -> Result<()> {
-    CHECKPOINT_SUPPORT_ERROR.lock().unwrap().clone().map_or(Ok(()), Err)
+    CHECKPOINT_SUPPORT_ERROR
+        .lock()
+        .unwrap()
+        .clone()
+        .map_or(Ok(()), Err)
 }
 
 /// Go `CheckPITRSupportBatchKVFiles`.
@@ -463,10 +505,12 @@ static TIDB_VERSION_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"-[v]?\d+\.\d+\.\d+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?").unwrap());
 static TIDB_RELEASE_VERSION_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"v\d+\.\d+\.\d+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?").unwrap());
-static TIDB_CLOUD_SERVER_VERSION_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"TiDB-CLOUD\.(\d{4})(\d{2})\.(\d+)([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?").unwrap());
+static TIDB_CLOUD_SERVER_VERSION_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"TiDB-CLOUD\.(\d{4})(\d{2})\.(\d+)([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?").unwrap()
+});
 static TIDB_CLOUD_RELEASE_VERSION_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"Release Version:\s*CLOUD\.(\d{4})(\d{2})\.(\d+)([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?").unwrap()
+    Regex::new(r"Release Version:\s*CLOUD\.(\d{4})(\d{2})\.(\d+)([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?")
+        .unwrap()
 });
 
 /// Go `parseTiDBXVersionToSemver`.
@@ -474,17 +518,26 @@ fn parse_tidbx_version_to_semver(version_str: &str) -> String {
     let caps = TIDB_CLOUD_SERVER_VERSION_REGEX
         .captures(version_str)
         .or_else(|| TIDB_CLOUD_RELEASE_VERSION_REGEX.captures(version_str));
-    let Some(caps) = caps else { return String::new() };
+    let Some(caps) = caps else {
+        return String::new();
+    };
     let group = |i: usize| caps.get(i).map_or("", |m| m.as_str());
-    let Ok(year) = group(1).parse::<u64>() else { return String::new() };
-    if !(tidb_mysql::consts::TiDBXVerMinYear..=tidb_mysql::consts::TiDBXVerMaxYear).contains(&year) {
+    let Ok(year) = group(1).parse::<u64>() else {
+        return String::new();
+    };
+    if !(tidb_mysql::consts::TiDBXVerMinYear..=tidb_mysql::consts::TiDBXVerMaxYear).contains(&year)
+    {
         return String::new();
     }
-    let Ok(month) = group(2).parse::<u64>() else { return String::new() };
+    let Ok(month) = group(2).parse::<u64>() else {
+        return String::new();
+    };
     if !(1..=12).contains(&month) {
         return String::new();
     }
-    let Ok(patch) = group(3).parse::<i64>() else { return String::new() };
+    let Ok(patch) = group(3).parse::<i64>() else {
+        return String::new();
+    };
     format!("{}.{month}.{patch}{}", year - 2000, group(4))
 }
 
@@ -509,7 +562,10 @@ pub fn parse_server_info(src: &str) -> ServerInfo {
     let mut next_gen = false;
     let version_str = if server_type == ServerType::TiDB {
         let mut v = if release {
-            TIDB_RELEASE_VERSION_REGEX.find(src).map_or("", |m| m.as_str()).to_owned()
+            TIDB_RELEASE_VERSION_REGEX
+                .find(src)
+                .map_or("", |m| m.as_str())
+                .to_owned()
         } else {
             let v = TIDB_VERSION_REGEX.find(src).map_or("", |m| m.as_str());
             v.strip_prefix('-').unwrap_or(v).to_owned()
@@ -520,7 +576,10 @@ pub fn parse_server_info(src: &str) -> ServerInfo {
         }
         v.strip_prefix('v').unwrap_or(&v).to_owned()
     } else {
-        MYSQL_VERSION_REGEX.find(src).map_or("", |m| m.as_str()).to_owned()
+        MYSQL_VERSION_REGEX
+            .find(src)
+            .map_or("", |m| m.as_str())
+            .to_owned()
     };
     let server_version = tidb_go_semver::new_version(&version_str).unwrap_or_else(|_| {
         tidb_log::warn(
@@ -536,7 +595,12 @@ pub fn parse_server_info(src: &str) -> ServerInfo {
             Field::new("version", Value::Str(server_version.to_string())),
         ],
     );
-    ServerInfo { server_type, server_version, has_tikv: false, next_gen }
+    ServerInfo {
+        server_type,
+        server_version,
+        has_tikv: false,
+        next_gen,
+    }
 }
 
 #[cfg(test)]

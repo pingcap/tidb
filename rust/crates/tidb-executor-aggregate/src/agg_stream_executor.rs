@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/executor/aggregate/agg_stream_executor.go`: `StreamAggExec`,
 //! which aggregates input already sorted by its group-by key, one group at
 //! a time, over Go's `aggfuncs` partial results.
@@ -24,13 +23,13 @@
 use std::sync::Arc;
 
 use tidb_chunk::chunk::Chunk;
+use tidb_datatype::FieldType;
 use tidb_driver_error::ExecError;
 use tidb_executor_aggfuncs::agg_func::{AggFunc, PartialResult};
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_executor_internal_vecgroupchecker::VecGroupChecker;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
-use tidb_datatype::FieldType;
 use tidb_memory::Tracker;
 
 /// Go `streamAggMemDeltaFlushThreshold` (1KB).
@@ -77,7 +76,16 @@ impl<C: Columns + 'static> StreamAggExec<C> {
     /// to (`None` where `tidb_track_aggregate_memory_usage` is off).
     #[must_use]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(meta: ExecutorMeta, child: Box<dyn Executor>, ctx: C, group_checker: VecGroupChecker, agg_funcs: Vec<Box<dyn AggFunc>>, default_val: Option<Chunk>, mem_tracker: Arc<Tracker>, stmt_mem_tracker: Option<Arc<Tracker>>) -> Self {
+    pub fn new(
+        meta: ExecutorMeta,
+        child: Box<dyn Executor>,
+        ctx: C,
+        group_checker: VecGroupChecker,
+        agg_funcs: Vec<Box<dyn AggFunc>>,
+        default_val: Option<Chunk>,
+        mem_tracker: Arc<Tracker>,
+        stmt_mem_tracker: Option<Arc<Tracker>>,
+    ) -> Self {
         // Go's `childResult` is nil until `OpenSelf` takes it from the pool.
         let child_result = Chunk::default();
         Self {
@@ -116,7 +124,8 @@ impl<C: Columns + 'static> StreamAggExec<C> {
             self.mem_tracker.attach_to(stmt_mem_tracker);
         }
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
-        self.mem_tracker.consume(self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result)?;
+        self.mem_tracker
+            .consume(self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result)?;
         Ok(())
     }
 
@@ -126,7 +135,9 @@ impl<C: Columns + 'static> StreamAggExec<C> {
             if self.executed {
                 return Ok(());
             }
-            self.group_checker.split_into_groups(&self.ctx, &self.child_result).map_err(ExecError::Eval)?;
+            self.group_checker
+                .split_into_groups(&self.ctx, &self.child_result)
+                .map_err(ExecError::Eval)?;
         }
         let (begin, end) = self.group_checker.get_next_group();
         self.group_rows.extend(begin..end);
@@ -138,7 +149,10 @@ impl<C: Columns + 'static> StreamAggExec<C> {
             if self.executed {
                 return Ok(());
             }
-            let is_first_group_same_as_prev = self.group_checker.split_into_groups(&self.ctx, &self.child_result).map_err(ExecError::Eval)?;
+            let is_first_group_same_as_prev = self
+                .group_checker
+                .split_into_groups(&self.ctx, &self.child_result)
+                .map_err(ExecError::Eval)?;
             if is_first_group_same_as_prev {
                 let (begin, end) = self.group_checker.get_next_group();
                 self.group_rows.extend(begin..end);
@@ -155,9 +169,14 @@ impl<C: Columns + 'static> StreamAggExec<C> {
         if self.group_rows.is_empty() {
             return Ok(());
         }
-        let rows: Vec<_> = self.group_rows.iter().map(|&i| self.child_result.get_row(i)).collect();
+        let rows: Vec<_> = self
+            .group_rows
+            .iter()
+            .map(|&i| self.child_result.get_row(i))
+            .collect();
         let mut all_mem_delta = 0;
-        for (agg_func, partial_result) in self.agg_funcs.iter().zip(self.partial_results.iter_mut()) {
+        for (agg_func, partial_result) in self.agg_funcs.iter().zip(self.partial_results.iter_mut())
+        {
             all_mem_delta += agg_func.update_partial_result(&self.ctx, &rows, partial_result)?;
         }
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
@@ -183,7 +202,8 @@ impl<C: Columns + 'static> StreamAggExec<C> {
         let m_size = self.child_result.memory_usage();
         let result = self.child.next(&mut self.child_result);
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic");
-        self.mem_tracker.consume(self.child_result.memory_usage() - m_size)?;
+        self.mem_tracker
+            .consume(self.child_result.memory_usage() - m_size)?;
         result?;
 
         // No more data.
@@ -204,7 +224,8 @@ impl<C: Columns + 'static> StreamAggExec<C> {
     /// Go `appendResult2Chunk`: every function's result, then every partial
     /// result reset and the tracker back at the initial baseline.
     fn append_result_2_chunk(&mut self, chk: &mut Chunk) -> Result<(), ExecError> {
-        for (agg_func, partial_result) in self.agg_funcs.iter().zip(self.partial_results.iter_mut()) {
+        for (agg_func, partial_result) in self.agg_funcs.iter().zip(self.partial_results.iter_mut())
+        {
             agg_func.append_final_result_2_chunk(&self.ctx, partial_result, chk)?;
             agg_func.reset_partial_result(partial_result);
         }
@@ -212,7 +233,9 @@ impl<C: Columns + 'static> StreamAggExec<C> {
         // Every partial result is reset: clear the pending delta and reset
         // the memory to the baseline.
         self.pending_mem_delta = 0;
-        self.mem_tracker.replace_bytes_used(self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result)?;
+        self.mem_tracker.replace_bytes_used(
+            self.child_result.memory_usage() + self.mem_usage_of_initial_partial_result,
+        )?;
         if self.agg_funcs.is_empty() {
             chk.set_num_virtual_rows(chk.num_rows() + 1);
         }
@@ -249,7 +272,9 @@ impl<C: Columns + Send + 'static> Executor for StreamAggExec<C> {
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
-        self.mem_tracker.consume(-self.child_result.memory_usage() - self.mem_usage_of_initial_partial_result)?;
+        self.mem_tracker.consume(
+            -self.child_result.memory_usage() - self.mem_usage_of_initial_partial_result,
+        )?;
         self.mem_usage_of_initial_partial_result = 0;
         self.partial_results.clear();
         self.group_rows.clear();

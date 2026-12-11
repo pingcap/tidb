@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `streamhelper/flush_subscriber.go`: the `SubscribeFlushEvent` streams
 //! of every TiKV store, merged into one channel of flushed spans.
 
@@ -91,12 +90,19 @@ impl FlushSubscriber {
     /// # Errors
     /// The store list cannot be read.
     pub fn update_store_topology(&mut self, ctx: &Context) -> Result<()> {
-        let stores = self.cluster.stores(ctx).map_err(|e| errors::annotate(e, "failed to get store list"))?;
+        let stores = self
+            .cluster
+            .stores(ctx)
+            .map_err(|e| errors::annotate(e, "failed to get store list"))?;
         let mut store_set = HashSet::new();
         for store in stores {
             match self.subscriptions.get_mut(&store.id) {
                 None => {
-                    let mut sub = Subscription::new(store, self.events_tx.clone(), self.subscription_idle_timeout);
+                    let mut sub = Subscription::new(
+                        store,
+                        self.events_tx.clone(),
+                        self.subscription_idle_timeout,
+                    );
                     sub.connect(&self.master_ctx, self.dialer.as_ref());
                     self.subscriptions.insert(store.id, sub);
                 }
@@ -108,7 +114,12 @@ impl FlushSubscriber {
             }
             store_set.insert(store.id);
         }
-        let removed: Vec<u64> = self.subscriptions.keys().filter(|id| !store_set.contains(id)).copied().collect();
+        let removed: Vec<u64> = self
+            .subscriptions
+            .keys()
+            .filter(|id| !store_set.contains(id))
+            .copied()
+            .collect();
         for id in removed {
             self.remove_subscription(ctx, id);
         }
@@ -162,7 +173,10 @@ impl FlushSubscriber {
                         tidb_log::warn(
                             "failed to clear cached store connection before retrying subscription",
                             &[
-                                Field::new("category", Value::Str("log backup flush subscriber".into())),
+                                Field::new(
+                                    "category",
+                                    Value::Str("log backup flush subscriber".into()),
+                                ),
                                 Field::new("store", Value::U64(*id)),
                                 Field::new("error", Value::Str(err.to_string())),
                             ],
@@ -171,7 +185,10 @@ impl FlushSubscriber {
                     tidb_log::info(
                         "retry connecting to store to add subscription",
                         &[
-                            Field::new("category", Value::Str("log backup flush subscriber".into())),
+                            Field::new(
+                                "category",
+                                Value::Str("log backup flush subscriber".into()),
+                            ),
                             Field::new("store", Value::U64(*id)),
                         ],
                     );
@@ -198,7 +215,10 @@ impl FlushSubscriber {
             tidb_log::info(
                 "Removing subscription.",
                 &[
-                    Field::new("category", Value::Str("log backup subscription manager".into())),
+                    Field::new(
+                        "category",
+                        Value::Str("log backup subscription manager".into()),
+                    ),
                     Field::new("store", Value::U64(store)),
                 ],
             );
@@ -214,7 +234,10 @@ impl FlushSubscriber {
         let errs: Vec<String> = self
             .subscriptions
             .values()
-            .filter_map(|s| s.load_error().map(|e| format!("store {} has error: {e}", s.store_id)))
+            .filter_map(|s| {
+                s.load_error()
+                    .map(|e| format!("store {} has error: {e}", s.store_id))
+            })
             .collect();
         if errs.is_empty() {
             return Ok(());
@@ -256,11 +279,16 @@ impl Subscription {
     }
 
     fn emit_error(err_slot: &Mutex<Option<errors::Error>>, err: errors::Error) {
-        *err_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err);
+        *err_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err);
     }
 
     fn load_error(&self) -> Option<errors::Error> {
-        self.err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.err
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn connect(&mut self, ctx: &Context, dialer: &dyn LogBackupService) {
@@ -274,7 +302,10 @@ impl Subscription {
         tidb_log::info(
             "Adding subscription.",
             &[
-                Field::new("category", Value::Str("log backup subscription manager".into())),
+                Field::new(
+                    "category",
+                    Value::Str("log backup subscription manager".into()),
+                ),
                 Field::new("store", Value::U64(self.store_id)),
                 Field::new("boot", Value::U64(self.store_boot_at)),
                 Field::new("client-id", Value::Str(client_id.clone())),
@@ -283,12 +314,17 @@ impl Subscription {
         // Stop the old worker first, so an error it yields while stopping
         // isn't carried into the next run.
         self.close(ctx);
-        *self.err.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .err
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let c = dialer
             .get_log_backup_client(ctx, self.store_id)
             .map_err(|e| errors::annotate(e, "failed to get log backup client"))?;
         let (cx, cancel) = Context::with_cancel(ctx);
-        let cli = match c.subscribe_flush_event(&cx, logbackup::SubscribeFlushEventRequest { client_id }) {
+        let cli = match c
+            .subscribe_flush_event(&cx, logbackup::SubscribeFlushEventRequest { client_id })
+        {
             Ok(cli) => cli,
             Err(err) => {
                 cancel.cancel();
@@ -377,7 +413,10 @@ impl Listener {
             "Listen starting.",
             &[
                 Field::new("store", Value::U64(store_id)),
-                Field::new("idle-timeout", Value::Str(format!("{:?}", self.idle_timeout))),
+                Field::new(
+                    "idle-timeout",
+                    Value::Str(format!("{:?}", self.idle_timeout)),
+                ),
             ],
         );
         let (activity_tx, activity_rx) = crossbeam_channel::bounded::<()>(1);
@@ -385,8 +424,11 @@ impl Listener {
         let idle_timed_out = AtomicBool::new(false);
         std::thread::scope(|scope| {
             if !self.idle_timeout.is_zero() {
-                let (activity_rx, watcher_done_rx, idle) = (&activity_rx, &watcher_done_rx, &idle_timed_out);
-                scope.spawn(move || self.start_timeout_watcher(ctx, watcher_done_rx, activity_rx, idle));
+                let (activity_rx, watcher_done_rx, idle) =
+                    (&activity_rx, &watcher_done_rx, &idle_timed_out);
+                scope.spawn(move || {
+                    self.start_timeout_watcher(ctx, watcher_done_rx, activity_rx, idle)
+                });
             }
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.recv_loop(ctx, cli.as_mut(), &activity_tx, &idle_timed_out);
@@ -400,7 +442,10 @@ impl Listener {
                     .unwrap_or_default();
                 tidb_log::warn(
                     "Subscriber paniked.",
-                    &[Field::new("store", Value::U64(store_id)), Field::new("panic-data", Value::Str(msg.clone()))],
+                    &[
+                        Field::new("store", Value::U64(store_id)),
+                        Field::new("panic-data", Value::Str(msg.clone())),
+                    ],
                 );
                 Subscription::emit_error(
                     &self.err,
@@ -424,7 +469,10 @@ impl Listener {
             let mut received = cli.recv();
             // Go `failpoint.InjectCall("listen_flush_stream", s.storeID, &err)`.
             let mut listen = (self.store_id, received.as_ref().err().cloned());
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/br/pkg/streamhelper/listen_flush_stream", &mut listen);
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/br/pkg/streamhelper/listen_flush_stream",
+                &mut listen,
+            );
             if let Some(err) = listen.1 {
                 received = Err(err);
             }
@@ -433,14 +481,23 @@ impl Listener {
                 Err(err) => {
                     tidb_log::info(
                         "Listen stopped.",
-                        &[Field::new("store", Value::U64(store_id)), Field::new("error", Value::Str(err.to_string()))],
+                        &[
+                            Field::new("store", Value::U64(store_id)),
+                            Field::new("error", Value::Str(err.to_string())),
+                        ],
                     );
-                    Subscription::emit_error(&self.err, errors::annotate(err, format!("while receiving from store id {store_id}")));
+                    Subscription::emit_error(
+                        &self.err,
+                        errors::annotate(err, format!("while receiving from store id {store_id}")),
+                    );
                     return;
                 }
             };
             let _ = activity.try_send(());
-            tidb_log::debug("Sending events.", &[Field::new("size", Value::U64(msg.events.len() as u64))]);
+            tidb_log::debug(
+                "Sending events.",
+                &[Field::new("size", Value::U64(msg.events.len() as u64))],
+            );
             for m in msg.events {
                 let start = match decode_key(&m.start_key) {
                     Ok(k) => k,
@@ -464,10 +521,7 @@ impl Listener {
                         tidb_log::warn(
                             "end key not encoded, skipping",
                             &[
-                                Field::new(
-                                    "event",
-                                    Value::Str(tidb_redact::key_owned(&m.end_key)),
-                                ),
+                                Field::new("event", Value::Str(tidb_redact::key_owned(&m.end_key))),
                                 Field::new("error", Value::Str(err)),
                             ],
                         );
@@ -475,7 +529,13 @@ impl Listener {
                     }
                 };
                 tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/streamhelper/subscription.listenOver.aboutToSend", |_| {});
-                let evt = Valued { key: Span { start_key: start, end_key: end }, value: m.checkpoint };
+                let evt = Valued {
+                    key: Span {
+                        start_key: start,
+                        end_key: end,
+                    },
+                    value: m.checkpoint,
+                };
                 crossbeam_channel::select! {
                     send(self.output, evt) -> _ => {}
                     recv(ctx.done()) -> _ => {
@@ -502,5 +562,7 @@ fn decode_key(key: &[u8]) -> std::result::Result<Vec<u8>, String> {
     if key.is_empty() {
         return Ok(Vec::new());
     }
-    tidb_codec::decode_bytes(key).map(|(_, data)| data).map_err(|e| e.to_string())
+    tidb_codec::decode_bytes(key)
+        .map(|(_, data)| data)
+        .map_err(|e| e.to_string())
 }

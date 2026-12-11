@@ -134,7 +134,10 @@ pub(crate) struct Syncer {
 
 impl Syncer {
     /// Go `newSyncer`.
-    pub(crate) fn new(sys_session_pool: Arc<dyn SessionPool>, info_cache: Arc<dyn InfoCache>) -> Self {
+    pub(crate) fn new(
+        sys_session_pool: Arc<dyn SessionPool>,
+        info_cache: Arc<dyn InfoCache>,
+    ) -> Self {
         Self {
             sys_session_pool,
             info_cache,
@@ -157,16 +160,26 @@ impl Syncer {
     }
 
     pub(crate) fn sync_interval_observe(seconds: f64) {
-        tidb_metrics::server::TIDB_SERVER_RUNAWAY_SYNCER_INTERVAL_SECONDS.with_label_values(&[LBL_SYNC]).observe(seconds);
+        tidb_metrics::server::TIDB_SERVER_RUNAWAY_SYNCER_INTERVAL_SECONDS
+            .with_label_values(&[LBL_SYNC])
+            .observe(seconds);
     }
 
     pub(crate) fn sync_duration_observe(seconds: f64) {
-        tidb_metrics::server::TIDB_SERVER_RUNAWAY_SYNCER_DURATION_SECONDS.with_label_values(&[LBL_SYNC]).observe(seconds);
+        tidb_metrics::server::TIDB_SERVER_RUNAWAY_SYNCER_DURATION_SECONDS
+            .with_label_values(&[LBL_SYNC])
+            .observe(seconds);
     }
 
     pub(crate) fn sync_counter_inc(ok: bool) {
-        let result = if ok { tidb_metrics::server::labels::OK } else { tidb_metrics::server::labels::ERROR };
-        tidb_metrics::server::TIDB_SERVER_RUNAWAY_SYNCER_TOTAL.with_label_values(&[result, LBL_SYNC]).inc();
+        let result = if ok {
+            tidb_metrics::server::labels::OK
+        } else {
+            tidb_metrics::server::labels::ERROR
+        };
+        tidb_metrics::server::TIDB_SERVER_RUNAWAY_SYNCER_TOTAL
+            .with_label_values(&[result, LBL_SYNC])
+            .inc();
     }
 
     pub(crate) fn checkpoint_gauges_set(state: &SyncState) {
@@ -175,17 +188,21 @@ impl Syncer {
             .set(checkpoint_gauge_value(state.new_watch_reader.check_point));
         tidb_metrics::server::TIDB_SERVER_RUNAWAY_SYNCER_CHECKPOINT
             .with_label_values(&[LBL_WATCH_DONE])
-            .set(checkpoint_gauge_value(state.deletion_watch_reader.check_point));
+            .set(checkpoint_gauge_value(
+                state.deletion_watch_reader.check_point,
+            ));
     }
 
     /// Go `checkWatchTableExist`.
     pub(crate) fn check_watch_table_exist(&self) -> bool {
-        self.info_cache.table_exists(SYSTEM_SCHEMA, RUNAWAY_WATCH_TABLE_NAME)
+        self.info_cache
+            .table_exists(SYSTEM_SCHEMA, RUNAWAY_WATCH_TABLE_NAME)
     }
 
     /// Go `checkWatchDoneTableExist`.
     pub(crate) fn check_watch_done_table_exist(&self) -> bool {
-        self.info_cache.table_exists(SYSTEM_SCHEMA, RUNAWAY_WATCH_DONE_TABLE_NAME)
+        self.info_cache
+            .table_exists(SYSTEM_SCHEMA, RUNAWAY_WATCH_DONE_TABLE_NAME)
     }
 
     /// Go `getWatchRecordByID`; the caller holds `mu`.
@@ -195,9 +212,17 @@ impl Syncer {
     }
 
     /// Go `getWatchRecordByGroup`; the caller holds `mu`.
-    pub(crate) fn get_watch_record_by_group(&self, group_name: &str) -> Result<Vec<QuarantineRecord>, String> {
-        let sql = format!("select * from {RUNAWAY_WATCH_FULL_TABLE_NAME} where resource_group_name = %?");
-        self.read_quarantine_records(WATCH_RECORD_COLUMNS, &sql, &[Param::Str(group_name.to_owned())])
+    pub(crate) fn get_watch_record_by_group(
+        &self,
+        group_name: &str,
+    ) -> Result<Vec<QuarantineRecord>, String> {
+        let sql =
+            format!("select * from {RUNAWAY_WATCH_FULL_TABLE_NAME} where resource_group_name = %?");
+        self.read_quarantine_records(
+            WATCH_RECORD_COLUMNS,
+            &sql,
+            &[Param::Str(group_name.to_owned())],
+        )
     }
 
     /// Go `scanNewRecordsInRange`: one time-windowed scan over the reader's
@@ -245,7 +270,10 @@ impl Syncer {
         params: &[Param],
     ) -> Result<Vec<QuarantineRecord>, String> {
         let rows = exec_rc_restricted_sql(self.sys_session_pool.as_ref(), sql, params)?;
-        Ok(rows.iter().filter_map(|row| decode_quarantine_record(row, columns)).collect())
+        Ok(rows
+            .iter()
+            .filter_map(|row| decode_quarantine_record(row, columns))
+            .collect())
     }
 }
 
@@ -321,7 +349,12 @@ pub(crate) struct SystemTableReader {
 
 impl SystemTableReader {
     /// Go `newSystemTableReader`.
-    fn new(table_name: &'static str, key_col: &'static str, key_col_idx: usize, cols: QuarantineColumns) -> Self {
+    fn new(
+        table_name: &'static str,
+        key_col: &'static str,
+        key_col_idx: usize,
+        cols: QuarantineColumns,
+    ) -> Self {
         Self {
             key_col_idx,
             record_columns: cols,

@@ -13,11 +13,11 @@
 //! `new_function.rs` and the rewriter.
 
 use crate::collation_derive::derive_collation_with_arg_tps;
+use crate::column_resolver::ColumnResolver;
 use crate::constant::Constant;
 use crate::constant_fold::{fold_constant_in_mode, ConstantFoldMode};
 use crate::expr_collation::{CollationInfo, ExprCollation};
 use crate::expression::Expression;
-use crate::column_resolver::ColumnResolver;
 use crate::wrap_cast::{
     type_of, wrap_with_cast_as_decimal, wrap_with_cast_as_duration, wrap_with_cast_as_int,
     wrap_with_cast_as_json, wrap_with_cast_as_real, wrap_with_cast_as_string,
@@ -111,8 +111,12 @@ impl BuildContext for ColumnsBuildContext<'_> {
         self.0.append_error_warning(&error.to_sql_error());
     }
 
-    fn time_zone(&self) -> tidb_datatype::SessionTimeZone { self.0.time_zone() }
-    fn date_modes(&self) -> tidb_datatype::DateModes { self.0.date_modes() }
+    fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
+        self.0.time_zone()
+    }
+    fn date_modes(&self) -> tidb_datatype::DateModes {
+        self.0.date_modes()
+    }
 
     fn columns(&self) -> Option<&dyn Columns> {
         Some(self.0)
@@ -156,8 +160,12 @@ impl<R: ColumnResolver> BuildContext for ResolverBuildContext<'_, R> {
         ));
     }
 
-    fn time_zone(&self) -> tidb_datatype::SessionTimeZone { self.0.time_zone() }
-    fn date_modes(&self) -> tidb_datatype::DateModes { self.0.date_modes() }
+    fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
+        self.0.time_zone()
+    }
+    fn date_modes(&self) -> tidb_datatype::DateModes {
+        self.0.date_modes()
+    }
 
     fn columns(&self) -> Option<&dyn Columns> {
         self.0.comparison_context()
@@ -188,96 +196,204 @@ pub fn funcs_or_extension(name: &str) -> Option<&'static dyn FunctionClass> {
 pub fn funcs(name: &str) -> Option<&'static dyn FunctionClass> {
     use crate::builtin_arithmetic::{
         ArithmeticDivideFunctionClass, ArithmeticIntDivideFunctionClass,
-        ArithmeticMinusFunctionClass, ArithmeticModFunctionClass,
-        ArithmeticMultiplyFunctionClass, ArithmeticPlusFunctionClass,
+        ArithmeticMinusFunctionClass, ArithmeticModFunctionClass, ArithmeticMultiplyFunctionClass,
+        ArithmeticPlusFunctionClass,
     };
+    use crate::builtin_compare::CompareFunctionClass;
+    use crate::builtin_control::{CaseWhenFunctionClass, IfFunctionClass, IfNullFunctionClass};
+    use crate::builtin_encryption as enc;
     use crate::builtin_fts::{FtsMatchWordFunctionClass, FtsMysqlMatchAgainstFunctionClass};
     use crate::builtin_grouping::GroupingImplFunctionClass;
     use crate::builtin_ilike::IlikeFunctionClass;
-    use crate::builtin_compare::CompareFunctionClass;
-    use crate::builtin_control::{CaseWhenFunctionClass, IfFunctionClass, IfNullFunctionClass};
+    use crate::builtin_info as i;
+    use crate::builtin_json as json;
     use crate::builtin_like::LikeFunctionClass;
     use crate::builtin_math as m;
-    use crate::builtin_time as t;
+    use crate::builtin_miscellaneous as misc;
     use crate::builtin_op::{
         BitNegFunctionClass, IsNullFunctionClass, LogicAndFunctionClass, LogicOrFunctionClass,
         LogicXorFunctionClass, UnaryMinusFunctionClass, UnaryNotFunctionClass, BIT_AND, BIT_OR,
         BIT_XOR, IS_FALSITY, IS_TRUTH_WITHOUT_NULL, IS_TRUTH_WITH_NULL, LEFT_SHIFT, RIGHT_SHIFT,
     };
-    use crate::builtin_encryption as enc;
-    use crate::builtin_info as i;
-    use crate::builtin_json as json;
     use crate::builtin_other as other;
     use crate::builtin_regexp as re;
     use crate::builtin_string as s;
-    use crate::builtin_miscellaneous as misc;
+    use crate::builtin_time as t;
     Some(match name {
         "'tidb`.(dateliteral" => &t::DateLiteralFunctionClass,
         "'tidb`.(timeliteral" => &t::TimeLiteralFunctionClass,
         "'tidb`.(timestampliteral" => &t::TimestampLiteralFunctionClass,
-        "vec_dims" => &crate::builtin_vec::VecDimsFunctionClass { func_name: "vec_dims" },
-        "vec_l1_distance" => &crate::builtin_vec::VecL1DistanceFunctionClass { func_name: "vec_l1_distance" },
-        "vec_l2_distance" => &crate::builtin_vec::VecL2DistanceFunctionClass { func_name: "vec_l2_distance" },
-        "vec_negative_inner_product" => &crate::builtin_vec::VecNegativeInnerProductFunctionClass { func_name: "vec_negative_inner_product" },
-        "vec_cosine_distance" => &crate::builtin_vec::VecCosineDistanceFunctionClass { func_name: "vec_cosine_distance" },
-        "vec_l2_norm" => &crate::builtin_vec::VecL2NormFunctionClass { func_name: "vec_l2_norm" },
-        "vec_from_text" => &crate::builtin_vec::VecFromTextFunctionClass { func_name: "vec_from_text" },
-        "vec_as_text" => &crate::builtin_vec::VecAsTextFunctionClass { func_name: "vec_as_text" },
+        "vec_dims" => &crate::builtin_vec::VecDimsFunctionClass {
+            func_name: "vec_dims",
+        },
+        "vec_l1_distance" => &crate::builtin_vec::VecL1DistanceFunctionClass {
+            func_name: "vec_l1_distance",
+        },
+        "vec_l2_distance" => &crate::builtin_vec::VecL2DistanceFunctionClass {
+            func_name: "vec_l2_distance",
+        },
+        "vec_negative_inner_product" => &crate::builtin_vec::VecNegativeInnerProductFunctionClass {
+            func_name: "vec_negative_inner_product",
+        },
+        "vec_cosine_distance" => &crate::builtin_vec::VecCosineDistanceFunctionClass {
+            func_name: "vec_cosine_distance",
+        },
+        "vec_l2_norm" => &crate::builtin_vec::VecL2NormFunctionClass {
+            func_name: "vec_l2_norm",
+        },
+        "vec_from_text" => &crate::builtin_vec::VecFromTextFunctionClass {
+            func_name: "vec_from_text",
+        },
+        "vec_as_text" => &crate::builtin_vec::VecAsTextFunctionClass {
+            func_name: "vec_as_text",
+        },
         "sleep" => &misc::SleepFunctionClass { func_name: "sleep" },
-        "get_lock" => &misc::LockFunctionClass { func_name: "get_lock" },
-        "release_lock" => &misc::ReleaseLockFunctionClass { func_name: "release_lock" },
-        "inet_aton" => &misc::InetAtonFunctionClass { func_name: "inet_aton" },
-        "inet_ntoa" => &misc::InetNtoaFunctionClass { func_name: "inet_ntoa" },
-        "inet6_aton" => &misc::Inet6AtonFunctionClass { func_name: "inet6_aton" },
-        "inet6_ntoa" => &misc::Inet6NtoaFunctionClass { func_name: "inet6_ntoa" },
-        "is_free_lock" => &misc::IsFreeLockFunctionClass { func_name: "is_free_lock" },
-        "is_ipv4" => &misc::IsIPv4FunctionClass { func_name: "is_ipv4" },
-        "is_ipv4_compat" => &misc::IsIPv4CompatFunctionClass { func_name: "is_ipv4_compat" },
-        "is_ipv4_mapped" => &misc::IsIPv4MappedFunctionClass { func_name: "is_ipv4_mapped" },
-        "is_ipv6" => &misc::IsIPv6FunctionClass { func_name: "is_ipv6" },
-        "is_used_lock" => &misc::IsUsedLockFunctionClass { func_name: "is_used_lock" },
-        "is_uuid" => &misc::IsUUIDFunctionClass { func_name: "is_uuid" },
-        "release_all_locks" => &misc::ReleaseAllLocksFunctionClass { func_name: "release_all_locks" },
+        "get_lock" => &misc::LockFunctionClass {
+            func_name: "get_lock",
+        },
+        "release_lock" => &misc::ReleaseLockFunctionClass {
+            func_name: "release_lock",
+        },
+        "inet_aton" => &misc::InetAtonFunctionClass {
+            func_name: "inet_aton",
+        },
+        "inet_ntoa" => &misc::InetNtoaFunctionClass {
+            func_name: "inet_ntoa",
+        },
+        "inet6_aton" => &misc::Inet6AtonFunctionClass {
+            func_name: "inet6_aton",
+        },
+        "inet6_ntoa" => &misc::Inet6NtoaFunctionClass {
+            func_name: "inet6_ntoa",
+        },
+        "is_free_lock" => &misc::IsFreeLockFunctionClass {
+            func_name: "is_free_lock",
+        },
+        "is_ipv4" => &misc::IsIPv4FunctionClass {
+            func_name: "is_ipv4",
+        },
+        "is_ipv4_compat" => &misc::IsIPv4CompatFunctionClass {
+            func_name: "is_ipv4_compat",
+        },
+        "is_ipv4_mapped" => &misc::IsIPv4MappedFunctionClass {
+            func_name: "is_ipv4_mapped",
+        },
+        "is_ipv6" => &misc::IsIPv6FunctionClass {
+            func_name: "is_ipv6",
+        },
+        "is_used_lock" => &misc::IsUsedLockFunctionClass {
+            func_name: "is_used_lock",
+        },
+        "is_uuid" => &misc::IsUUIDFunctionClass {
+            func_name: "is_uuid",
+        },
+        "release_all_locks" => &misc::ReleaseAllLocksFunctionClass {
+            func_name: "release_all_locks",
+        },
         "default_func" => &misc::FunctionNotExistsClass { name: "DEFAULT" },
         "uuid_short" => &misc::FunctionNotExistsClass { name: "UUID_SHORT" },
         "uuid" => &misc::UuidFunctionClass { func_name: "uuid" },
-        "uuid_v4" => &misc::Uuidv4FunctionClass { func_name: "uuid_v4" },
-        "uuid_v7" => &misc::Uuidv7FunctionClass { func_name: "uuid_v7" },
-        "uuid_version" => &misc::UuidVersionFunctionClass { func_name: "uuid_version" },
-        "uuid_timestamp" => &misc::UuidTimestampFunctionClass { func_name: "uuid_timestamp" },
-        "vitess_hash" => &misc::VitessHashFunctionClass { func_name: "vitess_hash" },
-        "tidb_shard" => &misc::TidbShardFunctionClass { func_name: "tidb_shard" },
+        "uuid_v4" => &misc::Uuidv4FunctionClass {
+            func_name: "uuid_v4",
+        },
+        "uuid_v7" => &misc::Uuidv7FunctionClass {
+            func_name: "uuid_v7",
+        },
+        "uuid_version" => &misc::UuidVersionFunctionClass {
+            func_name: "uuid_version",
+        },
+        "uuid_timestamp" => &misc::UuidTimestampFunctionClass {
+            func_name: "uuid_timestamp",
+        },
+        "vitess_hash" => &misc::VitessHashFunctionClass {
+            func_name: "vitess_hash",
+        },
+        "tidb_shard" => &misc::TidbShardFunctionClass {
+            func_name: "tidb_shard",
+        },
         "any_value" => &misc::AnyValueFunctionClass,
         "name_const" => &misc::NameConstFunctionClass,
         "uuid_to_bin" => &misc::UuidToBinFunctionClass,
         "bin_to_uuid" => &misc::BinToUuidFunctionClass,
-        "database" => &i::DatabaseFunctionClass { func_name: "database" },
-        "schema" => &i::DatabaseFunctionClass { func_name: "schema" },
-        "current_user" => &i::CurrentUserFunctionClass { func_name: "current_user" },
-        "current_role" => &i::CurrentRoleFunctionClass { func_name: "current_role" },
-        "current_resource_group" => &i::CurrentResourceGroupFunctionClass { func_name: "current_resource_group" },
+        "database" => &i::DatabaseFunctionClass {
+            func_name: "database",
+        },
+        "schema" => &i::DatabaseFunctionClass {
+            func_name: "schema",
+        },
+        "current_user" => &i::CurrentUserFunctionClass {
+            func_name: "current_user",
+        },
+        "current_role" => &i::CurrentRoleFunctionClass {
+            func_name: "current_role",
+        },
+        "current_resource_group" => &i::CurrentResourceGroupFunctionClass {
+            func_name: "current_resource_group",
+        },
         "user" => &i::UserFunctionClass { func_name: "user" },
-        "session_user" => &i::UserFunctionClass { func_name: "session_user" },
-        "system_user" => &i::UserFunctionClass { func_name: "system_user" },
-        "version" => &i::VersionFunctionClass { func_name: "version" },
-        "found_rows" => &i::FoundRowsFunctionClass { func_name: "found_rows" },
-        "connection_id" => &i::ConnectionIdFunctionClass { func_name: "connection_id" },
-        "tidb_version" => &i::TidbVersionFunctionClass { func_name: "tidb_version" },
-        "tidb_is_ddl_owner" => &i::TidbIsDdlOwnerFunctionClass { func_name: "tidb_is_ddl_owner" },
-        "row_count" => &i::RowCountFunctionClass { func_name: "row_count" },
-        "tidb_mvcc_info" => &i::TidbMvccInfoFunctionClass { func_name: "tidb_mvcc_info" },
+        "session_user" => &i::UserFunctionClass {
+            func_name: "session_user",
+        },
+        "system_user" => &i::UserFunctionClass {
+            func_name: "system_user",
+        },
+        "version" => &i::VersionFunctionClass {
+            func_name: "version",
+        },
+        "found_rows" => &i::FoundRowsFunctionClass {
+            func_name: "found_rows",
+        },
+        "connection_id" => &i::ConnectionIdFunctionClass {
+            func_name: "connection_id",
+        },
+        "tidb_version" => &i::TidbVersionFunctionClass {
+            func_name: "tidb_version",
+        },
+        "tidb_is_ddl_owner" => &i::TidbIsDdlOwnerFunctionClass {
+            func_name: "tidb_is_ddl_owner",
+        },
+        "row_count" => &i::RowCountFunctionClass {
+            func_name: "row_count",
+        },
+        "tidb_mvcc_info" => &i::TidbMvccInfoFunctionClass {
+            func_name: "tidb_mvcc_info",
+        },
         "tidb_row_checksum" => &i::TidbRowChecksumFunctionClass,
-        "tidb_encode_record_key" => &i::TidbEncodeKeyClass { func_name: "tidb_encode_record_key", leading: 2 },
-        "tidb_encode_index_key" => &i::TidbEncodeKeyClass { func_name: "tidb_encode_index_key", leading: 3 },
-        "tidb_decode_key" => &i::TidbDecodeKeyFunctionClass { func_name: "tidb_decode_key" },
-        "tidb_encode_sql_digest" => &i::TidbEncodeSqlDigestFunctionClass { func_name: "tidb_encode_sql_digest" },
-        "tidb_decode_plan" => &i::TidbDecodePlanFunctionClass { func_name: "tidb_decode_plan" },
-        "tidb_decode_binary_plan" => &i::TidbDecodePlanFunctionClass { func_name: "tidb_decode_binary_plan" },
-        "nextval" => &i::NextValFunctionClass { func_name: "nextval" },
-        "lastval" => &i::LastValFunctionClass { func_name: "lastval" },
-        "setval" => &i::SetValFunctionClass { func_name: "setval" },
-        "format_bytes" => &i::FormatBytesFunctionClass { func_name: "format_bytes" },
-        "format_nano_time" => &i::FormatNanoTimeFunctionClass { func_name: "format_nano_time" },
+        "tidb_encode_record_key" => &i::TidbEncodeKeyClass {
+            func_name: "tidb_encode_record_key",
+            leading: 2,
+        },
+        "tidb_encode_index_key" => &i::TidbEncodeKeyClass {
+            func_name: "tidb_encode_index_key",
+            leading: 3,
+        },
+        "tidb_decode_key" => &i::TidbDecodeKeyFunctionClass {
+            func_name: "tidb_decode_key",
+        },
+        "tidb_encode_sql_digest" => &i::TidbEncodeSqlDigestFunctionClass {
+            func_name: "tidb_encode_sql_digest",
+        },
+        "tidb_decode_plan" => &i::TidbDecodePlanFunctionClass {
+            func_name: "tidb_decode_plan",
+        },
+        "tidb_decode_binary_plan" => &i::TidbDecodePlanFunctionClass {
+            func_name: "tidb_decode_binary_plan",
+        },
+        "nextval" => &i::NextValFunctionClass {
+            func_name: "nextval",
+        },
+        "lastval" => &i::LastValFunctionClass {
+            func_name: "lastval",
+        },
+        "setval" => &i::SetValFunctionClass {
+            func_name: "setval",
+        },
+        "format_bytes" => &i::FormatBytesFunctionClass {
+            func_name: "format_bytes",
+        },
+        "format_nano_time" => &i::FormatNanoTimeFunctionClass {
+            func_name: "format_nano_time",
+        },
         "last_insert_id" => &i::LastInsertIdFunctionClass,
         "benchmark" => &i::BenchmarkFunctionClass,
         "charset" => &i::CharsetFunctionClass,
@@ -286,19 +402,35 @@ pub fn funcs(name: &str) -> Option<&'static dyn FunctionClass> {
         "tidb_decode_sql_digests" => &i::TidbDecodeSqlDigestsFunctionClass,
         "aes_decrypt" => &enc::AesDecryptFunctionClass,
         "aes_encrypt" => &enc::AesEncryptFunctionClass,
-        "decode" => &enc::DecodeFunctionClass { func_name: "decode" },
-        "encode" => &enc::EncodeFunctionClass { func_name: "encode" },
-        "password" => &enc::PasswordFunctionClass { func_name: "password" },
-        "random_bytes" => &enc::RandomBytesFunctionClass { func_name: "random_bytes" },
+        "decode" => &enc::DecodeFunctionClass {
+            func_name: "decode",
+        },
+        "encode" => &enc::EncodeFunctionClass {
+            func_name: "encode",
+        },
+        "password" => &enc::PasswordFunctionClass {
+            func_name: "password",
+        },
+        "random_bytes" => &enc::RandomBytesFunctionClass {
+            func_name: "random_bytes",
+        },
         "md5" => &enc::Md5FunctionClass { func_name: "md5" },
         "sha1" => &enc::Sha1FunctionClass { func_name: "sha1" },
         "sha" => &enc::Sha1FunctionClass { func_name: "sha" },
         "sha2" => &enc::Sha2FunctionClass { func_name: "sha2" },
         "sm3" => &enc::Sm3FunctionClass { func_name: "sm3" },
-        "compress" => &enc::CompressFunctionClass { func_name: "compress" },
-        "uncompress" => &enc::UncompressFunctionClass { func_name: "uncompress" },
-        "uncompressed_length" => &enc::UncompressedLengthFunctionClass { func_name: "uncompressed_length" },
-        "validate_password_strength" => &enc::ValidatePasswordStrengthFunctionClass { func_name: "validate_password_strength" },
+        "compress" => &enc::CompressFunctionClass {
+            func_name: "compress",
+        },
+        "uncompress" => &enc::UncompressFunctionClass {
+            func_name: "uncompress",
+        },
+        "uncompressed_length" => &enc::UncompressedLengthFunctionClass {
+            func_name: "uncompressed_length",
+        },
+        "validate_password_strength" => &enc::ValidatePasswordStrengthFunctionClass {
+            func_name: "validate_password_strength",
+        },
         "json_type" => &json::JsonTypeFunctionClass,
         "json_extract" => &json::JsonExtractFunctionClass,
         "json_unquote" => &json::JsonUnquoteFunctionClass,
@@ -327,144 +459,336 @@ pub fn funcs(name: &str) -> Option<&'static dyn FunctionClass> {
         "json_keys" => &json::JsonKeysFunctionClass,
         "json_length" => &json::JsonLengthFunctionClass,
         "json_schema_valid" => &json::JsonSchemaValidFunctionClass,
-        "regexp" => &re::RegexpLikeFunctionClass { func_name: "regexp" },
-        "regexp_like" => &re::RegexpLikeFunctionClass { func_name: "regexp_like" },
+        "regexp" => &re::RegexpLikeFunctionClass {
+            func_name: "regexp",
+        },
+        "regexp_like" => &re::RegexpLikeFunctionClass {
+            func_name: "regexp_like",
+        },
         "regexp_substr" => &re::RegexpSubstrFunctionClass,
         "regexp_instr" => &re::RegexpInStrFunctionClass,
         "regexp_replace" => &re::RegexpReplaceFunctionClass,
         "in" => &other::InFunctionClass,
         "row" => &other::RowFunctionClass,
-        "bit_count" => &other::BitCountFunctionClass { func_name: "bit_count" },
+        "bit_count" => &other::BitCountFunctionClass {
+            func_name: "bit_count",
+        },
         "setvar" => &other::SetVarFunctionClass,
-        "getparam" => &other::GetParamFunctionClass { func_name: "getparam" },
+        "getparam" => &other::GetParamFunctionClass {
+            func_name: "getparam",
+        },
         "ascii" => &s::AsciiFunctionClass { func_name: "ascii" },
         "bin" => &s::BinFunctionClass { func_name: "bin" },
-        "bit_length" => &s::BitLengthFunctionClass { func_name: "bit_length" },
-        "char_func" => &s::CharFunctionClass { func_name: "char_func" },
-        "char_length" => &s::CharLengthFunctionClass { func_name: "char_length" },
-        "character_length" => &s::CharLengthFunctionClass { func_name: "character_length" },
-        "concat" => &s::ConcatFunctionClass { func_name: "concat" },
-        "concat_ws" => &s::ConcatWSFunctionClass { func_name: "concat_ws" },
-        "convert" => &s::ConvertFunctionClass { func_name: "convert" },
+        "bit_length" => &s::BitLengthFunctionClass {
+            func_name: "bit_length",
+        },
+        "char_func" => &s::CharFunctionClass {
+            func_name: "char_func",
+        },
+        "char_length" => &s::CharLengthFunctionClass {
+            func_name: "char_length",
+        },
+        "character_length" => &s::CharLengthFunctionClass {
+            func_name: "character_length",
+        },
+        "concat" => &s::ConcatFunctionClass {
+            func_name: "concat",
+        },
+        "concat_ws" => &s::ConcatWSFunctionClass {
+            func_name: "concat_ws",
+        },
+        "convert" => &s::ConvertFunctionClass {
+            func_name: "convert",
+        },
         "elt" => &s::EltFunctionClass { func_name: "elt" },
-        "export_set" => &s::ExportSetFunctionClass { func_name: "export_set" },
+        "export_set" => &s::ExportSetFunctionClass {
+            func_name: "export_set",
+        },
         "field" => &s::FieldFunctionClass { func_name: "field" },
-        "format" => &s::FormatFunctionClass { func_name: "format" },
-        "from_base64" => &s::FromBase64FunctionClass { func_name: "from_base64" },
-        "find_in_set" => &s::FindInSetFunctionClass { func_name: "find_in_set" },
+        "format" => &s::FormatFunctionClass {
+            func_name: "format",
+        },
+        "from_base64" => &s::FromBase64FunctionClass {
+            func_name: "from_base64",
+        },
+        "find_in_set" => &s::FindInSetFunctionClass {
+            func_name: "find_in_set",
+        },
         "hex" => &s::HexFunctionClass { func_name: "hex" },
-        "insert_func" => &s::InsertFunctionClass { func_name: "insert_func" },
+        "insert_func" => &s::InsertFunctionClass {
+            func_name: "insert_func",
+        },
         "instr" => &s::InstrFunctionClass { func_name: "instr" },
         "lcase" => &s::LowerFunctionClass { func_name: "lcase" },
         "left" => &s::LeftFunctionClass { func_name: "left" },
-        "length" => &s::LengthFunctionClass { func_name: "length" },
-        "load_file" => &s::LoadFileFunctionClass { func_name: "load_file" },
-        "locate" => &s::LocateFunctionClass { func_name: "locate" },
+        "length" => &s::LengthFunctionClass {
+            func_name: "length",
+        },
+        "load_file" => &s::LoadFileFunctionClass {
+            func_name: "load_file",
+        },
+        "locate" => &s::LocateFunctionClass {
+            func_name: "locate",
+        },
         "lower" => &s::LowerFunctionClass { func_name: "lower" },
         "lpad" => &s::LpadFunctionClass { func_name: "lpad" },
         "ltrim" => &s::LTrimFunctionClass { func_name: "ltrim" },
         "mid" => &s::SubstringFunctionClass { func_name: "mid" },
-        "make_set" => &s::MakeSetFunctionClass { func_name: "make_set" },
+        "make_set" => &s::MakeSetFunctionClass {
+            func_name: "make_set",
+        },
         "oct" => &s::OctFunctionClass { func_name: "oct" },
-        "octet_length" => &s::LengthFunctionClass { func_name: "octet_length" },
+        "octet_length" => &s::LengthFunctionClass {
+            func_name: "octet_length",
+        },
         "ord" => &s::OrdFunctionClass { func_name: "ord" },
-        "position" => &s::LocateFunctionClass { func_name: "position" },
+        "position" => &s::LocateFunctionClass {
+            func_name: "position",
+        },
         "quote" => &s::QuoteFunctionClass { func_name: "quote" },
-        "repeat" => &s::RepeatFunctionClass { func_name: "repeat" },
-        "replace" => &s::ReplaceFunctionClass { func_name: "replace" },
-        "reverse" => &s::ReverseFunctionClass { func_name: "reverse" },
+        "repeat" => &s::RepeatFunctionClass {
+            func_name: "repeat",
+        },
+        "replace" => &s::ReplaceFunctionClass {
+            func_name: "replace",
+        },
+        "reverse" => &s::ReverseFunctionClass {
+            func_name: "reverse",
+        },
         "right" => &s::RightFunctionClass { func_name: "right" },
-        "soundex" => &s::SoundexFunctionClass { func_name: "soundex" },
+        "soundex" => &s::SoundexFunctionClass {
+            func_name: "soundex",
+        },
         "rtrim" => &s::RTrimFunctionClass { func_name: "rtrim" },
         "rpad" => &s::RpadFunctionClass { func_name: "rpad" },
         "space" => &s::SpaceFunctionClass { func_name: "space" },
-        "strcmp" => &s::StrcmpFunctionClass { func_name: "strcmp" },
-        "substring" => &s::SubstringFunctionClass { func_name: "substring" },
-        "substr" => &s::SubstringFunctionClass { func_name: "substr" },
-        "substring_index" => &s::SubstringIndexFunctionClass { func_name: "substring_index" },
-        "to_base64" => &s::ToBase64FunctionClass { func_name: "to_base64" },
+        "strcmp" => &s::StrcmpFunctionClass {
+            func_name: "strcmp",
+        },
+        "substring" => &s::SubstringFunctionClass {
+            func_name: "substring",
+        },
+        "substr" => &s::SubstringFunctionClass {
+            func_name: "substr",
+        },
+        "substring_index" => &s::SubstringIndexFunctionClass {
+            func_name: "substring_index",
+        },
+        "to_base64" => &s::ToBase64FunctionClass {
+            func_name: "to_base64",
+        },
         "trim" => &s::TrimFunctionClass { func_name: "trim" },
-        "weight_string" => &s::WeightStringFunctionClass { func_name: "weight_string" },
-        "translate" => &s::TranslateFunctionClass { func_name: "translate" },
+        "weight_string" => &s::WeightStringFunctionClass {
+            func_name: "weight_string",
+        },
+        "translate" => &s::TranslateFunctionClass {
+            func_name: "translate",
+        },
         "upper" => &s::UpperFunctionClass { func_name: "upper" },
         // Go `builtin_masking.go` (83866d9bd59).
-        "mask_full" => &crate::builtin_masking::MaskFullFunctionClass { func_name: "mask_full" },
-        "mask_partial" => &crate::builtin_masking::MaskPartialFunctionClass { func_name: "mask_partial" },
-        "mask_null" => &crate::builtin_masking::MaskNullFunctionClass { func_name: "mask_null" },
-        "mask_date" => &crate::builtin_masking::MaskDateFunctionClass { func_name: "mask_date" },
+        "mask_full" => &crate::builtin_masking::MaskFullFunctionClass {
+            func_name: "mask_full",
+        },
+        "mask_partial" => &crate::builtin_masking::MaskPartialFunctionClass {
+            func_name: "mask_partial",
+        },
+        "mask_null" => &crate::builtin_masking::MaskNullFunctionClass {
+            func_name: "mask_null",
+        },
+        "mask_date" => &crate::builtin_masking::MaskDateFunctionClass {
+            func_name: "mask_date",
+        },
         "ucase" => &s::UpperFunctionClass { func_name: "ucase" },
         "unhex" => &s::UnhexFunctionClass { func_name: "unhex" },
-        "adddate" => &t::AddSubDateFunctionClass { func_name: "adddate", set_pb_code_op: t::set_add },
-        "date_add" => &t::AddSubDateFunctionClass { func_name: "date_add", set_pb_code_op: t::set_add },
-        "subdate" => &t::AddSubDateFunctionClass { func_name: "subdate", set_pb_code_op: t::set_sub },
-        "date_sub" => &t::AddSubDateFunctionClass { func_name: "date_sub", set_pb_code_op: t::set_sub },
-        "addtime" => &t::AddTimeFunctionClass { func_name: "addtime" },
-        "convert_tz" => &t::ConvertTzFunctionClass { func_name: "convert_tz" },
-        "curdate" => &t::CurrentDateFunctionClass { func_name: "curdate" },
-        "current_date" => &t::CurrentDateFunctionClass { func_name: "current_date" },
-        "current_time" => &t::CurrentTimeFunctionClass { func_name: "current_time" },
-        "current_timestamp" => &t::NowFunctionClass { func_name: "current_timestamp" },
-        "curtime" => &t::CurrentTimeFunctionClass { func_name: "curtime" },
+        "adddate" => &t::AddSubDateFunctionClass {
+            func_name: "adddate",
+            set_pb_code_op: t::set_add,
+        },
+        "date_add" => &t::AddSubDateFunctionClass {
+            func_name: "date_add",
+            set_pb_code_op: t::set_add,
+        },
+        "subdate" => &t::AddSubDateFunctionClass {
+            func_name: "subdate",
+            set_pb_code_op: t::set_sub,
+        },
+        "date_sub" => &t::AddSubDateFunctionClass {
+            func_name: "date_sub",
+            set_pb_code_op: t::set_sub,
+        },
+        "addtime" => &t::AddTimeFunctionClass {
+            func_name: "addtime",
+        },
+        "convert_tz" => &t::ConvertTzFunctionClass {
+            func_name: "convert_tz",
+        },
+        "curdate" => &t::CurrentDateFunctionClass {
+            func_name: "curdate",
+        },
+        "current_date" => &t::CurrentDateFunctionClass {
+            func_name: "current_date",
+        },
+        "current_time" => &t::CurrentTimeFunctionClass {
+            func_name: "current_time",
+        },
+        "current_timestamp" => &t::NowFunctionClass {
+            func_name: "current_timestamp",
+        },
+        "curtime" => &t::CurrentTimeFunctionClass {
+            func_name: "curtime",
+        },
         "date" => &t::DateFunctionClass { func_name: "date" },
-        "date_format" => &t::DateFormatFunctionClass { func_name: "date_format" },
-        "datediff" => &t::DateDiffFunctionClass { func_name: "datediff" },
+        "date_format" => &t::DateFormatFunctionClass {
+            func_name: "date_format",
+        },
+        "datediff" => &t::DateDiffFunctionClass {
+            func_name: "datediff",
+        },
         "day" => &t::DayOfMonthFunctionClass { func_name: "day" },
-        "dayname" => &t::DayNameFunctionClass { func_name: "dayname" },
-        "dayofmonth" => &t::DayOfMonthFunctionClass { func_name: "dayofmonth" },
-        "dayofweek" => &t::DayOfWeekFunctionClass { func_name: "dayofweek" },
-        "dayofyear" => &t::DayOfYearFunctionClass { func_name: "dayofyear" },
-        "extract" => &t::ExtractFunctionClass { func_name: "extract" },
-        "from_days" => &t::FromDaysFunctionClass { func_name: "from_days" },
-        "from_unixtime" => &t::FromUnixTimeFunctionClass { func_name: "from_unixtime" },
-        "get_format" => &t::GetFormatFunctionClass { func_name: "get_format" },
+        "dayname" => &t::DayNameFunctionClass {
+            func_name: "dayname",
+        },
+        "dayofmonth" => &t::DayOfMonthFunctionClass {
+            func_name: "dayofmonth",
+        },
+        "dayofweek" => &t::DayOfWeekFunctionClass {
+            func_name: "dayofweek",
+        },
+        "dayofyear" => &t::DayOfYearFunctionClass {
+            func_name: "dayofyear",
+        },
+        "extract" => &t::ExtractFunctionClass {
+            func_name: "extract",
+        },
+        "from_days" => &t::FromDaysFunctionClass {
+            func_name: "from_days",
+        },
+        "from_unixtime" => &t::FromUnixTimeFunctionClass {
+            func_name: "from_unixtime",
+        },
+        "get_format" => &t::GetFormatFunctionClass {
+            func_name: "get_format",
+        },
         "hour" => &t::HourFunctionClass { func_name: "hour" },
-        "localtime" => &t::NowFunctionClass { func_name: "localtime" },
-        "localtimestamp" => &t::NowFunctionClass { func_name: "localtimestamp" },
-        "makedate" => &t::MakeDateFunctionClass { func_name: "makedate" },
-        "maketime" => &t::MakeTimeFunctionClass { func_name: "maketime" },
-        "microsecond" => &t::MicroSecondFunctionClass { func_name: "microsecond" },
-        "minute" => &t::MinuteFunctionClass { func_name: "minute" },
+        "localtime" => &t::NowFunctionClass {
+            func_name: "localtime",
+        },
+        "localtimestamp" => &t::NowFunctionClass {
+            func_name: "localtimestamp",
+        },
+        "makedate" => &t::MakeDateFunctionClass {
+            func_name: "makedate",
+        },
+        "maketime" => &t::MakeTimeFunctionClass {
+            func_name: "maketime",
+        },
+        "microsecond" => &t::MicroSecondFunctionClass {
+            func_name: "microsecond",
+        },
+        "minute" => &t::MinuteFunctionClass {
+            func_name: "minute",
+        },
         "month" => &t::MonthFunctionClass { func_name: "month" },
-        "monthname" => &t::MonthNameFunctionClass { func_name: "monthname" },
+        "monthname" => &t::MonthNameFunctionClass {
+            func_name: "monthname",
+        },
         "now" => &t::NowFunctionClass { func_name: "now" },
-        "period_add" => &t::PeriodAddFunctionClass { func_name: "period_add" },
-        "period_diff" => &t::PeriodDiffFunctionClass { func_name: "period_diff" },
-        "quarter" => &t::QuarterFunctionClass { func_name: "quarter" },
-        "sec_to_time" => &t::SecToTimeFunctionClass { func_name: "sec_to_time" },
-        "second" => &t::SecondFunctionClass { func_name: "second" },
-        "str_to_date" => &t::StrToDateFunctionClass { func_name: "str_to_date" },
-        "subtime" => &t::SubTimeFunctionClass { func_name: "subtime" },
-        "sysdate" => &t::SysDateFunctionClass { func_name: "sysdate" },
+        "period_add" => &t::PeriodAddFunctionClass {
+            func_name: "period_add",
+        },
+        "period_diff" => &t::PeriodDiffFunctionClass {
+            func_name: "period_diff",
+        },
+        "quarter" => &t::QuarterFunctionClass {
+            func_name: "quarter",
+        },
+        "sec_to_time" => &t::SecToTimeFunctionClass {
+            func_name: "sec_to_time",
+        },
+        "second" => &t::SecondFunctionClass {
+            func_name: "second",
+        },
+        "str_to_date" => &t::StrToDateFunctionClass {
+            func_name: "str_to_date",
+        },
+        "subtime" => &t::SubTimeFunctionClass {
+            func_name: "subtime",
+        },
+        "sysdate" => &t::SysDateFunctionClass {
+            func_name: "sysdate",
+        },
         "time" => &t::TimeFunctionClass { func_name: "time" },
-        "time_format" => &t::TimeFormatFunctionClass { func_name: "time_format" },
-        "time_to_sec" => &t::TimeToSecFunctionClass { func_name: "time_to_sec" },
-        "timediff" => &t::TimeDiffFunctionClass { func_name: "timediff" },
-        "timestampadd" => &t::TimestampAddFunctionClass { func_name: "timestampadd" },
-        "timestamp" => &t::TimestampFunctionClass { func_name: "timestamp" },
-        "timestampdiff" => &t::TimestampDiffFunctionClass { func_name: "timestampdiff" },
-        "to_days" => &t::ToDaysFunctionClass { func_name: "to_days" },
-        "to_seconds" => &t::ToSecondsFunctionClass { func_name: "to_seconds" },
-        "unix_timestamp" => &t::UnixTimestampFunctionClass { func_name: "unix_timestamp" },
-        "utc_date" => &t::UTCDateFunctionClass { func_name: "utc_date" },
-        "utc_time" => &t::UTCTimeFunctionClass { func_name: "utc_time" },
-        "utc_timestamp" => &t::UTCTimestampFunctionClass { func_name: "utc_timestamp" },
+        "time_format" => &t::TimeFormatFunctionClass {
+            func_name: "time_format",
+        },
+        "time_to_sec" => &t::TimeToSecFunctionClass {
+            func_name: "time_to_sec",
+        },
+        "timediff" => &t::TimeDiffFunctionClass {
+            func_name: "timediff",
+        },
+        "timestampadd" => &t::TimestampAddFunctionClass {
+            func_name: "timestampadd",
+        },
+        "timestamp" => &t::TimestampFunctionClass {
+            func_name: "timestamp",
+        },
+        "timestampdiff" => &t::TimestampDiffFunctionClass {
+            func_name: "timestampdiff",
+        },
+        "to_days" => &t::ToDaysFunctionClass {
+            func_name: "to_days",
+        },
+        "to_seconds" => &t::ToSecondsFunctionClass {
+            func_name: "to_seconds",
+        },
+        "unix_timestamp" => &t::UnixTimestampFunctionClass {
+            func_name: "unix_timestamp",
+        },
+        "utc_date" => &t::UTCDateFunctionClass {
+            func_name: "utc_date",
+        },
+        "utc_time" => &t::UTCTimeFunctionClass {
+            func_name: "utc_time",
+        },
+        "utc_timestamp" => &t::UTCTimestampFunctionClass {
+            func_name: "utc_timestamp",
+        },
         "week" => &t::WeekFunctionClass { func_name: "week" },
-        "weekday" => &t::WeekDayFunctionClass { func_name: "weekday" },
-        "weekofyear" => &t::WeekOfYearFunctionClass { func_name: "weekofyear" },
+        "weekday" => &t::WeekDayFunctionClass {
+            func_name: "weekday",
+        },
+        "weekofyear" => &t::WeekOfYearFunctionClass {
+            func_name: "weekofyear",
+        },
         "year" => &t::YearFunctionClass { func_name: "year" },
-        "yearweek" => &t::YearWeekFunctionClass { func_name: "yearweek" },
-        "last_day" => &t::LastDayFunctionClass { func_name: "last_day" },
-        "tidb_bounded_staleness" => &t::TidbBoundedStalenessFunctionClass { func_name: "tidb_bounded_staleness" },
-        "tidb_parse_tso" => &t::TidbParseTsoFunctionClass { func_name: "tidb_parse_tso" },
-        "tidb_parse_tso_logical" => &t::TidbParseTsoLogicalFunctionClass { func_name: "tidb_parse_tso_logical" },
-        "tidb_current_tso" => &t::TidbCurrentTsoFunctionClass { func_name: "tidb_current_tso" },
+        "yearweek" => &t::YearWeekFunctionClass {
+            func_name: "yearweek",
+        },
+        "last_day" => &t::LastDayFunctionClass {
+            func_name: "last_day",
+        },
+        "tidb_bounded_staleness" => &t::TidbBoundedStalenessFunctionClass {
+            func_name: "tidb_bounded_staleness",
+        },
+        "tidb_parse_tso" => &t::TidbParseTsoFunctionClass {
+            func_name: "tidb_parse_tso",
+        },
+        "tidb_parse_tso_logical" => &t::TidbParseTsoLogicalFunctionClass {
+            func_name: "tidb_parse_tso_logical",
+        },
+        "tidb_current_tso" => &t::TidbCurrentTsoFunctionClass {
+            func_name: "tidb_current_tso",
+        },
         "lt" => &CompareFunctionClass { func_name: "lt" },
         "le" => &CompareFunctionClass { func_name: "le" },
         "gt" => &CompareFunctionClass { func_name: "gt" },
         "eq" => &CompareFunctionClass { func_name: "eq" },
         "ge" => &CompareFunctionClass { func_name: "ge" },
         "ne" => &CompareFunctionClass { func_name: "ne" },
-        "nulleq" => &CompareFunctionClass { func_name: "nulleq" },
+        "nulleq" => &CompareFunctionClass {
+            func_name: "nulleq",
+        },
         "case" => &CaseWhenFunctionClass,
         "coalesce" => &crate::builtin_compare::CoalesceFunctionClass,
         "greatest" => &crate::builtin_compare::GreatestFunctionClass,
@@ -498,12 +822,16 @@ pub fn funcs(name: &str) -> Option<&'static dyn FunctionClass> {
         "atan" => &m::AtanFunctionClass { func_name: "atan" },
         "atan2" => &m::AtanFunctionClass { func_name: "atan2" },
         "ceil" => &m::CeilFunctionClass { func_name: "ceil" },
-        "ceiling" => &m::CeilFunctionClass { func_name: "ceiling" },
+        "ceiling" => &m::CeilFunctionClass {
+            func_name: "ceiling",
+        },
         "conv" => &m::ConvFunctionClass,
         "cos" => &m::CosFunctionClass { func_name: "cos" },
         "cot" => &m::CotFunctionClass { func_name: "cot" },
         "crc32" => &m::Crc32FunctionClass,
-        "degrees" => &m::DegreesFunctionClass { func_name: "degrees" },
+        "degrees" => &m::DegreesFunctionClass {
+            func_name: "degrees",
+        },
         "exp" => &m::ExpFunctionClass { func_name: "exp" },
         "floor" => &m::FloorFunctionClass,
         "ln" => &m::LogFunctionClass { func_name: "ln" },
@@ -513,7 +841,9 @@ pub fn funcs(name: &str) -> Option<&'static dyn FunctionClass> {
         "pi" => &m::PiFunctionClass,
         "pow" => &m::PowFunctionClass { func_name: "pow" },
         "power" => &m::PowFunctionClass { func_name: "power" },
-        "radians" => &m::RadiansFunctionClass { func_name: "radians" },
+        "radians" => &m::RadiansFunctionClass {
+            func_name: "radians",
+        },
         "rand" => &m::RandFunctionClass,
         "round" => &m::RoundFunctionClass,
         "sign" => &m::SignFunctionClass { func_name: "sign" },
@@ -551,7 +881,10 @@ pub(crate) enum SigFields {
     #[default]
     None,
     /// Go `builtinDateLiteralSig.literal` / `builtinTimestampLiteralSig.tm`.
-    TimeLiteral { value: tidb_datatype::Time, date: bool },
+    TimeLiteral {
+        value: tidb_datatype::Time,
+        date: bool,
+    },
     /// Go `builtinTimeLiteralSig.duration`.
     DurationLiteral { value: tidb_datatype::MySqlDuration },
     /// Go `builtinRandSig.mysqlRng`: captured constant seed.
@@ -563,7 +896,10 @@ pub(crate) enum SigFields {
     /// Go `builtinWeightStringNullSig`.
     WeightStringNull,
     /// Go `builtinWeightStringSig.padding` and `.length`.
-    WeightString { padding: WeightStringPadding, length: i64 },
+    WeightString {
+        padding: WeightStringPadding,
+        length: i64,
+    },
     /// Go `builtinValues*Sig.offset`: the column's position in the
     /// statement's current-insert row.
     Values { offset: usize },
@@ -577,7 +913,9 @@ pub(crate) enum SigFields {
     CastStringAsVectorFloat32,
     /// Go `builtinAes*Sig.aesModeAttr`: the block encryption mode the class
     /// read at build.
-    Aes { mode: tidb_exprctx::BlockEncryptionMode },
+    Aes {
+        mode: tidb_exprctx::BlockEncryptionMode,
+    },
     /// Go `extensionFuncSig`: the extension's definition.
     Extension(crate::extension::ExtensionSig),
 }
@@ -632,7 +970,8 @@ impl BaseBuiltinFunc {
     /// Go `setDecimalAndFlenForDatetime`.
     pub(crate) fn set_decimal_and_flen_for_datetime(&mut self, fsp: i64) {
         self.tp.set_decimal_under_limit(fsp);
-        self.tp.set_flen_under_limit(MAX_DATETIME_WIDTH_NO_FSP + fsp);
+        self.tp
+            .set_flen_under_limit(MAX_DATETIME_WIDTH_NO_FSP + fsp);
         if fsp > 0 {
             // Add the length for `.`.
             self.tp.set_flen_under_limit(self.tp.flen() + 1);
@@ -649,7 +988,8 @@ impl BaseBuiltinFunc {
     /// Go `setDecimalAndFlenForTime`.
     pub(crate) fn set_decimal_and_flen_for_time(&mut self, fsp: i64) {
         self.tp.set_decimal_under_limit(fsp);
-        self.tp.set_flen_under_limit(MAX_DURATION_WIDTH_NO_FSP + fsp);
+        self.tp
+            .set_flen_under_limit(MAX_DURATION_WIDTH_NO_FSP + fsp);
         if fsp > 0 {
             // Add the length for `.`.
             self.tp.set_flen_under_limit(self.tp.flen() + 1);
@@ -813,9 +1153,7 @@ pub(crate) fn new_base_builtin_func_with_tp(
             }
             EvalType::Duration => wrap_with_cast_as_duration(ctx, given)?,
             EvalType::Json => wrap_with_cast_as_json(ctx, given)?,
-            EvalType::VectorFloat32 => {
-                wrap_with_cast_as_vector_float32(ctx, given)?
-            }
+            EvalType::VectorFloat32 => wrap_with_cast_as_vector_float32(ctx, given)?,
         };
     }
     Ok(base_builtin_func_of(func_name, args, ret_type, &ec))
@@ -937,8 +1275,12 @@ impl BuildContext for UnfoldedBuildContext {
 
     fn append_warning(&self, _: &TerrorError) {}
 
-    fn time_zone(&self) -> tidb_datatype::SessionTimeZone { crate::NoColumns.time_zone() }
-    fn date_modes(&self) -> tidb_datatype::DateModes { crate::NoColumns.date_modes() }
+    fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
+        crate::NoColumns.time_zone()
+    }
+    fn date_modes(&self) -> tidb_datatype::DateModes {
+        crate::NoColumns.date_modes()
+    }
 
     fn columns(&self) -> Option<&dyn Columns> {
         None

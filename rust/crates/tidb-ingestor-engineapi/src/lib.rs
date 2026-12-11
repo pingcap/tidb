@@ -124,7 +124,11 @@ pub trait IngestData: Send + Sync {
     ///
     /// # Errors
     /// The data could not be read.
-    fn new_iter<'a>(&'a self, lower: &[u8], upper: &[u8]) -> Result<Box<dyn ForwardIter + 'a>, Error>;
+    fn new_iter<'a>(
+        &'a self,
+        lower: &[u8],
+        upper: &[u8],
+    ) -> Result<Box<dyn ForwardIter + 'a>, Error>;
     /// Go `GetTS`: the commit TS of the pairs.
     fn get_ts(&self) -> u64;
     /// Go `Finish`: counts pairs written and ingested.

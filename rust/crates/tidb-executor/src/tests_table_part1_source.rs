@@ -23,8 +23,6 @@
 
 #![cfg(test)]
 
-
-
 /// `pkg/table/tables/index_test.go:601::TestExtractColumnsFromCondition`.
 #[test]
 fn test_extract_columns_from_condition() {

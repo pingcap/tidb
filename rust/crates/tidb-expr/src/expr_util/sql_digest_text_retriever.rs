@@ -144,12 +144,20 @@ impl SqlDigestTextRetriever {
         if digests.is_empty() {
             return Ok(());
         }
-        let batch_size = if self.fetch_all_limit == 0 { 512 } else { self.fetch_all_limit };
+        let batch_size = if self.fetch_all_limit == 0 {
+            512
+        } else {
+            self.fetch_all_limit
+        };
         // Reading the table once avoids a very long WHERE IN clause. It also
         // matters for the history table: every history query rescans all
         // summary files, so one query per digest batch would multiply the
         // scan cost.
-        let in_values: &[String] = if digests.len() > batch_size { &[] } else { &digests };
+        let in_values: &[String] = if digests.len() > batch_size {
+            &[]
+        } else {
+            &digests
+        };
         let query_result = self.run_fetch_digest_query(exec, query_global, history, in_values)?;
         self.update_digest_info(&query_result);
         Ok(())
@@ -176,7 +184,11 @@ impl SqlDigestTextRetriever {
         self.retrieve_digests(exec, false, false)?;
         // In some unit-test environments the cluster tables cannot be read,
         // and querying them blocks for tens of seconds.
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/expression/sqlDigestRetrieverSkipRetrieveGlobal").is_some() {
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/expression/sqlDigestRetrieverSkipRetrieveGlobal",
+        )
+        .is_some()
+        {
             return self.retrieve_digests(exec, false, true);
         }
         // Accepted trade-off (Go): a digest held only in local history pays
@@ -196,10 +208,10 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    use tidb_datatype::Datum;
-    use tidb_sqlescape::SqlArg;
     use tidb_ast::Stmt;
+    use tidb_datatype::Datum;
     use tidb_resolve::ResultFieldRef;
+    use tidb_sqlescape::SqlArg;
     use tidb_sqlexec::{ExecutionContext, OptionFuncAlias, RestrictedSqlExecutor};
 
     use super::SqlDigestTextRetriever;
@@ -221,7 +233,12 @@ mod tests {
     }
 
     impl RestrictedSqlExecutor for SummaryTables {
-        fn parse_with_params(&self, _: &dyn ExecutionContext, _: &str, _: &[SqlArg<'_>]) -> tidb_sqlexec::Result<Stmt> {
+        fn parse_with_params(
+            &self,
+            _: &dyn ExecutionContext,
+            _: &str,
+            _: &[SqlArg<'_>],
+        ) -> tidb_sqlexec::Result<Stmt> {
             unreachable!("the retriever runs ExecRestrictedSQL")
         }
 
@@ -250,7 +267,11 @@ mod tests {
                 }
                 other => panic!("unexpected query {other}"),
             };
-            assert_eq!(sql.contains(" where digest in ("), !arguments.is_empty(), "{sql}");
+            assert_eq!(
+                sql.contains(" where digest in ("),
+                !arguments.is_empty(),
+                "{sql}"
+            );
             let wanted: Vec<String> = arguments
                 .iter()
                 .map(|argument| match argument {
@@ -258,7 +279,10 @@ mod tests {
                     _ => panic!("a digest is a string argument"),
                 })
                 .collect();
-            self.queries.lock().unwrap().push((global, history, wanted.clone()));
+            self.queries
+                .lock()
+                .unwrap()
+                .push((global, history, wanted.clone()));
             if self.fail_global_current && global && !history {
                 return Err("cluster summary unavailable".into());
             }
@@ -283,7 +307,10 @@ mod tests {
     }
 
     fn map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs.iter().map(|(digest, text)| ((*digest).to_owned(), (*text).to_owned())).collect()
+        pairs
+            .iter()
+            .map(|(digest, text)| ((*digest).to_owned(), (*text).to_owned()))
+            .collect()
     }
 
     fn digests(names: &[&str]) -> Vec<String> {
@@ -295,13 +322,34 @@ mod tests {
     #[test]
     fn test_sql_digest_text_retriever() {
         let tables = SummaryTables {
-            local: map(&[("digest1", "text1"), ("digest2", "text2"), ("digest6", "text6")]),
-            global: map(&[("digest2", "text2"), ("digest3", "text3"), ("digest4", "text4"), ("digest7", "text7")]),
+            local: map(&[
+                ("digest1", "text1"),
+                ("digest2", "text2"),
+                ("digest6", "text6"),
+            ]),
+            global: map(&[
+                ("digest2", "text2"),
+                ("digest3", "text3"),
+                ("digest4", "text4"),
+                ("digest7", "text7"),
+            ]),
             global_history: map(&[("digest5", "text5")]),
             ..SummaryTables::default()
         };
-        let requested = map(&[("digest1", ""), ("digest2", ""), ("digest3", ""), ("digest4", ""), ("digest5", "")]);
-        let expected_local = map(&[("digest1", "text1"), ("digest2", "text2"), ("digest3", ""), ("digest4", ""), ("digest5", "")]);
+        let requested = map(&[
+            ("digest1", ""),
+            ("digest2", ""),
+            ("digest3", ""),
+            ("digest4", ""),
+            ("digest5", ""),
+        ]);
+        let expected_local = map(&[
+            ("digest1", "text1"),
+            ("digest2", "text2"),
+            ("digest3", ""),
+            ("digest4", ""),
+            ("digest5", ""),
+        ]);
         let expected_global = map(&[
             ("digest1", "text1"),
             ("digest2", "text2"),
@@ -330,11 +378,19 @@ mod tests {
     /// Go `TestSQLDigestTextRetriever/current summary hit skips history`.
     #[test]
     fn test_sql_digest_text_retriever_current_summary_hit_skips_history() {
-        let tables = SummaryTables { local: map(&[("digest1", "text1")]), ..SummaryTables::default() };
+        let tables = SummaryTables {
+            local: map(&[("digest1", "text1")]),
+            ..SummaryTables::default()
+        };
         let mut r = SqlDigestTextRetriever::new();
         r.sql_digests_map = map(&[("digest1", "")]);
         r.retrieve_local(&tables).unwrap();
-        assert!(tables.queries.lock().unwrap().iter().all(|(_, history, _)| !history));
+        assert!(tables
+            .queries
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, history, _)| !history));
         assert_eq!(r.sql_digests_map, map(&[("digest1", "text1")]));
     }
 
@@ -350,7 +406,14 @@ mod tests {
         let mut r = SqlDigestTextRetriever::new();
         r.sql_digests_map = map(&[("digest1", ""), ("digest2", ""), ("digest3", "")]);
         r.retrieve_global(&tables).unwrap();
-        assert_eq!(r.sql_digests_map, map(&[("digest1", "text1"), ("digest2", "text2"), ("digest3", "text3")]));
+        assert_eq!(
+            r.sql_digests_map,
+            map(&[
+                ("digest1", "text1"),
+                ("digest2", "text2"),
+                ("digest3", "text3")
+            ])
+        );
         assert_eq!(
             *tables.queries.lock().unwrap(),
             [
@@ -379,8 +442,16 @@ mod tests {
         tables.queries.lock().unwrap().clear();
         r.sql_digests_map = map(&[("digest1", ""), ("digest2", "")]);
         let error = r.retrieve_global(&tables).unwrap_err();
-        assert!(error.to_string().contains("cluster summary unavailable"), "{error}");
-        assert!(!tables.queries.lock().unwrap().iter().any(|(global, history, _)| *global && *history));
+        assert!(
+            error.to_string().contains("cluster summary unavailable"),
+            "{error}"
+        );
+        assert!(!tables
+            .queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(global, history, _)| *global && *history));
     }
 
     /// Go `TestSQLDigestTextRetriever/unrequested results do not replace requested digests`.
@@ -388,7 +459,12 @@ mod tests {
     fn test_sql_digest_text_retriever_unrequested_results_do_not_replace_requested_digests() {
         struct Unrequested;
         impl RestrictedSqlExecutor for Unrequested {
-            fn parse_with_params(&self, _: &dyn ExecutionContext, _: &str, _: &[SqlArg<'_>]) -> tidb_sqlexec::Result<Stmt> {
+            fn parse_with_params(
+                &self,
+                _: &dyn ExecutionContext,
+                _: &str,
+                _: &[SqlArg<'_>],
+            ) -> tidb_sqlexec::Result<Stmt> {
                 unreachable!()
             }
             fn exec_restricted_stmt(
@@ -427,7 +503,13 @@ mod tests {
         let tables = SummaryTables::default();
         let mut r = SqlDigestTextRetriever::new();
         r.fetch_all_limit = 2;
-        r.sql_digests_map = map(&[("digest1", ""), ("digest2", ""), ("digest3", ""), ("digest4", ""), ("digest5", "")]);
+        r.sql_digests_map = map(&[
+            ("digest1", ""),
+            ("digest2", ""),
+            ("digest3", ""),
+            ("digest4", ""),
+            ("digest5", ""),
+        ]);
         r.retrieve_local(&tables).unwrap();
         // Every history query rescans all summary files, so the number of
         // history queries equals the number of history scans: more digests

@@ -57,7 +57,8 @@ pub trait MutateContext: tidb_exprctx::Columns + Send + Sync {
     /// Go `ctx.Value(autoid.AllocatorRuntimeStatsCtxKey)`: the write
     /// executor's allocator stats, which a row's auto-ID allocation and
     /// rebase report into.
-    fn allocator_runtime_stats(&self) -> Option<std::sync::Arc<tidb_autoid::AllocatorRuntimeStats>>;
+    fn allocator_runtime_stats(&self)
+        -> Option<std::sync::Arc<tidb_autoid::AllocatorRuntimeStats>>;
 
     /// The auto-ID call a row write makes under this context: the
     /// statement's kill scope (Go `ctx`) and its allocator stats.
@@ -109,7 +110,9 @@ pub trait MutateContext: tidb_exprctx::Columns + Send + Sync {
     /// Go `GetRowIDShardGenerator`: the shard a batch of row ids takes.
     fn next_row_id_shard(&self, count: u64) -> u64;
     /// Go `GetReservedRowIDAlloc`: the statement's reserved row ids.
-    fn get_reserved_row_id_alloc(&self) -> Option<&std::sync::Mutex<tidb_stmtctx::ReservedRowIdAlloc>>;
+    fn get_reserved_row_id_alloc(
+        &self,
+    ) -> Option<&std::sync::Mutex<tidb_stmtctx::ReservedRowIdAlloc>>;
 
     /// Go `GetTemporaryTableSupport().GetTemporaryTableSizeLimit`.
     fn tmp_table_max_size(&self) -> i64;
@@ -135,11 +138,16 @@ pub trait MutateContext: tidb_exprctx::Columns + Send + Sync {
     /// Go `MutateContext.AlternativeAllocators`: a GLOBAL temporary table
     /// allocates from its transaction's independent allocator; any other
     /// table (and a context outside a transaction) from its own.
-    fn alternative_allocators(&self, table: &tidb_model::TableInfo) -> Option<tidb_autoid::AutoIdAllocator> {
+    fn alternative_allocators(
+        &self,
+        table: &tidb_model::TableInfo,
+    ) -> Option<tidb_autoid::AutoIdAllocator> {
         if table.temp_table_type != tidb_model::TempTableType::GLOBAL {
             return None;
         }
-        self.get_temporary_table(table)?.get_auto_id_allocator().cloned()
+        self.get_temporary_table(table)?
+            .get_auto_id_allocator()
+            .cloned()
     }
 
     /// Go `GetCachedTableSupport().AddCachedTableHandleToTxn`: the

@@ -11,7 +11,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/parser/types`: the column type every layer above the parser
 //! carries (`FieldType`), its evaluation class (`EvalType`) and the type
 //! names. Go's `pkg/types` aliases these (`type FieldType = types.FieldType`)
@@ -22,8 +21,8 @@
 use tidb_jemalloc as _;
 
 mod eval_type;
-pub mod parser_types_errors;
 pub mod field_type;
+pub mod parser_types_errors;
 
 #[cfg(test)]
 mod eval_type_tests;

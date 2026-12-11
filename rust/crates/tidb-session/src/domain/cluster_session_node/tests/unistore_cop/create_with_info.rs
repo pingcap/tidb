@@ -314,13 +314,15 @@ fn test_create_table_with_br() {
             }
         });
     let pre_split_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let _pre_split =
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/preSplitAndScatter", {
+    let _pre_split = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/preSplitAndScatter",
+        {
             let pre_split_count = pre_split_count.clone();
             move |_| {
                 pre_split_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
-        });
+        },
+    );
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(2174)).unwrap();
     rows(&mut session, "use test");
@@ -393,15 +395,27 @@ fn create_table_like_involves_its_source_shared_like_go() {
 #[test]
 fn create_table_pre_splits_and_scatters_once() {
     let scopes = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let _pre_split =
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/preSplitAndScatter", {
+    let _pre_split = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/preSplitAndScatter",
+        {
             let scopes = scopes.clone();
-            move |scope| scopes.lock().unwrap().push(scope.downcast_mut::<String>().expect("the scatter scope").clone())
-        });
+            move |scope| {
+                scopes.lock().unwrap().push(
+                    scope
+                        .downcast_mut::<String>()
+                        .expect("the scatter scope")
+                        .clone(),
+                )
+            }
+        },
+    );
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(2176)).unwrap();
     rows(&mut session, "use test");
     rows(&mut session, "set @@tidb_scatter_region = 'table'");
-    rows(&mut session, "create table pre_split_t (a int) shard_row_id_bits = 2 pre_split_regions = 2");
+    rows(
+        &mut session,
+        "create table pre_split_t (a int) shard_row_id_bits = 2 pre_split_regions = 2",
+    );
     assert_eq!(*scopes.lock().unwrap(), ["table"]);
 }

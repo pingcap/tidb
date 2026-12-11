@@ -37,18 +37,18 @@
 //!   this operator holds the handle COLUMNS, which is what the ported bodies
 //!   need, plus [`DataSource::handle_is_int`].
 
-use tidb_planner_property::stats_info::HistCollExt as _;
+use tidb_charset::Collation;
 #[cfg(test)]
 use tidb_datatype::Datum;
-use tidb_charset::Collation;
 use tidb_expr::column::Column;
+use tidb_expr::column_resolver::ColumnResolver;
 use tidb_expr::expr_util::normal_form::split_cnf_items;
 use tidb_expr::expression::{CorrelatedColumn, Expression};
-use tidb_expr::column_resolver::ColumnResolver;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{
     extract_columns_from_expressions, extract_cor_columns, parse_simple_expr, BuildOptions,
 };
+use tidb_planner_property::stats_info::HistCollExt as _;
 
 use crate::schema_producer;
 use crate::BaseLogicalPlan;
@@ -233,7 +233,6 @@ pub struct DataSource {
     pub used_hypo_tiflash_replica: bool,
 }
 
-
 /// The inputs `getTableScanPenalty` reads off the scan and the session.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TableScanPenaltyInput {
@@ -299,10 +298,9 @@ impl DataSource {
         &self,
         index_column: &tidb_model::IndexColumn,
     ) -> Option<&Column> {
-        let position = self
-            .columns
-            .iter()
-            .position(|column| tidb_mysql::lowercase_equal(column.read().name.original(), index_column.name.original()))?;
+        let position = self.columns.iter().position(|column| {
+            tidb_mysql::lowercase_equal(column.read().name.original(), index_column.name.original())
+        })?;
         self.base.base.schema()?.columns.get(position)
     }
 
@@ -314,9 +312,16 @@ impl DataSource {
         &self,
         index: &tidb_model::GoShared<tidb_model::IndexInfo>,
     ) -> Vec<Option<(Column, i64)>> {
-        let schema_columns = self.base.base.schema().map_or(&[][..], |schema| &schema.columns[..]);
-        let (full_cols, full_lens) =
-            tidb_planner_util::column::index_info_2_full_cols(&self.columns, schema_columns, &index.read());
+        let schema_columns = self
+            .base
+            .base
+            .schema()
+            .map_or(&[][..], |schema| &schema.columns[..]);
+        let (full_cols, full_lens) = tidb_planner_util::column::index_info_2_full_cols(
+            &self.columns,
+            schema_columns,
+            &index.read(),
+        );
         full_cols
             .into_iter()
             .zip(full_lens)
@@ -329,9 +334,11 @@ impl DataSource {
     /// grows in place.
     #[must_use]
     pub fn path_by_index_id(&self, id: i64) -> Option<&tidb_planner_util::path::AccessPath> {
-        self.all_possible_access_paths
-            .iter()
-            .find(|path| path.index.as_ref().is_some_and(|index| index.read().id == id))
+        self.all_possible_access_paths.iter().find(|path| {
+            path.index
+                .as_ref()
+                .is_some_and(|index| index.read().id == id)
+        })
     }
 
     /// Go `TableInfo.GetPartitionInfo().Definitions[i].ID`.
@@ -346,7 +353,10 @@ impl DataSource {
         self.partition_definitions(|definition| definition.name.original().to_owned())
     }
 
-    fn partition_definitions<U>(&self, map: impl FnMut(&tidb_model::PartitionDefinition) -> U) -> Vec<U> {
+    fn partition_definitions<U>(
+        &self,
+        map: impl FnMut(&tidb_model::PartitionDefinition) -> U,
+    ) -> Vec<U> {
         self.table_info
             .as_ref()
             .and_then(|info| info.read().get_partition_info())
@@ -356,7 +366,9 @@ impl DataSource {
 
     /// Sets the partition definitions' ids on a copy of `TableInfo` (fixtures).
     pub fn set_partition_definition_ids(&mut self, ids: Vec<i64>) {
-        self.update_partition_definitions(ids.len(), |definition, position| definition.id = ids[position]);
+        self.update_partition_definitions(ids.len(), |definition, position| {
+            definition.id = ids[position]
+        });
     }
 
     /// Sets the partition definitions' names on a copy of `TableInfo` (fixtures).
@@ -416,19 +428,25 @@ impl DataSource {
     /// The source table's Go `TableInfo.PKIsHandle`.
     #[must_use]
     pub fn pk_is_handle(&self) -> bool {
-        self.table_info.as_ref().is_some_and(|info| info.read().pk_is_handle)
+        self.table_info
+            .as_ref()
+            .is_some_and(|info| info.read().pk_is_handle)
     }
 
     /// The source table's Go `TableInfo.IsCommonHandle`.
     #[must_use]
     pub fn is_common_handle(&self) -> bool {
-        self.table_info.as_ref().is_some_and(|info| info.read().is_common_handle)
+        self.table_info
+            .as_ref()
+            .is_some_and(|info| info.read().is_common_handle)
     }
 
     /// The source table's Go `TableInfo.CommonHandleVersion`.
     #[must_use]
     pub fn common_handle_version(&self) -> u16 {
-        self.table_info.as_ref().map_or(0, |info| info.read().common_handle_version)
+        self.table_info
+            .as_ref()
+            .map_or(0, |info| info.read().common_handle_version)
     }
 
     /// Go `TableInfo.TempTableType != model.TempTableNone`.
@@ -458,7 +476,9 @@ impl DataSource {
     /// Whether Go `TableInfo.Affinity` is non-nil.
     #[must_use]
     pub fn has_affinity(&self) -> bool {
-        self.table_info.as_ref().is_some_and(|info| info.read().affinity.is_some())
+        self.table_info
+            .as_ref()
+            .is_some_and(|info| info.read().affinity.is_some())
     }
 
     /// Marks `TableInfo` temporary (GLOBAL unless already LOCAL), or not, on
@@ -499,7 +519,8 @@ impl DataSource {
     /// Gives `TableInfo` an `Affinity`, or clears it, on a copy.
     pub fn set_has_affinity(&mut self, value: bool) {
         self.update_table_info(|info| {
-            info.affinity = value.then(|| tidb_model::GoShared::new(tidb_model::TableAffinityInfo::default()));
+            info.affinity =
+                value.then(|| tidb_model::GoShared::new(tidb_model::TableAffinityInfo::default()));
         });
     }
 
@@ -541,7 +562,9 @@ impl DataSource {
             paths
                 .iter()
                 .map(|path| match path {
-                    PossibleAccessPath::Shared(position) => &self.all_possible_access_paths[*position],
+                    PossibleAccessPath::Shared(position) => {
+                        &self.all_possible_access_paths[*position]
+                    }
                     PossibleAccessPath::IndexMerge(path) => path,
                 })
                 .collect(),
@@ -630,7 +653,9 @@ impl DataSource {
     /// The TiKV table path (Go `IsTiKVTablePath`).
     #[must_use]
     pub fn tikv_table_path(&self) -> Option<&tidb_planner_util::path::AccessPath> {
-        self.all_possible_access_paths.iter().find(|path| path.is_tikv_table_path())
+        self.all_possible_access_paths
+            .iter()
+            .find(|path| path.is_tikv_table_path())
     }
 
     /// [`Self::path_by_index_id`], for updating the path in place.
@@ -638,9 +663,11 @@ impl DataSource {
         &mut self,
         id: i64,
     ) -> Option<&mut tidb_planner_util::path::AccessPath> {
-        self.all_possible_access_paths
-            .iter_mut()
-            .find(|path| path.index.as_ref().is_some_and(|index| index.read().id == id))
+        self.all_possible_access_paths.iter_mut().find(|path| {
+            path.index
+                .as_ref()
+                .is_some_and(|index| index.read().id == id)
+        })
     }
 
     /// Go plan building initializes full declared keys before pruning and
@@ -656,14 +683,13 @@ impl DataSource {
             // Go `buildDataSource` (`logical_plan_builder.go:5316`): only a
             // unique secondary index of more than one column whose first
             // column is a `tidb_shard()` generated column.
-            let is_uk_shard_index_path =
-                !path.is_table_path()
-                    && columns
-                        .first()
-                        .and_then(Option::as_ref)
-                        .is_some_and(|(column, _)| is_shard_column(column))
-                    && index.read().columns.len() > 1
-                    && index.read().unique;
+            let is_uk_shard_index_path = !path.is_table_path()
+                && columns
+                    .first()
+                    .and_then(Option::as_ref)
+                    .is_some_and(|(column, _)| is_shard_column(column))
+                && index.read().columns.len() > 1
+                && index.read().unique;
             self.contain_expr_prefix_uk |= is_uk_shard_index_path;
             let path = &mut self.all_possible_access_paths[position];
             path.full_idx_cols = Some(columns);
@@ -776,14 +802,19 @@ impl DataSource {
     /// after this estimate; `Selectivity` rebuilds that index's ranges from
     /// its full-length leading columns (Go master 781f73cb132).
     #[must_use]
-    pub fn derive_stats_filled_paths(&self) -> tidb_planner_cardinality::selectivity::FilledPaths<'_> {
+    pub fn derive_stats_filled_paths(
+        &self,
+    ) -> tidb_planner_cardinality::selectivity::FilledPaths<'_> {
         self.all_possible_access_paths
             .iter()
             .filter_map(|path| {
                 // Go `Selectivity` keys every path with an `Index` (`selectivity.go:145`).
                 let index = path.index.as_ref()?;
-                let idx_cols: &[(tidb_expr::column::Column, i64)] =
-                    if path.is_table_path() { &[] } else { &path.idx_cols };
+                let idx_cols: &[(tidb_expr::column::Column, i64)] = if path.is_table_path() {
+                    &[]
+                } else {
+                    &path.idx_cols
+                };
                 Some((
                     index.read().id,
                     tidb_planner_cardinality::selectivity::CachedPath {
@@ -826,13 +857,18 @@ impl DataSource {
         index: &tidb_model::GoShared<tidb_model::IndexInfo>,
         declared: &[(Column, i64)],
     ) -> Vec<(Column, i64)> {
-        if index.read().unique || index.read().primary || declared.len() != index.read().columns.len() {
+        if index.read().unique
+            || index.read().primary
+            || declared.len() != index.read().columns.len()
+        {
             return Vec::new();
         }
         if self.is_common_handle() {
             // Go master f994e8da277. An unresolved handle column (Go's nil
             // placeholder) leaves the columns shorter than their lengths.
-            if self.common_handle_cols.is_empty() || self.common_handle_lens.len() != self.common_handle_cols.len() {
+            if self.common_handle_cols.is_empty()
+                || self.common_handle_lens.len() != self.common_handle_cols.len()
+            {
                 return Vec::new();
             }
             // Global indexes (V1+) encode the partition ID between the index
@@ -853,7 +889,9 @@ impl DataSource {
             // twice in the physical key; appending only the missing ones
             // would misalign the ranges, so nothing is appended.
             if self.common_handle_cols.iter().any(|handle| {
-                declared.iter().any(|(column, _)| column.unique_id == handle.unique_id)
+                declared
+                    .iter()
+                    .any(|(column, _)| column.unique_id == handle.unique_id)
             }) {
                 return Vec::new();
             }
@@ -964,7 +1002,9 @@ impl DataSource {
 
     /// Sets `TableInfo.TiFlashReplica` on a copy.
     pub fn set_tiflash_replica(&mut self, replica: Option<tidb_model::TiFlashReplicaInfo>) {
-        self.update_table_info(|info| info.tiflash_replica = replica.map(tidb_model::GoShared::new));
+        self.update_table_info(|info| {
+            info.tiflash_replica = replica.map(tidb_model::GoShared::new)
+        });
     }
 
     /// Go `DataSource.GetPKIsHandleCol()` (`logical_datasource.go:599`) via
@@ -974,9 +1014,12 @@ impl DataSource {
     #[must_use]
     pub fn get_pk_is_handle_col<'a>(&self, self_schema: &'a Schema) -> Option<&'a Column> {
         let position = if self.pk_is_handle() {
-            self.columns
-                .iter()
-                .position(|column| column.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))?
+            self.columns.iter().position(|column| {
+                column
+                    .read()
+                    .field_type
+                    .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)
+            })?
         } else {
             self.columns
                 .iter()
@@ -1056,7 +1099,8 @@ impl DataSource {
         let Some(schema) = self.base.base.schema().cloned() else {
             return;
         };
-        let options = BuildOptions::new().with_input_schema_and_names(schema, self.partial_index_column_names());
+        let options = BuildOptions::new()
+            .with_input_schema_and_names(schema, self.partial_index_column_names());
         let mut removed_ids = std::collections::BTreeSet::new();
         let mut partial_index_used_hint = false;
         let mut has_partial_index = false;
@@ -1069,8 +1113,9 @@ impl DataSource {
                 continue;
             }
             has_partial_index = true;
-            let predicates = parse_simple_expr(resolver, &metadata.read().condition_expr_string, &options)
-                .map(|expression| split_cnf_items(&expression));
+            let predicates =
+                parse_simple_expr(resolver, &metadata.read().condition_expr_string, &options)
+                    .map(|expression| split_cnf_items(&expression));
             let Ok(predicates) = predicates else {
                 removed_ids.insert(metadata.read().id);
                 continue;
@@ -1083,7 +1128,8 @@ impl DataSource {
                 removed_ids.insert(metadata.read().id);
                 continue;
             }
-            path.not_null_predicate = matched_not_null_predicate(&predicates, &self.pushed_down_conds);
+            path.not_null_predicate =
+                matched_not_null_predicate(&predicates, &self.pushed_down_conds);
             if path.forced {
                 partial_index_used_hint = true;
             }
@@ -1091,9 +1137,13 @@ impl DataSource {
             // NOT NULL constraint now.
             if use_plan_cache
                 && path.not_null_predicate.is_none()
-                && !tidb_planner_core_partidx::always_meet_constraints(&predicates, &self.pushed_down_conds)
+                && !tidb_planner_core_partidx::always_meet_constraints(
+                    &predicates,
+                    &self.pushed_down_conds,
+                )
             {
-                path.noncacheable_reason = Some("IndexScan of partial index is uncacheable".to_owned());
+                path.noncacheable_reason =
+                    Some("IndexScan of partial index is uncacheable".to_owned());
             }
         }
         if !has_partial_index || (removed_ids.is_empty() && !partial_index_used_hint) {
@@ -1101,12 +1151,14 @@ impl DataSource {
         }
 
         self.possible_access_paths = None;
-        self.all_possible_access_paths.retain(|path| match path.index_info() {
-            Some(index) => {
-                !removed_ids.contains(&index.read().id) && (!partial_index_used_hint || path.forced)
-            }
-            None => !partial_index_used_hint,
-        });
+        self.all_possible_access_paths
+            .retain(|path| match path.index_info() {
+                Some(index) => {
+                    !removed_ids.contains(&index.read().id)
+                        && (!partial_index_used_hint || path.forced)
+                }
+                None => !partial_index_used_hint,
+            });
     }
 
     /// Go `partialIndexColumnNames`.
@@ -1137,7 +1189,8 @@ impl DataSource {
         let Some(schema) = self.base.base.schema().cloned() else {
             return Vec::new();
         };
-        let options = BuildOptions::new().with_input_schema_and_names(schema, self.partial_index_column_names());
+        let options = BuildOptions::new()
+            .with_input_schema_and_names(schema, self.partial_index_column_names());
         parse_simple_expr(resolver, &index.condition_expr_string, &options)
             .map(|expression| split_cnf_items(&expression))
             .unwrap_or_default()
@@ -1154,7 +1207,10 @@ impl DataSource {
             return false;
         };
         let affected = affected.read();
-        if index.find_column_by_name(affected.name.lowercase()).is_some() {
+        if index
+            .find_column_by_name(affected.name.lowercase())
+            .is_some()
+        {
             return false;
         }
         let Some(table) = self.table_info.as_ref() else {
@@ -1169,22 +1225,27 @@ impl DataSource {
         };
         // Bind the definition only if a query filter tests this column for
         // nullness.
-        if !self
-            .pushed_down_conds
-            .iter()
-            .any(|filter| not_null_index_column(filter).is_some_and(|column| column.id == column_id))
-        {
+        if !self.pushed_down_conds.iter().any(|filter| {
+            not_null_index_column(filter).is_some_and(|column| column.id == column_id)
+        }) {
             return false;
         }
         let resolver = tidb_expr::column_resolver::ContextResolver(&tidb_exprctx::NoColumns);
-        matched_not_null_predicate(&self.partial_index_conds(&resolver, index), &self.pushed_down_conds).is_some()
+        matched_not_null_predicate(
+            &self.partial_index_conds(&resolver, index),
+            &self.pushed_down_conds,
+        )
+        .is_some()
     }
 
     /// Go `NotNullIndexSchema`: the ordinary index reader's output when the
     /// only column the index does not cover is used solely by the index's
     /// `IS NOT NULL` predicate; `None` keeps the lookup.
     #[must_use]
-    pub fn not_null_index_schema(&self, path: &tidb_planner_util::path::AccessPath) -> Option<Schema> {
+    pub fn not_null_index_schema(
+        &self,
+        path: &tidb_planner_util::path::AccessPath,
+    ) -> Option<Schema> {
         let predicate = path.not_null_predicate.as_ref()?;
         let parent = self.partial_index_parent_schema.as_ref()?;
         let requiring_full_len = self.cols_requiring_full_len.as_ref()?;
@@ -1203,9 +1264,17 @@ impl DataSource {
         }
         let column = not_null_index_column(predicate)?;
         let schema = self.base.base.schema()?;
-        let position = schema.columns.iter().position(|output| output.unique_id == column.unique_id)?;
-        if parent.columns.iter().any(|output| output.unique_id == column.unique_id)
-            || requiring_full_len.iter().any(|output| output.unique_id == column.unique_id)
+        let position = schema
+            .columns
+            .iter()
+            .position(|output| output.unique_id == column.unique_id)?;
+        if parent
+            .columns
+            .iter()
+            .any(|output| output.unique_id == column.unique_id)
+            || requiring_full_len
+                .iter()
+                .any(|output| output.unique_id == column.unique_id)
         {
             return None;
         }
@@ -1214,7 +1283,8 @@ impl DataSource {
             return None;
         }
         for condition in &self.all_conds {
-            if !predicate.equal(condition) && !index_covers_condition(self, index, condition, true) {
+            if !predicate.equal(condition) && !index_covers_condition(self, index, condition, true)
+            {
                 return None;
             }
         }
@@ -1355,7 +1425,9 @@ impl DataSource {
                             forced.id, EXTRA_HANDLE_ID,
                             "a forced column is the table's or its row id"
                         );
-                        tidb_model::GoShared::new(tidb_model::ColumnInfo::new_extra_handle_col_info())
+                        tidb_model::GoShared::new(
+                            tidb_model::ColumnInfo::new_extra_handle_col_info(),
+                        )
                     });
                 self.columns.push(info);
                 schema.columns.push(forced);
@@ -1425,7 +1497,12 @@ impl DataSource {
         if !self.pk_is_handle() {
             return;
         }
-        if let Some(position) = self.columns.iter().position(|column| column.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)) {
+        if let Some(position) = self.columns.iter().position(|column| {
+            column
+                .read()
+                .field_type
+                .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)
+        }) {
             if let Some(column) = self_schema.columns.get(position) {
                 self_schema.pk_or_uk.push(vec![column.clone()]);
             }
@@ -1441,10 +1518,7 @@ impl DataSource {
 /// count. Production datasource derivation uses the shared Selectivity path;
 /// this narrow helper is retained only for the range-estimator regression tests.
 #[cfg(test)]
-fn is_null_condition_selectivity(
-    condition: &Expression,
-    stats: &StatsInfo,
-) -> Option<f64> {
+fn is_null_condition_selectivity(condition: &Expression, stats: &StatsInfo) -> Option<f64> {
     is_null_condition_selectivity_with_options(
         condition,
         stats,
@@ -1643,10 +1717,16 @@ impl crate::DataSource {
         }
         for position in 0..self.all_possible_access_paths.len() {
             let path = &self.all_possible_access_paths[position];
-            let Some(index) = path.index_info().filter(|index| !index.read().mv_index).cloned() else {
+            let Some(index) = path
+                .index_info()
+                .filter(|index| !index.read().mv_index)
+                .cloned()
+            else {
                 continue;
             };
-            if !path.partial_index_paths.is_empty() || !path.partial_alternative_index_paths.is_empty() {
+            if !path.partial_index_paths.is_empty()
+                || !path.partial_alternative_index_paths.is_empty()
+            {
                 continue;
             }
             let single_scan = index_path_is_single_scan(self, &index, opt_prefix_index_single_scan);
@@ -1716,7 +1796,9 @@ pub fn index_covers_condition(
                 index_covers_condition(ds, index, argument, opt_prefix_index_single_scan)
             })
         }
-        Expression::Constant(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => true,
+        Expression::Constant(_)
+        | Expression::CorrelatedColumn(_)
+        | Expression::ScalarSubQuery(_) => true,
     }
 }
 
@@ -1749,7 +1831,10 @@ fn not_null_index_column(predicate: &Expression) -> Option<&Column> {
 
 /// Go `matchedNotNullPredicate`: the filter an index's single `col IS NOT
 /// NULL` condition also guarantees.
-fn matched_not_null_predicate(index_conds: &[Expression], filters: &[Expression]) -> Option<Expression> {
+fn matched_not_null_predicate(
+    index_conds: &[Expression],
+    filters: &[Expression],
+) -> Option<Expression> {
     let [index_cond] = index_conds else {
         return None;
     };
@@ -1776,7 +1861,11 @@ fn index_covers_column(
     let Some(column) = ds.columns.get(position) else {
         return false;
     };
-    if (ds.pk_is_handle() && column.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
+    if (ds.pk_is_handle()
+        && column
+            .read()
+            .field_type
+            .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
         || column.read().id == tidb_model::column::EXTRA_HANDLE_ID
         || column.read().id == tidb_model::column::EXTRA_PHYS_TBL_ID
     {
@@ -1796,15 +1885,22 @@ fn index_covers_column(
     // Go `isIndexColsCoveringCol` matches by `EqualByExprAndID`: another
     // expression index's hidden column with the same expression is covered
     // too.
-    if source_index.read().columns.iter_deref().any(|index_column| {
-        let index_column = index_column.read();
-        full_length(index_column.length)
-            && (tidb_mysql::lowercase_equal(index_column.name.original(), column.read().name.original())
-                || schema_column.is_some_and(|schema_column| {
+    if source_index
+        .read()
+        .columns
+        .iter_deref()
+        .any(|index_column| {
+            let index_column = index_column.read();
+            full_length(index_column.length)
+                && (tidb_mysql::lowercase_equal(
+                    index_column.name.original(),
+                    column.read().name.original(),
+                ) || schema_column.is_some_and(|schema_column| {
                     ds.schema_column_for_index_column(&index_column)
                         .is_some_and(|indexed| schema_column.equal_by_expr_and_id_column(indexed))
                 }))
-    }) {
+        })
+    {
         return true;
     }
     let covered_by_handle = schema_column.is_some_and(|column| {
@@ -1825,10 +1921,10 @@ fn index_covers_column(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_planner_cardinality::derive_stats::StatsInfoScale;
     use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::scalar_function::ScalarFunction;
+    use tidb_planner_cardinality::derive_stats::StatsInfoScale;
     use tidb_stats::histogram::{Bucket, Histogram};
 
     fn call(name: &str, arguments: Vec<Expression>) -> Expression {
@@ -1837,7 +1933,8 @@ mod tests {
             name,
             FieldType::new(FieldTypeCode::LongLong),
             arguments,
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     fn profile(row_count: f64, null_count: i64) -> StatsInfo {
@@ -1845,8 +1942,13 @@ mod tests {
         // range estimate for such a histogram runs through the same
         // OutOfRangeRowCount heuristic master applies to
         // `not(isnull(col))`'s [MinNotNull, MaxValue] range.
-        let hist_coll =
-            tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, row_count as i64, 0, [(1, tidb_stats::column::Column {
+        let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(
+            false,
+            row_count as i64,
+            0,
+            [(
+                1,
+                tidb_stats::column::Column {
                     histogram: Histogram {
                         id: 1,
                         ndv: 900,
@@ -1860,14 +1962,18 @@ mod tests {
                             ndv: 900,
                             lower_bound: Datum::Int(1),
                             upper_bound: Datum::Int(1000),
-                        }].into(),
+                        }]
+                        .into(),
                         ..Default::default()
                     },
                     top_n: None,
                     cmsketch: None,
                     stats_version: 2,
                     ..Default::default()
-                })], []);
+                },
+            )],
+            [],
+        );
         StatsInfo::new(row_count, std::iter::empty()).with_hist_coll(hist_coll)
     }
 
@@ -1958,16 +2064,17 @@ mod tests {
         )
         .unwrap();
         let expected = (estimate.est / hist_coll.realtime_count as f64).clamp(0.0, 1.0);
-        let wrong_count_estimate = tidb_planner_cardinality::row_count_estimator::get_column_row_count(
-            column_stats,
-            &ranges,
-            Collation::Binary,
-            scaled_stats.row_count() as i64,
-            hist_coll.modify_count,
-            false,
-            &tidb_planner_cardinality::row_count_estimator::EstimatorOptions::default(),
-        )
-        .unwrap();
+        let wrong_count_estimate =
+            tidb_planner_cardinality::row_count_estimator::get_column_row_count(
+                column_stats,
+                &ranges,
+                Collation::Binary,
+                scaled_stats.row_count() as i64,
+                hist_coll.modify_count,
+                false,
+                &tidb_planner_cardinality::row_count_estimator::EstimatorOptions::default(),
+            )
+            .unwrap();
         let wrong_count = (wrong_count_estimate.est / scaled_stats.row_count()).clamp(0.0, 1.0);
 
         assert!((actual - expected).abs() < 1e-9, "{actual} vs {expected}");

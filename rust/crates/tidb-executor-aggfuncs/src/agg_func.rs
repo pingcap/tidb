@@ -142,7 +142,8 @@ pub trait AggFunc: Send + Sync {
 }
 
 /// Go `AggPartialResultMapper`: each group key's partial results.
-pub type AggPartialResultMapper = tidb_hack::MemAwareMap<tidb_goruntime::GoString, Vec<PartialResult>>;
+pub type AggPartialResultMapper =
+    tidb_hack::MemAwareMap<tidb_goruntime::GoString, Vec<PartialResult>>;
 
 /// Go `NewAggPartialResultMapper`.
 #[must_use]
@@ -175,10 +176,12 @@ impl BaseAggFunc {
             return None;
         };
         match column.ret_type.as_ref()?.code() {
-            FieldTypeCode::Tiny | FieldTypeCode::Short | FieldTypeCode::Int24
-            | FieldTypeCode::Long | FieldTypeCode::LongLong | FieldTypeCode::Year => {
-                usize::try_from(column.index).ok()
-            }
+            FieldTypeCode::Tiny
+            | FieldTypeCode::Short
+            | FieldTypeCode::Int24
+            | FieldTypeCode::Long
+            | FieldTypeCode::LongLong
+            | FieldTypeCode::Year => usize::try_from(column.index).ok(),
             _ => None,
         }
     }
@@ -233,8 +236,8 @@ pub(crate) fn deserialize_partial_result_common(
     let mut spill_helper = DeserializeHelper::new(src.column_ref(ordinal), rows);
     let partial_results = (0..rows)
         .map(|_| {
-            let (pr, mem_delta) =
-                deserialize_func_impl(&mut spill_helper).expect("Fail to deserialize partial result");
+            let (pr, mem_delta) = deserialize_func_impl(&mut spill_helper)
+                .expect("Fail to deserialize partial result");
             total_mem_delta += mem_delta;
             pr
         })
@@ -254,7 +257,10 @@ pub(crate) fn deserialize_typed_partial_results<T: Any + Send>(
         return (Vec::new(), 0);
     }
     let column = src.column_ref(ordinal);
-    let Some(cells) = column.try_borrow_stable().and_then(|column| column.try_variable_cells()) else {
+    let Some(cells) = column
+        .try_borrow_stable()
+        .and_then(|column| column.try_variable_cells())
+    else {
         return deserialize_partial_result_common(src, ordinal, |helper| {
             Some((Box::new(helper.read_row(&decode)?), row_charge))
         });
@@ -284,9 +290,18 @@ pub(crate) fn append_rounded_decimal(
 }
 
 /// Go `expr.GetType(ctx)` of an aggregate argument.
-pub(crate) fn get_type(expr: &tidb_expr::expression::Expression, ctx: &dyn Columns) -> Result<tidb_datatype::FieldType, ExecError> {
+pub(crate) fn get_type(
+    expr: &tidb_expr::expression::Expression,
+    ctx: &dyn Columns,
+) -> Result<tidb_datatype::FieldType, ExecError> {
     match expr {
-        tidb_expr::expression::Expression::Constant(c) => c.get_type(ctx).map(std::borrow::Cow::into_owned).map_err(ExecError::Eval),
-        other => other.static_type().cloned().ok_or_else(|| ExecError::internal("an aggregate argument has no type")),
+        tidb_expr::expression::Expression::Constant(c) => c
+            .get_type(ctx)
+            .map(std::borrow::Cow::into_owned)
+            .map_err(ExecError::Eval),
+        other => other
+            .static_type()
+            .cloned()
+            .ok_or_else(|| ExecError::internal("an aggregate argument has no type")),
     }
 }

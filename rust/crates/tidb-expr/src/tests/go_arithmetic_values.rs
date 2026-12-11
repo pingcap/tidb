@@ -583,19 +583,18 @@ fn hybrid_arithmetic_uses_go_typed_numeric_arguments() {
                 let right = column(1, integer.clone());
                 let output =
                     crate::builtin_arithmetic::infer_arithmetic_type(op, &left, &right).unwrap();
-                let expr = match crate::new_function::new_function(
-                    &Strict,
-                    op,
-                    output,
-                    vec![left, right],
-                ) {
-                    Ok(expr) => expr,
-                    Err(error) => {
-                        mismatches.push(format!("{name}/{rhs}/{op}/{vectorized}: build {error:?}"));
-                        continue;
-                    }
-                };
-                let mut input = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[field, integer], 1);
+                let expr =
+                    match crate::new_function::new_function(&Strict, op, output, vec![left, right])
+                    {
+                        Ok(expr) => expr,
+                        Err(error) => {
+                            mismatches
+                                .push(format!("{name}/{rhs}/{op}/{vectorized}: build {error:?}"));
+                            continue;
+                        }
+                    };
+                let mut input =
+                    tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[field, integer], 1);
                 input.append_datum(0, &value);
                 input.append_datum(1, &right_value);
                 let result = if vectorized {
@@ -678,9 +677,12 @@ fn hybrid_arithmetic_preserves_null_and_selection_order() {
                     op,
                     output,
                     vec![left, right],
-                ).unwrap();
-                let mut input =
-                    tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[field.clone(), field.clone()], 2);
+                )
+                .unwrap();
+                let mut input = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(
+                    &[field.clone(), field.clone()],
+                    2,
+                );
                 input.append_null(0);
                 input.append_datum(1, &datum(u64::MAX));
                 if selected {
@@ -767,9 +769,12 @@ fn temporal_json_arithmetic_uses_go_numeric_casts() {
                         op,
                         output,
                         vec![left, right],
-                    ).unwrap();
-                    let mut input =
-                        tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[field.clone(), integer], 1);
+                    )
+                    .unwrap();
+                    let mut input = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(
+                        &[field.clone(), integer],
+                        1,
+                    );
                     input.append_datum(0, &value);
                     input.append_int64(1, if name == "json_int" { 1 } else { 2 });
                     let result = if vectorized {
@@ -1265,16 +1270,25 @@ fn strict_scalar_decimal_precision_probes_preserve_runtime_evaluation() {
                             literal(Datum::Real(1.25), FieldType::new(C::Double)),
                             literal(Datum::Real(0.0), FieldType::new(C::Double)),
                         ],
-                    ).unwrap().into_scalar_function().unwrap(),
+                    )
+                    .unwrap()
+                    .into_scalar_function()
+                    .unwrap(),
                     "string_expr" => crate::new_function::new_function_base(
                         &crate::NoColumns,
                         "concat",
                         FieldType::new(C::VarString),
                         vec![
-                            literal(Datum::new_string_datum("2tail"), FieldType::new(C::VarString)),
+                            literal(
+                                Datum::new_string_datum("2tail"),
+                                FieldType::new(C::VarString),
+                            ),
                             literal(Datum::new_string_datum(""), FieldType::new(C::VarString)),
                         ],
-                    ).unwrap().into_scalar_function().unwrap(),
+                    )
+                    .unwrap()
+                    .into_scalar_function()
+                    .unwrap(),
                     "datetime_expr" => {
                         let (field, value) = temporal_json_arithmetic_fixture("datetime6");
                         crate::new_function::new_function_base(
@@ -1282,7 +1296,10 @@ fn strict_scalar_decimal_precision_probes_preserve_runtime_evaluation() {
                             "ifnull",
                             field.clone(),
                             vec![literal(value, field.clone()), literal(Datum::Null, field)],
-                        ).unwrap().into_scalar_function().unwrap()
+                        )
+                        .unwrap()
+                        .into_scalar_function()
+                        .unwrap()
                     }
                     _ => {
                         let text = match name {
@@ -1290,10 +1307,10 @@ fn strict_scalar_decimal_precision_probes_preserve_runtime_evaluation() {
                             "json_string" => r#""2tail""#,
                             _ => "9007199254740993",
                         };
-                        crate::builtin_cast::cast_function_for_test(literal(
-                                Datum::new_string_datum(text),
-                                FieldType::new(C::VarString),
-                            ), FieldType::new(C::Json).with_added_flags(FieldTypeFlags::PARSE_TO_JSON))
+                        crate::builtin_cast::cast_function_for_test(
+                            literal(Datum::new_string_datum(text), FieldType::new(C::VarString)),
+                            FieldType::new(C::Json).with_added_flags(FieldTypeFlags::PARSE_TO_JSON),
+                        )
                     }
                 };
                 let integer = FieldType::new(C::LongLong);
@@ -1424,7 +1441,10 @@ fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
                     let cast = |index| {
                         let mut column = crate::column::Column::new(index + 1, string.clone());
                         column.index = index;
-                        Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(Expression::Column(column), FieldType::new(C::Json).with_added_flags(FieldTypeFlags::PARSE_TO_JSON)))
+                        Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(
+                            Expression::Column(column),
+                            FieldType::new(C::Json).with_added_flags(FieldTypeFlags::PARSE_TO_JSON),
+                        ))
                     };
                     let expression = crate::new_function::new_function_base(
                         &context,
@@ -1434,8 +1454,10 @@ fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
                     )
                     .unwrap();
                     assert!(context.0.borrow().is_empty());
-                    let mut input =
-                        tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[string.clone(), string], 2);
+                    let mut input = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(
+                        &[string.clone(), string],
+                        2,
+                    );
                     input.append_datum(0, &Datum::new_string_datum(r#""2tail""#));
                     input.append_datum(1, &Datum::new_string_datum(r#""3tail""#));
                     input.append_datum(
@@ -1546,7 +1568,11 @@ fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
                     if parse {
                         json.add_flags(FieldTypeFlags::PARSE_TO_JSON);
                     }
-                    let cast = Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(Expression::Column(column), json));
+                    let cast =
+                        Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(
+                            Expression::Column(column),
+                            json,
+                        ));
                     let right = Expression::Constant(crate::constant::Constant::new(
                         Datum::Int(2),
                         FieldType::new(C::LongLong),
@@ -1603,8 +1629,8 @@ fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
 #[test]
 fn json_cast_source_signatures_preserve_binary_types_in_both_modes() {
     use crate::scalar_function::{try_eval_numeric_batch, ScalarFunction};
+    use tidb_charset::Collation;
     use tidb_datatype::{BinaryJSON, BinaryJSONValue, BinaryLiteral, MysqlEnum, MysqlSet};
-use tidb_charset::Collation;
     let cases = [
         ("int", 9, "-1"),
         ("uint", 10, "18446744073709551615"),
@@ -1712,12 +1738,11 @@ use tidb_charset::Collation;
                 for selected in [false, true] {
                     let mut column = crate::column::Column::new(1, field.clone());
                     column.index = 0;
-                    let mut expression = Expression::ScalarFunction(
-                        crate::builtin_cast::cast_function_for_test(
+                    let mut expression =
+                        Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(
                             Expression::Column(column),
                             FieldType::new(C::Json),
-                        ),
-                    );
+                        ));
                     if !parse_document {
                         crate::expr_util::disable_parse_json_flag_4_expr(&mut expression);
                     }
@@ -1773,7 +1798,10 @@ use tidb_charset::Collation;
     let vector = FieldType::new(C::VectorFloat32);
     let mut column = crate::column::Column::new(1, vector.clone());
     column.index = 0;
-    let expression = Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(Expression::Column(column), FieldType::new(C::Json)));
+    let expression = Expression::ScalarFunction(crate::builtin_cast::cast_function_for_test(
+        Expression::Column(column),
+        FieldType::new(C::Json),
+    ));
     let mut input = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[vector], 1);
     input.append_null(0);
     let result = expression.eval(&crate::NoColumns, input.get_row(0));

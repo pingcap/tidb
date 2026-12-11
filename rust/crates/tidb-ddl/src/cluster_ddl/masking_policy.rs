@@ -140,7 +140,9 @@ fn query_masking_policies_from_sys_table(
     condition: &str,
     args: &[SqlArg<'_>],
 ) -> Result<Vec<MaskingPolicyInfo>, MysqlError> {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockMissingMaskingPolicySysTable").is_some() {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockMissingMaskingPolicySysTable")
+        .is_some()
+    {
         return Err(MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
                 .gen_with_stack_by_args(&["mysql".into(), "tidb_masking_policy".into()]),
@@ -188,9 +190,11 @@ pub(super) fn get_masking_policy_by_table_column_from_sys_table(
     table_id: i64,
     column_id: i64,
 ) -> Result<Option<MaskingPolicyInfo>, MysqlError> {
-    Ok(get_masking_policies_by_table_column_from_sys_table(txn, table_id, column_id)?
-        .into_iter()
-        .next())
+    Ok(
+        get_masking_policies_by_table_column_from_sys_table(txn, table_id, column_id)?
+            .into_iter()
+            .next(),
+    )
 }
 
 /// Go `getMaskingPoliciesByTableColumnFromSysTable`.
@@ -333,7 +337,12 @@ fn insert_masking_policy_into_sys_table(
             SqlArg::from(policy.created_by.as_str()),
         ],
     )?;
-    let rows = execute(txn, "SELECT LAST_INSERT_ID()", "last-insert-id-masking-policy", &[])?;
+    let rows = execute(
+        txn,
+        "SELECT LAST_INSERT_ID()",
+        "last-insert-id-masking-policy",
+        &[],
+    )?;
     if rows.len() != 1 {
         return Err(MysqlError::unknown(format!(
             "unexpected last insert id row count: {}",
@@ -381,7 +390,10 @@ fn update_masking_policy_in_sys_table(
 }
 
 /// Go `deleteMaskingPolicyFromSysTable`.
-fn delete_masking_policy_from_sys_table(txn: &JobTxn<'_>, policy_id: i64) -> Result<(), MysqlError> {
+fn delete_masking_policy_from_sys_table(
+    txn: &JobTxn<'_>,
+    policy_id: i64,
+) -> Result<(), MysqlError> {
     // Go: the internal SQL can flush earlier step writes; any later error
     // discards the whole step.
     execute(
@@ -464,10 +476,12 @@ pub(super) fn restore_masking_policies_for_recovered_table(
             .map_err(DdlPlanError::plain_refusal)?;
         let Some(column) = table.find_column_by_id(policy.column_id) else {
             return Err(DdlPlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS.gen_with_stack_by_args(&[
-                    policy.column_name.original().into(),
-                    table.name.original().into(),
-                ]),
+                tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS.gen_with_stack_by_args(
+                    &[
+                        policy.column_name.original().into(),
+                        table.name.original().into(),
+                    ],
+                ),
             ));
         };
         policy.db_name = db.name.clone();
@@ -1012,7 +1026,10 @@ pub(super) fn on_alter_masking_policy(
             new_policy.restrict_ops = altered.restrict_ops;
         }
     }
-    if !matches!(args.alter_action, Action::ENABLE | Action::DISABLE | Action::RESTRICT_ON) {
+    if !matches!(
+        args.alter_action,
+        Action::ENABLE | Action::DISABLE | Action::RESTRICT_ON
+    ) {
         // A rename can finish after the submitter validated this
         // expression. Bind its column reference to the current name before
         // validating again.
@@ -1074,7 +1091,10 @@ pub(super) fn on_drop_masking_policy(
 /// names differ, replace them and return true: the caller writes nothing,
 /// the step commits the new dependency and the scheduler delivers the job
 /// again once DDL involving the new names finishes.
-fn reschedule_masking_policy_job_for_target(job: &mut tidb_model::Job, policy: &MaskingPolicyInfo) -> bool {
+fn reschedule_masking_policy_job_for_target(
+    job: &mut tidb_model::Job,
+    policy: &MaskingPolicyInfo,
+) -> bool {
     let mut involving = job.get_involving_schema_info().snapshot();
     for index in 0..involving.len() {
         let info = &involving[index];
@@ -1097,8 +1117,14 @@ fn reschedule_masking_policy_job_for_target(job: &mut tidb_model::Job, policy: &
                 tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
                 tidb_log::Field::new("oldDB", tidb_log::Value::Str(old_db)),
                 tidb_log::Field::new("oldTable", tidb_log::Value::Str(old_table)),
-                tidb_log::Field::new("newDB", tidb_log::Value::Str(policy.db_name.lowercase().to_owned())),
-                tidb_log::Field::new("newTable", tidb_log::Value::Str(policy.table_name.lowercase().to_owned())),
+                tidb_log::Field::new(
+                    "newDB",
+                    tidb_log::Value::Str(policy.db_name.lowercase().to_owned()),
+                ),
+                tidb_log::Field::new(
+                    "newTable",
+                    tidb_log::Value::Str(policy.table_name.lowercase().to_owned()),
+                ),
             ],
         );
         return true;
@@ -1164,16 +1190,23 @@ fn build_rebound_masking_policy_query(
             create.expr = expr;
         }
         tidb_ast::DdlStmt::AlterTable(alter) => {
-            let [tidb_ast::AlterTableAction::MaskingPolicy(action)] = alter.actions.as_mut_slice() else {
+            let [tidb_ast::AlterTableAction::MaskingPolicy(action)] = alter.actions.as_mut_slice()
+            else {
                 return Err(unexpected());
             };
             alter.name = table;
             match &mut **action {
-                tidb_ast::AlterMaskingPolicyAction::Add { column, expr: spec_expr, .. } => {
+                tidb_ast::AlterMaskingPolicyAction::Add {
+                    column,
+                    expr: spec_expr,
+                    ..
+                } => {
                     *column = policy.column_name.original().to_owned();
                     *spec_expr = expr;
                 }
-                tidb_ast::AlterMaskingPolicyAction::ModifyExpression { expr: spec_expr, .. } => {
+                tidb_ast::AlterMaskingPolicyAction::ModifyExpression {
+                    expr: spec_expr, ..
+                } => {
                     *spec_expr = expr;
                 }
                 _ => {}
@@ -1191,14 +1224,21 @@ mod tests {
     struct EmptySnapshot;
 
     impl tidb_infoschema::cluster_catalog::MetaSnapshot for EmptySnapshot {
-        fn get(&mut self, _key: &[u8]) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+        fn get(
+            &mut self,
+            _key: &[u8],
+        ) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError>
+        {
             Ok(None)
         }
 
         fn scan_prefix(
             &mut self,
             _prefix: &[u8],
-        ) -> Result<tidb_infoschema::cluster_catalog::MetaPairs, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+        ) -> Result<
+            tidb_infoschema::cluster_catalog::MetaPairs,
+            tidb_infoschema::cluster_catalog::ClusterCatalogError,
+        > {
             Ok(Vec::new())
         }
     }
@@ -1218,7 +1258,10 @@ mod tests {
             ("modify_column", |txn| {
                 sync_masking_policy_for_modified_column(
                     txn,
-                    &TableInfo { id: 1, ..TableInfo::default() },
+                    &TableInfo {
+                        id: 1,
+                        ..TableInfo::default()
+                    },
                     &ColumnInfo::default(),
                     &ColumnInfo::default(),
                 )
@@ -1234,7 +1277,11 @@ mod tests {
             }),
         ];
         for (name, helper) in helpers {
-            for mode in [crate::StartMode::Normal, crate::StartMode::Bootstrap, crate::StartMode::Upgrade] {
+            for mode in [
+                crate::StartMode::Normal,
+                crate::StartMode::Bootstrap,
+                crate::StartMode::Upgrade,
+            ] {
                 let mut snapshot = EmptySnapshot;
                 let txn = JobTxn::new(&mut snapshot, 1, crate::job_txn::unused_step_session(mode));
                 let error = helper(&txn).expect_err(name).to_string();
@@ -1255,7 +1302,10 @@ mod tests {
             "MASK_FULL(`a`)"
         );
         assert_eq!(
-            normalize_masking_policy_expr_column_names("case when t.c = 'x' then c else mask_null(c) end").unwrap(),
+            normalize_masking_policy_expr_column_names(
+                "case when t.c = 'x' then c else mask_null(c) end"
+            )
+            .unwrap(),
             "CASE WHEN `c`=_UTF8MB4'x' THEN `c` ELSE MASK_NULL(`c`) END"
         );
         let policy = MaskingPolicyInfo {
@@ -1296,16 +1346,16 @@ mod tests {
         };
         let mut job = tidb_model::Job::default();
         job.involving_schema_info = GoSharedSlice::from_vec(vec![
-                tidb_model::InvolvingSchemaInfo {
-                    database: "src".into(),
-                    table: "t".into(),
-                    ..Default::default()
-                },
-                tidb_model::InvolvingSchemaInfo {
-                    policy: "p".into(),
-                    ..Default::default()
-                },
-            ]);
+            tidb_model::InvolvingSchemaInfo {
+                database: "src".into(),
+                table: "t".into(),
+                ..Default::default()
+            },
+            tidb_model::InvolvingSchemaInfo {
+                policy: "p".into(),
+                ..Default::default()
+            },
+        ]);
         assert!(reschedule_masking_policy_job_for_target(&mut job, &policy));
         let involving = job.involving_schema_info.snapshot();
         assert_eq!(involving[0].database, "dst");
@@ -1322,10 +1372,17 @@ mod tests {
         let (old, new) = (CiString::new("c"), CiString::new("c_new"));
         for (expr, rewritten) in [
             ("default(c)", "DEFAULT(`c_new`)"),
-            ("concat(default(c), '-', c)", "CONCAT(DEFAULT(`c_new`), _UTF8MB4'-', `c_new`)"),
+            (
+                "concat(default(c), '-', c)",
+                "CONCAT(DEFAULT(`c_new`), _UTF8MB4'-', `c_new`)",
+            ),
             ("default(other)", "DEFAULT(`other`)"),
         ] {
-            assert_eq!(rewrite_masking_policy_expr_column_name(expr, &old, &new).unwrap(), rewritten, "{expr}");
+            assert_eq!(
+                rewrite_masking_policy_expr_column_name(expr, &old, &new).unwrap(),
+                rewritten,
+                "{expr}"
+            );
         }
     }
 }

@@ -19,11 +19,11 @@
 use crate::builtin::ColumnsBuildContext;
 use crate::column::Column;
 use crate::constant::Constant;
-use crate::expression::Expression;
-use tidb_datatype::{Datum, FieldType};
 use crate::convert_charset::{build_from_binary_function, build_to_binary_function};
+use crate::expression::Expression;
 use tidb_charset::Collation;
 use tidb_datatype::FieldTypeCode as C;
+use tidb_datatype::{Datum, FieldType};
 use tidb_proto::tipb::ScalarFuncSig;
 
 const NOT_NULL: u64 = 1;
@@ -39,18 +39,43 @@ fn field_type(code: C, flen: i64, flags: u64, charset: &str, collation: &str) ->
 }
 
 fn column(code: C, flen: i64, flags: u64, charset: &str, collation: &str) -> Expression {
-    Expression::Column(Column::new(1, field_type(code, flen, flags, charset, collation)))
+    Expression::Column(Column::new(
+        1,
+        field_type(code, flen, flags, charset, collation),
+    ))
 }
 
 fn string_constant(bytes: &[u8], charset: &str, collation: Collation) -> Expression {
-    let ft = field_type(C::VarString, bytes.len() as i64, 0, charset, collation.name());
-    Expression::Constant(Constant::new(Datum::new_collation_string_datum(bytes.to_vec(), collation), ft))
+    let ft = field_type(
+        C::VarString,
+        bytes.len() as i64,
+        0,
+        charset,
+        collation.name(),
+    );
+    Expression::Constant(Constant::new(
+        Datum::new_collation_string_datum(bytes.to_vec(), collation),
+        ft,
+    ))
 }
 
 /// name, signature, then the return type's code, flen, decimal, flags,
 /// charset and collation, then the function's charset, collation,
 /// coercibility and repertoire.
-type Pin = (&'static str, ScalarFuncSig, C, i64, i64, u64, &'static str, &'static str, &'static str, &'static str, i32, i32);
+type Pin = (
+    &'static str,
+    ScalarFuncSig,
+    C,
+    i64,
+    i64,
+    u64,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    i32,
+    i32,
+);
 
 #[track_caller]
 fn assert_function(case: &str, built: &Expression, want: Pin) {
@@ -77,7 +102,12 @@ fn assert_function(case: &str, built: &Expression, want: Pin) {
 }
 
 #[track_caller]
-fn assert_constant(case: &str, built: &Expression, bytes: &[u8], want: (C, i64, i64, u64, &str, &str)) {
+fn assert_constant(
+    case: &str,
+    built: &Expression,
+    bytes: &[u8],
+    want: (C, i64, i64, u64, &str, &str),
+) {
     let Expression::Constant(constant) = built else {
         panic!("{case}: the constant argument folds");
     };
@@ -89,7 +119,14 @@ fn assert_constant(case: &str, built: &Expression, bytes: &[u8], want: (C, i64, 
     };
     assert_eq!(value, bytes, "{case}");
     assert_eq!(
-        (rt.code(), rt.flen(), rt.decimal(), rt.raw_flags(), rt.charset_name(), rt.collation_name()),
+        (
+            rt.code(),
+            rt.flen(),
+            rt.decimal(),
+            rt.raw_flags(),
+            rt.charset_name(),
+            rt.collation_name()
+        ),
         want,
         "{case}"
     );
@@ -128,18 +165,27 @@ fn build_to_binary_function_matches_go() {
     );
     assert_function(
         "utf8mb4 blob",
-        &build_to_binary_function(&ctx, column(C::Blob, 65_535, 0, "utf8mb4", "utf8mb4_general_ci")),
+        &build_to_binary_function(
+            &ctx,
+            column(C::Blob, 65_535, 0, "utf8mb4", "utf8mb4_general_ci"),
+        ),
         to(65_535, 0),
     );
     // `default: return nil, fmt.Errorf("unexpected argTp")` hands the
     // argument back.
     let int_column = column(C::LongLong, 20, BINARY, "binary", "binary");
-    assert!(matches!(build_to_binary_function(&ctx, int_column), Expression::Column(_)));
+    assert!(matches!(
+        build_to_binary_function(&ctx, int_column),
+        Expression::Column(_)
+    ));
     // `FoldConstant` runs on the new node: the GBK bytes of the two
     // characters, typed by the function (the argument's UTF-8 flen).
     assert_constant(
         "gbk constant",
-        &build_to_binary_function(&ctx, string_constant("一二".as_bytes(), "gbk", Collation::GbkChineseCi)),
+        &build_to_binary_function(
+            &ctx,
+            string_constant("一二".as_bytes(), "gbk", Collation::GbkChineseCi),
+        ),
         b"\xd2\xbb\xb6\xfe",
         (C::VarString, 6, -1, NOT_NULL, "binary", "binary"),
     );
@@ -203,7 +249,14 @@ fn build_from_binary_function_matches_go() {
             false,
         ),
         b"ab",
-        (C::VarString, 2, -1, NOT_NULL, "utf8mb4", "utf8mb4_general_ci"),
+        (
+            C::VarString,
+            2,
+            -1,
+            NOT_NULL,
+            "utf8mb4",
+            "utf8mb4_general_ci",
+        ),
     );
     // Bytes the target charset cannot decode are an error, so the fold
     // leaves the function in place.
@@ -234,7 +287,20 @@ fn new_function_routes_the_binary_wrappers_to_their_builders() {
     assert_function(
         "to_binary",
         &built,
-        ("to_binary", ScalarFuncSig::ToBinary, C::VarString, 20, -1, 0, "binary", "binary", "utf8mb4", "utf8mb4_bin", 4, 3),
+        (
+            "to_binary",
+            ScalarFuncSig::ToBinary,
+            C::VarString,
+            20,
+            -1,
+            0,
+            "binary",
+            "binary",
+            "utf8mb4",
+            "utf8mb4_bin",
+            4,
+            3,
+        ),
     );
     let built = crate::new_function::new_function(
         &crate::NoColumns,
@@ -246,6 +312,19 @@ fn new_function_routes_the_binary_wrappers_to_their_builders() {
     assert_function(
         "from_binary",
         &built,
-        ("from_binary", ScalarFuncSig::FromBinary, C::Varchar, 20, -1, 0, "gbk", "gbk_bin", "utf8mb4", "utf8mb4_bin", 4, 3),
+        (
+            "from_binary",
+            ScalarFuncSig::FromBinary,
+            C::Varchar,
+            20,
+            -1,
+            0,
+            "gbk",
+            "gbk_bin",
+            "utf8mb4",
+            "utf8mb4_bin",
+            4,
+            3,
+        ),
     );
 }

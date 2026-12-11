@@ -21,8 +21,8 @@
 //! SQL spelling alone cannot identify the owner of an unqualified column.
 //! Other statement collectors still use the AST and remain a parity boundary.
 
-use tidb_privilege::PrivilegeTypeExt;
 use tidb_ast::{DmlStmt, Stmt};
+use tidb_privilege::PrivilegeTypeExt;
 
 use tidb_mysql::PrivilegeType;
 
@@ -135,7 +135,6 @@ pub fn split_path<'a>(path: &'a [String], current_db: &'a str) -> Option<(String
     }
 }
 
-
 /// Go's `visitInfo` for one statement, in the order its builder appends it.
 ///
 /// An empty list means the statement demands no TABLE-scope privilege here:
@@ -182,7 +181,10 @@ pub fn required_table_privileges(
             // Go `buildSelectInto` appends FILE after planning the query.
             if matches!(&**query, tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_some())
             {
-                requests.push(TablePrivilegeRequest::specific(tidb_mysql::FilePriv, "FILE"));
+                requests.push(TablePrivilegeRequest::specific(
+                    tidb_mysql::FilePriv,
+                    "FILE",
+                ));
             }
         }
         Stmt::Dml(dml) => match &**dml {
@@ -239,7 +241,10 @@ pub fn required_table_privileges(
                         .split_once("://")
                         .is_none_or(|(scheme, _)| scheme.is_empty() || scheme == "file");
                     if local {
-                        requests.push(TablePrivilegeRequest::specific(tidb_mysql::FilePriv, "FILE"));
+                        requests.push(TablePrivilegeRequest::specific(
+                            tidb_mysql::FilePriv,
+                            "FILE",
+                        ));
                     }
                 }
             }
@@ -321,7 +326,10 @@ pub fn request_of_visit(
         alternatives.retain(|privilege| *privilege != tidb_mysql::DeletePriv);
         alternatives.insert(0, tidb_mysql::DeletePriv);
     }
-    let primary = alternatives.first().copied().unwrap_or(tidb_mysql::SelectPriv);
+    let primary = alternatives
+        .first()
+        .copied()
+        .unwrap_or(tidb_mysql::SelectPriv);
     let mut request = TablePrivilegeRequest::new(&visit.database, &visit.table, primary);
     request.alter_writable = visit.alter_writable;
     request.also_granted_by = alternatives.into_iter().skip(1).collect();
@@ -450,7 +458,14 @@ fn check_table_lock(
     let visits: Vec<(&str, &str, PrivilegeType, bool)> = requests
         .iter()
         .filter(|request| request.dynamic_privileges.is_empty())
-        .map(|request| (request.database.as_str(), request.table.as_str(), request.privilege, request.alter_writable))
+        .map(|request| {
+            (
+                request.database.as_str(),
+                request.table.as_str(),
+                request.privilege,
+                request.alter_writable,
+            )
+        })
         .collect();
     tidb_lock::check_visits(&tidb_lock::Checker::new(locked_tables, catalog), &visits)
 }

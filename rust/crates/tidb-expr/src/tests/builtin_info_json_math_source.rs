@@ -17,17 +17,19 @@
 //! intent from the Go source it exercises.
 
 use super::{chunk_e, e, eval_builtin_func};
+use crate::column_resolver::rewrite_expr;
 use crate::constant::{Constant, ParamMarker};
 use crate::expression::Expression;
 use crate::like::like_match_with_collation;
 use crate::regexp::{regexp_like, regexp_match};
 use crate::result_type::builtin_return_type;
-use crate::column_resolver::rewrite_expr;
 use crate::scalar_function::ScalarFunction;
 use crate::{Columns, Datum, EvalError, MysqlRng, NoColumns};
 use tidb_ast::{CiString, QueryStmt, SelectField, Stmt};
-use tidb_datatype::{compare_binary_json, FieldType, FieldTypeCode, FieldTypeFlags, MySqlDuration, Time, TimeType};
 use tidb_charset::Collation;
+use tidb_datatype::{
+    compare_binary_json, FieldType, FieldTypeCode, FieldTypeFlags, MySqlDuration, Time, TimeType,
+};
 use tidb_mysql::runtime_versions;
 use tidb_printer::get_tidb_info;
 
@@ -98,7 +100,10 @@ fn eval_as(name: &str, args: Vec<Datum>, ret_type: FieldType, ctx: &impl Columns
         name,
         ret_type,
         args.into_iter().map(const_arg).collect(),
-    ).unwrap().into_scalar_function().unwrap()
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap()
     .eval(ctx, tidb_chunk::row::Row::empty())
     .expect("source row must evaluate")
 }
@@ -157,7 +162,11 @@ impl Columns for InfoColumns {
     ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
         crate::test_identity::TestSession {
             current_user: self.current_user.clone(),
-            roles: self.roles.iter().map(|(user, host)| ((*user).to_owned(), (*host).to_owned())).collect(),
+            roles: self
+                .roles
+                .iter()
+                .map(|(user, host)| ((*user).to_owned(), (*host).to_owned()))
+                .collect(),
             connection_id: self.connection_id.unwrap_or(0),
             prev_affected_rows: self.row_count.unwrap_or(0),
             prev_last_insert_id: self.last_insert_id.unwrap_or(0),
@@ -175,11 +184,13 @@ impl Columns for InfoColumns {
     fn tidb_info(&self) -> String {
         self.tidb_info.clone().unwrap_or_else(get_tidb_info)
     }
-
 }
 
 fn eval_info(name: &str, result_type: FieldType, ctx: &dyn Columns) -> Datum {
-    crate::new_function::new_function_base(&crate::NoColumns, name, result_type, vec![]).unwrap().into_scalar_function().unwrap()
+    crate::new_function::new_function_base(&crate::NoColumns, name, result_type, vec![])
+        .unwrap()
+        .into_scalar_function()
+        .unwrap()
         .eval(ctx, tidb_chunk::row::Row::empty())
         .expect("session information builtin must evaluate")
 }
@@ -200,12 +211,17 @@ fn current_user() {
         Datum::new_string_datum(b"root@localhost".to_vec())
     );
     // Go `builtinCurrentUserSig.evalString` of a session with no user.
-    let error = crate::new_function::new_function_base(&crate::NoColumns, "current_user", text_ft(), vec![])
-        .unwrap()
-        .into_scalar_function()
-        .unwrap()
-        .eval(&InfoColumns::default(), tidb_chunk::row::Row::empty())
-        .unwrap_err();
+    let error = crate::new_function::new_function_base(
+        &crate::NoColumns,
+        "current_user",
+        text_ft(),
+        vec![],
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap()
+    .eval(&InfoColumns::default(), tidb_chunk::row::Row::empty())
+    .unwrap_err();
     assert!(
         matches!(error, crate::EvalError::Raw(ref message) if message == "Missing session variable when eval builtin"),
         "{error:?}"
@@ -217,7 +233,10 @@ fn current_user() {
 fn current_role() {
     for (roles, expected) in [
         (vec![], "NONE"),
-        (vec![("r_2", "localhost"), ("r_1", "%")], "`r_1`@`%`,`r_2`@`localhost`"),
+        (
+            vec![("r_2", "localhost"), ("r_1", "%")],
+            "`r_1`@`%`,`r_2`@`localhost`",
+        ),
     ] {
         let ctx = InfoColumns {
             roles,
@@ -387,8 +406,14 @@ fn format_bytes() {
         (Datum::Null, Datum::Null),
         (Datum::Real(0.0), Datum::new_string_datum("0 bytes")),
         (Datum::Real(2048.0), Datum::new_string_datum("2.00 KiB")),
-        (Datum::Real(75_295_729.0), Datum::new_string_datum("71.81 MiB")),
-        (Datum::Real(5_287_242_702.0), Datum::new_string_datum("4.92 GiB")),
+        (
+            Datum::Real(75_295_729.0),
+            Datum::new_string_datum("71.81 MiB"),
+        ),
+        (
+            Datum::Real(5_287_242_702.0),
+            Datum::new_string_datum("4.92 GiB"),
+        ),
         (
             Datum::Real(5_039_757_204_245.0),
             Datum::new_string_datum("4.58 TiB"),
@@ -428,8 +453,14 @@ fn format_nano_time() {
         (Datum::Null, Datum::Null),
         (Datum::Real(0.0), Datum::new_string_datum("0 ns")),
         (Datum::Real(2000.0), Datum::new_string_datum("2.00 us")),
-        (Datum::Real(898_787_877.0), Datum::new_string_datum("898.79 ms")),
-        (Datum::Real(9_999_999_991.0), Datum::new_string_datum("10.00 s")),
+        (
+            Datum::Real(898_787_877.0),
+            Datum::new_string_datum("898.79 ms"),
+        ),
+        (
+            Datum::Real(9_999_999_991.0),
+            Datum::new_string_datum("10.00 s"),
+        ),
         (
             Datum::Real(898_787_877_424.0),
             Datum::new_string_datum("14.98 min"),
@@ -446,7 +477,10 @@ fn format_nano_time() {
             Datum::Real(4_827_524_825_702_572_425_242_552.0),
             Datum::new_string_datum("5.59e+10 d"),
         ),
-        (Datum::Real(-9_999_999_991.0), Datum::new_string_datum("-10.00 s")),
+        (
+            Datum::Real(-9_999_999_991.0),
+            Datum::new_string_datum("-10.00 s"),
+        ),
     ] {
         assert_eq!(
             eval_builtin_func("FORMAT_NANO_TIME", &[arg.clone()], &ctx)
@@ -1134,7 +1168,12 @@ fn json_array_append() {
         &[json_s("asdf"), json_s("$"), Datum::Null]
     )
     .is_err());
-    assert!(eval_builtin_func("JSON_ARRAY_APPEND", &[json_s(r#"{"a": 1}"#), json_s("$.d")], &NoColumns).is_none());
+    assert!(eval_builtin_func(
+        "JSON_ARRAY_APPEND",
+        &[json_s(r#"{"a": 1}"#), json_s("$.d")],
+        &NoColumns
+    )
+    .is_none());
     assert!(json_call(
         "JSON_ARRAY_APPEND",
         &[json_s(r#"{"a": 1}"#), json_s("$.*"), Datum::Null],
@@ -1267,7 +1306,12 @@ fn json_array_insert() {
         &[json_s(r#"{"a": 1}"#), json_s("$.a"), Datum::Null],
     )
     .is_err());
-    assert!(eval_builtin_func("JSON_ARRAY_INSERT", &[json_s("{}"), json_s("$.d")], &NoColumns).is_none());
+    assert!(eval_builtin_func(
+        "JSON_ARRAY_INSERT",
+        &[json_s("{}"), json_s("$.d")],
+        &NoColumns
+    )
+    .is_none());
 }
 
 /// Go `pkg/expression/builtin_json_test.go:1176 TestJSONValid`.
@@ -1472,10 +1516,21 @@ fn json_schema_valid() {
 #[test]
 fn json_schema_valid_cache() {
     let args = vec![const_arg(json_s("{}")), const_arg(json_s("{}"))];
-    let function = crate::new_function::new_function_base(&crate::NoColumns, "json_schema_valid", int_ft(), args).unwrap().into_scalar_function().unwrap();
+    let function = crate::new_function::new_function_base(
+        &crate::NoColumns,
+        "json_schema_valid",
+        int_ft(),
+        args,
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     let empty = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[], 1);
     // Get the function and eval once, ensuring it is cached
-    assert_eq!(function.eval(&NoColumns, empty.get_row(0)).unwrap(), Datum::Int(1));
+    assert_eq!(
+        function.eval(&NoColumns, empty.get_row(0)).unwrap(),
+        Datum::Int(1)
+    );
 
     // Disable the cache function
     let _disabled = tidb_failpoint::enable_for_test(
@@ -1483,7 +1538,10 @@ fn json_schema_valid_cache() {
         "return(true)",
     );
     // This eval should use the cache and not call the function.
-    assert_eq!(function.eval(&NoColumns, empty.get_row(0)).unwrap(), Datum::Int(1));
+    assert_eq!(
+        function.eval(&NoColumns, empty.get_row(0)).unwrap(),
+        Datum::Int(1)
+    );
 
     // Now get a new cache by getting the function again.
     let cloned = function.clone();
@@ -1525,7 +1583,10 @@ fn json_schema_valid_cache_replaces_context_only_schema() {
         "json_schema_valid",
         int_ft(),
         vec![Expression::Constant(schema), const_arg(json_s("[]"))],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     let row = tidb_chunk::row::Row::empty();
     assert_eq!(
         function
@@ -1602,7 +1663,10 @@ fn json_modify_path_cache_replaces_context_only_paths() {
             Expression::Constant(path),
             const_arg(Datum::Int(1)),
         ],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     let row = tidb_chunk::row::Row::empty();
     json_eq(
         &function
@@ -1708,10 +1772,7 @@ fn regexp() {
     ] {
         if is_err {
             assert!(
-                matches!(
-                    regexp_match(input, pattern),
-                    Err(EvalError::Conversion(_))
-                ),
+                matches!(regexp_match(input, pattern), Err(EvalError::Conversion(_))),
                 "pattern {pattern:?}"
             );
             continue;
@@ -2035,7 +2096,10 @@ fn pow() {
     assert_eq!(
         math_call(
             "POW",
-            &[Datum::new_string_datum("test"), Datum::new_string_datum("test")]
+            &[
+                Datum::new_string_datum("test"),
+                Datum::new_string_datum("test")
+            ]
         )
         .unwrap(),
         Datum::Real(1.0)

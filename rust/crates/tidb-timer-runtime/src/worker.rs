@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select_biased, tick};
+use crossbeam_channel::{bounded, select_biased, tick, Receiver, Sender, TrySendError};
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 
@@ -678,18 +678,13 @@ pub fn build_event_update(
 
 /// Re-exported so callers can build the response channel Go sizes at
 /// `workerRespChanCap`.
-pub fn new_worker_resp_channel() -> (
-    Sender<TriggerEventResponse>,
-    Receiver<TriggerEventResponse>,
-) {
+pub fn new_worker_resp_channel() -> (Sender<TriggerEventResponse>, Receiver<TriggerEventResponse>) {
     bounded(WORKER_RESP_CHAN_CAP)
 }
 
 /// The zero-capacity response channel the upstream worker tests use.
-pub fn new_rendezvous_resp_channel() -> (
-    Sender<TriggerEventResponse>,
-    Receiver<TriggerEventResponse>,
-) {
+pub fn new_rendezvous_resp_channel(
+) -> (Sender<TriggerEventResponse>, Receiver<TriggerEventResponse>) {
     bounded(0)
 }
 

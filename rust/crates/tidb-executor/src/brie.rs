@@ -677,7 +677,9 @@ static BRIE_NODE: std::sync::RwLock<Option<Arc<dyn BrieNode>>> = std::sync::RwLo
 
 /// Installs the node BRIE tasks run on.
 pub fn set_brie_node(node: Option<Arc<dyn BrieNode>>) {
-    *BRIE_NODE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = node;
+    *BRIE_NODE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = node;
 }
 
 fn brie_node() -> Result<Arc<dyn BrieNode>, String> {
@@ -685,7 +687,9 @@ fn brie_node() -> Result<Arc<dyn BrieNode>, String> {
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
-        .ok_or_else(|| "BACKUP and RESTORE need a TiKV store, and this instance has none".to_owned())
+        .ok_or_else(|| {
+            "BACKUP and RESTORE need a TiKV store, and this instance has none".to_owned()
+        })
 }
 
 fn glue_err(e: String) -> tidb_br::errors::Error {
@@ -784,7 +788,10 @@ fn map_brie_err(
     err: String,
     brie_err: Option<&tidb_terror::TerrorError>,
 ) -> (DriverError, String) {
-    if killer.handle_signal().is_some_and(|e| tidb_exeerrors::ERR_QUERY_INTERRUPTED.equal(Some(&e))) {
+    if killer
+        .handle_signal()
+        .is_some_and(|e| tidb_exeerrors::ERR_QUERY_INTERRUPTED.equal(Some(&e)))
+    {
         let e = tidb_exeerrors::ERR_QUERY_INTERRUPTED.gen_with_stack_by_args(&[]);
         let message = e.to_string();
         return (DriverError::from(e), message);
@@ -833,12 +840,18 @@ pub fn brie_next(
     let bq = &*GLOBAL_BRIE_QUEUE;
     bq.clear_task();
     let now = || chrono::Local::now().timestamp();
-    let BRIEExec { mut backup_cfg, mut restore_cfg, mut info } = exec;
+    let BRIEExec {
+        mut backup_cfg,
+        mut restore_cfg,
+        mut info,
+    } = exec;
     let kind = info.kind;
     info.conn_id = conn_id;
     info.queue_time = Some(now());
     let (task_ctx, task_id) = bq.register_task(ctx, info);
-    let info = bq.query_task(task_id).expect("the task was just registered");
+    let info = bq
+        .query_task(task_id)
+        .expect("the task was just registered");
     // Go `defer bq.cancelTask(taskID)`.
     struct CancelOnDrop(u64);
     impl Drop for CancelOnDrop {
@@ -857,9 +870,14 @@ pub fn brie_next(
     {
         let (task_ctx, killer) = (task_ctx.clone(), Arc::clone(&killer));
         std::thread::spawn(move || {
-            cancel_brie_on_kill(&task_ctx, &killer, &crossbeam_channel::tick(Duration::from_secs(3)), || {
-                GLOBAL_BRIE_QUEUE.cancel_task(task_id);
-            });
+            cancel_brie_on_kill(
+                &task_ctx,
+                &killer,
+                &crossbeam_channel::tick(Duration::from_secs(3)),
+                || {
+                    GLOBAL_BRIE_QUEUE.cancel_task(task_id);
+                },
+            );
         });
     }
     let progress = match bq.acquire_task(&task_ctx, task_id) {
@@ -879,22 +897,36 @@ pub fn brie_next(
         }
     }
     let _release = ReleaseOnDrop;
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/beforeRunBRIETask", &mut ());
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/executor/beforeRunBRIETask",
+        &mut (),
+    );
     info.lock().unwrap().exec_time = Some(now());
     let result = match brie_node() {
         Err(err) => Err(err),
         Ok(node) => {
-            let glue = TidbGlue { node, progress, info: Arc::clone(&info) };
+            let glue = TidbGlue {
+                node,
+                progress,
+                info: Arc::clone(&info),
+            };
             match kind {
                 BrieKind::Backup => {
                     let cfg = backup_cfg.as_mut().expect("a BACKUP has its configuration");
-                    tidb_br::task::backup::run_backup(&task_ctx, &glue, "Backup", cfg).map_err(|e| e.to_string())
+                    tidb_br::task::backup::run_backup(&task_ctx, &glue, "Backup", cfg)
+                        .map_err(|e| e.to_string())
                 }
                 BrieKind::Restore => {
-                    let cfg = restore_cfg.as_mut().expect("a RESTORE has its configuration");
-                    tidb_br::task::restore::run_restore(&task_ctx, &glue, "Restore", cfg).map_err(|e| e.to_string())
+                    let cfg = restore_cfg
+                        .as_mut()
+                        .expect("a RESTORE has its configuration");
+                    tidb_br::task::restore::run_restore(&task_ctx, &glue, "Restore", cfg)
+                        .map_err(|e| e.to_string())
                 }
-                _ => Err(format!("unsupported BRIE statement kind: {}", kind_name(kind))),
+                _ => Err(format!(
+                    "unsupported BRIE statement kind: {}",
+                    kind_name(kind)
+                )),
             }
         }
     };
@@ -923,7 +955,10 @@ pub fn brie_next(
     }
     row.push(queue_time);
     row.push(exec_time);
-    Ok(StmtOutput::Rows { columns: backup_restore_columns(kind), rows: vec![row] })
+    Ok(StmtOutput::Rows {
+        columns: backup_restore_columns(kind),
+        rows: vec![row],
+    })
 }
 
 /// Go `ast.BRIEKind.String`.

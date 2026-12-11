@@ -45,9 +45,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use tidb_pd_client::EtcdClient;
 use tidb_domain::global_sysvars::GlobalSysvars;
-
+use tidb_pd_client::EtcdClient;
 
 /// Go `session.SetGlobalSysVar` over the domain: an assignment is validated
 /// against [`PendingSysvarChange::table`], then committed.
@@ -454,14 +453,22 @@ impl SysvarReloader {
         // Go `LoadSysVarCacheLoop`: each rebuild reads the table through the
         // domain's system sessions (`rebuildSysVarCache` -> `fetchTableValues`),
         // the first one before the loop starts, its failure the caller's.
-        live.set_restricted_sql_executor(Arc::new(SysvarPoolExecutor(Arc::downgrade(&session_pool))));
-        live.rebuild_sys_var_cache().map_err(|error| SysvarReloadError::Load(error.to_string()))?;
+        live.set_restricted_sql_executor(Arc::new(SysvarPoolExecutor(Arc::downgrade(
+            &session_pool,
+        ))));
+        live.rebuild_sys_var_cache()
+            .map_err(|error| SysvarReloadError::Load(error.to_string()))?;
         // Go serializes the read and publication with sysVarCache.rebuildLock.
         // No pre-read image is passed from the reload loop into rebuild.
         let _ = publication_fence;
-        Self::spawn_with_reload(interval, Box::new(move || {
-            live.rebuild_sys_var_cache().map(|()| true).map_err(|error| error.to_string())
-        }))
+        Self::spawn_with_reload(
+            interval,
+            Box::new(move || {
+                live.rebuild_sys_var_cache()
+                    .map(|()| true)
+                    .map_err(|error| error.to_string())
+            }),
+        )
     }
 
     /// Starts the reload thread with an injectable read step; production
@@ -472,11 +479,14 @@ impl SysvarReloader {
         publication_fence: SysvarPublicationFence,
         mut read: SysvarReloadRead,
     ) -> Result<Self, SysvarReloadError> {
-        Self::spawn_with_reload(interval, Box::new(move || {
-            let observed_epoch = publication_fence.observed_epoch();
-            let fresh = GlobalSysvars::from_cluster_rows(read()?);
-            Ok(publication_fence.publish_reload_if_current(observed_epoch, &live, &fresh))
-        }))
+        Self::spawn_with_reload(
+            interval,
+            Box::new(move || {
+                let observed_epoch = publication_fence.observed_epoch();
+                let fresh = GlobalSysvars::from_cluster_rows(read()?);
+                Ok(publication_fence.publish_reload_if_current(observed_epoch, &live, &fresh))
+            }),
+        )
     }
 
     /// Go `LoadSysVarCacheLoop`: each tick asks the cache to rebuild itself.
@@ -513,8 +523,10 @@ impl SysvarReloader {
                     }
                     // Go: integration tests with several stores in one
                     // process skip the rebuild.
-                    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/skipLoadSysVarCacheLoop")
-                        .is_some_and(|value| value.bool())
+                    if tidb_failpoint::eval(
+                        "github.com/pingcap/tidb/pkg/domain/skipLoadSysVarCacheLoop",
+                    )
+                    .is_some_and(|value| value.bool())
                     {
                         continue;
                     }

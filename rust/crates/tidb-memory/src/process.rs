@@ -5,28 +5,39 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering, Ordering::Seq
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+use super::{parse_soft_limit_text, parse_work_mode_text, MemArbitrator, MemStats};
 #[cfg(target_os = "linux")]
 use std::fs;
-use super::{parse_soft_limit_text, parse_work_mode_text, MemArbitrator, MemStats};
 
 /// Process-wide `tidb_server_memory_limit` value.
 pub static SERVER_MEMORY_LIMIT: AtomicU64 = AtomicU64::new(0);
 
 /// Go `memory.ServerMemoryLimitOriginText`: the normalized text the last
 /// `tidb_server_memory_limit` `SetGlobal` stored, which its `GetGlobal` reads.
-static SERVER_MEMORY_LIMIT_ORIGIN_TEXT: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+static SERVER_MEMORY_LIMIT_ORIGIN_TEXT: std::sync::RwLock<String> =
+    std::sync::RwLock::new(String::new());
 /// Go `globalArbitrator.workMode.originText` (init `ArbitratorModeDisable`).
-static MEM_ARBITRATOR_WORK_MODE_TEXT: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+static MEM_ARBITRATOR_WORK_MODE_TEXT: std::sync::RwLock<String> =
+    std::sync::RwLock::new(String::new());
 /// Go `globalArbitrator.softLimit.originText` (init `ArbitratorSoftLimitModDisableName`).
-static MEM_ARBITRATOR_SOFT_LIMIT_TEXT: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+static MEM_ARBITRATOR_SOFT_LIMIT_TEXT: std::sync::RwLock<String> =
+    std::sync::RwLock::new(String::new());
 
 fn read_text(text: &std::sync::RwLock<String>, initial: &str) -> String {
-    let text = text.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if text.is_empty() { initial.to_owned() } else { text.clone() }
+    let text = text
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if text.is_empty() {
+        initial.to_owned()
+    } else {
+        text.clone()
+    }
 }
 
 fn store_text(text: &std::sync::RwLock<String>, value: &str) {
-    *text.write().unwrap_or_else(std::sync::PoisonError::into_inner) = value.to_owned();
+    *text
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = value.to_owned();
 }
 
 /// Go `memory.ServerMemoryLimitOriginText.Load()` (initially `"0"`).
@@ -351,7 +362,11 @@ pub fn parse_server_memory_limit(text: &str) -> Result<u64, String> {
     };
     // Go `parseMemoryLimit`'s deferred floor: a positive limit below
     // 512MB is raised to it; zero stays zero, Go's unlimited server.
-    Ok(if parsed == 0 { 0 } else { parsed.max(512 << 20) })
+    Ok(if parsed == 0 {
+        0
+    } else {
+        parsed.max(512 << 20)
+    })
 }
 
 /// One live-heap sample from the running allocator:
@@ -405,9 +420,15 @@ fn cached_process_memory_usage(force: bool) -> Option<u64> {
 pub fn read_mem_stats() -> MemStats {
     let mut stats = sample_mem_stats(false);
     // Go: `&runtime.MemStats{HeapInuse: memStats.HeapInuse + injectedSize}`.
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/util/memory/ReadMemStats", |value| {
-        stats = MemStats { heap_inuse: stats.heap_inuse + value.int(), ..MemStats::default() };
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/util/memory/ReadMemStats",
+        |value| {
+            stats = MemStats {
+                heap_inuse: stats.heap_inuse + value.int(),
+                ..MemStats::default()
+            };
+        },
+    );
     stats
 }
 
@@ -540,10 +561,16 @@ mod tests {
     /// every other field zero.
     #[test]
     fn read_mem_stats_failpoint_adds_to_the_heap_in_use() {
-        let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/memory/ReadMemStats", "return(536870912)");
+        let _guard = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/util/memory/ReadMemStats",
+            "return(536870912)",
+        );
         let stats = read_mem_stats();
         assert!(stats.heap_inuse >= 536_870_912, "{stats:?}");
-        assert_eq!((stats.heap_alloc, stats.total_free, stats.mem_off_heap), (0, 0, 0));
+        assert_eq!(
+            (stats.heap_alloc, stats.total_free, stats.mem_off_heap),
+            (0, 0, 0)
+        );
     }
 
     /// The 100-ms runtime sampler must not spawn a command to read its RSS,
@@ -569,7 +596,10 @@ mod tests {
             );
             return;
         }
-        let name = std::thread::current().name().expect("named test thread").to_owned();
+        let name = std::thread::current()
+            .name()
+            .expect("named test thread")
+            .to_owned();
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &name, "--nocapture"])
             .env(CHILD, "1")
@@ -583,7 +613,10 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         // A name that selects nothing also exits successfully.
-        assert!(stdout.contains("1 passed; 0 failed"), "the child ran no test: {stdout}");
+        assert!(
+            stdout.contains("1 passed; 0 failed"),
+            "the child ran no test: {stdout}"
+        );
     }
 
     #[test]

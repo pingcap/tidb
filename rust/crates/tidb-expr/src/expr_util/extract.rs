@@ -523,7 +523,8 @@ pub fn join_key_collation_compatible(eq: &ScalarFunction, col: &Column) -> bool 
     let Some(tp) = col.ret_type.as_ref() else {
         return true;
     };
-    if !tidb_datatype::new_collation_enabled() || tp.eval_type() != tidb_datatype::EvalType::String {
+    if !tidb_datatype::new_collation_enabled() || tp.eval_type() != tidb_datatype::EvalType::String
+    {
         return true;
     }
     let (_, comparison_collation) = eq.collation.charset_and_collation();

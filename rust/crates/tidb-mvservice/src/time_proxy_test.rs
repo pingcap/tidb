@@ -23,8 +23,8 @@ use tidb_timer::go_time::{GoTime, SECOND};
 
 use crate::test_helpers_test::{eventually, serial, TEST_EVENTUALLY_TICK, TEST_EVENTUALLY_WAIT};
 use crate::time_proxy::{
-    install_mock_time_module_for_test, mvs_after, mvs_now, mvs_since, mvs_sleep, mvs_unix, mvs_unix_milli, mvs_until,
-    uninstall_mock_time_module_for_test, MockTimeModule, MvsTimer,
+    install_mock_time_module_for_test, mvs_after, mvs_now, mvs_since, mvs_sleep, mvs_unix,
+    mvs_unix_milli, mvs_until, uninstall_mock_time_module_for_test, MockTimeModule, MvsTimer,
 };
 
 /// Go `time.Date(2026, 2, 10, h, m, s, 0, time.UTC)`.
@@ -34,7 +34,8 @@ fn date(epoch_seconds: i64) -> GoTime {
 
 /// Go `waitValueNoTime` / `waitSignalNoTime`.
 fn wait_value_no_time<T>(ch: &Receiver<T>) -> T {
-    ch.recv_timeout(TEST_EVENTUALLY_WAIT).expect("value not received before timeout")
+    ch.recv_timeout(TEST_EVENTUALLY_WAIT)
+        .expect("value not received before timeout")
 }
 
 fn not_ready<T>(ch: &Receiver<T>, message: &str) {
@@ -88,7 +89,11 @@ fn test_time_proxy_mock_module_after_and_sleep() {
         let _ = done_tx.send(());
     });
     // "Sleep must register its waiter before virtual time advances."
-    eventually(|| module.after_waiters_len() == 1, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    eventually(
+        || module.after_waiters_len() == 1,
+        TEST_EVENTUALLY_WAIT,
+        TEST_EVENTUALLY_TICK,
+    );
 
     module.advance(3 * SECOND);
     not_ready(&done, "sleep should still be blocked before due");
@@ -132,12 +137,21 @@ fn test_time_proxy_fallback_when_module_not_installed() {
 
     let now = GoTime::now();
     let got = mvs_now();
-    assert!(got.sub(&now).abs() < 100 * 1_000_000, "mvs_now falls back to the real clock");
+    assert!(
+        got.sub(&now).abs() < 100 * 1_000_000,
+        "mvs_now falls back to the real clock"
+    );
 
     let ch = mvs_after(10 * 1_000_000);
-    assert!(ch.recv_timeout(Duration::from_secs(1)).is_ok(), "expected mvsAfter fallback to real timer");
+    assert!(
+        ch.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "expected mvsAfter fallback to real timer"
+    );
 
     let timer = MvsTimer::new(10 * 1_000_000);
-    assert!(timer.c().recv_timeout(Duration::from_secs(1)).is_ok(), "expected mvsNewTimer fallback to real timer");
+    assert!(
+        timer.c().recv_timeout(Duration::from_secs(1)).is_ok(),
+        "expected mvsNewTimer fallback to real timer"
+    );
     timer.stop();
 }

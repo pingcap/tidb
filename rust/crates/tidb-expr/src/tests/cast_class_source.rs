@@ -68,7 +68,11 @@ fn build_cast_function_matches_go_for_every_target_and_argument() {
             _ => {}
         }
         let (target, mode, label) = (cells[1], cells[2], cells[3]);
-        let arg = argument(0, label.chars().next().expect("label"), letters[label].clone());
+        let arg = argument(
+            0,
+            label.chars().next().expect("label"),
+            letters[label].clone(),
+        );
         let given = format!("{arg:?}");
         let built = build_cast_function_with_check(
             &ColumnsBuildContext(&MockContext),
@@ -86,7 +90,11 @@ fn build_cast_function_matches_go_for_every_target_and_argument() {
             Ok(Expression::ScalarFunction(f)) => {
                 let arg = &f.args[0];
                 let kept = format!("{arg:?}") == given;
-                let mut slot = format!("{}{}", if kept { '=' } else { 'c' }, type_text(&type_of(arg)));
+                let mut slot = format!(
+                    "{}{}",
+                    if kept { '=' } else { 'c' },
+                    type_text(&type_of(arg))
+                );
                 match arg {
                     Expression::ScalarFunction(inner) if !kept => {
                         slot += &format!(
@@ -115,17 +123,30 @@ fn build_cast_function_matches_go_for_every_target_and_argument() {
             ["const", tp, value] => format!("const\t{}\t{value}", types[tp]),
             [sig, tp, collation, slot] => {
                 let (mark, rest) = slot.split_at(1);
-                let (number, tail) = rest.split_once(':').map_or((rest, None), |(n, t)| (n, Some(t)));
+                let (number, tail) = rest
+                    .split_once(':')
+                    .map_or((rest, None), |(n, t)| (n, Some(t)));
                 let tail = tail.map(|tail| format!(":{tail}")).unwrap_or_default();
-                format!("{sig}\t{}\t{collation}\t{mark}{}{tail}", types[tp], types[number])
+                format!(
+                    "{sig}\t{}\t{collation}\t{mark}{}{tail}",
+                    types[tp], types[number]
+                )
             }
             _ => panic!("row {line}"),
         };
         checked += 1;
         if got != want {
-            wrong.push(format!("{} mode {mode} of {label}\n  go   {want}\n  rust {got}", types[target]));
+            wrong.push(format!(
+                "{} mode {mode} of {label}\n  go   {want}\n  rust {got}",
+                types[target]
+            ));
         }
     }
     assert!(checked > 1300, "{checked} rows");
-    assert!(wrong.is_empty(), "{} of {checked} differ:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(
+        wrong.is_empty(),
+        "{} of {checked} differ:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }

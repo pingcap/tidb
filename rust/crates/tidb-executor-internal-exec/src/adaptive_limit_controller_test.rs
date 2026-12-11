@@ -23,11 +23,15 @@ use tidb_gocontext::{Context, CtxError};
 use super::*;
 
 fn reserve_outer_for_test(controller: &AdaptiveLimitController, max_rows: usize) -> (usize, bool) {
-    controller.reserve_outer(&Context::background(), max_rows).unwrap()
+    controller
+        .reserve_outer(&Context::background(), max_rows)
+        .unwrap()
 }
 
 fn reserve_lookup_for_test(controller: &AdaptiveLimitController, max_rows: usize) -> (usize, bool) {
-    controller.reserve_lookup(&Context::background(), max_rows).unwrap()
+    controller
+        .reserve_lookup(&Context::background(), max_rows)
+        .unwrap()
 }
 
 fn new_adaptive_limit_controller_for_test(
@@ -114,8 +118,12 @@ fn test_adaptive_limit_controller_outer_only() {
 
         admit(25000);
         // With 50,000 rows outstanding, wait for a full batch of room.
-        let (ctx, _cancel) = Context::with_timeout(&Context::background(), Duration::from_millis(20));
-        assert_eq!(controller.reserve_outer(&ctx, 25000), Err(CtxError::DeadlineExceeded));
+        let (ctx, _cancel) =
+            Context::with_timeout(&Context::background(), Duration::from_millis(20));
+        assert_eq!(
+            controller.reserve_outer(&ctx, 25000),
+            Err(CtxError::DeadlineExceeded)
+        );
         assert!(controller.snapshot().outer_admission_blocked > Duration::ZERO);
 
         controller.observe_join_progress(25000, 0);
@@ -360,14 +368,21 @@ fn test_adaptive_limit_controller_grows_when_consumed_input_has_no_output() {
 /// Go `TestAdaptiveLimitControllerStopInterruptsReservation`.
 #[test]
 fn test_adaptive_limit_controller_stop_interrupts_reservation() {
-    let controller = Arc::new(new_adaptive_limit_controller_for_test(1000, 32, 100000, 32, 100000));
+    let controller = Arc::new(new_adaptive_limit_controller_for_test(
+        1000, 32, 100000, 32, 100000,
+    ));
     let (reserved, ok) = reserve_outer_for_test(&controller, 32);
     assert!(ok);
     controller.commit_outer(reserved, reserved);
     let (lookup_reserved, ok) = reserve_lookup_for_test(&controller, 32);
     assert!(ok);
 
-    let result = spawn_reserve(&controller, &Context::background(), AdaptiveAdmissionStage::OuterRows, 32);
+    let result = spawn_reserve(
+        &controller,
+        &Context::background(),
+        AdaptiveAdmissionStage::OuterRows,
+        32,
+    );
     assert!(
         result.recv_timeout(Duration::from_millis(20)).is_err(),
         "reservation should wait for consumption or stop"
@@ -398,25 +413,41 @@ fn test_adaptive_limit_controller_stop_interrupts_reservation() {
     assert_eq!(snapshot.lookup_outstanding_at_stop, 0);
     let (canceled_ctx, cancel) = Context::with_cancel(&Context::background());
     cancel.cancel();
-    assert_eq!(controller.reserve_outer(&canceled_ctx, 1), Err(CtxError::Canceled));
+    assert_eq!(
+        controller.reserve_outer(&canceled_ctx, 1),
+        Err(CtxError::Canceled)
+    );
     controller.stop();
     controller.stop();
 
     let available_controller = new_adaptive_limit_controller_for_test(1000, 32, 100000, 32, 100000);
-    assert_eq!(available_controller.reserve_outer(&canceled_ctx, 1), Err(CtxError::Canceled));
+    assert_eq!(
+        available_controller.reserve_outer(&canceled_ctx, 1),
+        Err(CtxError::Canceled)
+    );
     assert_eq!(available_controller.snapshot().outer_reserved, 0);
-    assert_eq!(available_controller.reserve_lookup(&canceled_ctx, 1), Err(CtxError::Canceled));
+    assert_eq!(
+        available_controller.reserve_lookup(&canceled_ctx, 1),
+        Err(CtxError::Canceled)
+    );
     assert_eq!(available_controller.snapshot().lookup_reserved, 0);
 
-    let blocked_outer_controller = Arc::new(new_adaptive_limit_controller_for_test(1000, 1, 1, 1, 1));
+    let blocked_outer_controller =
+        Arc::new(new_adaptive_limit_controller_for_test(1000, 1, 1, 1, 1));
     let (reserved, ok) = reserve_outer_for_test(&blocked_outer_controller, 1);
     assert!(ok);
     blocked_outer_controller.commit_outer(reserved, reserved);
     let (blocked_outer_ctx, cancel_blocked_outer) = Context::with_cancel(&Context::background());
-    let blocked_outer_result =
-        spawn_reserve(&blocked_outer_controller, &blocked_outer_ctx, AdaptiveAdmissionStage::OuterRows, 1);
+    let blocked_outer_result = spawn_reserve(
+        &blocked_outer_controller,
+        &blocked_outer_ctx,
+        AdaptiveAdmissionStage::OuterRows,
+        1,
+    );
     assert!(
-        blocked_outer_result.recv_timeout(Duration::from_millis(20)).is_err(),
+        blocked_outer_result
+            .recv_timeout(Duration::from_millis(20))
+            .is_err(),
         "outer reservation did not block"
     );
     cancel_blocked_outer.cancel();
@@ -427,14 +458,21 @@ fn test_adaptive_limit_controller_stop_interrupts_reservation() {
     assert_eq!(blocked_outer_controller.snapshot().outer_reserved, 0);
     assert!(blocked_outer_controller.snapshot().outer_admission_blocked > Duration::ZERO);
 
-    let blocked_lookup_controller = Arc::new(new_adaptive_limit_controller_for_test(1000, 1, 1, 1, 1));
+    let blocked_lookup_controller =
+        Arc::new(new_adaptive_limit_controller_for_test(1000, 1, 1, 1, 1));
     let (reserved, ok) = reserve_lookup_for_test(&blocked_lookup_controller, 1);
     assert!(ok);
     let (blocked_lookup_ctx, cancel_blocked_lookup) = Context::with_cancel(&Context::background());
-    let blocked_lookup_result =
-        spawn_reserve(&blocked_lookup_controller, &blocked_lookup_ctx, AdaptiveAdmissionStage::LookupHandles, 1);
+    let blocked_lookup_result = spawn_reserve(
+        &blocked_lookup_controller,
+        &blocked_lookup_ctx,
+        AdaptiveAdmissionStage::LookupHandles,
+        1,
+    );
     assert!(
-        blocked_lookup_result.recv_timeout(Duration::from_millis(20)).is_err(),
+        blocked_lookup_result
+            .recv_timeout(Duration::from_millis(20))
+            .is_err(),
         "lookup reservation did not block"
     );
     cancel_blocked_lookup.cancel();
@@ -442,8 +480,16 @@ fn test_adaptive_limit_controller_stop_interrupts_reservation() {
         .recv_timeout(Duration::from_secs(1))
         .expect("cancel did not wake the blocked lookup reservation");
     assert_eq!(woken, Err(CtxError::Canceled));
-    assert_eq!(blocked_lookup_controller.snapshot().lookup_reserved, reserved as u64);
-    assert!(blocked_lookup_controller.snapshot().lookup_admission_blocked > Duration::ZERO);
+    assert_eq!(
+        blocked_lookup_controller.snapshot().lookup_reserved,
+        reserved as u64
+    );
+    assert!(
+        blocked_lookup_controller
+            .snapshot()
+            .lookup_admission_blocked
+            > Duration::ZERO
+    );
 
     let pending_controller = new_adaptive_limit_controller_for_test(1000, 64, 100000, 32, 100000);
     let (fetched, ok) = reserve_outer_for_test(&pending_controller, 32);
@@ -452,7 +498,10 @@ fn test_adaptive_limit_controller_stop_interrupts_reservation() {
     let (pending, ok) = reserve_outer_for_test(&pending_controller, 32);
     assert!(ok);
     pending_controller.stop();
-    assert_eq!(pending_controller.snapshot().outer_outstanding_at_stop, (fetched + pending) as u64);
+    assert_eq!(
+        pending_controller.snapshot().outer_outstanding_at_stop,
+        (fetched + pending) as u64
+    );
 }
 
 /// Go `TestAdaptiveLimitControllerBoundsLookupAdmission`.
@@ -561,7 +610,8 @@ fn test_adaptive_limit_controller_bounds_lookup_admission() {
     }
     assert_eq!(recent_lookup_totals(&phase_controller), (0, 0));
 
-    let local_yield_controller = new_adaptive_limit_controller_for_test(1000, 64, 100000, 32, 100000);
+    let local_yield_controller =
+        new_adaptive_limit_controller_for_test(1000, 64, 100000, 32, 100000);
     let (reserved, ok) = reserve_lookup_for_test(&local_yield_controller, 32);
     assert!(ok);
     local_yield_controller.complete_lookup(reserved, reserved, reserved);
@@ -686,18 +736,31 @@ fn test_adaptive_limit_controller_direct_lookup_grows_on_no_output() {
             for (i, &reserved) in pending.iter().enumerate() {
                 controller.complete_lookup(reserved, reserved, 0);
                 if i + 1 < pending.len() {
-                    assert_eq!(controller.snapshot().lookup_batch_size, demand as u64, "{name}");
+                    assert_eq!(
+                        controller.snapshot().lookup_batch_size,
+                        demand as u64,
+                        "{name}"
+                    );
                 }
             }
             let (reserved, ok) = reserve_lookup_for_test(&controller, 1000);
             assert!(ok, "{name}");
             assert_eq!(reserved, 32, "{name}");
         } else {
-            let (ctx, _cancel) = Context::with_timeout(&Context::background(), Duration::from_secs(5));
-            let admitted = spawn_reserve(&controller, &ctx, AdaptiveAdmissionStage::LookupHandles, 1000);
+            let (ctx, _cancel) =
+                Context::with_timeout(&Context::background(), Duration::from_secs(5));
+            let admitted = spawn_reserve(
+                &controller,
+                &ctx,
+                AdaptiveAdmissionStage::LookupHandles,
+                1000,
+            );
             eventually(|| controller.lock().lookup_admission_blocked.waiters == 1);
             controller.complete_lookup(reserved, reserved, 0);
-            let (n, _) = admitted.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            let (n, _) = admitted
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
             assert_eq!(n, 32, "{name}");
         }
         for _ in 0..4 {
@@ -793,9 +856,15 @@ fn test_adaptive_limit_controller_merges_concurrent_lookup_blocks() {
     eventually(|| controller.lock().lookup_admission_blocked.waiters == 2);
 
     controller.abort_lookup(reserved);
-    assert_eq!(results.recv().unwrap().map(|(_, admitted)| admitted), Ok(true));
+    assert_eq!(
+        results.recv().unwrap().map(|(_, admitted)| admitted),
+        Ok(true)
+    );
     controller.abort_lookup(1);
-    assert_eq!(results.recv().unwrap().map(|(_, admitted)| admitted), Ok(true));
+    assert_eq!(
+        results.recv().unwrap().map(|(_, admitted)| admitted),
+        Ok(true)
+    );
     controller.abort_lookup(1);
 
     let snapshot = controller.snapshot();
@@ -805,7 +874,10 @@ fn test_adaptive_limit_controller_merges_concurrent_lookup_blocks() {
     assert_eq!(snapshot.lookup_reserved, 0);
 
     controller.reset();
-    assert_eq!(controller.snapshot().lookup_admission_blocked, Duration::ZERO);
+    assert_eq!(
+        controller.snapshot().lookup_admission_blocked,
+        Duration::ZERO
+    );
     let (reserved, ok) = reserve_lookup_for_test(&controller, 1);
     assert!(ok);
     spawn_two(&results_tx);
@@ -813,9 +885,15 @@ fn test_adaptive_limit_controller_merges_concurrent_lookup_blocks() {
     controller.stop();
     assert_eq!(controller.lock().lookup_admission_blocked.waiters, 0);
     for _ in 0..2 {
-        assert_eq!(results.recv().unwrap().map(|(_, admitted)| admitted), Ok(false));
+        assert_eq!(
+            results.recv().unwrap().map(|(_, admitted)| admitted),
+            Ok(false)
+        );
     }
-    assert_eq!(controller.snapshot().lookup_outstanding_at_stop, reserved as u64);
+    assert_eq!(
+        controller.snapshot().lookup_outstanding_at_stop,
+        reserved as u64
+    );
 }
 
 /// Go `TestAdaptiveLimitControllerNestedJoin` (d64475d5ae7).

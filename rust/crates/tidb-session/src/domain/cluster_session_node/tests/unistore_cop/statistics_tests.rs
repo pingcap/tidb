@@ -30,11 +30,15 @@ fn stats_ddl_wait_does_not_require_an_unready_other_subscriber() {
         .table_info_by_name("test", "stats_wait")
         .unwrap()
         .1
-        .read().id;
+        .read()
+        .id;
     // Go has one notifier per domain: the domain's own (the statistics owner
     // campaign's) would finish the event without the unready subscriber.
     stop_domain_ddl_notifier(&stack.factory);
-    let notifier = tidb_domain_core::domain::ddl_notifier::build_notifier_for_test(&stack.factory, Duration::ZERO);
+    let notifier = tidb_domain_core::domain::ddl_notifier::build_notifier_for_test(
+        &stack.factory,
+        Duration::ZERO,
+    );
     // Deterministically model the uninitialized priority queue's retry result
     // without modifying process-global auto-analyze settings in parallel tests.
     notifier.register_handler(
@@ -92,7 +96,8 @@ fn stats_notifier_uses_a_real_internal_transaction_like_go() {
         .table_info_by_name("test", "stats_notifier_transaction")
         .expect("table is published")
         .1
-        .read().id;
+        .read()
+        .id;
     let version_before = displayed(rows(
         &mut client,
         &format!("SELECT version FROM mysql.stats_meta WHERE table_id = {table_id}"),
@@ -123,7 +128,8 @@ fn stats_notifier_uses_a_real_internal_transaction_like_go() {
     .expect("flashback event publishes");
     pool.put(publisher);
 
-    let notifier = tidb_domain_core::domain::ddl_notifier::build_notifier_for_test(&factory, Duration::ZERO);
+    let notifier =
+        tidb_domain_core::domain::ddl_notifier::build_notifier_for_test(&factory, Duration::ZERO);
     tidb_owner::Listener::on_become_owner(notifier.as_ref());
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let version_after = loop {
@@ -179,7 +185,8 @@ fn global_temporary_analyze_uses_session_rows_and_statistics() {
         .table_info_by_name("test", "global_stats")
         .expect("GLOBAL temporary DDL publishes its table metadata")
         .1
-        .read().id;
+        .read()
+        .id;
     assert!(stack
         .factory
         .stats()
@@ -247,12 +254,13 @@ fn production_auto_analyze_is_killable_by_its_process_id() {
 
     let process_id = Arc::new(AtomicU64::new(0));
     let pool = factory.advanced_sys_session_pool();
-    let analyze: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze> = Arc::new(KillingSystemAnalyze {
-        inner: crate::domain::cluster_session_node::node_services(&factory).analyze(),
-        processes: factory.processes(),
-        factory: Arc::downgrade(&factory),
-        process_id: Arc::clone(&process_id),
-    });
+    let analyze: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze> =
+        Arc::new(KillingSystemAnalyze {
+            inner: crate::domain::cluster_session_node::node_services(&factory).analyze(),
+            processes: factory.processes(),
+            factory: Arc::downgrade(&factory),
+            process_id: Arc::clone(&process_id),
+        });
     // Each pooled session holds the services it was created with, and the
     // pool already holds the sessions the node's loops used (the privilege
     // loop's among them): the seam goes onto every session the auto-analyze
@@ -296,8 +304,8 @@ fn production_auto_analyze_is_killable_by_its_process_id() {
     );
 
     let process_id = process_id.load(Ordering::SeqCst);
-    let (gcid, truncated) = tidb_globalconn::parse_conn_id(process_id)
-        .expect("an allocator-minted process ID parses");
+    let (gcid, truncated) =
+        tidb_globalconn::parse_conn_id(process_id).expect("an allocator-minted process ID parses");
     assert!(!truncated);
     assert_eq!(
         gcid.server_id,
@@ -346,10 +354,9 @@ fn auto_analyze_window_check_kills_only_outside_the_window_like_go() {
         "SET GLOBAL tidb_auto_analyze_end_time = '00:00 +0000'",
     );
     let cancelled = Arc::new(AtomicBool::new(false));
-    let target: Arc<dyn tidb_sessmgr::ProcessKillTarget> =
-        Arc::new(AutoAnalyzeKillTarget {
-            cancelled: Arc::clone(&cancelled),
-        });
+    let target: Arc<dyn tidb_sessmgr::ProcessKillTarget> = Arc::new(AutoAnalyzeKillTarget {
+        cancelled: Arc::clone(&cancelled),
+    });
     let _guard = factory.processes.register(
         PROCESS_ID,
         "root".to_owned(),
@@ -384,7 +391,10 @@ fn after_ddl_notifier_created_sees_the_domains_notifier() {
             let notifier = notifier
                 .downcast_mut::<Arc<tidb_ddl_notifier::DdlNotifier>>()
                 .expect("the site passes the notifier");
-            recorded.lock().unwrap().push(Arc::as_ptr(notifier) as usize);
+            recorded
+                .lock()
+                .unwrap()
+                .push(Arc::as_ptr(notifier) as usize);
         },
     );
     let (stack, _users) =
@@ -408,13 +418,19 @@ fn skip_periodic_stats_refresh_keeps_only_the_initial_load() {
     );
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut session = stack.factory.open_session(session_context(141)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(141))
+        .expect("session opens");
     rows(&mut session, "CREATE TABLE test.refreshed (a INT)");
     rows(&mut session, "INSERT INTO test.refreshed VALUES (1), (2)");
     rows(&mut session, "ANALYZE TABLE test.refreshed");
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while stack._stats_reloader.stats().passes == 0 {
-        assert!(std::time::Instant::now() < deadline, "the initial stats load did not run");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the initial stats load did not run"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     let reloads = stack._stats_reloader.stats().reloads;
@@ -423,7 +439,10 @@ fn skip_periodic_stats_refresh_keeps_only_the_initial_load() {
     rows(&mut session, "FLUSH STATS_DELTA *.*");
     // Without the failpoint the next tick reads the new stats_meta version.
     while stack._stats_reloader.stats().passes < passes + 2 {
-        assert!(std::time::Instant::now() < deadline, "the periodic tick did not run");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the periodic tick did not run"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(stack._stats_reloader.stats().reloads, reloads);
@@ -496,17 +515,20 @@ fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path()
         .table_info_by_name("test", "queue_analyze")
         .expect("analyze table exists")
         .1
-        .read().id;
+        .read()
+        .id;
     let dropped_id = catalog
         .table_info_by_name("test", "queue_drop")
         .expect("drop table exists")
         .1
-        .read().id;
+        .read()
+        .id;
     let locked_id = catalog
         .table_info_by_name("test", "queue_locked")
         .expect("locked table exists")
         .1
-        .read().id;
+        .read()
+        .id;
     drop(catalog);
     rows(
         &mut session,
@@ -710,12 +732,15 @@ fn analyze_samples_the_go_handle_ranges() {
             return;
         };
         if request.tp == tidb_unistore_cophandler::REQ_TYPE_ANALYZE {
-            recorded.lock().unwrap().extend(
-                request
-                    .ranges
-                    .iter()
-                    .map(|range| (logical_rpc_key(&range.start).to_vec(), logical_rpc_key(&range.end).to_vec())),
-            );
+            recorded
+                .lock()
+                .unwrap()
+                .extend(request.ranges.iter().map(|range| {
+                    (
+                        logical_rpc_key(&range.start).to_vec(),
+                        logical_rpc_key(&range.end).to_vec(),
+                    )
+                }));
         }
     })));
     let min_int = vec![0; 8];
@@ -860,8 +885,13 @@ fn analyze_of_a_temporary_table_reads_tikv_like_go() {
         let scan = plan.last().expect("a plan").clone();
         vec![scan[1].clone(), scan[3].clone(), scan[4].clone()]
     };
-    let pseudo =
-        |table: &str| vec!["10000.00".to_owned(), format!("table:{table}"), "keep order:false, stats:pseudo".to_owned()];
+    let pseudo = |table: &str| {
+        vec![
+            "10000.00".to_owned(),
+            format!("table:{table}"),
+            "keep order:false, stats:pseudo".to_owned(),
+        ]
+    };
 
     rows(&mut session, "CREATE TEMPORARY TABLE lt (a INT)");
     rows(&mut session, "INSERT INTO lt VALUES (1), (2), (3)");
@@ -870,20 +900,37 @@ fn analyze_of_a_temporary_table_reads_tikv_like_go() {
     assert_eq!(displayed(rows(&mut session, "SHOW WARNINGS")), [note("lt")]);
     assert_eq!(scan_row(&mut session, "lt"), pseudo("lt"));
     assert_eq!(
-        displayed(rows(&mut session, "SELECT COUNT(*), SUM(count), SUM(modify_count) FROM mysql.stats_meta")),
+        displayed(rows(
+            &mut session,
+            "SELECT COUNT(*), SUM(count), SUM(modify_count) FROM mysql.stats_meta"
+        )),
         [["1", "0", "0"]]
     );
 
-    rows(&mut session, "CREATE GLOBAL TEMPORARY TABLE gt (a INT) ON COMMIT DELETE ROWS");
+    rows(
+        &mut session,
+        "CREATE GLOBAL TEMPORARY TABLE gt (a INT) ON COMMIT DELETE ROWS",
+    );
     rows(&mut session, "BEGIN");
     rows(&mut session, "INSERT INTO gt VALUES (1), (2), (3)");
     rows(&mut session, "ANALYZE TABLE gt");
     assert_eq!(displayed(rows(&mut session, "SHOW WARNINGS")), [note("gt")]);
     assert_eq!(scan_row(&mut session, "gt"), pseudo("gt"));
     rows(&mut session, "COMMIT");
-    let meta = displayed(rows(&mut session, "SHOW STATS_META WHERE table_name = 'gt'"));
+    let meta = displayed(rows(
+        &mut session,
+        "SHOW STATS_META WHERE table_name = 'gt'",
+    ));
     assert_eq!(meta.len(), 1);
-    assert_eq!((meta[0][0].as_str(), meta[0][1].as_str(), meta[0][4].as_str(), meta[0][5].as_str()), ("test", "gt", "0", "0"));
+    assert_eq!(
+        (
+            meta[0][0].as_str(),
+            meta[0][1].as_str(),
+            meta[0][4].as_str(),
+            meta[0][5].as_str()
+        ),
+        ("test", "gt", "0", "0")
+    );
     assert_eq!(scan_row(&mut session, "gt"), pseudo("gt"));
     // Each zero-row ANALYZE stores its column's empty histogram.
     assert_eq!(
@@ -1308,7 +1355,10 @@ fn show_stats_does_not_cache_system_table_statistics() {
 fn plan_replayer_dump_with_stats_as_of_timestamp_is_refused() {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut session = stack.factory.open_session(session_context(78)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(78))
+        .expect("session opens");
     rows(&mut session, "USE test");
     rows(&mut session, "CREATE TABLE t (a INT, b INT, INDEX ia(a))");
     let error = session
@@ -1331,7 +1381,8 @@ fn stats_gc_runs_periodically_only_after_ownership_is_acquired() {
         .load();
     let set_enabled = |enabled: bool| {
         tidb_config::config_tree::config::update_global(|config| {
-            config.instance.tidb_enable_stats_owner = tidb_config::config_tree::AtomicBool::new(enabled);
+            config.instance.tidb_enable_stats_owner =
+                tidb_config::config_tree::AtomicBool::new(enabled);
         });
     };
     set_enabled(false);
@@ -1530,7 +1581,10 @@ fn stats_gc_matches_go_column_usage_cleanup() {
     // Go `SaveAnalyzeResultToStorage` stamps each analyzed column's
     // `last_analyzed_at`.
     let usage_count = |session: &mut Session| {
-        displayed(rows(session, "SELECT count(*) FROM mysql.column_stats_usage"))
+        displayed(rows(
+            session,
+            "SELECT count(*) FROM mysql.column_stats_usage",
+        ))
     };
     assert_eq!(usage_count(&mut session), vec![vec!["3".to_owned()]]);
 
@@ -1590,7 +1644,8 @@ fn stats_gc_keeps_meta_for_existing_table_without_histograms() {
         .table_info_by_name("test", "stats_gc_empty_hist")
         .expect("table is in the live catalog")
         .1
-        .read().id;
+        .read()
+        .id;
     rows(
         &mut session,
         &format!("DELETE FROM mysql.stats_histograms WHERE table_id = {table_id}"),
@@ -1618,8 +1673,14 @@ fn latest_stats_dump_reads_the_analyzed_histograms_as_go() {
         .expect("session opens");
     rows(&mut session, "USE test");
     rows(&mut session, "SET SESSION tidb_analyze_version = 2");
-    rows(&mut session, "CREATE TABLE dump_latest (a INT, INDEX idx(a))");
-    rows(&mut session, "INSERT INTO dump_latest VALUES (1),(1),(1),(2),(2),(3),(4)");
+    rows(
+        &mut session,
+        "CREATE TABLE dump_latest (a INT, INDEX idx(a))",
+    );
+    rows(
+        &mut session,
+        "INSERT INTO dump_latest VALUES (1),(1),(1),(2),(2),(3),(4)",
+    );
     rows(&mut session, "ANALYZE TABLE dump_latest WITH 2 TOPN");
     // A newer meta version than the cached table's: only Go's second read
     // (`StatsMetaByTableIDFromStorage`) sees it.
@@ -1654,7 +1715,9 @@ fn latest_stats_dump_reads_the_analyzed_histograms_as_go() {
             .cm_sketch
             .as_ref()
             .and_then(|sketch| sketch.top_n.as_ref())
-            .map_or(0, |top_n| top_n.iter().flatten().map(|entry| entry.count).sum());
+            .map_or(0, |top_n| {
+                top_n.iter().flatten().map(|entry| entry.count).sum()
+            });
         let buckets = item
             .histogram
             .as_ref()
@@ -2059,7 +2122,10 @@ fn analyze_sampling_memory_quota_rejects_then_session_recovers() {
     // into `errAnalyzeOOM` (`getAnalyzePanicErr`).
     rows(&mut session, "SET GLOBAL tidb_mem_quota_analyze = 1");
     assert_eq!(tidb_memory::get_mem_quota_analyze(), 1);
-    assert_eq!(displayed(rows(&mut session, "SELECT @@global.tidb_mem_quota_analyze")), [["1"]]);
+    assert_eq!(
+        displayed(rows(&mut session, "SELECT @@global.tidb_mem_quota_analyze")),
+        [["1"]]
+    );
     let error = session
         .node_conn()
         .execute_write("ANALYZE TABLE test.sample_quota WITH 1 SAMPLERATE")
@@ -2127,7 +2193,8 @@ fn drop_stats_soft_deletes_the_stored_statistics() {
         .table_info_by_name("test", "ds")
         .expect("table is published")
         .1
-        .read().id;
+        .read()
+        .id;
     let count = |session: &mut Session, table: &str| {
         displayed(rows(
             session,
@@ -2220,7 +2287,8 @@ fn failed_stats_cache_update_fails_the_analyze_statement() {
     rows(&mut session, "INSERT INTO analyze_update_b VALUES (3)");
     let updated = Arc::new(std::sync::Mutex::new(Vec::new()));
     let analyze = Arc::new(FailingStatsCacheUpdate {
-        inner: crate::domain::cluster_session_node::node_services(session.node().domain()).analyze(),
+        inner: crate::domain::cluster_session_node::node_services(session.node().domain())
+            .analyze(),
         updated: Arc::clone(&updated),
     });
     session.node_conn().set_analyzer(&stack.factory, analyze);
@@ -2283,11 +2351,15 @@ fn scalar_subquery_null_reference_and_derived_topn_follow_go() {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let text = plan(&mut session, "select dq1.a, (select min(dq2.a) from dq2) from dq1");
+    let text = plan(
+        &mut session,
+        "select dq1.a, (select min(dq2.a) from dq2) from dq1",
+    );
     assert!(text.contains("(<nil>)->Column"), "{text}");
     assert!(text.contains("ScalarQueryCol#"), "{text}");
 
-    let window = "select * from (select row_number() over (order by a) as rn from dw) dt where rn <= 3";
+    let window =
+        "select * from (select row_number() over (order by a) as rn from dw) dt where rn <= 3";
     let off = plan(&mut session, window);
     assert!(!off.contains("TopN"), "{off}");
     session
@@ -2300,7 +2372,10 @@ fn scalar_subquery_null_reference_and_derived_topn_follow_go() {
         &mut session,
         "select * from (select row_number() over () as rn from dw) dt where rn <= 3",
     );
-    assert!(no_order.contains("Limit") && no_order.contains("count:3"), "{no_order}");
+    assert!(
+        no_order.contains("Limit") && no_order.contains("count:3"),
+        "{no_order}"
+    );
 }
 
 /// `planner/core/indexmerge_path`: Go analyzes a multi-valued index as an
@@ -2381,7 +2456,10 @@ fn lock_stats_runs_in_its_own_session_transaction_as_go() {
     );
     rows(&mut session, "unlock stats test.ls1");
     assert_eq!(
-        displayed(rows(&mut probe, "select count(*) from mysql.stats_table_locked")),
+        displayed(rows(
+            &mut probe,
+            "select count(*) from mysql.stats_table_locked"
+        )),
         [["0"]]
     );
 }
@@ -2394,7 +2472,10 @@ fn lock_stats_checks_privileges_before_its_transaction_as_go() {
     let mut root = stack.factory.open_session(session_context(202)).unwrap();
     rows(&mut root, "create table test.ls2 (a int)");
     rows(&mut root, "create user 'ls_low'@'%' identified by 'abc'");
-    rows(&mut root, "grant create temporary tables on test.* to 'ls_low'@'%'");
+    rows(
+        &mut root,
+        "grant create temporary tables on test.* to 'ls_low'@'%'",
+    );
     let identity = users
         .authenticate_native(
             "ls_low",
@@ -2405,7 +2486,9 @@ fn lock_stats_checks_privileges_before_its_transaction_as_go() {
         .expect("ls_low logs in");
     let mut low = stack
         .factory
-        .open_session(super::super::node_fixture::session_context_with_identity(203, identity))
+        .open_session(super::super::node_fixture::session_context_with_identity(
+            203, identity,
+        ))
         .unwrap();
     let error = low
         .node_conn()
@@ -2413,10 +2496,16 @@ fn lock_stats_checks_privileges_before_its_transaction_as_go() {
         .unwrap_err();
     assert_eq!(
         (error.code, error.message.as_str()),
-        (1142, "INSERT command denied to user 'ls_low'@'%' for table 'ls2'")
+        (
+            1142,
+            "INSERT command denied to user 'ls_low'@'%' for table 'ls2'"
+        )
     );
     assert_eq!(
-        displayed(rows(&mut root, "select count(*) from mysql.stats_table_locked")),
+        displayed(rows(
+            &mut root,
+            "select count(*) from mysql.stats_table_locked"
+        )),
         [["0"]]
     );
 }
@@ -2452,12 +2541,19 @@ fn a_reanalyze_keeps_a_dropped_index_histogram_as_go() {
 #[test]
 fn analyze_results_save_stats_meta_as_go() {
     use tidb_stats_handle_storage::cluster_stats_load::ClusterTableStats;
-    use tidb_stats_handle_storage::save::{save_analyze_result_to_storage, AnalyzeResults, STATS_VERSION_2};
+    use tidb_stats_handle_storage::save::{
+        save_analyze_result_to_storage, AnalyzeResults, STATS_VERSION_2,
+    };
 
     let (stack, _users) = cop_backed_stack();
     let mut client = stack.factory.open_session(session_context(207)).unwrap();
     let pool = stack.factory.advanced_sys_session_pool();
-    let save = |table_id: i64, snapshot: u64, row_count: u64, base_count: i64, mv: bool, analyze_snapshot: bool| {
+    let save = |table_id: i64,
+                snapshot: u64,
+                row_count: u64,
+                base_count: i64,
+                mv: bool,
+                analyze_snapshot: bool| {
         let stats = ClusterTableStats {
             table_id,
             version: 0,
@@ -2519,7 +2615,10 @@ fn analyze_results_save_stats_meta_as_go() {
         "insert into mysql.stats_meta (version, table_id, modify_count, count, snapshot) values (120, 4244, 4, 8, 110)",
     );
     assert_eq!(save(4244, 100, 3, 3, false, true), 0);
-    assert_eq!(meta(&mut client, 4244), row(["120", "110", "4", "8", "NULL"]));
+    assert_eq!(
+        meta(&mut client, 4244),
+        row(["120", "110", "4", "8", "NULL"])
+    );
 
     assert_eq!(save(4244, 200, 9, 0, true, true), 0);
     let moved = meta(&mut client, 4244);
@@ -2530,7 +2629,10 @@ fn analyze_results_save_stats_meta_as_go() {
     let version = save(4245, 200, 9, 0, true, true);
     assert_ne!(version, 0);
     let version = version.to_string();
-    assert_eq!(meta(&mut client, 4245), row([&version, "0", "0", "0", &version]));
+    assert_eq!(
+        meta(&mut client, 4245),
+        row([&version, "0", "0", "0", &version])
+    );
 }
 
 /// Go `storage.UpdateStatsMeta` through `DumpStatsDeltaToKV`: deltas
@@ -2566,7 +2668,10 @@ fn stats_delta_flush_updates_meta_as_go() {
     flush();
     assert_eq!(meta(&mut session, "stats_meta"), [["2", "4"]]);
     // A negative delta beyond the stored count leaves zero, not a wrap.
-    rows(&mut session, &format!("UPDATE mysql.stats_meta SET count = 1 WHERE table_id = {table_id}"));
+    rows(
+        &mut session,
+        &format!("UPDATE mysql.stats_meta SET count = 1 WHERE table_id = {table_id}"),
+    );
     rows(&mut session, "DELETE FROM delta_flush");
     flush();
     assert_eq!(meta(&mut session, "stats_meta"), [["0", "6"]]);
@@ -2643,12 +2748,18 @@ fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
         .recv_timeout(Duration::from_secs(10))
         .expect("the first dump initializes its deltas");
     std::thread::sleep(Duration::from_millis(700));
-    assert!(dump_done.try_recv().is_err(), "the lock blocks the first dump");
+    assert!(
+        dump_done.try_recv().is_err(),
+        "the lock blocks the first dump"
+    );
 
     // Before the first dump commits, the cache loads a t_other version newer
     // than its start_ts + 5 * lease.
     rows(&mut tk, "insert into t_other values (2)");
-    stack.factory.dump_stats_delta_to_kv(true, &[other_table_id]).unwrap();
+    stack
+        .factory
+        .dump_stats_delta_to_kv(true, &[other_table_id])
+        .unwrap();
     tk.update_stats_cache().unwrap();
 
     rows(&mut tk_lock, "rollback");
@@ -2702,14 +2813,18 @@ fn init_stats_matches_go_table_scope_and_payload_shapes() {
     let mut session = stack.factory.open_session(session_context(312)).unwrap();
     let mut ids = Vec::new();
     for table in ["boot_a", "boot_b"] {
-        rows(&mut session, &format!("CREATE TABLE test.{table} (a INT, KEY idx_a (a))"));
         rows(
             &mut session,
-            &format!(
-                "INSERT INTO test.{table} VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)"
-            ),
+            &format!("CREATE TABLE test.{table} (a INT, KEY idx_a (a))"),
         );
-        rows(&mut session, &format!("ANALYZE TABLE test.{table} WITH 0 TOPN"));
+        rows(
+            &mut session,
+            &format!("INSERT INTO test.{table} VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)"),
+        );
+        rows(
+            &mut session,
+            &format!("ANALYZE TABLE test.{table} WITH 0 TOPN"),
+        );
         ids.push(table_id_of(&mut session, table));
     }
     let a_column = 1;
@@ -2733,7 +2848,10 @@ fn init_stats_matches_go_table_scope_and_payload_shapes() {
     let full = init_stats_on(&stack, &[], InitialStatsLoad::IndexFull);
     for id in &ids {
         let table = full[id].loaded().expect("an analyzed table loads");
-        let column = table.hist_coll.get_column(a_column).expect("column metadata loads");
+        let column = table
+            .hist_coll
+            .get_column(a_column)
+            .expect("column metadata loads");
         assert!(column.read().unwrap().stats_loaded_status.is_all_evicted());
         let index = table.hist_coll.get_index(index).expect("the index loads");
         let index = index.read().unwrap();
@@ -2750,8 +2868,14 @@ fn init_stats_loads_topn_only_indexes_and_stops_at_the_cache_quota_as_go() {
     use tidb_stats_handle::bootstrap::InitialStatsLoad;
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(313)).unwrap();
-    rows(&mut session, "CREATE TABLE test.boot_topn (a INT, KEY idx_a (a))");
-    rows(&mut session, "INSERT INTO test.boot_topn VALUES (1),(1),(1),(2),(2),(2)");
+    rows(
+        &mut session,
+        "CREATE TABLE test.boot_topn (a INT, KEY idx_a (a))",
+    );
+    rows(
+        &mut session,
+        "INSERT INTO test.boot_topn VALUES (1),(1),(1),(2),(2),(2)",
+    );
     rows(&mut session, "ANALYZE TABLE test.boot_topn");
     let id = table_id_of(&mut session, "boot_topn");
     let index = 1;
@@ -2762,14 +2886,20 @@ fn init_stats_loads_topn_only_indexes_and_stops_at_the_cache_quota_as_go() {
     let loaded = loaded.read().unwrap();
     assert!(loaded.stats_loaded_status.is_full_load());
     assert!(loaded.histogram.buckets.is_empty());
-    assert_eq!(loaded.top_n.as_ref().map(tidb_stats::TopN::total_count), Some(6));
+    assert_eq!(
+        loaded.top_n.as_ref().map(tidb_stats::TopN::total_count),
+        Some(6)
+    );
     drop(loaded);
 
     let quota = tidb_vardef::STATS_CACHE_MEM_QUOTA.swap(1, std::sync::atomic::Ordering::SeqCst);
     let limited = init_stats_on(&stack, &[], InitialStatsLoad::IndexFull);
     tidb_vardef::STATS_CACHE_MEM_QUOTA.store(quota, std::sync::atomic::Ordering::SeqCst);
     let table = limited[&id].loaded().expect("the analyzed table loads");
-    let limited = table.hist_coll.get_index(index).expect("index metadata loads");
+    let limited = table
+        .hist_coll
+        .get_index(index)
+        .expect("index metadata loads");
     let limited = limited.read().unwrap();
     assert!(!limited.stats_loaded_status.is_full_load());
     assert!(limited.top_n.is_none());
@@ -2783,9 +2913,18 @@ fn column_distribution_stats_read_on_a_statistics_session_as_go() {
     use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool;
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(312)).unwrap();
-    rows(&mut session, "CREATE TABLE test.distribution (id INT PRIMARY KEY, v INT, w INT)");
-    rows(&mut session, "INSERT INTO test.distribution VALUES (1, 1, 1), (2, 2, 1), (3, 3, 1)");
-    rows(&mut session, "ANALYZE TABLE test.distribution COLUMNS id, v");
+    rows(
+        &mut session,
+        "CREATE TABLE test.distribution (id INT PRIMARY KEY, v INT, w INT)",
+    );
+    rows(
+        &mut session,
+        "INSERT INTO test.distribution VALUES (1, 1, 1), (2, 2, 1), (3, 3, 1)",
+    );
+    rows(
+        &mut session,
+        "ANALYZE TABLE test.distribution COLUMNS id, v",
+    );
     let catalog = stack.factory.catalog.get_latest();
     let (_, table) = catalog
         .table_info_by_name("test", "distribution")
@@ -2827,7 +2966,10 @@ fn column_distribution_stats_read_on_a_statistics_session_as_go() {
     assert_eq!(column.top_n.as_ref().map(|top_n| top_n.num()), Some(3));
     assert_eq!(column.histogram.ndv, 3);
     assert_eq!(column.histogram.null_count, 0);
-    assert!(read(&w_info).is_none(), "an unanalyzed column has no distribution");
+    assert!(
+        read(&w_info).is_none(),
+        "an unanalyzed column has no distribution"
+    );
 }
 
 /// `EXPLAIN FOR CONNECTION` renders the target's last plan with the runtime
@@ -2864,7 +3006,10 @@ fn explain_for_connection_renders_the_targets_runtime_stats_like_go() {
             .map(|row| row.iter().map(|cell| mask_durations(cell)).collect())
             .collect()
     };
-    rows(&mut session, "prepare s1 from 'update t set b=? where id=?'");
+    rows(
+        &mut session,
+        "prepare s1 from 'update t set b=? where id=?'",
+    );
     rows(&mut session, "execute s1 using @b, @i");
     rows(&mut session, "execute s1 using @b, @i");
     let plan = explain_target(&mut target);
@@ -2916,7 +3061,11 @@ fn explain_for_connection_renders_the_targets_runtime_stats_like_go() {
         .strip_suffix(" Bytes")
         .and_then(|bytes| bytes.parse().ok())
         .unwrap_or_else(|| panic!("{}", plan[0][7]));
-    assert!((reader_bytes - 272).abs() <= 24, "{} vs Go 272 Bytes", plan[0][7]);
+    assert!(
+        (reader_bytes - 272).abs() <= 24,
+        "{} vs Go 272 Bytes",
+        plan[0][7]
+    );
 }
 
 /// An autocommit `EXPLAIN ANALYZE` write commits before its rows render, as
@@ -2940,19 +3089,32 @@ fn an_analyzed_autocommit_write_renders_after_its_commit_like_go() {
         session.node_conn().execute_write(sql).unwrap();
     }
     for _ in 0..2 {
-        let plan = displayed(rows(&mut session, "explain analyze update t set b=b+1 where id=2"));
+        let plan = displayed(rows(
+            &mut session,
+            "explain analyze update t set b=b+1 where id=2",
+        ));
         assert_eq!(plan[0][0], "Update_3");
         assert!(plan[0][5].ends_with(", RU:3.94"), "{}", plan[0][5]);
     }
-    assert_eq!(displayed(rows(&mut session, "select b from t where id=2")), [["2"]]);
+    assert_eq!(
+        displayed(rows(&mut session, "select b from t where id=2")),
+        [["2"]]
+    );
     // The row and unique-index keys share a region, so the primary's commit
     // request carries both (client-go `batched.primaryBatch()`): one commit
     // RPC, as Go's `RU:3.54` / `RU:3.99` count.
     for k in 0..2 {
-        let insert = format!("explain analyze insert into t values ({}, {}, 9)", 9 + k, 90 + k);
+        let insert = format!(
+            "explain analyze insert into t values ({}, {}, 9)",
+            9 + k,
+            90 + k
+        );
         let plan = displayed(rows(&mut session, &insert));
         assert!(plan[0][5].ends_with(", RU:3.54"), "{}", plan[0][5]);
-        let plan = displayed(rows(&mut session, &format!("explain analyze delete from t where id={}", 9 + k)));
+        let plan = displayed(rows(
+            &mut session,
+            &format!("explain analyze delete from t where id={}", 9 + k),
+        ));
         assert!(plan[0][5].ends_with(", RU:3.99"), "{}", plan[0][5]);
     }
     // The statement finishes after its commit (Go `FinishExecuteStmt` at the
@@ -3012,7 +3174,8 @@ fn a_write_root_carries_its_commit_stats_like_go() {
                 let mut rest = masked.as_str();
                 while let Some(at) = rest.find("region_id: ") {
                     out.push_str(&rest[..at + "region_id: ".len()]);
-                    rest = rest[at + "region_id: ".len()..].trim_start_matches(|c: char| c.is_ascii_digit());
+                    rest = rest[at + "region_id: ".len()..]
+                        .trim_start_matches(|c: char| c.is_ascii_digit());
                     out.push('R');
                 }
                 out.push_str(rest);
@@ -3027,14 +3190,23 @@ fn a_write_root_carries_its_commit_stats_like_go() {
     rows(&mut session, "update t set b=5 where id=1");
     let plan = root(&mut target);
     assert_eq!(plan[0], "Update_3");
-    assert_eq!(plan[5], format!("time:D, open:D, close:D, loops:1, {commit}"));
-    rows(&mut session, "prepare s4 from 'update t set b=b+1 where b > ?'");
+    assert_eq!(
+        plan[5],
+        format!("time:D, open:D, close:D, loops:1, {commit}")
+    );
+    rows(
+        &mut session,
+        "prepare s4 from 'update t set b=b+1 where b > ?'",
+    );
     for _ in 0..3 {
         rows(&mut session, "execute s4 using @lo");
     }
     let plan = root(&mut target);
     assert_eq!([&plan[0], &plan[1]], ["Update_4", "0.00"]);
-    assert_eq!(plan[5], format!("time:D, open:D, close:D, loops:1, {commit}"));
+    assert_eq!(
+        plan[5],
+        format!("time:D, open:D, close:D, loops:1, {commit}")
+    );
 }
 
 /// The statement summary's plan and binary plan are rendered after the
@@ -3060,27 +3232,39 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
         session.node_conn().execute_write(sql).unwrap();
     }
     rows(&mut session, "select /* e21 */ * from t where b > 0");
-    let decoded = |session: &mut crate::Session, column: &str, separator: char| -> Vec<Vec<String>> {
-        let sql = format!(
-            "select {column} from information_schema.statements_summary \
+    let decoded =
+        |session: &mut crate::Session, column: &str, separator: char| -> Vec<Vec<String>> {
+            let sql = format!(
+                "select {column} from information_schema.statements_summary \
              where query_sample_text like 'select /* e21 */%'"
-        );
-        let text = displayed(rows(session, &sql))[0][0].clone();
-        text.lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| {
-                line.trim()
-                    .trim_matches('|')
-                    .split(separator)
-                    .map(|cell| mask_durations(cell.trim()))
-                    .collect()
-            })
-            .collect()
-    };
+            );
+            let text = displayed(rows(session, &sql))[0][0].clone();
+            text.lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| {
+                    line.trim()
+                        .trim_matches('|')
+                        .split(separator)
+                        .map(|cell| mask_durations(cell.trim()))
+                        .collect()
+                })
+                .collect()
+        };
     let binary = decoded(&mut session, "tidb_decode_binary_plan(binary_plan)", '|');
     assert_eq!(
         binary[0],
-        ["id", "estRows", "estCost", "actRows", "task", "access object", "execution info", "operator info", "memory", "disk"]
+        [
+            "id",
+            "estRows",
+            "estCost",
+            "actRows",
+            "task",
+            "access object",
+            "execution info",
+            "operator info",
+            "memory",
+            "disk"
+        ]
     );
     let cells = |row: &[String], picks: &[usize]| -> Vec<String> {
         picks.iter().map(|&i| row[i].clone()).collect()
@@ -3088,7 +3272,17 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
     let columns = [0, 1, 2, 3, 4, 5, 7, 8, 9];
     assert_eq!(
         cells(&binary[1], &columns),
-        ["TableReader_7", "3333.33", "332760.00", "1", "root", "", "data:Selection_6", "256 Bytes", "N/A"]
+        [
+            "TableReader_7",
+            "3333.33",
+            "332760.00",
+            "1",
+            "root",
+            "",
+            "data:Selection_6",
+            "256 Bytes",
+            "N/A"
+        ]
     );
     assert!(
         binary[1][6].starts_with("time:D, open:D, close:D, loops:2, cop_task: {num: 1, "),
@@ -3133,10 +3327,42 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
     assert_eq!(
         shape,
         [
-            ["id", "task", "estRows", "operator info", "actRows", "memory", "disk"],
-            ["TableReader_7", "root", "3333.33", "data:Selection_6", "1", "256 Bytes", "N/A"],
-            ["└─Selection_6", "cop[tikv]", "3333.33", "gt(test.t.b, 0)", "1", "N/A", "N/A"],
-            ["└─TableFullScan_5", "cop[tikv]", "10000", "table:t, keep order:false, stats:pseudo", "3", "N/A", "N/A"],
+            [
+                "id",
+                "task",
+                "estRows",
+                "operator info",
+                "actRows",
+                "memory",
+                "disk"
+            ],
+            [
+                "TableReader_7",
+                "root",
+                "3333.33",
+                "data:Selection_6",
+                "1",
+                "256 Bytes",
+                "N/A"
+            ],
+            [
+                "└─Selection_6",
+                "cop[tikv]",
+                "3333.33",
+                "gt(test.t.b, 0)",
+                "1",
+                "N/A",
+                "N/A"
+            ],
+            [
+                "└─TableFullScan_5",
+                "cop[tikv]",
+                "10000",
+                "table:t, keep order:false, stats:pseudo",
+                "3",
+                "N/A",
+                "N/A"
+            ],
         ]
     );
     assert_eq!(encoded[3][5], "tikv_task:{time:D, loops:0}");
@@ -3157,7 +3383,10 @@ fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
     rows(&mut tk, "analyze table test.t");
     let table_id = table_id_of(&mut tk, "t");
     assert_eq!(
-        displayed(rows(&mut tk, &format!("select count from mysql.stats_meta where table_id = {table_id}"))),
+        displayed(rows(
+            &mut tk,
+            &format!("select count from mysql.stats_meta where table_id = {table_id}")
+        )),
         [["2"]]
     );
 
@@ -3192,7 +3421,12 @@ fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
             let result = tidb_stats_handle_util::call_with_sctx(
                 pool.as_ref(),
                 |sctx| {
-                    tidb_stats_handle_storage::save::insert_col_stats_2_kv(sctx, "t", table_id, &[col])
+                    tidb_stats_handle_storage::save::insert_col_stats_2_kv(
+                        sctx,
+                        "t",
+                        table_id,
+                        &[col],
+                    )
                 },
                 &[tidb_stats_handle_util::FLAG_WRAP_TXN],
             );
@@ -3212,7 +3446,12 @@ fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
     let analyze_thread = std::thread::spawn(move || {
         // Go `runAnalyzeStatsSave`: SaveAnalyzeResultToStorage's lock order.
         let mut run = || -> Result<(), String> {
-            let exec = |session: &mut Session, sql: &str| session.run(sql).map(drop).map_err(|error| format!("{sql}: {error:?}"));
+            let exec = |session: &mut Session, sql: &str| {
+                session
+                    .run(sql)
+                    .map(drop)
+                    .map_err(|error| format!("{sql}: {error:?}"))
+            };
             exec(&mut tk_a, "begin pessimistic")?;
             let body = |session: &mut Session| -> Result<(), String> {
                 exec(
@@ -3237,11 +3476,17 @@ fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
 
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
-        let waiting = rows(&mut tk, "select state from information_schema.tidb_trx where state = 'LockWaiting'");
+        let waiting = rows(
+            &mut tk,
+            "select state from information_schema.tidb_trx where state = 'LockWaiting'",
+        );
         if !waiting.is_empty() {
             break;
         }
-        assert!(Instant::now() < deadline, "the analyze save never waited for the stats_meta lock");
+        assert!(
+            Instant::now() < deadline,
+            "the analyze save never waited for the stats_meta lock"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     release_tx.send(()).unwrap();
@@ -3276,7 +3521,10 @@ fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
 fn global_stats_merge_sampled_partition_ndv() {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut tk = stack.factory.open_session(session_context(7301)).expect("session opens");
+    let mut tk = stack
+        .factory
+        .open_session(session_context(7301))
+        .expect("session opens");
     rows(&mut tk, "use test");
     rows(&mut tk, "set tidb_partition_prune_mode='dynamic'");
     rows(
@@ -3297,11 +3545,22 @@ fn global_stats_merge_sampled_partition_ndv() {
     rows(&mut tk, "set @p1 = (select tidb_partition_id from information_schema.partitions where table_name='ndv' and partition_name='p1')");
     // p1 sampled 2 of its 10 rows, 1 of them NULL, with the given singleton hashes.
     let set_p1_sketch = |tk: &mut Session, hashes: &[u64]| {
-        let sketch =
-            tidb_stats::FmSketch::new_sampled(0, hashes, &[], tidb_stats::NdvCounts { rows: 10, samples: 2, nulls: 1 });
+        let sketch = tidb_stats::FmSketch::new_sampled(
+            0,
+            hashes,
+            &[],
+            tidb_stats::NdvCounts {
+                rows: 10,
+                samples: 2,
+                nulls: 1,
+            },
+        );
         let data = tidb_stats::encode_fm_sketch(Some(&sketch)).unwrap();
         let hex: String = data.iter().map(|byte| format!("{byte:02x}")).collect();
-        rows(tk, "update mysql.stats_meta set count=10 where table_id=@p1");
+        rows(
+            tk,
+            "update mysql.stats_meta set count=10 where table_id=@p1",
+        );
         rows(tk, &format!("update mysql.stats_fm_sketch set value=x'{hex}' where table_id=@p1 and is_index=0 and hist_id=2"));
     };
     // Full-input p0 counts 1 and 2 once; p1's singletons 1 and 2 count
@@ -3338,15 +3597,24 @@ fn global_stats_merge_combined_matches_go() {
          UNIQUE KEY uidx_cd(c,d) GLOBAL, KEY idx_d(d), UNIQUE KEY uidx_e(e) GLOBAL, KEY idx_ec(e,c)) \
          PARTITION BY HASH (a) PARTITIONS 7",
     );
-    rows(&mut session, "INSERT INTO t (a) VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)");
+    rows(
+        &mut session,
+        "INSERT INTO t (a) VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)",
+    );
     // increase by 10 ^ 5 rows
-    rows(&mut session, "INSERT INTO t (a) SELECT NULL FROM t, t t2, t t3, t t4, t t5");
+    rows(
+        &mut session,
+        "INSERT INTO t (a) SELECT NULL FROM t, t t2, t t3, t t4, t t5",
+    );
     // The bulk insert's background secondaries must land before ANALYZE
     // reads at MaxUint64 (Go wins this race by timing only).
     session.commit_wait_group().wait();
     rows(&mut session, "ANALYZE TABLE t WITH 1 TOPN, 3 BUCKETS");
 
-    let mut topn = displayed(rows(&mut session, "SHOW STATS_TOPN WHERE table_name = 't' AND partition_name = 'global'"));
+    let mut topn = displayed(rows(
+        &mut session,
+        "SHOW STATS_TOPN WHERE table_name = 't' AND partition_name = 'global'",
+    ));
     topn.sort();
     assert_eq!(
         topn,
@@ -3357,11 +3625,22 @@ fn global_stats_merge_combined_matches_go() {
             ["test", "t", "global", "idx_ab", "1", "(1, 1)", "1"],
             ["test", "t", "global", "idx_be", "1", "(1, NULL)", "100010"],
             ["test", "t", "global", "idx_d", "1", "", "100010"],
-            ["test", "t", "global", "idx_ec", "1", "(NULL, NULL)", "100010"],
+            [
+                "test",
+                "t",
+                "global",
+                "idx_ec",
+                "1",
+                "(NULL, NULL)",
+                "100010"
+            ],
             ["test", "t", "global", "uidx_cd", "1", "(NULL, )", "100010"],
         ]
     );
-    let mut topn = displayed(rows(&mut session, "SHOW STATS_TOPN WHERE table_name = 't' AND partition_name = 'p0'"));
+    let mut topn = displayed(rows(
+        &mut session,
+        "SHOW STATS_TOPN WHERE table_name = 't' AND partition_name = 'p0'",
+    ));
     topn.sort();
     assert_eq!(
         topn,
@@ -3375,7 +3654,10 @@ fn global_stats_merge_combined_matches_go() {
             ["test", "t", "p0", "uidx_cd", "1", "(NULL, )", "14287"],
         ]
     );
-    let mut buckets = displayed(rows(&mut session, "SHOW STATS_BUCKETS WHERE table_name = 't' AND partition_name = 'global'"));
+    let mut buckets = displayed(rows(
+        &mut session,
+        "SHOW STATS_BUCKETS WHERE table_name = 't' AND partition_name = 'global'",
+    ));
     buckets.sort();
     assert_eq!(
         buckets,
@@ -3384,11 +3666,38 @@ fn global_stats_merge_combined_matches_go() {
             ["test", "t", "global", "a", "0", "1", "33346", "0", "2", "33348", "0"],
             ["test", "t", "global", "a", "0", "2", "100009", "1", "33348", "100010", "0"],
             ["test", "t", "global", "idx_ab", "1", "0", "7", "0", "(2, 1)", "(9, 1)", "0"],
-            ["test", "t", "global", "idx_ab", "1", "1", "33353", "0", "(9, 1)", "(33355, 1)", "0"],
-            ["test", "t", "global", "idx_ab", "1", "2", "100009", "1", "(33355, 1)", "(100010, 1)", "0"],
+            [
+                "test",
+                "t",
+                "global",
+                "idx_ab",
+                "1",
+                "1",
+                "33353",
+                "0",
+                "(9, 1)",
+                "(33355, 1)",
+                "0"
+            ],
+            [
+                "test",
+                "t",
+                "global",
+                "idx_ab",
+                "1",
+                "2",
+                "100009",
+                "1",
+                "(33355, 1)",
+                "(100010, 1)",
+                "0"
+            ],
         ]
     );
-    let mut buckets = displayed(rows(&mut session, "SHOW STATS_BUCKETS WHERE table_name = 't' AND partition_name = 'p0'"));
+    let mut buckets = displayed(rows(
+        &mut session,
+        "SHOW STATS_BUCKETS WHERE table_name = 't' AND partition_name = 'p0'",
+    ));
     buckets.sort();
     assert_eq!(
         buckets,
@@ -3396,9 +3705,45 @@ fn global_stats_merge_combined_matches_go() {
             ["test", "t", "p0", "a", "0", "0", "4763", "1", "7", "33341", "0"],
             ["test", "t", "p0", "a", "0", "1", "9526", "1", "33348", "66682", "0"],
             ["test", "t", "p0", "a", "0", "2", "14287", "1", "66689", "100009", "0"],
-            ["test", "t", "p0", "idx_ab", "1", "0", "4763", "1", "(14, 1)", "(33348, 1)", "0"],
-            ["test", "t", "p0", "idx_ab", "1", "1", "9526", "1", "(33355, 1)", "(66689, 1)", "0"],
-            ["test", "t", "p0", "idx_ab", "1", "2", "14286", "1", "(66696, 1)", "(100009, 1)", "0"],
+            [
+                "test",
+                "t",
+                "p0",
+                "idx_ab",
+                "1",
+                "0",
+                "4763",
+                "1",
+                "(14, 1)",
+                "(33348, 1)",
+                "0"
+            ],
+            [
+                "test",
+                "t",
+                "p0",
+                "idx_ab",
+                "1",
+                "1",
+                "9526",
+                "1",
+                "(33355, 1)",
+                "(66689, 1)",
+                "0"
+            ],
+            [
+                "test",
+                "t",
+                "p0",
+                "idx_ab",
+                "1",
+                "2",
+                "14286",
+                "1",
+                "(66696, 1)",
+                "(100009, 1)",
+                "0"
+            ],
         ]
     );
     for i in 1..7 {
@@ -3406,6 +3751,10 @@ fn global_stats_merge_combined_matches_go() {
             &mut session,
             &format!("SHOW STATS_BUCKETS WHERE table_name = 't' AND partition_name = 'p{i}' AND column_name = 'a'"),
         ));
-        assert_eq!(buckets.len(), 3, "partition p{i} column a should have 3 buckets");
+        assert_eq!(
+            buckets.len(),
+            3,
+            "partition p{i} column a should have 3 buckets"
+        );
     }
 }

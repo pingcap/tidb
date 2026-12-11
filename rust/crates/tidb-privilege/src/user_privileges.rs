@@ -52,13 +52,14 @@ impl UserPrivileges<'_> {
         if self.user.is_empty() && self.host.is_empty() {
             return true;
         }
-        self.handle.has_explicitly_granted_dynamic_privilege_with_roles(
-            self.user,
-            self.host,
-            active_roles,
-            priv_name,
-            grantable,
-        )
+        self.handle
+            .has_explicitly_granted_dynamic_privilege_with_roles(
+                self.user,
+                self.host,
+                active_roles,
+                priv_name,
+                grantable,
+            )
     }
 
     /// Go `RequestDynamicVerification`.

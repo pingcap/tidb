@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `store/driver/error.ErrTokenLimit` (`pkg/store/driver/error/error.go:34`).
 pub static ERR_TOKEN_LIMIT: LazyLock<TerrorError> =
@@ -157,9 +157,7 @@ mod go_class_code_tests {
             "tikv::ERR_TI_KV_MAX_TIMESTAMP_NOT_SYNCED"
         );
         assert_eq!(
-            super::ERR_TI_KV_MAX_TIMESTAMP_NOT_SYNCED
-                .code()
-                .value(),
+            super::ERR_TI_KV_MAX_TIMESTAMP_NOT_SYNCED.code().value(),
             errcode::ErrTiKVMaxTimestampNotSynced as isize,
             "tikv::ERR_TI_KV_MAX_TIMESTAMP_NOT_SYNCED"
         );
@@ -169,9 +167,7 @@ mod go_class_code_tests {
             "tikv::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET"
         );
         assert_eq!(
-            super::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET
-                .code()
-                .value(),
+            super::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.code().value(),
             errcode::ErrLockAcquireFailAndNoWaitSet as isize,
             "tikv::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET"
         );
@@ -251,9 +247,7 @@ mod go_class_code_tests {
             "tikv::ERR_RESOURCE_GROUP_CONFIG_UNAVAILABLE"
         );
         assert_eq!(
-            super::ERR_RESOURCE_GROUP_CONFIG_UNAVAILABLE
-                .code()
-                .value(),
+            super::ERR_RESOURCE_GROUP_CONFIG_UNAVAILABLE.code().value(),
             errcode::ErrResourceGroupConfigUnavailable as isize,
             "tikv::ERR_RESOURCE_GROUP_CONFIG_UNAVAILABLE"
         );

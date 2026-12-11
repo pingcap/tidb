@@ -1,11 +1,11 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ingestor/ingestctrl/local.go` and `engine_mgr.go`.
 use crate::region_job::ImportClient;
-use tidb_proto::import_sstpb as sst;
-use crate::{Error, Result, engine::Engine};
+use crate::{engine::Engine, Error, Result};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tidb_gocontext::Context;
+use tidb_proto::import_sstpb as sst;
 
 fn str_field(key: &'static str, value: &str) -> tidb_log::Field {
     tidb_log::Field::new(key, tidb_log::Value::Str(value.to_owned()))
@@ -43,8 +43,8 @@ pub struct BackendConfig {
 }
 /// Go `MaxWriteAndIngestRetryTimes`: the max retry times for write and
 /// ingest.
-pub static MAX_WRITE_AND_INGEST_RETRY_TIMES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(30);
-
+pub static MAX_WRITE_AND_INGEST_RETRY_TIMES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(30);
 
 /// Go `config.PausePDSchedulerScopeTable`.
 pub const PAUSE_PD_SCHEDULER_SCOPE_TABLE: &str = "table";
@@ -72,7 +72,8 @@ impl Backend {
     /// Go `NewBackend`.
     pub fn new(cfg: BackendConfig, importer: Arc<dyn ImportClient>) -> Result<Self> {
         importer.check_multi_ingest_support(&Context::background())?;
-        let engine_mgr = crate::engine_mgr::EngineManager::new(cfg.clone(), Some(tikv_codec(&importer)))?;
+        let engine_mgr =
+            crate::engine_mgr::EngineManager::new(cfg.clone(), Some(tikv_codec(&importer)))?;
         Ok(Self {
             cfg,
             engine_mgr,
@@ -86,7 +87,8 @@ impl Backend {
     /// `StoreHelper`: the store's codec and timestamp), without PD or the
     /// multi-ingest probe.
     pub fn new_for_test(cfg: BackendConfig, store_helper: Arc<dyn ImportClient>) -> Result<Self> {
-        let engine_mgr = crate::engine_mgr::EngineManager::new(cfg.clone(), Some(tikv_codec(&store_helper)))?;
+        let engine_mgr =
+            crate::engine_mgr::EngineManager::new(cfg.clone(), Some(tikv_codec(&store_helper)))?;
         Ok(Self {
             cfg,
             engine_mgr,
@@ -128,7 +130,13 @@ impl Backend {
         let engine_uuid = uuid::Uuid::from_bytes(id).to_string();
         if let Some(external) = self.engine_mgr.get_external_engine(id) {
             let mut external = external.lock().unwrap();
-            return self.import_engine_inner(ctx, &engine_uuid, external.as_mut(), region_split_size, region_split_keys);
+            return self.import_engine_inner(
+                ctx,
+                &engine_uuid,
+                external.as_mut(),
+                region_split_size,
+                region_split_keys,
+            );
         }
         // skip if engine not exist. See the comment of `CloseEngine` for more detail.
         let Ok(engine) = self.engine(id) else {
@@ -136,9 +144,16 @@ impl Backend {
         };
         // Go `lockEngine(engineUUID, importMutexStateImport)`.
         engine.set_importing(true);
-        let result = LocalEngine::new(Arc::clone(&engine), region_split_size, region_split_keys).and_then(|mut local| {
-            self.import_engine_inner(ctx, &engine_uuid, &mut local, region_split_size, region_split_keys)
-        });
+        let result = LocalEngine::new(Arc::clone(&engine), region_split_size, region_split_keys)
+            .and_then(|mut local| {
+                self.import_engine_inner(
+                    ctx,
+                    &engine_uuid,
+                    &mut local,
+                    region_split_size,
+                    region_split_keys,
+                )
+            });
         engine.set_importing(false);
         result
     }
@@ -169,7 +184,9 @@ impl Backend {
         mut region_split_keys: usize,
     ) -> (u64, usize) {
         let split_conf = self.importer.all_stores(ctx).and_then(|stores| {
-            get_region_split_size_keys(&stores, |host| self.importer.split_conf_from_store(ctx, host))
+            get_region_split_size_keys(&stores, |host| {
+                self.importer.split_conf_from_store(ctx, host)
+            })
         });
         match split_conf {
             Ok((kv_region_split_size, kv_region_split_keys)) => {
@@ -178,7 +195,10 @@ impl Backend {
             }
             Err(error) => tidb_log::warn(
                 "fail to get region split keys and size",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                &[tidb_log::Field::new(
+                    "error",
+                    tidb_log::Value::Str(error.to_string()),
+                )],
             ),
         }
         (region_split_size, region_split_keys)
@@ -196,12 +216,18 @@ impl Backend {
         let (lf_total_size, lf_length) = e.kv_statistics();
         if lf_total_size == 0 {
             // engine is empty, this is likes because it's a index engine but the table contains no index
-            tidb_log::info("engine contains no kv, skip import", &[str_field("engine", engine_uuid)]);
+            tidb_log::info(
+                "engine contains no kv, skip import",
+                &[str_field("engine", engine_uuid)],
+            );
             return Ok(());
         }
         // split sorted file into range about regionSplitSize per file
         let split_keys = get_region_split_keys(e, region_split_size, region_split_keys)?;
-        let (start_key, end_key) = (split_keys[0].clone(), split_keys[split_keys.len() - 1].clone());
+        let (start_key, end_key) = (
+            split_keys[0].clone(),
+            split_keys[split_keys.len() - 1].clone(),
+        );
 
         let mut force_split_threshold = FORCE_PARTITION_REGION_THRESHOLD;
         tidb_failpoint::inject_call(
@@ -236,8 +262,12 @@ impl Backend {
                 .pd_http_client()
                 .ok_or_else(|| Error::Other("pd http client is not available".into()))?;
             Some(
-                tidb_br::pdutil::pause_schedulers_by_key_range(pd_http, &encode(&start_key), &encode(&end_key))
-                    .map_err(Error::Other)?,
+                tidb_br::pdutil::pause_schedulers_by_key_range(
+                    pd_http,
+                    &encode(&start_key),
+                    &encode(&end_key),
+                )
+                .map_err(Error::Other)?,
             )
         } else {
             None
@@ -251,7 +281,10 @@ impl Backend {
             crate::tikv_mode::switch_mode_periodically(
                 &switch_ctx,
                 Arc::clone(&self.importer),
-                sst::Range { start: encode(&start_key), end: encode(&end_key) },
+                sst::Range {
+                    start: encode(&start_key),
+                    end: encode(&end_key),
+                },
                 self.cfg.raft_kv2_switch_mode_duration,
             )
         });
@@ -260,7 +293,10 @@ impl Backend {
             "start import engine",
             &[
                 str_field("uuid", engine_uuid),
-                tidb_log::Field::new("region ranges", tidb_log::Value::I64(split_keys.len() as i64 - 1)),
+                tidb_log::Field::new(
+                    "region ranges",
+                    tidb_log::Value::I64(split_keys.len() as i64 - 1),
+                ),
                 tidb_log::Field::new("count", tidb_log::Value::I64(lf_length)),
                 tidb_log::Field::new("size", tidb_log::Value::I64(lf_total_size)),
             ],
@@ -307,8 +343,10 @@ impl Backend {
         let need_split = split_keys.len() > 2
             || lf_total_size > region_split_size as i64
             || lf_length > region_split_keys as i64
-            || tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/forceSplitRegion")
-                .is_some();
+            || tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/forceSplitRegion",
+            )
+            .is_some();
         if need_split {
             let mut last_error = None;
             for attempt in 0..MAX_RETRY_TIMES {
@@ -332,7 +370,9 @@ impl Backend {
                     }
                     Err(error) => last_error = Some(error),
                 }
-                if ctx.sleep(std::time::Duration::from_secs((10u64 << attempt.min(4)).min(120))) {
+                if ctx.sleep(std::time::Duration::from_secs(
+                    (10u64 << attempt.min(4)).min(120),
+                )) {
                     return Err(Error::Other(ctx.err().unwrap().to_string()));
                 }
             }
@@ -363,18 +403,28 @@ impl Backend {
         stores: &[tidb_proto::metapb::Store],
     ) -> ForceTableSplitRange<'_> {
         const TTL_SECOND: u64 = 3600; // default 1 hour
-        let range = sst::Range { start: start_key.to_vec(), end: end_key.to_vec() };
+        let range = sst::Range {
+            start: start_key.to_vec(),
+            end: end_key.to_vec(),
+        };
         let store_ids: Vec<(u64, String)> = stores
             .iter()
             .filter(|store| {
                 !store.status_address.is_empty()
-                    && !store.labels.iter().any(|l| l.key == "engine" && l.value == "tiflash")
+                    && !store
+                        .labels
+                        .iter()
+                        .any(|l| l.key == "engine" && l.value == "tiflash")
             })
             .map(|store| (store.id, store.status_address.clone()))
             .collect();
-        let add = sst::AddPartitionRangeRequest { range: Some(range.clone()), ttl_seconds: TTL_SECOND };
+        let add = sst::AddPartitionRangeRequest {
+            range: Some(range.clone()),
+            ttl_seconds: TTL_SECOND,
+        };
         let add_table_split_range = {
-            let (importer, store_ids, add) = (self.importer.clone(), store_ids.clone(), add.clone());
+            let (importer, store_ids, add) =
+                (self.importer.clone(), store_ids.clone(), add.clone());
             move || {
                 call_on_stores(&store_ids, "call AddForcePartitionRange", |id| {
                     tidb_failpoint::inject_call(
@@ -449,7 +499,11 @@ impl Backend {
         let engine = self.engine(id)?;
         if ts == 0 {
             let allocated = self.importer.get_ts()?;
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/afterSetTSBeforeImportEngine").is_some() {
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/afterSetTSBeforeImportEngine",
+            )
+            .is_some()
+            {
                 return Err(Error::Other("mock err".into()));
             }
             ts = allocated;
@@ -501,7 +555,10 @@ impl Backend {
         self.engine_mgr.get_external_engine_kv_statistics(id)
     }
     /// Go `Backend.GetExternalEngineConflictInfo`.
-    pub fn get_external_engine_conflict_info(&self, id: [u8; 16]) -> tidb_ingestor_engineapi::ConflictInfo {
+    pub fn get_external_engine_conflict_info(
+        &self,
+        id: [u8; 16],
+    ) -> tidb_ingestor_engineapi::ConflictInfo {
         self.engine_mgr.get_external_engine_conflict_info(id)
     }
     /// Go `engineManager.closeEngine`'s external branch: the global-sort
@@ -534,10 +591,24 @@ pub(crate) struct LocalEngine {
 impl LocalEngine {
     /// The engine under its UUID, with `ImportEngine`'s region split size
     /// and key count.
-    pub(crate) fn new(engine: Arc<Engine>, region_split_size: u64, region_split_keys: usize) -> Result<Self> {
-        let id = engine.path().file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    pub(crate) fn new(
+        engine: Arc<Engine>,
+        region_split_size: u64,
+        region_split_keys: usize,
+    ) -> Result<Self> {
+        let id = engine
+            .path()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let (size, count) = engine.kv_statistics()?;
-        Ok(Self { id, engine, region_split_size, region_split_keys, kv_statistics: (size as i64, count as i64) })
+        Ok(Self {
+            id,
+            engine,
+            region_split_size,
+            region_split_keys,
+            kv_statistics: (size as i64, count as i64),
+        })
     }
 }
 
@@ -554,7 +625,9 @@ impl tidb_ingestor_engineapi::Engine for LocalEngine {
     fn load_ingest_data(
         &mut self,
         ctx: &Context,
-        out: &mut dyn FnMut(tidb_ingestor_engineapi::DataAndRanges) -> std::result::Result<(), tidb_ingestor_engineapi::Error>,
+        out: &mut dyn FnMut(
+            tidb_ingestor_engineapi::DataAndRanges,
+        ) -> std::result::Result<(), tidb_ingestor_engineapi::Error>,
     ) -> std::result::Result<(), tidb_ingestor_engineapi::Error> {
         let data: Arc<dyn tidb_ingestor_engineapi::IngestData> = self.engine.clone();
         self.engine
@@ -581,11 +654,19 @@ impl tidb_ingestor_engineapi::Engine for LocalEngine {
         tidb_ingestor_engineapi::ConflictInfo::default()
     }
 
-    fn get_key_range(&self) -> std::result::Result<(Vec<u8>, Vec<u8>), tidb_ingestor_engineapi::Error> {
-        Ok(self.engine.get_key_range().map_err(engine_api_error)?.unwrap_or_default())
+    fn get_key_range(
+        &self,
+    ) -> std::result::Result<(Vec<u8>, Vec<u8>), tidb_ingestor_engineapi::Error> {
+        Ok(self
+            .engine
+            .get_key_range()
+            .map_err(engine_api_error)?
+            .unwrap_or_default())
     }
 
-    fn get_region_split_keys(&self) -> std::result::Result<Vec<Vec<u8>>, tidb_ingestor_engineapi::Error> {
+    fn get_region_split_keys(
+        &self,
+    ) -> std::result::Result<Vec<Vec<u8>>, tidb_ingestor_engineapi::Error> {
         self.engine
             .get_region_split_keys(self.region_split_size, self.region_split_keys as u64)
             .map_err(engine_api_error)
@@ -603,7 +684,9 @@ fn get_region_split_keys(
     size_limit: u64,
     keys_limit: usize,
 ) -> Result<Vec<Vec<u8>>> {
-    let (start_key, end_key) = engine.get_key_range().map_err(crate::region_job::engine_error)?;
+    let (start_key, end_key) = engine
+        .get_key_range()
+        .map_err(crate::region_job::engine_error)?;
     if start_key.is_empty() {
         return Err(Error::Other("could not find first pair".into()));
     }
@@ -611,14 +694,19 @@ fn get_region_split_keys(
     if engine_file_total_size <= size_limit as i64 && engine_file_length <= keys_limit as i64 {
         return Ok(vec![start_key, end_key]);
     }
-    let keys = engine.get_region_split_keys().map_err(crate::region_job::engine_error);
+    let keys = engine
+        .get_region_split_keys()
+        .map_err(crate::region_job::engine_error);
     tidb_log::info(
         "split engine key ranges",
         &[
             str_field("engine", &engine.id()),
             tidb_log::Field::new("totalSize", tidb_log::Value::I64(engine_file_total_size)),
             tidb_log::Field::new("totalCount", tidb_log::Value::I64(engine_file_length)),
-            tidb_log::Field::new("len(keys)", tidb_log::Value::I64(keys.as_ref().map_or(0, |keys| keys.len() as i64))),
+            tidb_log::Field::new(
+                "len(keys)",
+                tidb_log::Value::I64(keys.as_ref().map_or(0, |keys| keys.len() as i64)),
+            ),
         ],
     );
     keys
@@ -626,10 +714,17 @@ fn get_region_split_keys(
 
 /// Go `verifyImportedStatistics`: an external engine must have imported
 /// every pair it loaded.
-fn verify_imported_statistics(engine: &dyn tidb_ingestor_engineapi::Engine, imported_kv_count: i64) -> Result<()> {
+fn verify_imported_statistics(
+    engine: &dyn tidb_ingestor_engineapi::Engine,
+    imported_kv_count: i64,
+) -> Result<()> {
     let any: &dyn std::any::Any = engine;
     if let Some(ext_engine) = any.downcast_ref::<tidb_ingestor_globalsort::Engine>() {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/skipOnDuplicateKeyCheck").is_some() {
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/skipOnDuplicateKeyCheck",
+        )
+        .is_some()
+        {
             return Ok(());
         }
         // Verify the imported statistics after import.
@@ -1099,14 +1194,20 @@ impl Drop for ForceTableSplitRange<'_> {
                 "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/RemovePartitionRangeRequest",
                 &mut (),
             );
-            self.backend.importer.remove_force_partition_range(id, self.remove.clone())
+            self.backend
+                .importer
+                .remove_force_partition_range(id, self.remove.clone())
         });
     }
 }
 
 /// The add/remove loops of Go `forceTableSplitRange`: one call per store,
 /// logging which stores succeeded and the first error.
-fn call_on_stores(stores: &[(u64, String)], message: &str, call: impl Fn(u64) -> Result<()> + Sync) {
+fn call_on_stores(
+    stores: &[(u64, String)],
+    message: &str,
+    call: impl Fn(u64) -> Result<()> + Sync,
+) {
     let results: Vec<(String, Result<()>)> = std::thread::scope(|scope| {
         let handles: Vec<_> = stores
             .iter()
@@ -1114,7 +1215,14 @@ fn call_on_stores(stores: &[(u64, String)], message: &str, call: impl Fn(u64) ->
             .collect();
         handles
             .into_iter()
-            .map(|(addr, handle)| (addr, handle.join().unwrap_or_else(|_| Err(Error::Other("panic".into())))))
+            .map(|(addr, handle)| {
+                (
+                    addr,
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(Error::Other("panic".into()))),
+                )
+            })
             .collect()
     });
     let mut success_stores = Vec::new();
@@ -1130,8 +1238,14 @@ fn call_on_stores(stores: &[(u64, String)], message: &str, call: impl Fn(u64) ->
         }
     }
     let mut fields = vec![
-        tidb_log::Field::new("success stores", tidb_log::Value::Str(format!("{success_stores:?}"))),
-        tidb_log::Field::new("failed stores", tidb_log::Value::Str(format!("{failed_stores:?}"))),
+        tidb_log::Field::new(
+            "success stores",
+            tidb_log::Value::Str(format!("{success_stores:?}")),
+        ),
+        tidb_log::Field::new(
+            "failed stores",
+            tidb_log::Value::Str(format!("{failed_stores:?}")),
+        ),
     ];
     if let Some(error) = first_err {
         fields.push(tidb_log::Field::new("error", tidb_log::Value::Str(error)));
@@ -1157,12 +1271,25 @@ mod external_tests {
 
     impl ImportClient for TwoRegions {
         fn get_region(&self, key: &[u8]) -> Result<crate::region_job::RegionInfo> {
-            let peer = metapb::Peer { id: 1, store_id: 1, ..Default::default() };
-            let (id, start, end) =
-                if key < b"key-00060".as_slice() { (1, vec![], b"key-00060".to_vec()) } else { (2, b"key-00060".to_vec(), vec![]) };
+            let peer = metapb::Peer {
+                id: 1,
+                store_id: 1,
+                ..Default::default()
+            };
+            let (id, start, end) = if key < b"key-00060".as_slice() {
+                (1, vec![], b"key-00060".to_vec())
+            } else {
+                (2, b"key-00060".to_vec(), vec![])
+            };
             Ok(crate::region_job::RegionInfo {
                 leader: Some(peer),
-                region: metapb::Region { id, start_key: start, end_key: end, peers: vec![peer], ..Default::default() },
+                region: metapb::Region {
+                    id,
+                    start_key: start,
+                    end_key: end,
+                    peers: vec![peer],
+                    ..Default::default()
+                },
             })
         }
         fn invalidate_region(&self, _: &crate::region_job::RegionInfo) {}
@@ -1175,14 +1302,23 @@ mod external_tests {
                     Some(sst::write_request::Chunk::Batch(b)) => {
                         assert_eq!(b.commit_ts, 42);
                         pairs.extend(b.pairs.into_iter().map(|p| {
-                            (String::from_utf8(p.key).unwrap(), String::from_utf8(p.value).unwrap())
+                            (
+                                String::from_utf8(p.key).unwrap(),
+                                String::from_utf8(p.value).unwrap(),
+                            )
                         }));
                     }
                     None => {}
                 }
             }
-            self.writes.lock().unwrap().push((metas[0].region_id, pairs));
-            Ok(sst::WriteResponse { metas, ..Default::default() })
+            self.writes
+                .lock()
+                .unwrap()
+                .push((metas[0].region_id, pairs));
+            Ok(sst::WriteResponse {
+                metas,
+                ..Default::default()
+            })
         }
         fn multi_ingest(&self, _: u64, _: sst::MultiIngestRequest) -> Result<sst::IngestResponse> {
             Ok(sst::IngestResponse::default())
@@ -1225,7 +1361,9 @@ mod external_tests {
         let dir = tempfile::tempdir().unwrap();
         let store: Arc<dyn tidb_objstore::storeapi::Storage> =
             Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap());
-        let meta = Arc::new(StdMutex::new(tidb_ingestor_globalsort::SortedKVMeta::default()));
+        let meta = Arc::new(StdMutex::new(
+            tidb_ingestor_globalsort::SortedKVMeta::default(),
+        ));
         let mut want = std::collections::BTreeMap::<String, Vec<String>>::new();
         for w in 0..3 {
             let sink = Arc::clone(&meta);
@@ -1234,12 +1372,17 @@ mod external_tests {
                 .set_prop_keys_distance(3)
                 .set_memory_size_limit(512)
                 .set_block_size(256)
-                .set_on_close_func(Arc::new(move |s: &tidb_ingestor_simplesst::WriterSummary| {
-                    sink.lock().unwrap().merge_summary(s)
-                }))
+                .set_on_close_func(Arc::new(
+                    move |s: &tidb_ingestor_simplesst::WriterSummary| {
+                        sink.lock().unwrap().merge_summary(s)
+                    },
+                ))
                 .build(Arc::clone(&store), "1/2", &format!("w{w}"));
             for i in 0..90 {
-                let (k, v) = (format!("key-{:05}", (i * 11 + w * 5) % 120), format!("v-{w}-{i}"));
+                let (k, v) = (
+                    format!("key-{:05}", (i * 11 + w * 5) % 120),
+                    format!("v-{w}-{i}"),
+                );
                 writer.write_row(&ctx, k.as_bytes(), v.as_bytes()).unwrap();
                 want.entry(k).or_default().push(v);
             }
@@ -1306,20 +1449,30 @@ mod external_tests {
             )
             .unwrap();
         backend.import_engine(&ctx, id, 96 << 20, 7).unwrap();
-        let unique: Vec<(String, String)> =
-            want.into_iter().filter(|(_, v)| v.len() == 1).map(|(k, mut v)| (k, v.remove(0))).collect();
+        let unique: Vec<(String, String)> = want
+            .into_iter()
+            .filter(|(_, v)| v.len() == 1)
+            .map(|(k, mut v)| (k, v.remove(0)))
+            .collect();
         let writes = client.writes.lock().unwrap();
         let mut written = Vec::new();
         for (region, pairs) in writes.iter() {
             assert!(pairs.len() <= 7, "split keys limit");
             for (k, _) in pairs {
-                assert_eq!(*region, if k.as_str() < "key-00060" { 1 } else { 2 }, "{k} in region {region}");
+                assert_eq!(
+                    *region,
+                    if k.as_str() < "key-00060" { 1 } else { 2 },
+                    "{k} in region {region}"
+                );
             }
             written.extend(pairs.iter().cloned());
         }
         written.sort();
         assert_eq!(written, unique);
-        assert_eq!(backend.get_external_engine_kv_statistics(id).1, unique.len() as i64);
+        assert_eq!(
+            backend.get_external_engine_kv_statistics(id).1,
+            unique.len() as i64
+        );
         backend.cleanup_engine(id).unwrap();
         assert_eq!(backend.get_external_engine_kv_statistics(id), (0, 0));
     }

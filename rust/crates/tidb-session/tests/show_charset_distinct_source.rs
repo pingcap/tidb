@@ -34,14 +34,21 @@ fn show_variants_distinct_and_constants() {
     assert!(charset.iter().any(|row| row.iter().any(|c| c == "utf8mb4")));
 
     let collation = strings(&mut session, "show collation");
-    assert!(collation.iter().any(|row| row.iter().any(|c| c == "utf8mb4_bin")));
+    assert!(collation
+        .iter()
+        .any(|row| row.iter().any(|c| c == "utf8mb4_bin")));
 
     session.run("create table t (a int, b int)").unwrap();
-    session.run("insert into t values (1, 1), (1, 2), (2, 3)").unwrap();
+    session
+        .run("insert into t values (1, 1), (1, 2), (2, 3)")
+        .unwrap();
     assert_eq!(
         strings(&mut session, "select distinct a from t order by a"),
         vec![vec!["1"], vec!["2"]]
     );
 
-    assert_eq!(strings(&mut session, "select 1 + 1, 'x'"), vec![vec!["2", "x"]]);
+    assert_eq!(
+        strings(&mut session, "select 1 + 1, 'x'"),
+        vec![vec!["2", "x"]]
+    );
 }

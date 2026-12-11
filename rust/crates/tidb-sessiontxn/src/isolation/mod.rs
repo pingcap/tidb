@@ -63,7 +63,8 @@ pub(crate) fn on_pessimistic_stmt_end(
     txn: &dyn OpenClusterTransaction,
     is_successful: bool,
 ) -> Result<(), SqlQueryError> {
-    txn.finish_pessimistic_statement(is_successful).map_err(SqlQueryError::unknown)?;
+    txn.finish_pessimistic_statement(is_successful)
+        .map_err(SqlQueryError::unknown)?;
     if let Some(cache) = txn.pessimistic_lock_cache() {
         if is_successful {
             cache.flush_stmt_pessimistic_lock_cache();

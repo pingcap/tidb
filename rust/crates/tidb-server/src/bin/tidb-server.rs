@@ -58,7 +58,11 @@ fn main() -> ExitCode {
     // de-redacts a log file and exits.
     if flags.args.first().map(String::as_str) == Some("collect-log") && flags.args.len() > 1 {
         let output = flags.args.get(2).map_or("-", String::as_str);
-        return match tidb_redact::de_redact_file(flags.redact.unwrap_or(false), &flags.args[1], output) {
+        return match tidb_redact::de_redact_file(
+            flags.redact.unwrap_or(false),
+            &flags.args[1],
+            output,
+        ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error}");
@@ -93,7 +97,10 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             let config = match tidb_server::standby_node::wait_for_activate_if_standby(
-                flags.starter_additional_params.as_deref().unwrap_or_default(),
+                flags
+                    .starter_additional_params
+                    .as_deref()
+                    .unwrap_or_default(),
             ) {
                 Ok(false) => config,
                 Ok(true) => match tidb_server::standby_node::activated_node_config(&config) {

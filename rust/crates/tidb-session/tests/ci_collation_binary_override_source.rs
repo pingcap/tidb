@@ -41,10 +41,19 @@ fn ci_folding_with_binary_override() {
     setup(&mut session);
 
     // CI: `=`, LIKE, and DISTINCT all fold case.
-    assert_eq!(rows(&mut session, "select s from t where s = 'apple'"), "'Apple';'apple';'APPLE'");
-    assert_eq!(rows(&mut session, "select s from t where s like 'apple%'"), "'Apple';'apple';'APPLE'");
+    assert_eq!(
+        rows(&mut session, "select s from t where s = 'apple'"),
+        "'Apple';'apple';'APPLE'"
+    );
+    assert_eq!(
+        rows(&mut session, "select s from t where s like 'apple%'"),
+        "'Apple';'apple';'APPLE'"
+    );
     assert_eq!(rows(&mut session, "select distinct s from t"), "'Apple'");
 
     // BINARY restores byte comparison: only the exact case matches.
-    assert_eq!(rows(&mut session, "select s from t where s = binary 'apple'"), "'apple'");
+    assert_eq!(
+        rows(&mut session, "select s from t where s = binary 'apple'"),
+        "'apple'"
+    );
 }

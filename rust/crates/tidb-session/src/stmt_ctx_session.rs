@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! The session side of `tidb_executor::stmt_ctx_build`: the session state
 //! Go's `ResetContextOfStmt` reads.
 
@@ -22,8 +21,6 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     fn preprocess_context(&self) -> &dyn tidb_planner::preprocess::PreprocessContext {
         self
     }
-
-
 
     fn stats_handle(&self) -> std::sync::Arc<tidb_stats_handle::StatsHandle> {
         std::sync::Arc::clone(&self.stats_handle)
@@ -39,7 +36,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
 
     fn statement_chunk_pool_slot(
         &self,
-    ) -> Option<std::sync::Arc<std::sync::Mutex<Option<tidb_executor::stmt_ctx_build::StatementChunkPool>>>> {
+    ) -> Option<
+        std::sync::Arc<std::sync::Mutex<Option<tidb_executor::stmt_ctx_build::StatementChunkPool>>>,
+    > {
         Some(std::sync::Arc::clone(&self.statement_chunk_pool))
     }
 
@@ -54,21 +53,17 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
             .then(|| std::sync::Arc::clone(&self.result_write_chunk))
     }
 
-
     fn active_resource_group(&self) -> &str {
         &self.active_resource_group
     }
-
 
     fn domain_info_schema(&self) -> std::sync::Arc<std::sync::Mutex<SessionExtendedInfoSchema>> {
         std::sync::Arc::clone(self.catalog.inner())
     }
 
-
     fn region_store(&self) -> std::sync::Arc<dyn tidb_kv::region_map::RegionStore> {
         Session::region_store(self)
     }
-
 
     fn pushdown_blacklists(&self) -> &tidb_executor::blacklist::PushdownBlacklists {
         &self.pushdown_blacklists
@@ -82,7 +77,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.advisory_locks
     }
 
-    fn advisory_locks_mut(&mut self) -> &mut tidb_sessionctx::advisory_lock_state::AdvisoryLockSession {
+    fn advisory_locks_mut(
+        &mut self,
+    ) -> &mut tidb_sessionctx::advisory_lock_state::AdvisoryLockSession {
         &mut self.advisory_locks
     }
 
@@ -98,11 +95,17 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.in_execute
     }
 
-    fn cost_env_cache_ref(&self) -> &std::cell::RefCell<Option<(u64, Arc<tidb_planner::find_best_task::coster::CostEnv>)>> {
+    fn cost_env_cache_ref(
+        &self,
+    ) -> &std::cell::RefCell<Option<(u64, Arc<tidb_planner::find_best_task::coster::CostEnv>)>>
+    {
         &self.cost_env_cache
     }
 
-    fn cost_env_cache_mut(&mut self) -> &mut std::cell::RefCell<Option<(u64, Arc<tidb_planner::find_best_task::coster::CostEnv>)>> {
+    fn cost_env_cache_mut(
+        &mut self,
+    ) -> &mut std::cell::RefCell<Option<(u64, Arc<tidb_planner::find_best_task::coster::CostEnv>)>>
+    {
         &mut self.cost_env_cache
     }
 
@@ -130,15 +133,21 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.hypo_tiflash_replicas
     }
 
-    fn hypo_tiflash_replicas_mut(&mut self) -> &mut Arc<tidb_variable::hypo_index::HypoTiFlashReplicas> {
+    fn hypo_tiflash_replicas_mut(
+        &mut self,
+    ) -> &mut Arc<tidb_variable::hypo_index::HypoTiFlashReplicas> {
         &mut self.hypo_tiflash_replicas
     }
 
-    fn local_temporary_tables_ref(&self) -> &Vec<(String, String, tidb_table::tables::TableCommon)> {
+    fn local_temporary_tables_ref(
+        &self,
+    ) -> &Vec<(String, String, tidb_table::tables::TableCommon)> {
         &self.local_temporary_tables
     }
 
-    fn local_temporary_tables_mut(&mut self) -> &mut Vec<(String, String, tidb_table::tables::TableCommon)> {
+    fn local_temporary_tables_mut(
+        &mut self,
+    ) -> &mut Vec<(String, String, tidb_table::tables::TableCommon)> {
         &mut self.local_temporary_tables
     }
 
@@ -154,7 +163,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.phase_durations
     }
 
-    fn phase_durations_mut(&mut self) -> &mut tidb_variable::phase_durations::SessionPhaseDurations {
+    fn phase_durations_mut(
+        &mut self,
+    ) -> &mut tidb_variable::phase_durations::SessionPhaseDurations {
         &mut self.phase_durations
     }
 
@@ -166,7 +177,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.planned_apply
     }
 
-    fn telemetry_info_ref(&self) -> &Arc<std::sync::Mutex<tidb_sessionctx::telemetry_info::TelemetryInfo>> {
+    fn telemetry_info_ref(
+        &self,
+    ) -> &Arc<std::sync::Mutex<tidb_sessionctx::telemetry_info::TelemetryInfo>> {
         &self.telemetry_info
     }
 
@@ -190,7 +203,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         self.statement_top_profiling_registration()
     }
 
-    fn process_plan_info_mut(&mut self) -> &mut Arc<std::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {
+    fn process_plan_info_mut(
+        &mut self,
+    ) -> &mut Arc<std::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {
         &mut self.process_plan_info
     }
 
@@ -236,7 +251,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.row_id_shards
     }
 
-    fn row_id_shards_mut(&mut self) -> &mut Arc<std::sync::Mutex<tidb_sessionctx::RowIdShardGenerator>> {
+    fn row_id_shards_mut(
+        &mut self,
+    ) -> &mut Arc<std::sync::Mutex<tidb_sessionctx::RowIdShardGenerator>> {
         &mut self.row_id_shards
     }
 
@@ -244,7 +261,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &self.selected_lock_keys
     }
 
-    fn selected_lock_keys_mut(&mut self) -> &mut Option<tidb_sessionctx::select_lock::SelectedLockKeys> {
+    fn selected_lock_keys_mut(
+        &mut self,
+    ) -> &mut Option<tidb_sessionctx::select_lock::SelectedLockKeys> {
         &mut self.selected_lock_keys
     }
 
@@ -264,11 +283,16 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.server_id_getter
     }
 
-    fn session_index_usage_collector_ref(&self) -> &Option<Arc<Mutex<tidb_stats_handle_usage_indexusage::SessionIndexUsageCollector>>> {
+    fn session_index_usage_collector_ref(
+        &self,
+    ) -> &Option<Arc<Mutex<tidb_stats_handle_usage_indexusage::SessionIndexUsageCollector>>> {
         &self.session_index_usage_collector
     }
 
-    fn session_index_usage_collector_mut(&mut self) -> &mut Option<Arc<Mutex<tidb_stats_handle_usage_indexusage::SessionIndexUsageCollector>>> {
+    fn session_index_usage_collector_mut(
+        &mut self,
+    ) -> &mut Option<Arc<Mutex<tidb_stats_handle_usage_indexusage::SessionIndexUsageCollector>>>
+    {
         &mut self.session_index_usage_collector
     }
 
@@ -308,7 +332,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         self.transaction_store()
     }
 
-    fn temporary_table_data_ref(&self) -> Option<&tidb_variable::temporary_table_data::SessionData> {
+    fn temporary_table_data_ref(
+        &self,
+    ) -> Option<&tidb_variable::temporary_table_data::SessionData> {
         self.temporary_table_data.as_ref()
     }
 
@@ -348,11 +374,15 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.statement_kind
     }
 
-    fn statement_result_authority_ref(&self) -> &std::cell::RefCell<Option<ResultMaterializationAuthority>> {
+    fn statement_result_authority_ref(
+        &self,
+    ) -> &std::cell::RefCell<Option<ResultMaterializationAuthority>> {
         &self.statement_result_authority
     }
 
-    fn statement_result_authority_mut(&mut self) -> &mut std::cell::RefCell<Option<ResultMaterializationAuthority>> {
+    fn statement_result_authority_mut(
+        &mut self,
+    ) -> &mut std::cell::RefCell<Option<ResultMaterializationAuthority>> {
         &mut self.statement_result_authority
     }
 
@@ -362,19 +392,31 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         }
     }
 
-    fn statement_var_cache_ref(&self) -> &std::cell::RefCell<Option<std::sync::Arc<tidb_executor::stmt_ctx_build::StatementVarSnapshot>>> {
+    fn statement_var_cache_ref(
+        &self,
+    ) -> &std::cell::RefCell<
+        Option<std::sync::Arc<tidb_executor::stmt_ctx_build::StatementVarSnapshot>>,
+    > {
         &self.statement_var_cache
     }
 
-    fn statement_var_cache_mut(&mut self) -> &mut std::cell::RefCell<Option<std::sync::Arc<tidb_executor::stmt_ctx_build::StatementVarSnapshot>>> {
+    fn statement_var_cache_mut(
+        &mut self,
+    ) -> &mut std::cell::RefCell<
+        Option<std::sync::Arc<tidb_executor::stmt_ctx_build::StatementVarSnapshot>>,
+    > {
         &mut self.statement_var_cache
     }
 
-    fn stats_collector_ref(&self) -> &Option<std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>> {
+    fn stats_collector_ref(
+        &self,
+    ) -> &Option<std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>> {
         &self.stats_collector
     }
 
-    fn stats_collector_mut(&mut self) -> &mut Option<std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>> {
+    fn stats_collector_mut(
+        &mut self,
+    ) -> &mut Option<std::sync::Arc<tidb_stats_handle_usage::SessionStatsItem>> {
         &mut self.stats_collector
     }
 
@@ -386,14 +428,17 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.stmt_hints
     }
 
-    fn transaction_table_delta_ref(&self) -> &std::sync::Arc<tidb_variable::table_delta::TableDeltaMap> {
+    fn transaction_table_delta_ref(
+        &self,
+    ) -> &std::sync::Arc<tidb_variable::table_delta::TableDeltaMap> {
         &self.transaction_table_delta
     }
 
-    fn transaction_table_delta_mut(&mut self) -> &mut std::sync::Arc<tidb_variable::table_delta::TableDeltaMap> {
+    fn transaction_table_delta_mut(
+        &mut self,
+    ) -> &mut std::sync::Arc<tidb_variable::table_delta::TableDeltaMap> {
         &mut self.transaction_table_delta
     }
-
 
     fn has_statement_snapshot(&self) -> bool {
         self.statement_snapshot.is_some()
@@ -402,7 +447,6 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     fn statement_snapshot_ts(&self) -> Option<u64> {
         self.statement_snapshot.as_ref().map(|(ts, _)| *ts)
     }
-
 
     fn in_transaction(&self) -> bool {
         Session::in_transaction(self)
@@ -424,7 +468,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::txn_plan_advisor(self)
     }
 
-    fn tiflash_cluster_info(&self) -> Option<std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>> {
+    fn tiflash_cluster_info(
+        &self,
+    ) -> Option<std::sync::Arc<dyn tidb_sessionctx::TiFlashClusterInfo>> {
         self.cluster_topology.as_ref().map(|topology| {
             std::sync::Arc::new(crate::tiflash_cluster::SessionTiFlashCluster {
                 topology: std::sync::Arc::clone(topology),
@@ -437,18 +483,13 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         self.stmt_weak_consistency
     }
 
-
     fn is_autocommit(&self) -> bool {
         Session::is_autocommit(self)
     }
 
-
     fn statement_is_pessimistic(&self) -> bool {
         Session::statement_is_pessimistic(self)
     }
-
-
-
 
     fn with_catalog_mut<T>(
         &mut self,
@@ -465,7 +506,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::txn_is_stale_read(self)
     }
 
-    fn statement_phase_observer(&self) -> Option<Arc<dyn Fn(tidb_sessionctx::StatementPhase) + Send + Sync>> {
+    fn statement_phase_observer(
+        &self,
+    ) -> Option<Arc<dyn Fn(tidb_sessionctx::StatementPhase) + Send + Sync>> {
         Session::statement_phase_observer(self)
     }
 
@@ -477,13 +520,17 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::statement_kv_context_cell(self)
     }
 
-    fn statement_ruv2_metrics(&self) -> Option<std::sync::Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
+    fn statement_ruv2_metrics(
+        &self,
+    ) -> Option<std::sync::Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>> {
         self.statement_observation
             .as_ref()
             .map(|observation| std::sync::Arc::clone(&observation.ruv2_metrics))
     }
 
-    fn statement_cop_response_sink(&self) -> Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>> {
+    fn statement_cop_response_sink(
+        &self,
+    ) -> Option<Arc<dyn tidb_distsql::select_response::CopResponseSink>> {
         Session::statement_cop_response_sink(self)
     }
 
@@ -499,7 +546,10 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::current_tso(self)
     }
 
-    fn with_txn_catalog<T>(&self, body: impl FnOnce(&SessionExtendedInfoSchema) -> T, ) -> Result<T, DriverError> {
+    fn with_txn_catalog<T>(
+        &self,
+        body: impl FnOnce(&SessionExtendedInfoSchema) -> T,
+    ) -> Result<T, DriverError> {
         Session::with_txn_catalog(self, body)
     }
 
@@ -523,7 +573,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     /// mock store's one node is the owner.
     fn ddl_owner_info(&self) -> Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {
         let owner = self.ddl_owner_manager.clone();
-        Some(std::sync::Arc::new(move || owner.as_ref().is_none_or(|owner| owner.is_owner())))
+        Some(std::sync::Arc::new(move || {
+            owner.as_ref().is_none_or(|owner| owner.is_owner())
+        }))
     }
 
     fn session_txn_future(&self) -> Option<std::sync::Arc<dyn tidb_sessionctx::SessionTxnFuture>> {
@@ -565,7 +617,9 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     fn related_table_ids_recorder(&self) -> Option<tidb_variable::MdlRelatedTableRecorder> {
         let ids = std::sync::Arc::clone(&self.stmt_related_table_ids);
         Some(std::sync::Arc::new(move |id| {
-            ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
+            ids.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id);
         }))
     }
 

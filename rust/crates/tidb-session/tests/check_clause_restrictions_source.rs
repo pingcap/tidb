@@ -26,7 +26,9 @@ fn disallowed_check_expressions_are_refused() {
         .run("create table t (a int, check (a > now()))")
         .expect_err("now() is disallowed");
     assert!(
-        error.to_string().contains("contains disallowed function: now"),
+        error
+            .to_string()
+            .contains("contains disallowed function: now"),
         "{error}"
     );
 
@@ -35,9 +37,7 @@ fn disallowed_check_expressions_are_refused() {
         .run("create table t (a int, check (a = (select 1)))")
         .expect_err("subqueries are disallowed");
     assert!(
-        error
-            .to_string()
-            .contains("contains disallowed function."),
+        error.to_string().contains("contains disallowed function."),
         "{error}"
     );
 

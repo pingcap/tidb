@@ -21,10 +21,12 @@ use tidb_jemalloc as _;
 use chrono::Utc;
 use tidb_codec::encode_key;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_sqlkiller::{KillSignal, SqlKiller};
 use tidb_stats::histogram::{Bucket, Histogram};
 use tidb_stats::{CmsSketch, FmSketch, TopN, MAX_SKETCH_SIZE};
-use tidb_stats_handle_globalstats::{merge_partition_stats_item, GlobalStatsMergeError, PartitionStatsItem};
-use tidb_sqlkiller::{KillSignal, SqlKiller};
+use tidb_stats_handle_globalstats::{
+    merge_partition_stats_item, GlobalStatsMergeError, PartitionStatsItem,
+};
 
 fn encoded(value: i64) -> Vec<u8> {
     encode_key(&[Datum::Int(value)]).expect("integer key encodes")
@@ -45,7 +47,8 @@ fn partition_item(fm_hashes: impl IntoIterator<Item = u64>) -> PartitionStatsIte
                 ndv: 2,
                 lower_bound: Datum::Int(1),
                 upper_bound: Datum::Int(4),
-            }].into(),
+            }]
+            .into(),
             ..Default::default()
         },
         cmsketch: None,

@@ -9,8 +9,12 @@ use crate::support::integer_rows_with_sql as rows;
 #[test]
 fn two_updates_one_insert_report_five() {
     let mut session = Session::new();
-    session.run("create table t (a int primary key, v int)").unwrap();
-    session.run("insert into t values (1, 10), (2, 20), (3, 30)").unwrap();
+    session
+        .run("create table t (a int primary key, v int)")
+        .unwrap();
+    session
+        .run("insert into t values (1, 10), (2, 20), (3, 30)")
+        .unwrap();
 
     let affected = match session
         .run("insert into t values (1, 99), (3, 99), (4, 40) on duplicate key update v = 77")

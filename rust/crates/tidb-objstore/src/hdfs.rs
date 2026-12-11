@@ -21,7 +21,9 @@ impl HdfsStorage {
     /// Go `NewHDFSStorage`.
     #[must_use]
     pub fn new(remote: &str) -> Self {
-        Self { remote: remote.to_owned() }
+        Self {
+            remote: remote.to_owned(),
+        }
     }
 }
 
@@ -47,7 +49,10 @@ fn dfs_command(args: &[&str]) -> Result<Command> {
 }
 
 fn unsupported() -> Error {
-    berrors::annotate(berrors::ERR_UNSUPPORTED_OPERATION, "currently HDFS backend only support rawkv backup")
+    berrors::annotate(
+        berrors::ERR_UNSUPPORTED_OPERATION,
+        "currently HDFS backend only support rawkv backup",
+    )
 }
 
 impl Storage for HdfsStorage {
@@ -66,7 +71,11 @@ impl Storage for HdfsStorage {
         if !out.status.success() {
             let mut text = out.stdout;
             text.extend_from_slice(&out.stderr);
-            return Err(Error::other(format!("{}: {}", String::from_utf8_lossy(&text), out.status)));
+            return Err(Error::other(format!(
+                "{}: {}",
+                String::from_utf8_lossy(&text),
+                out.status
+            )));
         }
         Ok(())
     }
@@ -77,7 +86,9 @@ impl Storage for HdfsStorage {
 
     fn file_exists(&self, _ctx: &Context, name: &str) -> Result<bool> {
         let file_path = format!("{}/{name}", self.remote);
-        let out = dfs_command(&["-ls", &file_path])?.output().map_err(Error::from)?;
+        let out = dfs_command(&["-ls", &file_path])?
+            .output()
+            .map_err(Error::from)?;
         Ok(out.status.success())
     }
 
@@ -93,7 +104,12 @@ impl Storage for HdfsStorage {
         Err(unsupported())
     }
 
-    fn walk_dir(&self, _: &Context, _: Option<&WalkOption>, _: &mut dyn FnMut(&str, i64) -> Result<()>) -> Result<()> {
+    fn walk_dir(
+        &self,
+        _: &Context,
+        _: Option<&WalkOption>,
+        _: &mut dyn FnMut(&str, i64) -> Result<()>,
+    ) -> Result<()> {
         Err(unsupported())
     }
 

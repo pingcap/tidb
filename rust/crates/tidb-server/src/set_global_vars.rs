@@ -45,7 +45,11 @@ pub fn set_global_vars(config: &NodeConfig, globals: &GlobalSysvars) {
             tidb_versioninfo::tidb_edition()
         ),
     );
-    if !config.global_config.performance.enable_stats_cache_mem_quota {
+    if !config
+        .global_config
+        .performance
+        .enable_stats_cache_mem_quota
+    {
         tidb_logutil::bg_logger().warn(
             "performance.enable-stats-cache-mem-quota is deprecated and has no effect; the stats cache always uses its memory quota",
             &[],
@@ -177,8 +181,10 @@ pub fn set_global_vars(config: &NodeConfig, globals: &GlobalSysvars) {
         tidb_vardef::ENABLE_P_PROF_SQLCPU.store(instance.enable_pprof_sql_cpu, SeqCst);
         tidb_vardef::ENABLE_RC_READ_CHECK_TS.store(instance.tidb_rc_read_check_ts, SeqCst);
         tidb_vardef::DDL_SLOW_OPR_THRESHOLD.store(instance.ddl_slow_opr_threshold, SeqCst);
-        tidb_vardef::EXPENSIVE_QUERY_TIME_THRESHOLD.store(instance.expensive_query_time_threshold, SeqCst);
-        tidb_vardef::EXPENSIVE_TXN_TIME_THRESHOLD.store(instance.expensive_txn_time_threshold, SeqCst);
+        tidb_vardef::EXPENSIVE_QUERY_TIME_THRESHOLD
+            .store(instance.expensive_query_time_threshold, SeqCst);
+        tidb_vardef::EXPENSIVE_TXN_TIME_THRESHOLD
+            .store(instance.expensive_txn_time_threshold, SeqCst);
     }
     // Go `main`'s `vardef.SetPlanReplayerGCLease(planReplayerGCLease)`.
     tidb_vardef::set_plan_replayer_gc_lease(
@@ -237,7 +243,10 @@ mod tests {
         let globals = GlobalSysvars::before_domain();
         set_global_vars(&config, &globals);
         assert_eq!(tidb_vardef::service_scope(), "background");
-        assert_eq!(globals.get("tidb_service_scope").expect("readable"), "background");
+        assert_eq!(
+            globals.get("tidb_service_scope").expect("readable"),
+            "background"
+        );
         tidb_vardef::set_service_scope(String::new());
     }
 
@@ -312,22 +321,38 @@ mod tests {
         // (`IsInitedFromConfig`), while a variable left unset still reads its
         // row.
         let globals = GlobalSysvars::new();
-        config.global_config.instance.instance_plan_cache_max_mem_size = "444".to_owned();
+        config
+            .global_config
+            .instance
+            .instance_plan_cache_max_mem_size = "444".to_owned();
         config.global_config.instance.force_priority = "high_priority".to_owned();
         config.global_config.performance.distinct_agg_push_down = true;
         config.global_config.performance.enforce_mpp = true;
         config.global_config.path = "/data/tidb".to_owned();
         set_global_vars(&config, &globals);
         // The rest of Go's `SetSysVar` writes follow their config fields.
-        assert_eq!(globals.get("tidb_force_priority").expect("readable"), "HIGH_PRIORITY");
+        assert_eq!(
+            globals.get("tidb_force_priority").expect("readable"),
+            "HIGH_PRIORITY"
+        );
         // Go `vardef.ForcePriority`, which every statement then runs at.
         assert_eq!(
             tidb_vardef::FORCE_PRIORITY.swap(0, std::sync::atomic::Ordering::SeqCst),
             tidb_mysql::Priority::High.as_enum()
         );
-        assert_eq!(globals.get("tidb_opt_distinct_agg_push_down").expect("readable"), "ON");
+        assert_eq!(
+            globals
+                .get("tidb_opt_distinct_agg_push_down")
+                .expect("readable"),
+            "ON"
+        );
         // Go's config default `ProjectionPushDown: true`.
-        assert_eq!(globals.get("tidb_opt_projection_push_down").expect("readable"), "ON");
+        assert_eq!(
+            globals
+                .get("tidb_opt_projection_push_down")
+                .expect("readable"),
+            "ON"
+        );
         assert_eq!(globals.get("tidb_enforce_mpp").expect("readable"), "ON");
         assert_eq!(globals.get("datadir").expect("readable"), "/data/tidb");
         let plan_cache = tidb_vardef::tidb_vars::TIDB_INSTANCE_PLAN_CACHE_MAX_MEM_SIZE;

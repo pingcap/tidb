@@ -22,8 +22,8 @@ use tidb_planner_core_operator_physicalop::{
     BasePhysicalPlan, FkTriggerNode, InsertSelectOutput, PhysicalDmlRoot, PhysicalPlan,
 };
 
-use super::PlanBuilder;
 use super::insert_values::{InsertTarget, InsertValues};
+use super::PlanBuilder;
 
 pub use tidb_planner_core_operator_physicalop::InsertExpressions;
 

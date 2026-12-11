@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use tidb_goruntime::goroutine::GoHandle;
 
-use tidb_goruntime::goroutine::GiveBack;
 use crossbeam_channel::{bounded, select_biased, Receiver, Sender};
+use tidb_goruntime::goroutine::GiveBack;
 
 use crate::{ExecError, Executor, ExecutorMeta};
 use tidb_chunk::chunk::Chunk;
@@ -98,13 +98,21 @@ impl UnionExec {
         self.result_pool = Some(result_rx);
         // Go's `NewFirstChunk(e.Children(0))`, before a puller takes child 0.
         let firsts: Vec<Chunk> = {
-            let child = self.children[0].as_deref().expect("the union owns its children before the pullers start");
-            (0..self.concurrency).map(|_| tidb_executor_internal_exec::new_first_chunk(child)).collect()
+            let child = self.children[0]
+                .as_deref()
+                .expect("the union owns its children before the pullers start");
+            (0..self.concurrency)
+                .map(|_| tidb_executor_internal_exec::new_first_chunk(child))
+                .collect()
         };
         let (child_id_tx, child_id_rx) = bounded(self.children.len());
         for (child_id, child) in self.children.iter_mut().enumerate() {
-            let child = child.take().expect("the union owns its children before the pullers start");
-            child_id_tx.send((child_id, child)).expect("childIDChan holds every child");
+            let child = child
+                .take()
+                .expect("the union owns its children before the pullers start");
+            child_id_tx
+                .send((child_id, child))
+                .expect("childIDChan holds every child");
         }
         drop(child_id_tx);
         let (child_back_tx, child_back_rx) = bounded(self.children.len());
@@ -112,7 +120,9 @@ impl UnionExec {
         self.child_back = Some(child_back_rx);
         for (worker_id, first) in firsts.into_iter().enumerate() {
             let (resource_tx, resource_rx) = bounded(1);
-            resource_tx.send(first).expect("a fresh resource pool has room");
+            resource_tx
+                .send(first)
+                .expect("a fresh resource pool has room");
             self.resource_pools.push(resource_tx.clone());
             let puller = ResultPuller {
                 worker_id,
@@ -133,7 +143,9 @@ impl UnionExec {
                 Ok(handle) => self.workers.push(handle),
                 Err(error) => {
                     self.stop_fetch_data.store(true, Ordering::SeqCst);
-                    return Err(ExecError::internal(format!("union thread creation failure: {error}")));
+                    return Err(ExecError::internal(format!(
+                        "union thread creation failure: {error}"
+                    )));
                 }
             }
         }
@@ -176,10 +188,15 @@ impl ResultPuller {
     }
 
     fn pull(&self) {
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/unionexec/pauseUnionExecResultPuller");
+        tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/executor/unionexec/pauseUnionExecResultPuller",
+        );
         for (child_id, child) in &self.child_ids {
             {
-                let mut max_opened = self.max_opened_child_id.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut max_opened = self
+                    .max_opened_child_id
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 *max_opened = (*max_opened).max(child_id as i64);
             }
             // The puller's hold on the child: however the puller leaves it,
@@ -191,7 +208,11 @@ impl ResultPuller {
             let child = child.get_mut();
             if let Err(err) = child.open() {
                 self.stop_fetch_data.store(true, Ordering::SeqCst);
-                let result = UnionWorkerResult { chk: None, err: Some(err), src: self.worker_id };
+                let result = UnionWorkerResult {
+                    chk: None,
+                    err: Some(err),
+                    src: self.worker_id,
+                };
                 if !self.send_result(result) {
                     return;
                 }
@@ -217,11 +238,17 @@ impl ResultPuller {
                 }
                 let failed = err.is_some();
                 tidb_failpoint::inject(ISSUE21441, |_| {
-                    if self.child_in_flight_for_test.load(Ordering::SeqCst) as usize > self.concurrency {
+                    if self.child_in_flight_for_test.load(Ordering::SeqCst) as usize
+                        > self.concurrency
+                    {
                         panic!("the count of child in flight is larger than e.concurrency unexpectedly");
                     }
                 });
-                if !self.send_result(UnionWorkerResult { chk: Some(chk), err, src: self.worker_id }) {
+                if !self.send_result(UnionWorkerResult {
+                    chk: Some(chk),
+                    err,
+                    src: self.worker_id,
+                }) {
                     return;
                 }
                 if failed {
@@ -251,7 +278,10 @@ impl Executor for UnionExec {
         let (finished, finished_rx) = bounded(0);
         self.finished = Some(finished);
         self.finished_rx = Some(finished_rx);
-        *self.max_opened_child_id.lock().unwrap_or_else(PoisonError::into_inner) = -1;
+        *self
+            .max_opened_child_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = -1;
         Ok(())
     }
 
@@ -296,15 +326,27 @@ impl Executor for UnionExec {
         self.result_pool = None;
         self.resource_pools.clear();
         // Every worker has exited: each child is back, or still queued.
-        for receiver in [self.child_back.take(), self.child_ids.take()].into_iter().flatten() {
+        for receiver in [self.child_back.take(), self.child_ids.take()]
+            .into_iter()
+            .flatten()
+        {
             while let Ok((child_id, child)) = receiver.try_recv() {
                 self.children[child_id] = Some(child);
             }
         }
-        let max_opened = *self.max_opened_child_id.lock().unwrap_or_else(PoisonError::into_inner);
+        let max_opened = *self
+            .max_opened_child_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut first_err = None;
-        for child in self.children.iter_mut().take(usize::try_from(max_opened + 1).unwrap_or(0)) {
-            let child = child.as_mut().expect("every puller has given its child back");
+        for child in self
+            .children
+            .iter_mut()
+            .take(usize::try_from(max_opened + 1).unwrap_or(0))
+        {
+            let child = child
+                .as_mut()
+                .expect("every puller has given its child back");
             if let Err(err) = child.close() {
                 first_err.get_or_insert(err);
             }

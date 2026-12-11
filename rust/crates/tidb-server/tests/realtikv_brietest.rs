@@ -25,9 +25,13 @@ use std::time::{Duration, Instant};
 /// Go `makeTempDirForBackup`: a fresh directory under `BRIETEST_TMPDIR` or
 /// the system's temporary directory, removed when the test ends.
 fn make_temp_dir_for_backup() -> tempfile::TempDir {
-    let base = std::env::var_os("BRIETEST_TMPDIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let base = std::env::var_os("BRIETEST_TMPDIR")
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
     std::fs::create_dir_all(&base).unwrap();
-    tempfile::Builder::new().prefix("briesql-").tempdir_in(base).unwrap()
+    tempfile::Builder::new()
+        .prefix("briesql-")
+        .tempdir_in(base)
+        .unwrap()
 }
 
 /// The directory as a SQL string literal's body.
@@ -51,7 +55,9 @@ fn eventually(timeout: Duration, tick: Duration, mut check: impl FnMut() -> bool
 fn create_five_tables(tk: &mut crate::realtikvtest::Tk) {
     tk.must_exec("use test;");
     for i in 0..5 {
-        tk.must_exec(&format!("create table foo{i}(pk int primary key auto_increment, v varchar(255));"));
+        tk.must_exec(&format!(
+            "create table foo{i}(pk int primary key auto_increment, v varchar(255));"
+        ));
         insert_100(tk, i);
     }
 }
@@ -111,8 +117,12 @@ fn test_restore_multi_tables() {
     let table_num = 100;
     let mut names = std::collections::BTreeSet::new();
     for i in 0..table_num {
-        tk.must_exec(&format!("create table table_{i} (a int primary key, b json, c varchar(20))"));
-        tk.must_exec(&format!(r#"insert into table_{i} values (1, '{{"a": 1, "b": 2}}', '123')"#));
+        tk.must_exec(&format!(
+            "create table table_{i} (a int primary key, b json, c varchar(20))"
+        ));
+        tk.must_exec(&format!(
+            r#"insert into table_{i} values (1, '{{"a": 1, "b": 2}}', '123')"#
+        ));
         tk.check(&format!("select count(*) from table_{i}"), &["1"]);
         names.insert(format!("table_{i}"));
     }
@@ -155,21 +165,34 @@ fn test_show_backup_query() {
     tk.must_query(&backup_query);
     // Go: "we assume a auto-increamental ID here".
     let rows = tk.must_query("show br job query 1;");
-    assert!(rows.iter().flatten().any(|cell| cell.contains(&backup_query)), "{rows:?}");
+    assert!(
+        rows.iter()
+            .flatten()
+            .any(|cell| cell.contains(&backup_query)),
+        "{rows:?}"
+    );
 
     tk.must_exec("drop table foo;");
     let restore_query = format!("RESTORE TABLE `test`.`foo` FROM 'local://{sql_tmp}'");
     tk.must_query(&restore_query);
     let rows = tk.must_query("show br job query 2;");
     tk.must_exec("drop table foo;");
-    assert!(rows.iter().flatten().any(|cell| cell.contains(&restore_query)), "{rows:?}");
+    assert!(
+        rows.iter()
+            .flatten()
+            .any(|cell| cell.contains(&restore_query)),
+        "{rows:?}"
+    );
 }
 
 /// Go `TestShowBackupQueryRedact`: a running job's query shows its storage
 /// URL without the credentials.
 #[test]
 fn test_show_backup_query_redact() {
-    let _block = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/block-on-brie", "return");
+    let _block = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/block-on-brie",
+        "return",
+    );
     let store = realtikv!();
     let mut tk = store.new_tk();
     let mut background = store.new_tk();
@@ -184,8 +207,14 @@ fn test_show_backup_query_redact() {
             let Some(item) = rows.first().map(|row| row[0].clone()) else {
                 return false;
             };
-            assert!(!item.contains("secret-access-key"), "The secret key not redacted: {item:?}");
-            assert!(item.contains("BACKUP DATABASE * TO 's3://nonexist/real'"), "{item}");
+            assert!(
+                !item.contains("secret-access-key"),
+                "The secret key not redacted: {item:?}"
+            );
+            assert!(
+                item.contains("BACKUP DATABASE * TO 's3://nonexist/real'"),
+                "{item}"
+            );
             true
         });
         tk.must_exec("cancel br job 1;");
@@ -198,7 +227,10 @@ fn test_show_backup_query_redact() {
 /// job ends with an error.
 #[test]
 fn test_cancel() {
-    let _block = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/block-on-brie", "return");
+    let _block = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/block-on-brie",
+        "return",
+    );
     let store = realtikv!();
     let mut tk = store.new_tk();
     tk.must_exec("use test;");
@@ -236,7 +268,10 @@ fn test_existed_tables() {
     create_five_tables(&mut tk);
 
     let within = |what: &str, started: Instant| {
-        assert!(started.elapsed() < Duration::from_secs(20), "{what} operation exceeded");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "{what} operation exceeded"
+        );
     };
     let started = Instant::now();
     tk.must_query(&format!("BACKUP DATABASE * TO 'local://{sql_tmp}/full'"));
@@ -250,7 +285,9 @@ fn test_existed_tables() {
     tk.must_query(&format!("BACKUP DATABASE test TO 'local://{sql_tmp}/db'"));
     within("Backup", started);
     let started = Instant::now();
-    let err = tk.exec_to_err(&format!("Restore DATABASE test FROM 'local://{sql_tmp}/db'"));
+    let err = tk.exec_to_err(&format!(
+        "Restore DATABASE test FROM 'local://{sql_tmp}/db'"
+    ));
     within("Restore", started);
     assert!(err.contains("table already exists"), "{err}");
 
@@ -269,7 +306,9 @@ fn existed_tables_of_incremental(backup_scope: &str, restore_scope: &str) {
     tk.must_exec("create database test;");
     create_five_tables(&mut tk);
 
-    let rows = tk.must_query(&format!("BACKUP DATABASE {backup_scope} TO 'local://{sql_tmp}/full'"));
+    let rows = tk.must_query(&format!(
+        "BACKUP DATABASE {backup_scope} TO 'local://{sql_tmp}/full'"
+    ));
     let backup_ts = rows[0][2].clone();
     for i in 0..5 {
         insert_100(&mut tk, i);
@@ -279,8 +318,12 @@ fn existed_tables_of_incremental(backup_scope: &str, restore_scope: &str) {
     ));
     drop_five_tables(&mut tk);
 
-    tk.must_query(&format!("RESTORE DATABASE {restore_scope} FROM 'local://{sql_tmp}/full'"));
-    tk.must_query(&format!("RESTORE DATABASE {restore_scope} FROM 'local://{sql_tmp}/incremental'"));
+    tk.must_query(&format!(
+        "RESTORE DATABASE {restore_scope} FROM 'local://{sql_tmp}/full'"
+    ));
+    tk.must_query(&format!(
+        "RESTORE DATABASE {restore_scope} FROM 'local://{sql_tmp}/incremental'"
+    ));
     // The incremental restore brings the rows written after the full backup.
     for i in 0..5 {
         tk.check(&format!("select count(*) from test.foo{i}"), &["200"]);

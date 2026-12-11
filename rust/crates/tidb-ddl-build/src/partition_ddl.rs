@@ -21,18 +21,22 @@
 
 use tidb_ast::{PartitionDefinition, PartitionMethod, PartitionType, TablePartitioning};
 use tidb_datatype::FieldType;
-use tidb_terror::MysqlError;
 use tidb_hack::GoCaseCompare;
 use tidb_model::index::IndexInfo;
-use tidb_model::table_info::TableInfo;
 use tidb_model::partition::{partition_name_position, PartitionDefinition as StoredDefinition};
-use tidb_table::partition_routing::{PartitionKind, PartitionExpr, RangeBound, RangeColumnBound};
+use tidb_model::table_info::TableInfo;
+use tidb_table::partition_routing::{PartitionExpr, PartitionKind, RangeBound, RangeColumnBound};
+use tidb_terror::MysqlError;
 
-use crate::table_partition::self;
+use crate::table_partition;
 
 /// Go `StatementContext.AppendNote(err)` for a refusal `IF [NOT] EXISTS` turns into a
 /// note.
-fn note(ctx: &tidb_metabuild::Context, proto: &tidb_terror::TerrorError, message: impl Into<String>) {
+fn note(
+    ctx: &tidb_metabuild::Context,
+    proto: &tidb_terror::TerrorError,
+    message: impl Into<String>,
+) {
     ctx.append_note(tidb_context::WarnErr::Terror(proto.generate(message)));
 }
 
@@ -94,9 +98,11 @@ impl<'a> PartitionedTable<'a> {
 pub fn refuse_affinity(table: &PartitionedTable<'_>, operation: &str) -> Result<(), MysqlError> {
     if table.meta.affinity.is_some() {
         return Err(MysqlError::from_terror(
-            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
-                format!("{} of a table with AFFINITY option", operation).into(),
-            ]),
+            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[format!(
+                "{} of a table with AFFINITY option",
+                operation
+            )
+            .into()]),
         ));
     }
     Ok(())
@@ -134,8 +140,7 @@ pub fn hash_partition_management(
 ) -> Result<PartitionReorgPlan, MysqlError> {
     let Some(partition) = table.partition() else {
         return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
-                .gen_with_stack_by_args(&[]),
+            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
         ));
     };
     let hash_or_key = matches!(
@@ -164,11 +169,10 @@ pub fn hash_partition_management(
                     }
                 };
                 return Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_ast::ast_errors::ERR_PARTITION_WRONG_VALUES
-                        .gen_with_stack_by_args(&[
-                            method.to_string().into(),
-                            clause.to_string().into(),
-                        ]),
+                    &tidb_ast::ast_errors::ERR_PARTITION_WRONG_VALUES.gen_with_stack_by_args(&[
+                        method.to_string().into(),
+                        clause.to_string().into(),
+                    ]),
                 ));
             }
             let added = if definitions.is_empty() {
@@ -183,8 +187,7 @@ pub fn hash_partition_management(
             // alike (oracle g-partition: COALESCE on a KEY table is ok).
             if !hash_or_key {
                 return Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_COALESCE_ONLY_ON_HASH_PARTITION
-                        .gen_with_stack_by_args(&[]),
+                    &tidb_dbterror::ERR_COALESCE_ONLY_ON_HASH_PARTITION.gen_with_stack_by_args(&[]),
                 ));
             }
             if count < 1 {
@@ -256,7 +259,10 @@ pub fn hash_partition_management(
         definition.id = host.allocate_table_id();
     }
     let source_ids = existing.iter().map(|definition| definition.id).collect();
-    let key = matches!(partition.kind, tidb_table::partition_routing::PartitionKind::Key);
+    let key = matches!(
+        partition.kind,
+        tidb_table::partition_routing::PartitionKind::Key
+    );
     let mut stored = tidb_model::partition::PartitionInfo {
         partition_type: if key {
             tidb_ast::PartitionType::KEY
@@ -324,8 +330,7 @@ pub fn plan_partition_change(
 ) -> Result<PartitionChange, MysqlError> {
     if table.partition().is_none() {
         return Err(MysqlError::from_terror(
-            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
-                .gen_with_stack_by_args(&[]),
+            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
         ));
     }
     let mut definitions = table.definitions();
@@ -380,15 +385,22 @@ fn drop_partitions(definitions: &mut Vec<StoredDefinition>, ordinals: &[usize]) 
 
 /// Go `CheckDropTablePartition`.
 #[inline]
-pub fn check_drop_table_partition(meta: &TableInfo, part_lower_names: &[String]) -> Result<(), MysqlError> {
+pub fn check_drop_table_partition(
+    meta: &TableInfo,
+    part_lower_names: &[String],
+) -> Result<(), MysqlError> {
     let pi = meta
         .partition
         .as_ref()
         .expect("CheckDropTablePartition runs on a partitioned table");
     let pi = pi.read();
-    if !matches!(pi.partition_type, tidb_ast::PartitionType::RANGE | tidb_ast::PartitionType::LIST) {
+    if !matches!(
+        pi.partition_type,
+        tidb_ast::PartitionType::RANGE | tidb_ast::PartitionType::LIST
+    ) {
         return Err(MysqlError::from_terror(
-            &tidb_dbterror::ERR_ONLY_ON_RANGE_LIST_PARTITION.gen_with_stack_by_args(&["DROP".into()]),
+            &tidb_dbterror::ERR_ONLY_ON_RANGE_LIST_PARTITION
+                .gen_with_stack_by_args(&["DROP".into()]),
         ));
     }
     if meta.affinity.is_some() {
@@ -409,7 +421,8 @@ pub fn check_drop_table_partition(meta: &TableInfo, part_lower_names: &[String])
             .with_visible(|defs| contains_drop_partition_names(defs, part_lower_names))
     {
         return Err(MysqlError::from_terror(
-            &tidb_dbterror::ERR_DROP_PARTITION_NON_EXISTENT.gen_with_stack_by_args(&["DROP".into()]),
+            &tidb_dbterror::ERR_DROP_PARTITION_NON_EXISTENT
+                .gen_with_stack_by_args(&["DROP".into()]),
         ));
     }
     Ok(())
@@ -452,9 +465,13 @@ fn drop_partition_ordinals(
             &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
         ));
     }
-    let part_names: Vec<String> = names.iter().map(|name| tidb_hack::go_to_lower(name)).collect();
+    let part_names: Vec<String> = names
+        .iter()
+        .map(|name| tidb_hack::go_to_lower(name))
+        .collect();
     if let Err(error) = check_drop_table_partition(table.meta, &part_names) {
-        let non_existent = tidb_dbterror::ERR_DROP_PARTITION_NON_EXISTENT.gen_with_stack_by_args(&["DROP".into()]);
+        let non_existent =
+            tidb_dbterror::ERR_DROP_PARTITION_NON_EXISTENT.gen_with_stack_by_args(&["DROP".into()]);
         if if_exists && error.code == MysqlError::from_terror(&non_existent).code {
             ctx.append_note(tidb_context::WarnErr::Terror(non_existent));
             return Ok(None);
@@ -506,18 +523,16 @@ pub fn add_table_partitions(
         // definitions written out; a bare count carries none.
         tidb_ast::AddPartitionSpec::Count(_) => {
             return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED
-                    .gen_with_stack_by_args(&[(non_hash_partition_method(table))
-                        .to_string()
-                        .into()]),
+                &tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED.gen_with_stack_by_args(&[
+                    (non_hash_partition_method(table)).to_string().into(),
+                ]),
             ));
         }
     };
     if definitions.is_empty() {
         return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED.gen_with_stack_by_args(
-                &[(non_hash_partition_method(table)).to_string().into()],
-            ),
+            &tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED
+                .gen_with_stack_by_args(&[(non_hash_partition_method(table)).to_string().into()]),
         ));
     }
     // Go `checkListPartitions` / `buildRangePartitionDefinitions`: a definition
@@ -555,8 +570,7 @@ pub fn add_table_partitions(
     let added_kind = {
         let Some(partition) = table.partition() else {
             return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
-                    .gen_with_stack_by_args(&[]),
+                &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
             ));
         };
         if table.definitions().len() + definitions.len()
@@ -587,9 +601,11 @@ pub fn add_table_partitions(
                     return Ok(None);
                 }
                 return Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_SAME_NAME_PARTITION.gen_with_stack_by_args(&[
-                        (definition.name.clone()).to_string().into(),
-                    ]),
+                    &tidb_dbterror::ERR_SAME_NAME_PARTITION.gen_with_stack_by_args(&[(definition
+                        .name
+                        .clone())
+                    .to_string()
+                    .into()]),
                 ));
             }
         }
@@ -630,9 +646,7 @@ pub fn add_table_partitions(
                         // so there is no comment length to validate.
                         &mut |ordinal: usize| {
                             definitions.get(ordinal).map_or(Ok(()), |definition| {
-                                crate::table_partition::check_too_long_table(
-                                    &definition.name,
-                                )
+                                crate::table_partition::check_too_long_table(&definition.name)
                             })
                         },
                     )?;
@@ -750,8 +764,7 @@ pub fn add_table_partitions(
                 let mut current = match less_than.last() {
                     Some(RangeBound::MaxValue) => {
                         return Err(tidb_terror::MysqlError::from_terror(
-                            &tidb_dbterror::ERR_PARTITION_MAXVALUE
-                                .gen_with_stack_by_args(&[]),
+                            &tidb_dbterror::ERR_PARTITION_MAXVALUE.gen_with_stack_by_args(&[]),
                         ))
                     }
                     Some(RangeBound::Value(value)) => Some(*value),
@@ -764,8 +777,7 @@ pub fn add_table_partitions(
                                 break;
                             }
                             return Err(tidb_terror::MysqlError::from_terror(
-                                &tidb_dbterror::ERR_PARTITION_MAXVALUE
-                                    .gen_with_stack_by_args(&[]),
+                                &tidb_dbterror::ERR_PARTITION_MAXVALUE.gen_with_stack_by_args(&[]),
                             ));
                         }
                         RangeBound::Value(value) => {
@@ -815,9 +827,7 @@ pub fn add_table_partitions(
                                     Some(crate::table_partition::partition_definition_comment(
                                         definition, ctx, true,
                                     )?);
-                                crate::table_partition::check_too_long_table(
-                                    &definition.name,
-                                )
+                                crate::table_partition::check_too_long_table(&definition.name)
                             })
                         },
                     )?;
@@ -839,10 +849,7 @@ pub fn add_table_partitions(
                 let mut combined = less_than.clone();
                 combined.extend(added_bounds.iter().cloned());
                 crate::table_partition_range::check_partition_by_range_err();
-                crate::table_partition_range::check_partition_by_range(
-                    &combined,
-                    field_types,
-                )?;
+                crate::table_partition_range::check_partition_by_range(&combined, field_types)?;
                 PartitionKind::RangeColumns {
                     less_than: added_bounds.clone(),
                     field_types: added_types,
@@ -905,8 +912,10 @@ pub fn add_table_partitions(
         added_definitions.push(StoredDefinition {
             name: tidb_ast::CiString::from(definition.name.as_str()),
             comment,
-            placement_policy_ref: crate::table_partition::partition_definition_placement(definition)
-                .map(tidb_model::GoShared::new),
+            placement_policy_ref: crate::table_partition::partition_definition_placement(
+                definition,
+            )
+            .map(tidb_model::GoShared::new),
             less_than: range_bound_text(ordinal)?.into(),
             in_values: crate::table_partition::stored_in_values(
                 Some(definition),
@@ -951,17 +960,19 @@ pub fn drop_table_partition(
 ) -> Result<(Vec<usize>, (String, String)), MysqlError> {
     let Some(partition) = table.partition() else {
         return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
-                .gen_with_stack_by_args(&[]),
+            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
         ));
     };
     let unsupported = |message: &str| {
         MysqlError::from_terror(
-            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
-                .gen_with_stack_by_args(&[message.into()]),
+            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[message.into()]),
         )
     };
-    let Some(interval) = crate::partition_interval::get_partition_interval_from_table(partition, &table.definitions(), ctx) else {
+    let Some(interval) = crate::partition_interval::get_partition_interval_from_table(
+        partition,
+        &table.definitions(),
+        ctx,
+    ) else {
         return Err(unsupported(
             "FIRST PARTITION, does not seem like an INTERVAL partitioned table",
         ));
@@ -997,7 +1008,10 @@ pub fn drop_table_partition(
         "DROP PARTITION {}",
         names
             .iter()
-            .map(|name| crate::table_partition::escape_identifier(name, ctx.get_sql_mode().has_ansi_quotes_mode()))
+            .map(|name| crate::table_partition::escape_identifier(
+                name,
+                ctx.get_sql_mode().has_ansi_quotes_mode()
+            ))
             .collect::<Vec<_>>()
             .join(", ")
     );
@@ -1022,15 +1036,13 @@ pub fn plan_last_partition_less_than(
 ) -> Result<(Vec<StoredDefinition>, PartitionKind, (String, String)), MysqlError> {
     let Some(partition) = table.partition() else {
         return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
-                .gen_with_stack_by_args(&[]),
+            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
         ));
     };
     refuse_affinity(table, "ADD PARTITION")?;
     let unsupported = |message: &str| {
         MysqlError::from_terror(
-            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
-                .gen_with_stack_by_args(&[message.into()]),
+            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[message.into()]),
         )
     };
     match partition.kind {
@@ -1045,7 +1057,11 @@ pub fn plan_last_partition_less_than(
         }
         _ => {}
     }
-    let Some(interval) = crate::partition_interval::get_partition_interval_from_table(partition, &table.definitions(), ctx) else {
+    let Some(interval) = crate::partition_interval::get_partition_interval_from_table(
+        partition,
+        &table.definitions(),
+        ctx,
+    ) else {
         return Err(unsupported(
             "LAST PARTITION, does not seem like an INTERVAL partitioned table",
         ));
@@ -1090,7 +1106,9 @@ fn assign_partition_storage_classes(
     definitions: &mut [StoredDefinition],
     ctx: &tidb_metabuild::Context,
 ) -> Result<(), MysqlError> {
-    let Some(settings) = crate::storage_class::get_storage_class_settings_from_table_info(&table.meta.engine_attribute)?
+    let Some(settings) = crate::storage_class::get_storage_class_settings_from_table_info(
+        &table.meta.engine_attribute,
+    )?
     else {
         return Ok(());
     };
@@ -1121,7 +1139,6 @@ fn assign_partition_storage_classes(
     Ok(())
 }
 
-
 /// Go `ReorganizePartitions`' success warning.
 pub const STATS_OUTDATED_RELATED: &str = "The statistics of related partitions will be outdated after reorganizing partitions. Please use 'ANALYZE TABLE' statement if you want to update it now";
 const STATS_OUTDATED_NEW: &str = "The statistics of new partitions will be outdated after reorganizing partitions. Please use 'ANALYZE TABLE' statement if you want to update it now";
@@ -1146,12 +1163,21 @@ fn visible_names_and_types(table: &PartitionedTable<'_>) -> (Vec<String>, Vec<Fi
 fn handle_offsets(table: &PartitionedTable<'_>) -> Vec<usize> {
     let meta = table.meta;
     let names = visible_names_and_types(table).0;
-    let offset_of = |name: &str| names.iter().position(|candidate| candidate.go_lower_eq(name));
+    let offset_of = |name: &str| {
+        names
+            .iter()
+            .position(|candidate| candidate.go_lower_eq(name))
+    };
     if meta.pk_is_handle {
         return meta
             .columns
             .iter_deref()
-            .find(|column| column.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
+            .find(|column| {
+                column
+                    .read()
+                    .field_type
+                    .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)
+            })
             .and_then(|column| offset_of(column.read().name.original()))
             .into_iter()
             .collect();
@@ -1225,9 +1251,7 @@ fn existing_method(table: &PartitionedTable<'_>) -> Result<PartitionMethod, Mysq
         tidb_model::generated_expr::parse_expression(&expr_text)
             .map(Some)
             .map_err(|error| {
-                tidb_terror::MysqlError::from_terror(&tidb_util::misc::syntax_error(
-                    error.message,
-                ))
+                tidb_terror::MysqlError::from_terror(&tidb_util::misc::syntax_error(error.message))
             })
     };
     let (kind, expr, columns) = match &partition.kind {
@@ -1263,8 +1287,7 @@ fn replaced_partitions(
     for name in names {
         let Some(ordinal) = existing.iter().position(|definition| {
             table_partition::partition_names_equal(definition.name.original(), name)
-        })
-        else {
+        }) else {
             return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_WRONG_PARTITION_NAME.gen_with_stack_by_args(&[]),
             ));
@@ -1306,8 +1329,7 @@ pub fn reorganize_partitions(
     let (mut info, source_ids, new_offset) = {
         let Some(partition) = table.partition() else {
             return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
-                    .gen_with_stack_by_args(&[]),
+                &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
             ));
         };
         refuse_affinity(table, "REORGANIZE PARTITION")?;
@@ -1319,8 +1341,7 @@ pub fn reorganize_partitions(
                 | PartitionKind::ListColumns { .. }
         ) {
             return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_UNSUPPORTED_REORGANIZE_PARTITION
-                    .gen_with_stack_by_args(&[]),
+                &tidb_dbterror::ERR_UNSUPPORTED_REORGANIZE_PARTITION.gen_with_stack_by_args(&[]),
             ));
         }
         let old = &table.definitions();
@@ -1356,14 +1377,10 @@ pub fn reorganize_partitions(
         let ast_definitions = layout
             .iter()
             .map(|slot| match slot {
-                Some(definition) => {
-                    Ok(
-                        tidb_table::partition_metadata::stored_definitions_as_ast(std::slice::from_ref(
-                            *definition,
-                        ))?
-                        .remove(0),
-                    )
-                }
+                Some(definition) => Ok(tidb_table::partition_metadata::stored_definitions_as_ast(
+                    std::slice::from_ref(*definition),
+                )?
+                .remove(0)),
                 None => Ok(written
                     .next()
                     .expect("one slot per written definition")
@@ -1400,7 +1417,9 @@ pub fn reorganize_partitions(
                 built
                     .placement_policy_ref
                     .clone_from(&definition.placement_policy_ref);
-                built.storage_class_tier.clone_from(&definition.storage_class_tier);
+                built
+                    .storage_class_tier
+                    .clone_from(&definition.storage_class_tier);
                 built.storage_class_transitions =
                     definition.storage_class_transitions.snapshot().into();
             }
@@ -1552,10 +1571,9 @@ pub fn alter_table_partitioning(
             .any(|index| index.read().has_condition())
         {
             return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
-                    .gen_with_stack_by_args(&[
-                        "partial index is not supported on partitioned table".into(),
-                    ]),
+                &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX.gen_with_stack_by_args(&[
+                    "partial index is not supported on partitioned table".into(),
+                ]),
             )
             .into());
         }
@@ -1580,7 +1598,11 @@ pub fn alter_table_partitioning(
         // Go `buildTablePartitionInfo`'s UPDATE INDEXES checks.
         table_partition::apply_update_indexes(partitioning, &table.indexes(), &handle_offsets)?;
         let source_ids = match table.partition() {
-            Some(_) => table.definitions().iter().map(|definition| definition.id).collect(),
+            Some(_) => table
+                .definitions()
+                .iter()
+                .map(|definition| definition.id)
+                .collect(),
             None => vec![table.meta.id],
         };
         (spec, info, source_ids)
@@ -1608,7 +1630,9 @@ pub fn alter_table_partitioning(
     // new partition key.
     let mut new_meta = table.meta.clone_like_go();
     new_meta.partition = Some(tidb_model::GoShared::new(info.clone()));
-    crate::storage_class_interval::check_storage_class_rules_for_new_partition_key(table.meta, &new_meta)?;
+    crate::storage_class_interval::check_storage_class_rules_for_new_partition_key(
+        table.meta, &new_meta,
+    )?;
     Ok(PartitionReorgPlan {
         source_ids,
         interval_rewrite,
@@ -1621,8 +1645,7 @@ pub fn alter_table_partitioning(
 pub fn remove_partitioning(table: &PartitionedTable<'_>) -> Result<PartitionReorgPlan, MysqlError> {
     if table.partition().is_none() {
         return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
-                .gen_with_stack_by_args(&[]),
+            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
         ));
     }
     refuse_affinity(table, "REMOVE PARTITIONING")?;

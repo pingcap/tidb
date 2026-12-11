@@ -82,7 +82,8 @@ pub fn parallel_process<T: Send, R: Sync>(
     let concurrency = concurrency.max(1);
     let (eg_ctx, cancel) = Context::with_cancel(ctx);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let outputs: Vec<std::sync::Mutex<Option<T>>> = inputs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    let outputs: Vec<std::sync::Mutex<Option<T>>> =
+        inputs.iter().map(|_| std::sync::Mutex::new(None)).collect();
     let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     std::thread::scope(|scope| {
         for _ in 0..concurrency.min(inputs.len().max(1)) {
@@ -92,14 +93,23 @@ pub fn parallel_process<T: Send, R: Sync>(
                     return;
                 }
                 if let Some(e) = eg_ctx.err() {
-                    let mut first = first_err.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut first = first_err
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     first.get_or_insert(e.to_string());
                     return;
                 }
                 match hdl(&eg_ctx, &inputs[i]) {
-                    Ok(v) => *outputs[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(v),
+                    Ok(v) => {
+                        *outputs[i]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(v)
+                    }
                     Err(e) => {
-                        first_err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(e);
+                        first_err
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .get_or_insert(e);
                         cancel.cancel();
                         return;
                     }
@@ -107,12 +117,19 @@ pub fn parallel_process<T: Send, R: Sync>(
             });
         }
     });
-    if let Some(e) = first_err.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+    if let Some(e) = first_err
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
         return Err(e);
     }
     Ok(outputs
         .into_iter()
-        .map(|o| o.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).expect("every input processed"))
+        .map(|o| {
+            o.into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .expect("every input processed")
+        })
         .collect())
 }
 
@@ -126,10 +143,15 @@ fn calculate_file_bytes(
     offset: i64,
 ) -> Result<(usize, i64), String> {
     let mut bytes = vec![0; SAMPLE_COMPRESSED_FILE_SIZE];
-    let reader = store.open(ctx, data_file, None).map_err(|e| e.to_string())?;
-    let cfg = DecompressConfig { zstd_decode_concurrency: 1 };
+    let reader = store
+        .open(ctx, data_file, None)
+        .map_err(|e| e.to_string())?;
+    let cfg = DecompressConfig {
+        zstd_decode_concurrency: 1,
+    };
     let mut compress_reader =
-        tidb_objstore::compress::new_limited_intercept_reader(reader, compress_type, cfg, offset).map_err(|e| e.to_string())?;
+        tidb_objstore::compress::new_limited_intercept_reader(reader, compress_type, cfg, offset)
+            .map_err(|e| e.to_string())?;
     let mut tot = 0;
     if offset == 0 {
         // Go reads once (a short read is fine) and reports where it stopped.
@@ -138,7 +160,9 @@ fn calculate_file_bytes(
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
             Err(e) => return Err(e.to_string()),
         }
-        let pos = compress_reader.seek(SeekFrom::Current(0)).map_err(|e| e.to_string())? as i64;
+        let pos = compress_reader
+            .seek(SeekFrom::Current(0))
+            .map_err(|e| e.to_string())? as i64;
         let _ = compress_reader.close();
         return Ok((tot, pos));
     }
@@ -155,7 +179,11 @@ fn calculate_file_bytes(
 }
 
 /// Go `EstimateRealSizeForFile`.
-pub fn estimate_real_size_for_file(ctx: &Context, file_meta: &SourceFileMeta, store: &dyn Storage) -> i64 {
+pub fn estimate_real_size_for_file(
+    ctx: &Context,
+    file_meta: &SourceFileMeta,
+    store: &dyn Storage,
+) -> i64 {
     if file_meta.compression == Compression::None {
         return file_meta.file_size;
     }
@@ -166,8 +194,14 @@ pub fn estimate_real_size_for_file(ctx: &Context, file_meta: &SourceFileMeta, st
 }
 
 /// Go `SampleFileCompressRatio`.
-pub fn sample_file_compress_ratio(ctx: &Context, file_meta: &SourceFileMeta, store: &dyn Storage) -> Result<f64, String> {
-    if let Some(v) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/lightning/mydump/SampleFileCompressPercentage") {
+pub fn sample_file_compress_ratio(
+    ctx: &Context,
+    file_meta: &SourceFileMeta,
+    store: &dyn Storage,
+) -> Result<f64, String> {
+    if let Some(v) = tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/lightning/mydump/SampleFileCompressPercentage",
+    ) {
         return match v.as_int() {
             Some(pct) => Ok(pct as f64 / 100.0),
             None => Err(v.string()),

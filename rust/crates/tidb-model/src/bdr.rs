@@ -315,18 +315,31 @@ mod tests {
             let fields: Vec<&str> = line.split('|').collect();
             let action = ActionType(fields[0].parse().unwrap());
             assert_eq!(action.to_string(), fields[1], "{line}");
-            assert_eq!(role_by_action.get(&action).map(ToString::to_string).as_deref(), Some(fields[2]), "{line}");
-            let mut job = crate::job::Job { type_: action, ..Default::default() };
+            assert_eq!(
+                role_by_action
+                    .get(&action)
+                    .map(ToString::to_string)
+                    .as_deref(),
+                Some(fields[2]),
+                "{line}"
+            );
+            let mut job = crate::job::Job {
+                type_: action,
+                ..Default::default()
+            };
             assert_eq!(job.may_need_reorg().to_string(), fields[3], "{line}");
             let rollbackable: String = states
                 .iter()
                 .map(|state| {
                     job.schema_state = *state;
-                    if job.is_rollbackable() { '1' } else { '0' }
+                    if job.is_rollbackable() {
+                        '1'
+                    } else {
+                        '0'
+                    }
                 })
                 .collect();
             assert_eq!(rollbackable, fields[4], "{line}");
         }
     }
-
 }

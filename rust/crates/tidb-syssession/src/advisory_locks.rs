@@ -78,4 +78,3 @@ pub fn find_system_table<S: MetaSnapshot>(
     }
     Ok(None)
 }
-

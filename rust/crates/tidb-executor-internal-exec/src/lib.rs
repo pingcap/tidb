@@ -21,9 +21,9 @@ use tidb_jemalloc as _;
 
 pub mod adaptive_limit_controller;
 pub mod fast_bytes_map;
-pub mod table_access;
 pub mod index_usage_reporter;
 pub mod predicate_pushdown;
+pub mod table_access;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -75,7 +75,11 @@ pub trait Executor: Send {
     /// Go `exec.NewFirstChunk(e)`: `chunk.New(e.RetFieldTypes(), e.InitCap(),
     /// e.MaxChunkSize())`, never from the executor's `AllocPool`.
     fn new_first_chunk(&self) -> Chunk {
-        Chunk::new(self.ret_field_types(), self.init_cap(), self.max_chunk_size())
+        Chunk::new(
+            self.ret_field_types(),
+            self.init_cap(),
+            self.max_chunk_size(),
+        )
     }
 
     /// This operator as a negotiable base-table source, when it is one.
@@ -120,7 +124,8 @@ pub trait Executor: Send {
     /// to be empty; the default here is Go's leaf answer, so an operator that
     /// is not an aggregation and does not forward reports `false`.
     fn agg_tree_input_empty(&self) -> bool {
-        self.transparent_child_ref().is_some_and(|child| child.agg_tree_input_empty())
+        self.transparent_child_ref()
+            .is_some_and(|child| child.agg_tree_input_empty())
     }
 
     /// Go `Executor.FoundRows`: a completed query total, or `None` to use
@@ -128,7 +133,8 @@ pub trait Executor: Send {
     /// EOF. Go's `BaseExecutorV2` answers `(0, false)`; a wrapper with no Go
     /// executor of its own answers as the executor it wraps.
     fn found_rows(&self) -> Option<u64> {
-        self.transparent_child_ref().and_then(|child| child.found_rows())
+        self.transparent_child_ref()
+            .and_then(|child| child.found_rows())
     }
 
     /// Go `Executor.Detach` with `executor.Detach`'s walk of its children:
@@ -156,7 +162,6 @@ pub trait Executor: Send {
         None
     }
 }
-
 
 /// A row counter owned by one executor and observed by its statement.
 /// Moving the executor to a worker does not move or invalidate the observer.
@@ -239,7 +244,10 @@ impl ExecutorMeta {
 
     /// Go `newExecutorChunkAllocator`'s `AllocPool: vars.GetChunkAllocator()`.
     #[must_use]
-    pub fn with_alloc_pool(mut self, alloc_pool: Option<Arc<dyn tidb_chunk::alloc::Allocator>>) -> Self {
+    pub fn with_alloc_pool(
+        mut self,
+        alloc_pool: Option<Arc<dyn tidb_chunk::alloc::Allocator>>,
+    ) -> Self {
         self.alloc_pool = alloc_pool;
         self
     }
@@ -272,7 +280,9 @@ impl ExecutorMeta {
     /// Go `InitCap`.
     #[must_use]
     pub fn init_cap(&self) -> usize {
-        if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/exec/initCap") {
+        if let Some(value) =
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/exec/initCap")
+        {
             return value.int() as usize;
         }
         self.init_cap
@@ -281,7 +291,9 @@ impl ExecutorMeta {
     /// Go `MaxChunkSize`.
     #[must_use]
     pub fn max_chunk_size(&self) -> usize {
-        if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/exec/maxChunkSize") {
+        if let Some(value) =
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/exec/maxChunkSize")
+        {
             return value.int() as usize;
         }
         self.max_chunk_size
@@ -290,20 +302,33 @@ impl ExecutorMeta {
     /// Go `NewChunk`: a result chunk for this operator's output types.
     #[must_use]
     pub fn new_chunk(&self) -> Chunk {
-        self.new_chunk_with_capacity(&self.ret_field_types, self.init_cap(), self.max_chunk_size())
+        self.new_chunk_with_capacity(
+            &self.ret_field_types,
+            self.init_cap(),
+            self.max_chunk_size(),
+        )
     }
 
     /// Go `exec.NewFirstChunk` over this executor: `chunk.New` with its own
     /// types and sizes, never from the `AllocPool`.
     #[must_use]
     pub fn new_first_chunk(&self) -> Chunk {
-        Chunk::new(&self.ret_field_types, self.init_cap(), self.max_chunk_size())
+        Chunk::new(
+            &self.ret_field_types,
+            self.init_cap(),
+            self.max_chunk_size(),
+        )
     }
 
     /// Go `NewChunkWithCapacity`: `AllocPool.Alloc(fields, capacity,
     /// maxChunkSize)`.
     #[must_use]
-    pub fn new_chunk_with_capacity(&self, fields: &[FieldType], capacity: usize, max_chunk_size: usize) -> Chunk {
+    pub fn new_chunk_with_capacity(
+        &self,
+        fields: &[FieldType],
+        capacity: usize,
+        max_chunk_size: usize,
+    ) -> Chunk {
         new_chunk_with_alloc_pool(self.alloc_pool.as_ref(), fields, capacity, max_chunk_size)
     }
 }
@@ -326,7 +351,9 @@ pub fn new_chunk_with_alloc_pool(
     max_chunk_size: usize,
 ) -> Chunk {
     match alloc_pool {
-        Some(pool) => pool.alloc(fields, capacity, max_chunk_size).into_pooled_chunk(),
+        Some(pool) => pool
+            .alloc(fields, capacity, max_chunk_size)
+            .into_pooled_chunk(),
         None => Chunk::new(fields, capacity, max_chunk_size),
     }
 }
@@ -341,9 +368,14 @@ mod chunk_allocator_failpoint_tests {
     fn chunk_size_failpoints_override_the_executor_sizes() {
         let meta = ExecutorMeta::new(Schema::default(), 1, 32, 1024);
         assert_eq!((meta.init_cap(), meta.max_chunk_size()), (32, 1024));
-        let _init_cap = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/internal/exec/initCap", "return(2)");
-        let _max_chunk_size =
-            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/internal/exec/maxChunkSize", "return(4)");
+        let _init_cap = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/internal/exec/initCap",
+            "return(2)",
+        );
+        let _max_chunk_size = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/internal/exec/maxChunkSize",
+            "return(4)",
+        );
         assert_eq!((meta.init_cap(), meta.max_chunk_size()), (2, 4));
         assert_eq!(meta.new_first_chunk().capacity(), 2);
     }

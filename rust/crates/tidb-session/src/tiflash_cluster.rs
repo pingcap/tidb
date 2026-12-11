@@ -81,13 +81,18 @@ impl TiFlashClusterInfo for SessionTiFlashCluster {
             );
             for row in rows {
                 let text = |index: usize| match row.get(index) {
-                    Some(tidb_datatype::Datum::Bytes(bytes)) => Some(String::from_utf8_lossy(bytes).into_owned()),
+                    Some(tidb_datatype::Datum::Bytes(bytes)) => {
+                        Some(String::from_utf8_lossy(bytes).into_owned())
+                    }
                     _ => None,
                 };
                 if text(4).as_deref() != Some("cpu-logical-cores") {
                     continue;
                 }
-                let Some(cores) = text(5).and_then(|value| value.parse::<u64>().ok()).filter(|cores| *cores > 0) else {
+                let Some(cores) = text(5)
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|cores| *cores > 0)
+                else {
                     continue;
                 };
                 let Some(server) = needing_refresh

@@ -23,8 +23,8 @@ use tidb_jemalloc as _;
 
 use std::any::Any;
 
-use tidb_planner_cascades_base::{Equals, Hash64, HashEquals};
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
+use tidb_planner_cascades_base::{Equals, Hash64, HashEquals};
 
 struct TmpStr {
     first: String,

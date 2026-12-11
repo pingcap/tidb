@@ -35,11 +35,15 @@ fn test_reorg_partition_handle_not_exist_no_panic() {
     );
     tk.must_exec(r#"insert into t values (1,"1",1), (10,"10",10),(23,"23",32),(34,"34",43),(45,"45",54),(56,"56",65)"#);
 
-    let _failpoint = enable_failpoint("github.com/pingcap/tidb/pkg/ddl/CheckReorgInfoEmptyErr", "1*return(true)");
+    let _failpoint = enable_failpoint(
+        "github.com/pingcap/tidb/pkg/ddl/CheckReorgInfoEmptyErr",
+        "1*return(true)",
+    );
 
     tk.must_exec("alter table t reorganize partition p1 into (partition p1a values less than (15), partition p1b values less than (20))");
     tk.must_exec("admin check table t");
-    tk.must_query("select a from t order by a").check(["1", "10", "23", "34", "45", "56"]);
+    tk.must_query("select a from t order by a")
+        .check(["1", "10", "23", "34", "45", "56"]);
 }
 
 /// The table's metadata `testReorganizePartitionFailures` compares: its
@@ -58,12 +62,25 @@ fn reorg_shape(tk: &TestKit) -> ReorgShape {
     };
     let meta = table.meta();
     let meta = meta.read();
-    let partition = meta.partition.as_ref().map(|partition| partition.read().clone_like_go());
+    let partition = meta
+        .partition
+        .as_ref()
+        .map(|partition| partition.read().clone_like_go());
     ReorgShape {
-        definitions: partition.as_ref().map(|partition| partition.definitions.snapshot().len()),
-        adding: partition.as_ref().map_or(0, |partition| partition.adding_definitions.snapshot().len()),
-        dropping: partition.as_ref().map_or(0, |partition| partition.dropping_definitions.snapshot().len()),
-        index_ids: meta.indices.iter_deref().map(|index| index.read().id).collect(),
+        definitions: partition
+            .as_ref()
+            .map(|partition| partition.definitions.snapshot().len()),
+        adding: partition
+            .as_ref()
+            .map_or(0, |partition| partition.adding_definitions.snapshot().len()),
+        dropping: partition.as_ref().map_or(0, |partition| {
+            partition.dropping_definitions.snapshot().len()
+        }),
+        index_ids: meta
+            .indices
+            .iter_deref()
+            .map(|index| index.read().id)
+            .collect(),
     }
 }
 
@@ -87,7 +104,8 @@ fn test_reorganize_partition_failures(
     //   we do expect to do best effort rollback here as well!
     // Cancel means we set job.State = JobStateCancelled, as in no need to do more
     // Rollback means we do full rollback before returning error.
-    for (name, count, roll_forward_from) in [("Cancel", 1, -1), ("Fail", 5, 4), ("Rollback", 4, -1)] {
+    for (name, count, roll_forward_from) in [("Cancel", 1, -1), ("Fail", 5, 4), ("Rollback", 4, -1)]
+    {
         for i in 1..=count {
             let suffix = format!("{name}{i}");
             let suffix_comment = format!(" /* {suffix} */");
@@ -95,12 +113,18 @@ fn test_reorganize_partition_failures(
             for sql in before_dml {
                 tk.must_exec(&format!("{sql}{suffix_comment}"));
             }
-            tk.must_query(&format!("select * from t {suffix_comment}")).sort().check(before_result.iter().copied());
+            tk.must_query(&format!("select * from t {suffix_comment}"))
+                .sort()
+                .check(before_result.iter().copied());
             let original = reorg_shape(&tk);
             let old_create = tk.must_query(&format!("show create table t{suffix_comment}"));
             let fp = format!("github.com/pingcap/tidb/pkg/ddl/reorgPart{suffix}");
             let roll_forward = roll_forward_from > 0 && roll_forward_from <= i;
-            let term = if roll_forward { "10*return(true)" } else { "return(true)" };
+            let term = if roll_forward {
+                "10*return(true)"
+            } else {
+                "return(true)"
+            };
             let failpoint = enable_failpoint(&fp, term);
             let result = tk.exec_to_err(&format!("{alter_sql}{suffix_comment}"));
             let after = reorg_shape(&tk);
@@ -112,10 +136,15 @@ fn test_reorganize_partition_failures(
                 let errors = tk.must_query(
                     "select json_extract(convert(job_meta using utf8mb4), '$.err_count') from mysql.tidb_ddl_history order by job_id desc limit 1",
                 );
-                assert_ne!(errors.rows()[0][0], "0", "{suffix}: the failpoint never fired");
+                assert_ne!(
+                    errors.rows()[0][0],
+                    "0",
+                    "{suffix}: the failpoint never fired"
+                );
             } else {
                 assert!(result.is_some(), "failpoint reorgPart{suffix}");
-                tk.must_query(&format!("show create table t{suffix_comment}")).check_result(&old_create);
+                tk.must_query(&format!("show create table t{suffix_comment}"))
+                    .check_result(&old_create);
                 assert_eq!(after.definitions, original.definitions, "{suffix}");
                 assert_eq!(after.adding, 0, "{suffix}");
                 assert_eq!(after.dropping, 0, "{suffix}");
@@ -129,7 +158,9 @@ fn test_reorganize_partition_failures(
             for sql in after_dml {
                 tk.must_exec(&format!("{sql}{suffix_comment}"));
             }
-            tk.must_query(&format!("select * from t{suffix_comment}")).sort().check(after_result.iter().copied());
+            tk.must_query(&format!("select * from t{suffix_comment}"))
+                .sort()
+                .check(after_result.iter().copied());
             tk.must_exec(&format!("drop table t{suffix_comment}"));
         }
     }
@@ -148,7 +179,9 @@ fn test_reorg_partition_failures() {
         "delete from t where a = 13",
         r#"delete from t where b = "56""#,
     ];
-    let before_result = ["1 1 1", "11 11 11", "12 12 21", "18 18 18", "2 2 2", "23 23 32", "34 34 43", "45 45 54"];
+    let before_result = [
+        "1 1 1", "11 11 11", "12 12 21", "18 18 18", "2 2 2", "23 23 32", "34 34 43", "45 45 54",
+    ];
     let after_dml = [
         r#"insert into t values (5,"5",5),(13,"13",13)"#,
         r#"update t set a = 17, b = "17", c = 17 where a = 11"#,
@@ -156,8 +189,18 @@ fn test_reorg_partition_failures() {
         "delete from t where a = 34",
         r#"delete from t where b = "56""#,
     ];
-    let after_result = ["1 1 1", "12 12 21", "13 13 13", "17 17 17", "18 18 18", "2 2 2", "23 23 32", "45 45 54", "5 5 5"];
-    test_reorganize_partition_failures(create, alter, &before_dml, &before_result, &after_dml, &after_result);
+    let after_result = [
+        "1 1 1", "12 12 21", "13 13 13", "17 17 17", "18 18 18", "2 2 2", "23 23 32", "45 45 54",
+        "5 5 5",
+    ];
+    test_reorganize_partition_failures(
+        create,
+        alter,
+        &before_dml,
+        &before_result,
+        &after_dml,
+        &after_result,
+    );
 }
 
 const PARTITION_BY_BEFORE_DML: [&str; 5] = [
@@ -176,7 +219,8 @@ const PARTITION_BY_AFTER_DML: [&str; 6] = [
     "delete from t where a = 5",
     "delete from t where b = 102",
 ];
-const PARTITION_BY_AFTER: [&str; 6] = ["1 1 1", "101 101 101", "2 2 2", "3 3 3", "4 4 4", "9 9 104"];
+const PARTITION_BY_AFTER: [&str; 6] =
+    ["1 1 1", "101 101 101", "2 2 2", "3 3 3", "4 4 4", "9 9 104"];
 
 /// Go `TestRemovePartitionFailures`.
 #[test]
@@ -261,7 +305,14 @@ fn test_partition_by_list_failures() {
 fn test_add_hash_partition_failures() {
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let create = "create table t (a int unsigned primary key nonclustered global, b int not null, c varchar(255), unique index (c) global) partition by hash(b) partitions 3";
-    test_reorganize_partition_failures(create, "alter table t add partition partitions 2", &LIST_BEFORE_DML, &LIST_BEFORE, &LIST_AFTER_DML, &LIST_AFTER);
+    test_reorganize_partition_failures(
+        create,
+        "alter table t add partition partitions 2",
+        &LIST_BEFORE_DML,
+        &LIST_BEFORE,
+        &LIST_AFTER_DML,
+        &LIST_AFTER,
+    );
 }
 
 /// Go `TestCoalesceKeyPartitionFailures`.
@@ -269,7 +320,14 @@ fn test_add_hash_partition_failures() {
 fn test_coalesce_key_partition_failures() {
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let create = "create table t (a int unsigned primary key nonclustered global, b int not null, c varchar(255), unique index (b) global, unique index (c)) partition by key(c) partitions 5";
-    test_reorganize_partition_failures(create, "alter table t coalesce partition 2", &LIST_BEFORE_DML, &LIST_BEFORE, &LIST_AFTER_DML, &LIST_AFTER);
+    test_reorganize_partition_failures(
+        create,
+        "alter table t coalesce partition 2",
+        &LIST_BEFORE_DML,
+        &LIST_BEFORE,
+        &LIST_AFTER_DML,
+        &LIST_AFTER,
+    );
 }
 
 /// Go `TestPartitionByNonPartitionedTable`.
@@ -306,11 +364,17 @@ fn test_reorg_partition_rollback() {
     );
     tk.must_exec(r#"insert into t values (1,"1",1), (12,"12",21),(23,"23",32),(34,"34",43),(45,"45",54),(56,"56",65)"#);
     {
-        let _version = enable_failpoint("github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr", "return(1)");
+        let _version = enable_failpoint(
+            "github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr",
+            "return(1)",
+        );
         tk.must_exec_to_err("alter table t reorganize partition p1 into (partition p1a values less than (15), partition p1b values less than (20))");
         tk.must_exec("admin check table t");
     }
-    let _copy = enable_failpoint("github.com/pingcap/tidb/pkg/ddl/reorgPartitionAfterDataCopy", "return(true)");
+    let _copy = enable_failpoint(
+        "github.com/pingcap/tidb/pkg/ddl/reorgPartitionAfterDataCopy",
+        "return(true)",
+    );
     tk.must_exec_to_err("alter table t reorganize partition p1 into (partition p1a values less than (15), partition p1b values less than (20))");
     tk.must_exec("admin check table t");
     // Go's testkit prints `int(10)` / `int(11)`; a server (and this
@@ -353,17 +417,25 @@ fn test_reorg_partition_failures_notify_after_finalization_retry() {
     let final_updates = Arc::new(AtomicUsize::new(0));
     let notified_before_update = Arc::new(AtomicBool::new(false));
     let _step = {
-        let (attempts, notified, events) =
-            (Arc::clone(&finalization_attempts), Arc::clone(&notified_before_update), events.clone());
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
-            let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
-            if job.type_ == ActionType::ACTION_REORGANIZE_PARTITION && job.schema_state == SchemaState::PUBLIC {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                if !events.is_empty() {
-                    notified.store(true, Ordering::SeqCst);
+        let (attempts, notified, events) = (
+            Arc::clone(&finalization_attempts),
+            Arc::clone(&notified_before_update),
+            events.clone(),
+        );
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+            move |arg| {
+                let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+                if job.type_ == ActionType::ACTION_REORGANIZE_PARTITION
+                    && job.schema_state == SchemaState::PUBLIC
+                {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    if !events.is_empty() {
+                        notified.store(true, Ordering::SeqCst);
+                    }
                 }
-            }
-        })
+            },
+        )
     };
     // Fail once before publishing the final metadata, then let the job retry.
     let _fail = tidb_failpoint::enable_for_test(
@@ -371,17 +443,27 @@ fn test_reorg_partition_failures_notify_after_finalization_retry() {
         "1*return()",
     );
     let _update = {
-        let (updates, notified, events) =
-            (Arc::clone(&final_updates), Arc::clone(&notified_before_update), events.clone());
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", move |arg| {
-            let (job, _) = arg.downcast_mut::<(tidb_model::Job, Option<String>)>().expect("Go's (job, &err)");
-            if job.type_ == ActionType::ACTION_REORGANIZE_PARTITION && job.schema_state == SchemaState::NONE {
-                updates.fetch_add(1, Ordering::SeqCst);
-                if !events.is_empty() {
-                    notified.store(true, Ordering::SeqCst);
+        let (updates, notified, events) = (
+            Arc::clone(&final_updates),
+            Arc::clone(&notified_before_update),
+            events.clone(),
+        );
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion",
+            move |arg| {
+                let (job, _) = arg
+                    .downcast_mut::<(tidb_model::Job, Option<String>)>()
+                    .expect("Go's (job, &err)");
+                if job.type_ == ActionType::ACTION_REORGANIZE_PARTITION
+                    && job.schema_state == SchemaState::NONE
+                {
+                    updates.fetch_add(1, Ordering::SeqCst);
+                    if !events.is_empty() {
+                        notified.store(true, Ordering::SeqCst);
+                    }
                 }
-            }
-        })
+            },
+        )
     };
     tk.must_exec(alter);
     assert_eq!(finalization_attempts.load(Ordering::SeqCst), 2);
@@ -391,6 +473,9 @@ fn test_reorg_partition_failures_notify_after_finalization_retry() {
         "statistics must not be notified before the final metadata update can fail"
     );
     assert_eq!(events.len(), 1);
-    assert_eq!(events.try_recv().unwrap().action_type(), ActionType::ACTION_REORGANIZE_PARTITION);
+    assert_eq!(
+        events.try_recv().unwrap().action_type(),
+        ActionType::ACTION_REORGANIZE_PARTITION
+    );
     tk.must_exec("admin check table t");
 }

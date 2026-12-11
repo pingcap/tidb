@@ -238,7 +238,12 @@ fn insert_rows(tk: &mut Tk) {
 
 /// Go `createIndexOneCol`; `tk` is the context's, or under concurrent DDL
 /// the table's executor's.
-fn create_index_one_col(shared: &Shared, tk: &mut Tk, table_id: usize, mut col_id: usize) -> Result<(), String> {
+fn create_index_one_col(
+    shared: &Shared,
+    tk: &mut Tk,
+    table_id: usize,
+    mut col_id: usize,
+) -> Result<(), String> {
     let (is_pk, is_unique) = (shared.is_pk(), shared.is_unique());
     let add_index_str = if is_pk {
         " add primary key idx"
@@ -251,15 +256,20 @@ fn create_index_one_col(shared: &Shared, tk: &mut Tk, table_id: usize, mut col_i
     let mut ddl_str = String::new();
     if !(is_pk || is_unique) || table_id == 0 || (is_pk && table_id > 0) {
         if (18..29).contains(&col_id) {
-            ddl_str = format!("alter table addindex.t{table_id}{add_index_str}{col_id}(c{col_id}({length}))");
+            ddl_str = format!(
+                "alter table addindex.t{table_id}{add_index_str}{col_id}(c{col_id}({length}))"
+            );
         } else {
             ddl_str = format!("alter table addindex.t{table_id}{add_index_str}{col_id}(c{col_id})");
         }
     } else if is_unique && table_id > 0 {
         if (18..29).contains(&col_id) {
-            ddl_str = format!("alter table addindex.t{table_id}{add_index_str}{col_id}(c0, c{col_id}({length}))");
+            ddl_str = format!(
+                "alter table addindex.t{table_id}{add_index_str}{col_id}(c0, c{col_id}({length}))"
+            );
         } else {
-            ddl_str = format!("alter table addindex.t{table_id}{add_index_str}{col_id}(c0, c{col_id})");
+            ddl_str =
+                format!("alter table addindex.t{table_id}{add_index_str}{col_id}(c0, c{col_id})");
         }
     }
     if shared.is_multi_schema_change.load(Ordering::SeqCst) {
@@ -344,7 +354,8 @@ fn check_table_result(tk: &mut Tk, table_name: &str) {
 pub(crate) type OneColFn = fn(&Shared, &mut Tk, usize, &str, usize) -> Result<(), String>;
 
 /// An add-index function of two columns.
-pub(crate) type TwoColsFn = fn(&Shared, &mut Tk, usize, &str, usize, usize, usize) -> Result<(), String>;
+pub(crate) type TwoColsFn =
+    fn(&Shared, &mut Tk, usize, &str, usize, usize, usize) -> Result<(), String>;
 
 impl SuiteContext {
     /// Go `TestOneColFrame`.
@@ -355,7 +366,9 @@ impl SuiteContext {
                 if self.has_workload {
                     self.workload_start(&[table_id, i]);
                 }
-                let fail_sync = self.is_failpoints_test.then(|| std::thread::spawn(move || use_failpoints(i)));
+                let fail_sync = self
+                    .is_failpoints_test
+                    .then(|| std::thread::spawn(move || use_failpoints(i)));
                 let err = f(&self.shared, &mut self.tk, table_id, &table_name, i);
                 if let Err(err) = &err {
                     if self.shared.is_unique() || self.shared.is_pk() {
@@ -378,7 +391,12 @@ impl SuiteContext {
     }
 
     /// Go `TestTwoColsFrame`.
-    pub(crate) fn test_two_cols_frame(&mut self, i_ids: &[&[usize]], j_ids: &[&[usize]], f: TwoColsFn) {
+    pub(crate) fn test_two_cols_frame(
+        &mut self,
+        i_ids: &[&[usize]],
+        j_ids: &[&[usize]],
+        f: TwoColsFn,
+    ) {
         for table_id in 0..self.table_num {
             let table_name = format!("addindex.t{table_id}");
             let mut index_id = 0;
@@ -387,8 +405,18 @@ impl SuiteContext {
                     if self.has_workload {
                         self.workload_start(&[table_id, i, j]);
                     }
-                    let fail_sync = self.is_failpoints_test.then(|| std::thread::spawn(move || use_failpoints(i)));
-                    let err = f(&self.shared, &mut self.tk, table_id, &table_name, index_id, i, j);
+                    let fail_sync = self
+                        .is_failpoints_test
+                        .then(|| std::thread::spawn(move || use_failpoints(i)));
+                    let err = f(
+                        &self.shared,
+                        &mut self.tk,
+                        table_id,
+                        &table_name,
+                        index_id,
+                        i,
+                        j,
+                    );
                     if let Err(err) = &err {
                         panic!("add index failed: {err}");
                     }
@@ -415,7 +443,9 @@ impl SuiteContext {
             if self.has_workload {
                 self.workload_start(&[table_id, col_id]);
             }
-            let fail_sync = self.is_failpoints_test.then(|| std::thread::spawn(move || use_failpoints(table_id)));
+            let fail_sync = self
+                .is_failpoints_test
+                .then(|| std::thread::spawn(move || use_failpoints(table_id)));
             let err = f(&self.shared, &mut self.tk, table_id, &table_name, col_id);
             if let Err(err) = &err {
                 panic!("add index failed: {err}");
@@ -438,21 +468,35 @@ impl SuiteContext {
 }
 
 /// Go `AddIndexNonUnique`.
-pub(crate) fn add_index_non_unique(shared: &Shared, tk: &mut Tk, table_id: usize, _: &str, index_id: usize) -> Result<(), String> {
+pub(crate) fn add_index_non_unique(
+    shared: &Shared,
+    tk: &mut Tk,
+    table_id: usize,
+    _: &str,
+    index_id: usize,
+) -> Result<(), String> {
     shared.is_pk.store(false, Ordering::SeqCst);
     shared.is_unique.store(false, Ordering::SeqCst);
     create_index_one_col(shared, tk, table_id, index_id)
 }
 
 /// Go `AddIndexUnique`.
-pub(crate) fn add_index_unique(shared: &Shared, tk: &mut Tk, table_id: usize, table_name: &str, index_id: usize) -> Result<(), String> {
+pub(crate) fn add_index_unique(
+    shared: &Shared,
+    tk: &mut Tk,
+    table_id: usize,
+    table_name: &str,
+    index_id: usize,
+) -> Result<(), String> {
     shared.is_pk.store(false, Ordering::SeqCst);
     shared.is_unique.store(true, Ordering::SeqCst);
     let err = create_index_one_col(shared, tk, table_id, index_id);
     if index_id == 0 || index_id == 6 || index_id == 11 || index_id == 19 || table_id > 0 {
         match &err {
             Err(err) => panic!("add index failed: {err}"),
-            Ok(()) => eprintln!("[add index test] add index success table name={table_name} index ID={index_id}"),
+            Ok(()) => eprintln!(
+                "[add index test] add index success table name={table_name} index ID={index_id}"
+            ),
         }
     } else if let Err(err) = &err {
         assert!(err.contains("1062"), "{err}");
@@ -461,14 +505,26 @@ pub(crate) fn add_index_unique(shared: &Shared, tk: &mut Tk, table_id: usize, ta
 }
 
 /// Go `AddIndexPK`.
-pub(crate) fn add_index_pk(shared: &Shared, tk: &mut Tk, table_id: usize, _: &str, _: usize) -> Result<(), String> {
+pub(crate) fn add_index_pk(
+    shared: &Shared,
+    tk: &mut Tk,
+    table_id: usize,
+    _: &str,
+    _: usize,
+) -> Result<(), String> {
     shared.is_pk.store(true, Ordering::SeqCst);
     shared.is_unique.store(false, Ordering::SeqCst);
     create_index_one_col(shared, tk, table_id, 0)
 }
 
 /// Go `AddIndexGenCol`.
-pub(crate) fn add_index_gen_col(shared: &Shared, tk: &mut Tk, table_id: usize, _: &str, _: usize) -> Result<(), String> {
+pub(crate) fn add_index_gen_col(
+    shared: &Shared,
+    tk: &mut Tk,
+    table_id: usize,
+    _: &str,
+    _: usize,
+) -> Result<(), String> {
     shared.is_pk.store(false, Ordering::SeqCst);
     shared.is_unique.store(false, Ordering::SeqCst);
     create_index_one_col(shared, tk, table_id, 29)
@@ -498,12 +554,27 @@ pub(crate) fn add_index_multi_cols(
 
 /// Go `failpoints`.
 const FAILPOINTS: [(&str, &str); 7] = [
-    ("github.com/pingcap/tidb/pkg/ddl/mockHighLoadForAddIndex", "return"),
-    ("github.com/pingcap/tidb/pkg/ddl/mockBackfillRunErr", "1*return"),
+    (
+        "github.com/pingcap/tidb/pkg/ddl/mockHighLoadForAddIndex",
+        "return",
+    ),
+    (
+        "github.com/pingcap/tidb/pkg/ddl/mockBackfillRunErr",
+        "1*return",
+    ),
     ("github.com/pingcap/tidb/pkg/ddl/mockBackfillSlow", "return"),
-    ("github.com/pingcap/tidb/pkg/ddl/MockCaseWhenParseFailure", "return(true)"),
-    ("github.com/pingcap/tidb/pkg/ddl/mockHighLoadForMergeIndex", "return"),
-    ("github.com/pingcap/tidb/pkg/ddl/mockMergeRunErr", "1*return"),
+    (
+        "github.com/pingcap/tidb/pkg/ddl/MockCaseWhenParseFailure",
+        "return(true)",
+    ),
+    (
+        "github.com/pingcap/tidb/pkg/ddl/mockHighLoadForMergeIndex",
+        "return",
+    ),
+    (
+        "github.com/pingcap/tidb/pkg/ddl/mockMergeRunErr",
+        "1*return",
+    ),
     ("github.com/pingcap/tidb/pkg/ddl/mockMergeSlow", "return"),
 ];
 
@@ -537,7 +608,9 @@ impl SuiteContext {
             // the test's thread, as the store is not shared across threads.
             let tk = self.store.new_tk();
             let shared = Arc::clone(&self.shared);
-            self.workers.push(std::thread::spawn(move || worker_run(&shared, tk, load_type)));
+            self.workers.push(std::thread::spawn(move || {
+                worker_run(&shared, tk, load_type)
+            }));
         }
     }
 
@@ -643,7 +716,10 @@ fn update_worker(shared: &Shared, tk: &mut Tk) -> Result<(), String> {
 /// Go `deleteWorker`.
 fn delete_worker(shared: &Shared, tk: &mut Tk) -> Result<(), String> {
     let id = rand::random_range(0..=shared.row_num);
-    let del_str = format!("delete from addindex.{} where c0 ={id}", shared.workload.lock().unwrap().table_name);
+    let del_str = format!(
+        "delete from addindex.{} where c0 ={id}",
+        shared.workload.lock().unwrap().table_name
+    );
     let rs = tk.exec(&del_str);
     if !is_skipped_error(&rs, shared) {
         eprintln!("[add index test] workload delete failed sql={del_str}");
@@ -663,7 +739,9 @@ fn gen_colval(col_id: usize) -> String {
         8 | 9 | 10 => "%\n".to_owned(),
         11 => "adddate(c11, 90)".to_owned(),
         // Go `time.Now().String()`, unquoted.
-        12..=15 => chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.9f %z %Z").to_string(),
+        12..=15 => chrono::Local::now()
+            .format("%Y-%m-%d %H:%M:%S%.9f %z %Z")
+            .to_string(),
         17 => chrono::Local::now().format("%Y").to_string(),
         19 => "c19 + c0".to_owned(),
         18 | 20..=27 => "ABCDEEEF".to_owned(),
@@ -713,19 +791,30 @@ pub(crate) fn init_comp_ctx_params(ctx: &mut SuiteContext) {
         col_j_ids: Vec::new(),
         t_type: TestType::NonUnique,
     });
-    ctx.shared.is_multi_schema_change.store(false, Ordering::SeqCst);
+    ctx.shared
+        .is_multi_schema_change
+        .store(false, Ordering::SeqCst);
 }
 
 impl SuiteContext {
     /// Sets Go `CompCtx.IsMultiSchemaChange`.
     pub(crate) fn set_multi_schema_change(&mut self, on: bool) {
-        self.comp_ctx.as_mut().expect("a compatibility context").is_multi_schema_change = on;
-        self.shared.is_multi_schema_change.store(on, Ordering::SeqCst);
+        self.comp_ctx
+            .as_mut()
+            .expect("a compatibility context")
+            .is_multi_schema_change = on;
+        self.shared
+            .is_multi_schema_change
+            .store(on, Ordering::SeqCst);
     }
 }
 
 /// Go `InitConcurrentDDLTest`.
-pub(crate) fn init_concurrent_ddl_test(col_i_ids: &[&[usize]], col_j_ids: &[&[usize]], t_type: TestType) -> Option<SuiteContext> {
+pub(crate) fn init_concurrent_ddl_test(
+    col_i_ids: &[&[usize]],
+    col_j_ids: &[&[usize]],
+    t_type: TestType,
+) -> Option<SuiteContext> {
     let mut ctx = init_comp_ctx()?;
     let comp = ctx.comp_ctx.as_mut().unwrap();
     comp.is_concurrent_ddl = true;
@@ -743,8 +832,11 @@ impl SuiteContext {
             let tk = self.store.new_tk();
             let shared = Arc::clone(&self.shared);
             let comp = self.comp_ctx.as_ref().unwrap();
-            let (t_type, col_i_ids, col_j_ids) = (comp.t_type, comp.col_i_ids.clone(), comp.col_j_ids.clone());
-            executors.push(std::thread::spawn(move || executor_run(&shared, tk, id, t_type, &col_i_ids, &col_j_ids)));
+            let (t_type, col_i_ids, col_j_ids) =
+                (comp.t_type, comp.col_i_ids.clone(), comp.col_j_ids.clone());
+            executors.push(std::thread::spawn(move || {
+                executor_run(&shared, tk, id, t_type, &col_i_ids, &col_j_ids)
+            }));
         }
         self.comp_ctx.as_mut().unwrap().executor = executors;
     }
@@ -773,16 +865,33 @@ fn executor_run(
     col_j_ids: &[Vec<usize>],
 ) -> Result<(), String> {
     match t_type {
-        TestType::NonUnique => test_one_col_frame_para(shared, &mut tk, id, col_i_ids, add_index_non_unique),
-        TestType::Unique => test_one_col_frame_para(shared, &mut tk, id, col_i_ids, add_index_unique),
+        TestType::NonUnique => {
+            test_one_col_frame_para(shared, &mut tk, id, col_i_ids, add_index_non_unique)
+        }
+        TestType::Unique => {
+            test_one_col_frame_para(shared, &mut tk, id, col_i_ids, add_index_unique)
+        }
         TestType::Pk => test_one_index_frame_para(shared, &mut tk, id, 0, add_index_pk),
         TestType::GenIndex => test_one_index_frame_para(shared, &mut tk, id, 29, add_index_gen_col),
-        TestType::MultiCols => test_two_cols_frame_para(shared, &mut tk, id, col_i_ids, col_j_ids, add_index_multi_cols),
+        TestType::MultiCols => test_two_cols_frame_para(
+            shared,
+            &mut tk,
+            id,
+            col_i_ids,
+            col_j_ids,
+            add_index_multi_cols,
+        ),
     }
 }
 
 /// Go `testOneColFramePara`.
-fn test_one_col_frame_para(shared: &Shared, tk: &mut Tk, table_id: usize, col_ids: &[Vec<usize>], f: OneColFn) -> Result<(), String> {
+fn test_one_col_frame_para(
+    shared: &Shared,
+    tk: &mut Tk,
+    table_id: usize,
+    col_ids: &[Vec<usize>],
+    f: OneColFn,
+) -> Result<(), String> {
     let table_name = format!("addindex.t{table_id}");
     for &i in &col_ids[table_id] {
         if let Err(err) = f(shared, tk, table_id, &table_name, i) {
@@ -823,7 +932,13 @@ fn test_two_cols_frame_para(
 }
 
 /// Go `testOneIndexFramePara`.
-fn test_one_index_frame_para(shared: &Shared, tk: &mut Tk, table_id: usize, col_id: usize, f: OneColFn) -> Result<(), String> {
+fn test_one_index_frame_para(
+    shared: &Shared,
+    tk: &mut Tk,
+    table_id: usize,
+    col_id: usize,
+    f: OneColFn,
+) -> Result<(), String> {
     let table_name = format!("addindex.t{table_id}");
     if let Err(err) = f(shared, tk, table_id, &table_name, col_id) {
         panic!("add index failed: {err}");

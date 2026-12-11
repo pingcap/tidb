@@ -34,7 +34,6 @@ use tikv_client::proto::kvrpcpb;
 use tikv_client::tikv::Request;
 use tikv_client::{RpcDispatchResult, RpcInterceptor, RpcNext};
 
-
 /// One page a scan's region answered.
 #[derive(Clone, Debug)]
 pub(crate) struct ScanPage {
@@ -217,7 +216,8 @@ impl RpcInterceptor for CallInterceptor {
                                         tokio::time::timeout(remaining, next())
                                             .await
                                             .unwrap_or_else(|_| Err(deadline_exceeded()))
-                                    }) as BoxFuture<'_, RpcDispatchResult>
+                                    })
+                                        as BoxFuture<'_, RpcDispatchResult>
                                 })
                             };
                             interceptor.wrap(target, request, send).await
@@ -258,20 +258,16 @@ mod tests {
         assert!(interceptor.is_passthrough());
 
         let passthrough_inner = tidb_kv::RpcInterceptorOption::new(
-            tikv_client::new_rpc_interceptor_with_passthrough(
-                "noop",
-                || true,
-                |_, _, next| next(),
-            ),
+            tikv_client::new_rpc_interceptor_with_passthrough("noop", || true, |_, _, next| next()),
         );
-        let ctx_with_passthrough =
-            tidb_kv::rpc::with_rpc_interceptor(&plain, passthrough_inner);
+        let ctx_with_passthrough = tidb_kv::rpc::with_rpc_interceptor(&plain, passthrough_inner);
         slot.set(&ctx_with_passthrough);
         assert!(interceptor.is_passthrough());
 
-        let active_inner = tidb_kv::RpcInterceptorOption::new(
-            tikv_client::new_rpc_interceptor("active", |_, _, next| next()),
-        );
+        let active_inner = tidb_kv::RpcInterceptorOption::new(tikv_client::new_rpc_interceptor(
+            "active",
+            |_, _, next| next(),
+        ));
         let ctx_with_active = tidb_kv::rpc::with_rpc_interceptor(&plain, active_inner);
         slot.set(&ctx_with_active);
         assert!(!interceptor.is_passthrough());

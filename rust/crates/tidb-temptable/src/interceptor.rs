@@ -21,9 +21,9 @@ use std::sync::{Arc, Mutex};
 
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_kv::storage::StorageError;
+use tidb_kv::Key;
 use tidb_model::TempTableType;
 use tidb_tablecodec::table_key::{decode_table_id, encode_table_prefix, TABLE_PREFIX};
-use tidb_kv::Key;
 use tidb_variable::temporary_table_data::TemporaryTableData;
 
 /// Go `tableWithIDPrefixLen`: `t` plus the eight-byte table id.
@@ -59,7 +59,11 @@ pub fn session_snapshot_interceptor(
     {
         return Err(snap);
     }
-    Ok(TemporaryTableSnapshotInterceptor::new(snap, is, session_data))
+    Ok(TemporaryTableSnapshotInterceptor::new(
+        snap,
+        is,
+        session_data,
+    ))
 }
 
 impl TemporaryTableSnapshotInterceptor {
@@ -174,7 +178,14 @@ impl TemporaryTableSnapshotInterceptor {
             return Ok(Vec::new());
         }
         // Still a union, to filter out the empty values of the session data.
-        create_union_iter(self.session_data.as_ref(), None, k, upper_bound, limit, committed)
+        create_union_iter(
+            self.session_data.as_ref(),
+            None,
+            k,
+            upper_bound,
+            limit,
+            committed,
+        )
     }
 }
 
@@ -371,11 +382,7 @@ impl ClusterSnapshot for TemporaryTableSnapshotInterceptor {
         self.snap.point_rpc_counts()
     }
 
-    fn lock_keys(
-        &self,
-        lock_ctx: &mut tidb_kv::LockCtx,
-        keys: &[Key],
-    ) -> Result<(), StorageError> {
+    fn lock_keys(&self, lock_ctx: &mut tidb_kv::LockCtx, keys: &[Key]) -> Result<(), StorageError> {
         self.snap.lock_keys(lock_ctx, keys)
     }
 

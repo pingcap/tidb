@@ -23,7 +23,8 @@ use tidb_kv::store_type::StoreType;
 use tidb_planner::flat_plan::flatten_physical_plan;
 use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
 use tidb_planner_core_operator_physicalop::{
-    BasePhysicalPlan, PhysicalDmlRoot, PhysicalPlan, PhysicalTableReader, PhysicalTableScan, PointGetPlan,
+    BasePhysicalPlan, PhysicalDmlRoot, PhysicalPlan, PhysicalTableReader, PhysicalTableScan,
+    PointGetPlan,
 };
 
 fn node(id: i32, tp: &str) -> BasePhysicalPlan {
@@ -84,11 +85,17 @@ fn test_statement_ru_result_value_contracts_finalize() {
         join_output_rows: 8.0,
         ..StmtUnits::default()
     };
-    let calculator = StatementRuCalculator { units, ..StatementRuCalculator::default() };
+    let calculator = StatementRuCalculator {
+        units,
+        ..StatementRuCalculator::default()
+    };
     let (finalized, ok) = calculator.finalize();
     assert!(ok);
     assert_eq!(finalized.result, StmtResult { total_ru: 65.0 });
-    assert_eq!(finalized.calibration_state, StatementRuCalibrationState::Incomplete);
+    assert_eq!(
+        finalized.calibration_state,
+        StatementRuCalibrationState::Incomplete
+    );
     assert_eq!(
         tidb_resourcegroup_ruv2::calculate(units, tidb_resourcegroup_ruv2::default_weights()),
         Some(StmtResult { total_ru: 65.0 })
@@ -100,7 +107,13 @@ fn test_statement_ru_result_value_contracts_finalize() {
 // metrics.
 #[test]
 fn test_statement_ru_result_value_contracts_write_units() {
-    let units = StmtUnits { write_statement: 1.0, operator_num: 3.0, write_keys: 2.0, write_bytes: 100.0, ..StmtUnits::default() };
+    let units = StmtUnits {
+        write_statement: 1.0,
+        operator_num: 3.0,
+        write_keys: 2.0,
+        write_bytes: 100.0,
+        ..StmtUnits::default()
+    };
     assert_eq!(
         tidb_resourcegroup_ruv2::calculate(units, tidb_resourcegroup_ruv2::default_weights()),
         Some(StmtResult { total_ru: 106.0 })
@@ -120,10 +133,16 @@ fn test_statement_ru_result_value_contracts_write_units() {
     for metrics in [Some(&metrics), None] {
         let (finalized, ok) = calculate_statement_ru(
             &flat,
-            StatementRuPlanInfo { kind: StatementRuPlanKind::Write, sql_type: "insert" },
+            StatementRuPlanInfo {
+                kind: StatementRuPlanKind::Write,
+                sql_type: "insert",
+            },
             Some(&coll),
             metrics,
-            StatementRuWriteSnapshot { keys: 3, bytes: 150 },
+            StatementRuWriteSnapshot {
+                keys: 3,
+                bytes: 150,
+            },
             StatementRuCalculationSetup::default(),
             true,
         );
@@ -149,7 +168,10 @@ fn test_statement_ru_backend_scan_bytes() {
         for point in [false, true] {
             let coll = RuntimeStatsColl::new(None);
             let plan = if point {
-                let plan = PhysicalPlan::PointGet(PointGetPlan { base: node(5, "Point_Get"), ..Default::default() });
+                let plan = PhysicalPlan::PointGet(PointGetPlan {
+                    base: node(5, "Point_Get"),
+                    ..Default::default()
+                });
                 let mut stats = tikv_client::PointResponseStats::default();
                 stats.record_response(
                     Some(&tikv_client::proto::kvrpcpb::ScanDetailV2 {
@@ -210,15 +232,29 @@ fn test_classify_statement_ru_scan_evidence() {
         ((10, 2, 0, 0), Unavailable, 0.0),
         ((-1, 2, 6, 0), Invalid, 0.0),
     ] {
-        let evidence = classify_statement_ru_scan_evidence(total_keys, processed_keys, processed_bytes, total_bytes);
+        let evidence = classify_statement_ru_scan_evidence(
+            total_keys,
+            processed_keys,
+            processed_bytes,
+            total_bytes,
+        );
         assert_eq!((evidence.state, evidence.scan_bytes), (state, bytes));
     }
 }
 
 #[test]
 fn test_trim_statement_ru_explain_prefix() {
-    assert_eq!(trim_statement_ru_explain_prefix("explain analyze format = ? select ?"), "select ?");
-    assert_eq!(trim_statement_ru_explain_prefix("explain analyze format = ru select ?"), "select ?");
-    assert_eq!(trim_statement_ru_explain_prefix("explain analyze format = ? "), "explain analyze format = ? ");
+    assert_eq!(
+        trim_statement_ru_explain_prefix("explain analyze format = ? select ?"),
+        "select ?"
+    );
+    assert_eq!(
+        trim_statement_ru_explain_prefix("explain analyze format = ru select ?"),
+        "select ?"
+    );
+    assert_eq!(
+        trim_statement_ru_explain_prefix("explain analyze format = ? "),
+        "explain analyze format = ? "
+    );
     assert_eq!(trim_statement_ru_explain_prefix("select ?"), "select ?");
 }

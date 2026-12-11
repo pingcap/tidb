@@ -42,7 +42,10 @@ fn observation_batch_text_and_binary_writes_publish_after_commit_verdict() {
         let before = completed(sql);
         cluster.fail_commit.store(true, Ordering::Release);
         let failed = match &prepared {
-            Some(prepared) => session.node_conn().execute_general(prepared, &[]).map(|_| ()),
+            Some(prepared) => session
+                .node_conn()
+                .execute_general(prepared, &[])
+                .map(|_| ()),
             None => session.node_conn().execute_write(sql).map(|_| ()),
         };
         assert!(failed.is_err());

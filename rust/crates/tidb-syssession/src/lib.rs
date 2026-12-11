@@ -27,10 +27,10 @@ use std::sync::{Arc, Mutex};
 use tidb_ast::Stmt;
 use tidb_datatype::Datum;
 use tidb_resolve::ResultFieldRef;
+use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::{
     ExecutionContext, OptionFuncAlias, RecordSet, RestrictedSqlExecutor, SqlExecutor,
 };
-use tidb_sqlescape::SqlArg;
 
 /// Maximum size of a system-session pool.
 pub const POOL_MAX_SIZE: usize = 1024 * 1024 * 1024;
@@ -929,9 +929,12 @@ impl<C: SessionContext + ?Sized + 'static> Drop for AdvancedSessionPool<C> {
 /// registration in a test build.
 fn force_block_gc_in_test() -> bool {
     let mut force = false;
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/syssession/ForceBlockGCInTest", |value| {
-        force = value.bool();
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/session/syssession/ForceBlockGCInTest",
+        |value| {
+            force = value.bool();
+        },
+    );
     force
 }
 
@@ -1095,7 +1098,13 @@ mod tests {
 
         fn store_internal_session(&self) -> bool {
             self.store_calls.fetch_add(1, Ordering::SeqCst);
-            if self.store_refusals.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok() {
+            if self
+                .store_refusals
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
                 return false;
             }
             self.stored.store(true, Ordering::SeqCst);
@@ -1108,13 +1117,19 @@ mod tests {
     /// `WithForceBlockGCSession` retry until the session manager takes it.
     #[test]
     fn force_block_gc_in_test_retries_the_registration() {
-        assert!(tidb_intest::in_test(), "the loop only breaks in a test build");
+        assert!(
+            tidb_intest::in_test(),
+            "the loop only breaks in a test build"
+        );
         let run = |refusals: usize| {
             let context = Arc::new(MockContext::new());
             context.store_refusals.store(refusals, Ordering::SeqCst);
             let factory_context = Arc::clone(&context);
-            let pool = AdvancedSessionPool::new(1, move || Ok(Arc::clone(&factory_context) as Arc<dyn SessionContext>));
-            pool.with_force_block_gc_session(&|| false, |_| Ok(())).unwrap();
+            let pool = AdvancedSessionPool::new(1, move || {
+                Ok(Arc::clone(&factory_context) as Arc<dyn SessionContext>)
+            });
+            pool.with_force_block_gc_session(&|| false, |_| Ok(()))
+                .unwrap();
             context.store_calls.load(Ordering::SeqCst)
         };
         assert_eq!(run(2), 1);

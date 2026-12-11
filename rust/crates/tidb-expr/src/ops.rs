@@ -15,8 +15,8 @@
 //! bitwise, comparison, and logical (three-valued) semantics, for both the
 //! `Int` and `Decimal` domains.
 
-use tidb_datatype::CollationCollator;
 use tidb_ast::{BinaryOp, UnaryOp};
+use tidb_datatype::CollationCollator;
 
 use crate::coerce::{
     bool_int, integer_bits, integer_cmp, integer_of, integer_to_decimal, integer_to_f64, truthy_of,
@@ -28,8 +28,8 @@ use tidb_datatype::{div_int64, div_int_with_uint, div_uint_with_int};
 mod integer_coerce;
 mod operand;
 mod real_coerce;
-pub(crate) use integer_coerce::{integer_binary, minus_overflows, shift_left, shift_right};
 use integer_coerce::*;
+pub(crate) use integer_coerce::{integer_binary, minus_overflows, shift_left, shift_right};
 pub(crate) use operand::{Operand, Operands};
 pub(crate) use real_coerce::*;
 
@@ -282,8 +282,7 @@ pub(crate) fn eval_binary_full(
                 .and_then(|converted| match converted.error {
                     None => Ok(converted.value),
                     Some(error) => Err(EvalError::Vector(error.message().to_owned())),
-                })?
-            {
+                })? {
                 Datum::VectorFloat32(vector) => Ok(vector),
                 _ => unreachable!("a VectorFloat32 conversion returns a vector datum"),
             }
@@ -640,10 +639,13 @@ pub(crate) fn eval_binary_full(
                         .to_decimal()
                         .map_err(|_| EvalError::Unsupported("string operand"))?;
                     if converted.event.is_some() {
-                        crate::expression_errors::handle_truncate(ctx, &format!(
-                            "Truncated incorrect DECIMAL value: '{}'",
-                            string_operand_text(&d)
-                        ))?;
+                        crate::expression_errors::handle_truncate(
+                            ctx,
+                            &format!(
+                                "Truncated incorrect DECIMAL value: '{}'",
+                                string_operand_text(&d)
+                            ),
+                        )?;
                     }
                     Ok(Datum::Decimal(converted.value))
                 };
@@ -724,10 +726,13 @@ pub(crate) fn eval_binary_full(
                         // `StrToDecimal`'s truncation through
                         // `Context.HandleTruncate`, and the message names
                         // DECIMAL rather than the DOUBLE the real cast names.
-                        crate::expression_errors::handle_truncate(ctx, &format!(
-                            "Truncated incorrect DECIMAL value: '{}'",
-                            string_operand_text(&d)
-                        ))?;
+                        crate::expression_errors::handle_truncate(
+                            ctx,
+                            &format!(
+                                "Truncated incorrect DECIMAL value: '{}'",
+                                string_operand_text(&d)
+                            ),
+                        )?;
                     }
                     Ok(Datum::Decimal(converted.value))
                 }
@@ -1082,7 +1087,10 @@ fn decimal_bit_operand(
     if let Some(exact) = value.round_to_i64() {
         return Ok(exact);
     }
-    crate::expression_errors::handle_truncate(ctx, &format!("Truncated incorrect DECIMAL value: '{value}'"))?;
+    crate::expression_errors::handle_truncate(
+        ctx,
+        &format!("Truncated incorrect DECIMAL value: '{value}'"),
+    )?;
     Ok(value.round_to_i64_saturating())
 }
 
@@ -1330,7 +1338,11 @@ pub(crate) fn logic_and(
     })
 }
 
-fn logic_or(l: Datum, r: Datum, ctx: &dyn tidb_exprctx::context::Columns) -> Result<Datum, EvalError> {
+fn logic_or(
+    l: Datum,
+    r: Datum,
+    ctx: &dyn tidb_exprctx::context::Columns,
+) -> Result<Datum, EvalError> {
     warn_string_double_truncation(&[&l, &r], ctx);
     // TRUE dominates; otherwise NULL propagates if either side is unknown.
     Ok(match (truthy_of(&l)?, truthy_of(&r)?) {
@@ -1340,7 +1352,11 @@ fn logic_or(l: Datum, r: Datum, ctx: &dyn tidb_exprctx::context::Columns) -> Res
     })
 }
 
-fn logic_xor(l: Datum, r: Datum, ctx: &dyn tidb_exprctx::context::Columns) -> Result<Datum, EvalError> {
+fn logic_xor(
+    l: Datum,
+    r: Datum,
+    ctx: &dyn tidb_exprctx::context::Columns,
+) -> Result<Datum, EvalError> {
     warn_string_double_truncation(&[&l, &r], ctx);
     Ok(match (truthy_of(&l)?, truthy_of(&r)?) {
         (Some(a), Some(b)) => bool_int(a ^ b),
@@ -1882,8 +1898,8 @@ mod tests {
     /// their VALUES.
     #[test]
     fn function_callers_reject_the_unclaimed_kinds_too() {
+        use tidb_charset::Collation;
         use tidb_datatype::{MysqlEnum, VectorFloat32};
-use tidb_charset::Collation;
         let vector = || Datum::VectorFloat32(VectorFloat32::must_create(vec![1.0, 2.0]));
         assert!(to_f64_with_mysql_string(&vector(), &crate::NoColumns).is_err());
         assert!(to_f64_with_mysql_string(&Datum::Raw(vec![0x08]), &crate::NoColumns).is_err());
@@ -1900,7 +1916,10 @@ use tidb_charset::Collation;
                 "{name}(vector)"
             );
         }
-        assert!(crate::tests::builtin_in("field", &[Datum::Int(1), vector()], &crate::NoColumns).is_err());
+        assert!(
+            crate::tests::builtin_in("field", &[Datum::Int(1), vector()], &crate::NoColumns)
+                .is_err()
+        );
         assert!(
             crate::string_fn::format_num(&[vector(), Datum::Int(2)], &crate::NoColumns).is_err()
         );
@@ -1977,8 +1996,8 @@ use tidb_charset::Collation;
     /// holding `'b'`, and `set('x','y') s` holding `'x'`.
     #[test]
     fn enum_and_set_compare_by_name_against_text_and_by_ordinal_against_numbers() {
+        use tidb_charset::Collation;
         use tidb_datatype::{MysqlEnum, MysqlSet};
-use tidb_charset::Collation;
         // 'b' is ordinal 2 in enum('a','b','c') but ordinal 1 in enum('b','z').
         let e = || Datum::Enum(MysqlEnum::new("b", 2), Collation::Utf8Mb4Bin);
         let e2 = || Datum::Enum(MysqlEnum::new("b", 1), Collation::Utf8Mb4Bin);

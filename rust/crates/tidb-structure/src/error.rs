@@ -91,7 +91,11 @@ impl StructureError {
     }
 
     /// Go `*terror.Error`'s `Error()`: `[<class>:<code>]<message>`.
-    fn classed(&self, formatter: &mut fmt::Formatter<'_>, message: impl fmt::Display) -> fmt::Result {
+    fn classed(
+        &self,
+        formatter: &mut fmt::Formatter<'_>,
+        message: impl fmt::Display,
+    ) -> fmt::Result {
         match self.proto() {
             Some(proto) => write!(formatter, "{}", proto.generate(message.to_string())),
             None => write!(formatter, "{message}"),

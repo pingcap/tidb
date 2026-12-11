@@ -24,7 +24,10 @@ impl SessionExtendedInfoSchema {
     /// wraps the infoschema in a `SessionExtendedInfoSchema` whose
     /// `LocalTemporaryTables` resolve first. Each entry is `(folded
     /// database, folded name, table)`.
-    pub fn attach_local_temporary_table_info_schema(&mut self, tables: Vec<(String, String, TableCommon)>) {
+    pub fn attach_local_temporary_table_info_schema(
+        &mut self,
+        tables: Vec<(String, String, TableCommon)>,
+    ) {
         // The version bump is gated on an ACTUAL visibility change: this runs
         // around EVERY statement via [`crate::txn`]'s overlay guard, and the
         // common case is a session with NO temporary tables, where attaching
@@ -54,13 +57,14 @@ impl SessionExtendedInfoSchema {
     /// Detaches the session's LOCAL temporary tables -- Go
     /// `temptable.DetachLocalTemporaryTableInfoSchema` -- returning them as
     /// the statement left them.
-    pub fn detach_local_temporary_table_info_schema(&mut self) -> Vec<(String, String, TableCommon)> {
+    pub fn detach_local_temporary_table_info_schema(
+        &mut self,
+    ) -> Vec<(String, String, TableCommon)> {
         // A statement that changed no schema leaves the image it found, so
         // detaching restores that image's version.
-        let restored = self
-            .overlay_versions
-            .take()
-            .and_then(|(base, attached)| (attached == self.schema.metadata_version).then_some(base));
+        let restored = self.overlay_versions.take().and_then(|(base, attached)| {
+            (attached == self.schema.metadata_version).then_some(base)
+        });
         if self.local_temporary.is_empty() {
             return Vec::new();
         }
@@ -71,7 +75,9 @@ impl SessionExtendedInfoSchema {
         std::mem::take(&mut self.local_temporary)
             .into_iter()
             .filter_map(|(key, entry)| match Arc::unwrap_or_clone(entry) {
-                TableEntry::Kv(table) => Some((key.database, key.table, Arc::unwrap_or_clone(table))),
+                TableEntry::Kv(table) => {
+                    Some((key.database, key.table, Arc::unwrap_or_clone(table)))
+                }
                 _ => None,
             })
             .collect()
@@ -87,7 +93,9 @@ impl SessionExtendedInfoSchema {
     /// answers an EMPTY iterator for `TempTableGlobal` so nothing outside the
     /// current transaction's own buffer is ever visible.
     pub fn global_temporary_table_ids(&self) -> Vec<(String, String)> {
-        let mut ids = self.v2().map_or_else(Vec::new, |v2| v2.global_temporary_table_names());
+        let mut ids = self
+            .v2()
+            .map_or_else(Vec::new, |v2| v2.global_temporary_table_names());
         for (folded_database, schema) in self.schema.databases.iter() {
             for (folded_name, entry) in &schema.tables {
                 if matches!(&**entry, TableEntry::Kv(table)
@@ -110,7 +118,8 @@ impl SessionExtendedInfoSchema {
     pub fn global_temporary_table_ids_memo(&mut self) -> &[(String, String)] {
         let epoch = self.schema.metadata_version;
         if self
-            .schema.temporary_sweep
+            .schema
+            .temporary_sweep
             .as_ref()
             .is_none_or(|(at, _)| *at != epoch)
         {

@@ -19,8 +19,8 @@ use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tidb_tablecodec::table_key::decode_key_head;
 use tidb_proto::{backup::File, kvrpcpb};
+use tidb_tablecodec::table_key::decode_key_head;
 
 /// Go `rtree.KeyRange`: an origin key range.
 ///
@@ -847,9 +847,9 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use tidb_tablecodec::table_key::{encode_index_seek_key, encode_record_key, RecordHandle};
     use tidb_codec::encode_int;
     use tidb_tablecodec::table_key::gen_table_record_prefix;
+    use tidb_tablecodec::table_key::{encode_index_seek_key, encode_record_key, RecordHandle};
 
     use super::*;
 

@@ -84,11 +84,16 @@ fn cmp_bounds(a: &Datum, b: &Datum) -> Result<Ordering, GlobalMergeError> {
 }
 
 fn handle_signal(killer: &SqlKiller) -> Result<(), GlobalMergeError> {
-    killer.handle_signal().map_or(Ok(()), |error| Err(GlobalMergeError::Killed(error)))
+    killer
+        .handle_signal()
+        .map_or(Ok(()), |error| Err(GlobalMergeError::Killed(error)))
 }
 
 /// Go `codec.EncodeKey(tz, buf, d)`.
-fn encode_key<TZ: TimeZone + 'static>(timezone: Option<&TZ>, datum: &Datum) -> Result<Vec<u8>, GlobalMergeError> {
+fn encode_key<TZ: TimeZone + 'static>(
+    timezone: Option<&TZ>,
+    datum: &Datum,
+) -> Result<Vec<u8>, GlobalMergeError> {
     let encoder = tidb_codec::Encoder::new(tidb_datatype::new_collation_enabled());
     Ok(match timezone {
         Some(timezone) => encoder.encode_key_in_timezone(timezone, std::slice::from_ref(datum))?,
@@ -228,7 +233,9 @@ impl<'h, TZ: TimeZone + 'static> BucketGroupCursor<'h, TZ> {
         is_index: bool,
     ) -> Result<Self, GlobalMergeError> {
         let mut cursor = Self {
-            heap: BucketMergeHeap { entries: Vec::with_capacity(hists.len()) },
+            heap: BucketMergeHeap {
+                entries: Vec::with_capacity(hists.len()),
+            },
             hists,
             timezone,
             sorted_refs: Vec::with_capacity(total_buckets),
@@ -277,8 +284,13 @@ impl<'h, TZ: TimeZone + 'static> BucketGroupCursor<'h, TZ> {
     /// Go `advance`.
     fn advance(&mut self) -> Result<BucketMergeEntry, GlobalMergeError> {
         let entry = self.heap.pop_min()?;
-        self.sorted_refs.push(BucketRef { hist_idx: entry.hist_idx, bucket_idx: entry.bucket_idx });
-        if let Some(next) = self.first_non_empty_bucket(entry.hist_idx, entry.bucket_idx as usize + 1) {
+        self.sorted_refs.push(BucketRef {
+            hist_idx: entry.hist_idx,
+            bucket_idx: entry.bucket_idx,
+        });
+        if let Some(next) =
+            self.first_non_empty_bucket(entry.hist_idx, entry.bucket_idx as usize + 1)
+        {
             self.heap.push_entry(next)?;
         }
         Ok(entry)
@@ -287,16 +299,25 @@ impl<'h, TZ: TimeZone + 'static> BucketGroupCursor<'h, TZ> {
     /// Go `nextGroup`: consumes every bucket at the current minimum upper,
     /// answering their summed Repeat and, when asked, the upper's TopN
     /// encoding.
-    fn next_group(&mut self, need_encoded: bool) -> Result<(Option<Vec<u8>>, u64), GlobalMergeError> {
+    fn next_group(
+        &mut self,
+        need_encoded: bool,
+    ) -> Result<(Option<Vec<u8>>, u64), GlobalMergeError> {
         let first = self.advance()?;
-        let mut sum_repeat = self.hists[first.hist_idx as usize].expect("present").buckets[first.bucket_idx as usize].repeat as u64;
+        let mut sum_repeat = self.hists[first.hist_idx as usize]
+            .expect("present")
+            .buckets[first.bucket_idx as usize]
+            .repeat as u64;
         while let Some(head) = self.heap.peek() {
             if cmp_bounds(&head.upper, &first.upper)? != Ordering::Equal {
                 break;
             }
             let entry = self.advance()?;
             sum_repeat = sum_repeat.wrapping_add(
-                self.hists[entry.hist_idx as usize].expect("present").buckets[entry.bucket_idx as usize].repeat as u64,
+                self.hists[entry.hist_idx as usize]
+                    .expect("present")
+                    .buckets[entry.bucket_idx as usize]
+                    .repeat as u64,
             );
         }
         if !need_encoded {
@@ -329,14 +350,19 @@ fn flatten_sorted_top_n<TZ: TimeZone + 'static>(
     let mut all_top_n = Vec::new();
     for top_n in top_ns.iter().flatten() {
         for entry in top_n.entries() {
-            all_top_n.push(TopNEntry { encoded: entry.encoded.clone(), count: entry.count });
+            all_top_n.push(TopNEntry {
+                encoded: entry.encoded.clone(),
+                count: entry.count,
+            });
         }
     }
     sort_top_n_entries(timezone, &mut all_top_n, field_type, is_index)?;
     let mut compacted: Vec<TopNEntry> = Vec::with_capacity(all_top_n.len());
     for entry in all_top_n {
         match compacted.last_mut() {
-            Some(last) if last.encoded == entry.encoded => last.count = last.count.wrapping_add(entry.count),
+            Some(last) if last.encoded == entry.encoded => {
+                last.count = last.count.wrapping_add(entry.count)
+            }
             _ => compacted.push(entry),
         }
     }
@@ -353,7 +379,10 @@ fn sort_top_n_entries<TZ: TimeZone + 'static>(
     is_index: bool,
 ) -> Result<(), GlobalMergeError> {
     let byte_ordered = is_index
-        || !matches!(field_type.code(), FieldTypeCode::Enum | FieldTypeCode::Set | FieldTypeCode::Bit);
+        || !matches!(
+            field_type.code(),
+            FieldTypeCode::Enum | FieldTypeCode::Set | FieldTypeCode::Bit
+        );
     if byte_ordered {
         all_top_n.sort_by(|a, b| a.encoded.cmp(&b.encoded));
         return Ok(());
@@ -383,7 +412,8 @@ fn sort_top_n_entries<TZ: TimeZone + 'static>(
 
 /// Go `sumPartitionTotals` (step 1b).
 fn sum_partition_totals(hists: &[Option<&Histogram>]) -> (i64, i64, i64, usize) {
-    let (mut tot_hist_count, mut tot_null, mut tot_col_size, mut total_buckets) = (0_i64, 0_i64, 0_i64, 0_usize);
+    let (mut tot_hist_count, mut tot_null, mut tot_col_size, mut total_buckets) =
+        (0_i64, 0_i64, 0_i64, 0_usize);
     for hist in hists.iter().flatten() {
         tot_col_size = tot_col_size.wrapping_add(hist.tot_col_size);
         tot_null = tot_null.wrapping_add(hist.null_count);
@@ -405,7 +435,8 @@ fn select_global_top_n<F: Fn(&TopNCandidate, &TopNCandidate) -> isize>(
     num_candidates: usize,
 ) -> (Option<TopN>, HashSet<Vec<u8>>, i64) {
     let mut top_n_slice = top_n_heap.to_sorted_slice();
-    let default_num_top_n = tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.load(std::sync::atomic::Ordering::SeqCst);
+    let default_num_top_n =
+        tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.load(std::sync::atomic::Ordering::SeqCst);
     if u64::from(num_top_n) == default_num_top_n && num_candidates > num_top_n as usize {
         top_n_slice.retain(|entry| entry.total_count >= 2);
     }
@@ -427,7 +458,10 @@ fn select_global_top_n<F: Fn(&TopNCandidate, &TopNCandidate) -> isize>(
 
 /// Go `collectVirtualTopN` (step 1e): the TopN values left out of the
 /// global TopN, and their total count.
-fn collect_virtual_top_n(all_top_n: Vec<TopNEntry>, global_top_n_map: &HashSet<Vec<u8>>) -> (Vec<TopNEntry>, i64) {
+fn collect_virtual_top_n(
+    all_top_n: Vec<TopNEntry>,
+    global_top_n_map: &HashSet<Vec<u8>>,
+) -> (Vec<TopNEntry>, i64) {
     let mut total_count = 0_i64;
     let virtual_hist_top_n: Vec<TopNEntry> = all_top_n
         .into_iter()
@@ -485,7 +519,9 @@ pub fn merge_part_top_n_and_hist_to_global<TZ: TimeZone + 'static>(
         }
     }
     let Some(first_hist) = first_hist else {
-        return Err(GlobalMergeError::Other("MergePartTopNAndHistToGlobal: no partition histograms provided".into()));
+        return Err(GlobalMergeError::Other(
+            "MergePartTopNAndHistToGlobal: no partition histograms provided".into(),
+        ));
     };
 
     // Pass 1. 1a: the compacted partition TopN entries.
@@ -493,7 +529,10 @@ pub fn merge_part_top_n_and_hist_to_global<TZ: TimeZone + 'static>(
     // 1b: partition totals and the bucket-group cursor.
     let (mut tot_hist_count, tot_null, tot_col_size, total_buckets) = sum_partition_totals(hists);
     let mut bucket_cur = BucketGroupCursor::new(timezone, hists, total_buckets, is_index)?;
-    let mut top_n_cur = TopNCursor { entries: all_top_n, i: 0 };
+    let mut top_n_cur = TopNCursor {
+        entries: all_top_n,
+        i: 0,
+    };
 
     if !top_n_cur.valid() && !bucket_cur.valid() {
         return Ok((
@@ -514,11 +553,13 @@ pub fn merge_part_top_n_and_hist_to_global<TZ: TimeZone + 'static>(
     // its TopN counts plus the bucket Repeats at that upper.
     let mut top_n_heap = BoundedMinHeap::new(
         num_top_n as isize,
-        Some(|a: &TopNCandidate, b: &TopNCandidate| match a.total_count.cmp(&b.total_count) {
-            Ordering::Less => -1,
-            Ordering::Equal => 0,
-            Ordering::Greater => 1,
-        }),
+        Some(
+            |a: &TopNCandidate, b: &TopNCandidate| match a.total_count.cmp(&b.total_count) {
+                Ordering::Less => -1,
+                Ordering::Equal => 0,
+                Ordering::Greater => 1,
+            },
+        ),
     );
     let mut check_kill_count = 0_u32;
     let mut num_candidates = 0_usize;
@@ -533,7 +574,8 @@ pub fn merge_part_top_n_and_hist_to_global<TZ: TimeZone + 'static>(
         } else if !bucket_cur.valid() {
             (true, false)
         } else {
-            let datum = top_n_meta_to_datum(top_n_cur.peek_encoded(), field_type, is_index, timezone)?;
+            let datum =
+                top_n_meta_to_datum(top_n_cur.peek_encoded(), field_type, is_index, timezone)?;
             let ord = cmp_bounds(&datum, bucket_cur.peek_upper())?;
             (ord != Ordering::Greater, ord != Ordering::Less)
         };
@@ -567,18 +609,28 @@ pub fn merge_part_top_n_and_hist_to_global<TZ: TimeZone + 'static>(
     let all_top_n = std::mem::take(&mut top_n_cur.entries);
 
     // 1d: the global TopN; its values' Repeats leave the histogram.
-    let (global_top_n, global_top_n_map, promoted_repeats) = select_global_top_n(&top_n_heap, num_top_n, num_candidates);
+    let (global_top_n, global_top_n_map, promoted_repeats) =
+        select_global_top_n(&top_n_heap, num_top_n, num_candidates);
     tot_hist_count = tot_hist_count.wrapping_sub(promoted_repeats);
 
     // 1e: the non-promoted TopN values enter the histogram.
-    let (virtual_hist_top_n, virtual_top_n_count) = collect_virtual_top_n(all_top_n, &global_top_n_map);
+    let (virtual_hist_top_n, virtual_top_n_count) =
+        collect_virtual_top_n(all_top_n, &global_top_n_map);
     tot_hist_count = tot_hist_count.wrapping_add(virtual_top_n_count);
 
     let mut merged = GlobalMergeRefs::new(timezone, sorted_refs, hists, global_top_n_map, is_index);
     if !virtual_hist_top_n.is_empty() {
         merged.merge_virtual_top_n(&virtual_hist_top_n, first_hist, field_type)?;
     }
-    let global_hist = build_global_histogram(killer, &mut merged, tot_hist_count, tot_null, tot_col_size, exp_bucket_number, first_hist)?;
+    let global_hist = build_global_histogram(
+        killer,
+        &mut merged,
+        tot_hist_count,
+        tot_null,
+        tot_col_size,
+        exp_bucket_number,
+        first_hist,
+    )?;
     Ok((global_top_n, global_hist))
 }
 
@@ -610,7 +662,9 @@ impl<'h, TZ: TimeZone + 'static> GlobalMergeRefs<'h, TZ> {
                 .iter()
                 .map(|hist| match hist {
                     Some(hist) => std::borrow::Cow::Borrowed(*hist),
-                    None => std::borrow::Cow::Owned(Histogram::with_bound_type_size(0, 0, 0, 0, 0, 0, 0)),
+                    None => std::borrow::Cow::Owned(Histogram::with_bound_type_size(
+                        0, 0, 0, 0, 0, 0, 0,
+                    )),
                 })
                 .collect(),
             global_top_n_map,
@@ -647,7 +701,9 @@ impl<'h, TZ: TimeZone + 'static> GlobalMergeRefs<'h, TZ> {
     /// Go `effectiveUpper`: the recorded cut for a split ref, the actual
     /// upper otherwise.
     fn effective_upper(&self, i: usize) -> &Datum {
-        self.split_effective_upper.get(&self.refs[i]).unwrap_or_else(|| self.upper(i))
+        self.split_effective_upper
+            .get(&self.refs[i])
+            .unwrap_or_else(|| self.upper(i))
     }
 
     /// Go `isGlobalTopNVal`: whether an actual upper is a global TopN value.
@@ -655,7 +711,9 @@ impl<'h, TZ: TimeZone + 'static> GlobalMergeRefs<'h, TZ> {
         if self.is_index {
             return Ok(self.global_top_n_map.contains(super::datum_bytes(up)));
         }
-        Ok(self.global_top_n_map.contains(&encode_key(self.timezone, up)?))
+        Ok(self
+            .global_top_n_map
+            .contains(&encode_key(self.timezone, up)?))
     }
 
     /// Go `massAndRepeat`: ref i's contribution; split residue is not fresh
@@ -713,7 +771,15 @@ impl<'h, TZ: TimeZone + 'static> GlobalMergeRefs<'h, TZ> {
         for k in 0..num_chunks {
             let start = k * CHUNK_SIZE;
             let end = (start + CHUNK_SIZE).min(virtual_hist_top_n.len());
-            let mut chunk = Histogram::with_bound_type_size(first_hist.id, 0, 0, 0, first_hist.bound_type_size(), end - start, 0);
+            let mut chunk = Histogram::with_bound_type_size(
+                first_hist.id,
+                0,
+                0,
+                0,
+                first_hist.bound_type_size(),
+                end - start,
+                0,
+            );
             let mut chunk_cum = 0_i64;
             for entry in &virtual_hist_top_n[start..end] {
                 let d = if self.is_index {
@@ -737,7 +803,9 @@ impl<'h, TZ: TimeZone + 'static> GlobalMergeRefs<'h, TZ> {
         let (mut si, mut vi) = (0, 0);
         while si < sorted_refs.len() && vi < virtual_hist_top_n.len() {
             let v_ref = virtual_ref(vi);
-            if cmp_bounds(self.upper_of(sorted_refs[si]), self.upper_of(v_ref))? != Ordering::Greater {
+            if cmp_bounds(self.upper_of(sorted_refs[si]), self.upper_of(v_ref))?
+                != Ordering::Greater
+            {
                 unified_refs.push(sorted_refs[si]);
                 si += 1;
             } else {
@@ -961,7 +1029,12 @@ fn build_global_histogram<TZ: TimeZone + 'static>(
     // Trailing merged bucket: in-progress data that didn't fire the gate.
     if let (Some(lower), Some(upper)) = (current_left_most, merged_upper) {
         if sum > prev_sum {
-            global_buckets_rtl.push(MergedBucket { lower, upper, mass: sum - prev_sum, repeat: merged_repeat });
+            global_buckets_rtl.push(MergedBucket {
+                lower,
+                upper,
+                mass: sum - prev_sum,
+                repeat: merged_repeat,
+            });
         }
     }
 

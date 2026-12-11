@@ -7,9 +7,9 @@ use std::time::Duration;
 use tidb_table::tables::state_remote::{CachedTableLockType, StateRemote, StateRemoteHandle};
 
 use super::node_fixture::{rows, session_context};
-use crate::domain::cluster_session_node::DomainSessions as _;
 use super::unistore_cop::cop_backed_stack;
 use crate::domain::cluster_session_node::sessions::cluster_stats_session;
+use crate::domain::cluster_session_node::DomainSessions as _;
 
 /// Go `NewStateRemote(se)` over one of the domain's internal sessions, which
 /// the handle keeps (Go's cached table never returns its session).
@@ -20,9 +20,9 @@ fn state_remote(domain: &Arc<tidb_domain_core::domain::Domain>) -> StateRemoteHa
         .expect("an internal session");
     let exec = lease
         .with_session_context(|context| {
-            Ok::<_, tidb_syssession::SysSessionError>(tidb_syssession::SessionContext::sql_executor(
-                cluster_stats_session(context),
-            ))
+            Ok::<_, tidb_syssession::SysSessionError>(
+                tidb_syssession::SessionContext::sql_executor(cluster_stats_session(context)),
+            )
         })
         .expect("its executor");
     std::mem::forget(lease);
@@ -53,7 +53,10 @@ fn state_remote_moves_the_lock_meta_as_go() {
     let mut h = state_remote(&stack.factory);
 
     // Check the initial value (Go `initRow`).
-    rows(&mut session, "insert ignore into mysql.table_cache_meta values (5, 'NONE', 0, 0)");
+    rows(
+        &mut session,
+        "insert ignore into mysql.table_cache_meta values (5, 'NONE', 0, 0)",
+    );
     let (lock_type, lease) = h.load(5).unwrap();
     assert_eq!(lock_type, CachedTableLockType::None);
     assert_eq!(lock_type.to_string(), "NONE");
@@ -141,11 +144,21 @@ fn the_schema_image_gives_a_cached_table_its_lock_meta_session() {
         .factory
         .open_session(session_context(162))
         .expect("session opens");
-    rows(&mut session, "create table test.ct (id int primary key, v int)");
+    rows(
+        &mut session,
+        "create table test.ct (id int primary key, v int)",
+    );
     rows(&mut session, "create table test.plain (id int primary key)");
     rows(&mut session, "alter table test.ct cache");
     let catalog = stack.factory.catalog.get_latest();
-    let table_id = |name: &str| catalog.table_info_by_name("test", name).unwrap().1.read().id;
+    let table_id = |name: &str| {
+        catalog
+            .table_info_by_name("test", name)
+            .unwrap()
+            .1
+            .read()
+            .id
+    };
     let plain = catalog.physical_kv_table_by_id(table_id("plain")).unwrap();
     assert!(plain.cached_table().is_none());
     let id = table_id("ct");
@@ -162,7 +175,9 @@ fn the_schema_image_gives_a_cached_table_its_lock_meta_session() {
     wg_rx.recv().unwrap().expect("the write lock");
     let lock = rows(
         &mut session,
-        &format!("select cast(lock_type as char), lease from mysql.table_cache_meta where tid = {id}"),
+        &format!(
+            "select cast(lock_type as char), lease from mysql.table_cache_meta where tid = {id}"
+        ),
     );
     assert!(matches!(&lock[0][0], tidb_datatype::Datum::String(text) if text.bytes() == b"WRITE"));
     assert_eq!(
@@ -174,7 +189,11 @@ fn the_schema_image_gives_a_cached_table_its_lock_meta_session() {
 
     rows(&mut session, "alter table test.ct nocache");
     let catalog = stack.factory.catalog.get_latest();
-    assert!(catalog.physical_kv_table_by_id(id).unwrap().cached_table().is_none());
+    assert!(catalog
+        .physical_kv_table_by_id(id)
+        .unwrap()
+        .cached_table()
+        .is_none());
 }
 
 fn int_rows(session: &mut crate::Session, sql: &str) -> Vec<Vec<i64>> {
@@ -208,7 +227,10 @@ fn cached_table_reads_come_from_its_copy_as_go() {
         .factory
         .open_session(session_context(163))
         .expect("session opens");
-    rows(&mut session, "create table test.tmp1 (id int primary key auto_increment, u int unique, v int)");
+    rows(
+        &mut session,
+        "create table test.tmp1 (id int primary key auto_increment, u int unique, v int)",
+    );
     rows(
         &mut session,
         "insert into test.tmp1 values (1, 101, 1001), (3, 113, 1003), (5, 105, 1005), (7, 117, 1007)",
@@ -218,11 +240,23 @@ fn cached_table_reads_come_from_its_copy_as_go() {
     rows(&mut session, "alter table test.tmp1 cache");
 
     // The first read reads the table and starts the load.
-    let all = vec![vec![1, 101, 1001], vec![3, 113, 1003], vec![5, 105, 1005], vec![7, 117, 1007]];
-    assert_eq!(int_rows(&mut session, "select * from test.tmp1 order by id"), all);
+    let all = vec![
+        vec![1, 101, 1001],
+        vec![3, 113, 1003],
+        vec![5, 105, 1005],
+        vec![7, 117, 1007],
+    ];
+    assert_eq!(
+        int_rows(&mut session, "select * from test.tmp1 order by id"),
+        all
+    );
     assert!(!session.read_from_table_cache());
 
-    read_until_cached(&mut session, "select * from test.tmp1 where id > 3 order by id", &all[2..]);
+    read_until_cached(
+        &mut session,
+        "select * from test.tmp1 where id > 3 order by id",
+        &all[2..],
+    );
     // The read lock the copy is served under.
     let lock = rows(
         &mut session,
@@ -245,7 +279,10 @@ fn cached_table_reads_come_from_its_copy_as_go() {
         &[vec![3, 3]],
     );
     // A plain table never reads a cache.
-    assert_eq!(int_rows(&mut session, "select * from test.plain"), [vec![3]]);
+    assert_eq!(
+        int_rows(&mut session, "select * from test.plain"),
+        [vec![3]]
+    );
     assert!(!session.read_from_table_cache());
     // EXPLAIN neither reads the copy's flag into a later statement.
     rows(&mut session, "explain select * from test.tmp1");
@@ -266,14 +303,26 @@ fn a_cached_table_write_waits_out_the_read_lease_and_is_read_after() {
         .factory
         .open_session(session_context(165))
         .expect("session opens");
-    rows(&mut reader, "create table test.write_tmp1 (id int primary key auto_increment, u int unique, v int)");
-    rows(&mut reader, "insert into test.write_tmp1 values (1, 101, 1001), (3, 113, 1003)");
+    rows(
+        &mut reader,
+        "create table test.write_tmp1 (id int primary key auto_increment, u int unique, v int)",
+    );
+    rows(
+        &mut reader,
+        "insert into test.write_tmp1 values (1, 101, 1001), (3, 113, 1003)",
+    );
     rows(&mut reader, "alter table test.write_tmp1 cache");
     let sql = "select * from test.write_tmp1 order by id";
     read_until_cached(&mut reader, sql, &[vec![1, 101, 1001], vec![3, 113, 1003]]);
 
-    rows(&mut writer, "insert into test.write_tmp1 values (2, 222, 222)");
-    assert!(!writer.wait_lock_lease_time().is_zero(), "the insert waited for the write lock");
+    rows(
+        &mut writer,
+        "insert into test.write_tmp1 values (2, 222, 222)",
+    );
+    assert!(
+        !writer.wait_lock_lease_time().is_zero(),
+        "the insert waited for the write lock"
+    );
     let written = [vec![1, 101, 1001], vec![2, 222, 222], vec![3, 113, 1003]];
     // The write lock is held: the reader reads the table.
     assert_eq!(int_rows(&mut reader, sql), written);
@@ -281,7 +330,10 @@ fn a_cached_table_write_waits_out_the_read_lease_and_is_read_after() {
     // Once the write lease is over, the reloaded copy has the row.
     read_until_cached(&mut reader, sql, &written);
 
-    rows(&mut writer, "update test.write_tmp1 set v = 3333 where id = 2");
+    rows(
+        &mut writer,
+        "update test.write_tmp1 set v = 3333 where id = 2",
+    );
     read_until_cached(
         &mut reader,
         sql,
@@ -321,28 +373,51 @@ fn cached_table_point_gets_read_its_copy_as_go() {
         .factory
         .open_session(session_context(166))
         .expect("session opens");
-    rows(&mut session, "create table test.pg (id int primary key, u int unique, v int)");
-    rows(&mut session, "insert into test.pg values (1, 11, 101), (3, 13, 103), (5, 15, 105)");
+    rows(
+        &mut session,
+        "create table test.pg (id int primary key, u int unique, v int)",
+    );
+    rows(
+        &mut session,
+        "insert into test.pg values (1, 11, 101), (3, 13, 103), (5, 15, 105)",
+    );
     rows(&mut session, "alter table test.pg cache");
-    read_in_txn_until_cached(&mut session, "select * from test.pg where id = 3", &[vec![3, 13, 103]]);
+    read_in_txn_until_cached(
+        &mut session,
+        "select * from test.pg where id = 3",
+        &[vec![3, 13, 103]],
+    );
     read_in_txn_until_cached(
         &mut session,
         "select * from test.pg where id in (1, 5, 7) order by id",
         &[vec![1, 11, 101], vec![5, 15, 105]],
     );
-    read_in_txn_until_cached(&mut session, "select * from test.pg where u = 15", &[vec![5, 15, 105]]);
+    read_in_txn_until_cached(
+        &mut session,
+        "select * from test.pg where u = 15",
+        &[vec![5, 15, 105]],
+    );
     read_in_txn_until_cached(&mut session, "select * from test.pg where id = 4", &[]);
 
-    assert_eq!(int_rows(&mut session, "select * from test.pg where id = 3"), [vec![3, 13, 103]]);
+    assert_eq!(
+        int_rows(&mut session, "select * from test.pg where id = 3"),
+        [vec![3, 13, 103]]
+    );
     // Go `IsPointGetWithPKOrUniqueKeyByAutoCommit` refuses `MaxUint64` for a
     // cached table ("math.MaxUint64 always make cacheData invalid"), so the
     // autocommit point get reads the copy too.
-    assert!(session.read_from_table_cache(), "an autocommit point get reads the cached copy");
+    assert!(
+        session.read_from_table_cache(),
+        "an autocommit point get reads the cached copy"
+    );
 
     // The transaction's own writes are read before the copy.
     rows(&mut session, "begin");
     rows(&mut session, "delete from test.pg where id = 3");
-    assert_eq!(int_rows(&mut session, "select * from test.pg where id = 3"), Vec::<Vec<i64>>::new());
+    assert_eq!(
+        int_rows(&mut session, "select * from test.pg where id = 3"),
+        Vec::<Vec<i64>>::new()
+    );
     rows(&mut session, "rollback");
 }
 
@@ -359,20 +434,46 @@ fn an_unrelated_ddl_keeps_a_cached_tables_runtime() {
     rows(&mut session, "create table test.kept (id int primary key)");
     rows(&mut session, "alter table test.kept cache");
     let catalog = stack.factory.catalog.get_latest();
-    let id = catalog.table_info_by_name("test", "kept").unwrap().1.read().id;
-    let before = Arc::clone(catalog.physical_kv_table_by_id(id).unwrap().cached_table().unwrap());
+    let id = catalog
+        .table_info_by_name("test", "kept")
+        .unwrap()
+        .1
+        .read()
+        .id;
+    let before = Arc::clone(
+        catalog
+            .physical_kv_table_by_id(id)
+            .unwrap()
+            .cached_table()
+            .unwrap(),
+    );
 
     rows(&mut session, "create table test.other (id int primary key)");
     let catalog = stack.factory.catalog.get_latest();
     assert!(catalog.table_info_by_name("test", "other").is_some());
-    let after = Arc::clone(catalog.physical_kv_table_by_id(id).unwrap().cached_table().unwrap());
-    assert!(Arc::ptr_eq(&before, &after), "the untouched table keeps its runtime");
+    let after = Arc::clone(
+        catalog
+            .physical_kv_table_by_id(id)
+            .unwrap()
+            .cached_table()
+            .unwrap(),
+    );
+    assert!(
+        Arc::ptr_eq(&before, &after),
+        "the untouched table keeps its runtime"
+    );
 
     // A DDL on the table itself builds it anew.
     rows(&mut session, "alter table test.kept nocache");
     rows(&mut session, "alter table test.kept cache");
     let catalog = stack.factory.catalog.get_latest();
-    let rebuilt = Arc::clone(catalog.physical_kv_table_by_id(id).unwrap().cached_table().unwrap());
+    let rebuilt = Arc::clone(
+        catalog
+            .physical_kv_table_by_id(id)
+            .unwrap()
+            .cached_table()
+            .unwrap(),
+    );
     assert!(!Arc::ptr_eq(&before, &rebuilt));
 }
 
@@ -383,17 +484,36 @@ fn an_unrelated_ddl_keeps_a_cached_tables_runtime() {
 #[test]
 fn test_issue_32422_cached_table_refuses_commit_ts() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(164)).expect("session opens");
-    rows(&mut session, "create table test.t (id int, c int, index(id))");
-    rows(&mut session, "insert into test.t values (3,3), (4,4), (5,5)");
+    let mut session = stack
+        .factory
+        .open_session(session_context(164))
+        .expect("session opens");
+    rows(
+        &mut session,
+        "create table test.t (id int, c int, index(id))",
+    );
+    rows(
+        &mut session,
+        "insert into test.t values (3,3), (4,4), (5,5)",
+    );
     rows(&mut session, "alter table test.t cache");
-    read_until_cached(&mut session, "select id+1, c from test.t where c = 4", &[vec![5, 4]]);
+    read_until_cached(
+        &mut session,
+        "select id+1, c from test.t where c = 4",
+        &[vec![5, 4]],
+    );
     for sql in [
         "select id, _tidb_commit_ts from test.t where c = 4",
         "select id, _tidb_commit_ts from test.t use index(id) where id = 4",
     ] {
         let error = session.run(sql).expect_err(sql).to_mysql_error();
-        assert!(error.message.contains("'_tidb_commit_ts' is unsupported on cache tables."), "{sql}: {}", error.message);
+        assert!(
+            error
+                .message
+                .contains("'_tidb_commit_ts' is unsupported on cache tables."),
+            "{sql}: {}",
+            error.message
+        );
     }
 }
 
@@ -404,7 +524,12 @@ fn test_issue_32422_cached_table_refuses_commit_ts() {
 #[test]
 fn test_renew_lease_aba_fail_point() {
     let (stack, _users) = cop_backed_stack();
-    let open = |id| stack.factory.open_session(session_context(id)).expect("session opens");
+    let open = |id| {
+        stack
+            .factory
+            .open_session(session_context(id))
+            .expect("session opens")
+    };
     let mut tk = open(171);
     rows(&mut tk, "use test");
     rows(&mut tk, "drop table if exists t_lease");
@@ -419,8 +544,14 @@ fn test_renew_lease_aba_fail_point() {
     read_until_cached(&mut tk, "select * from t_lease", &[vec![1, 1]]);
 
     // Renew lease by this query, mock the operation is delayed.
-    let aba1 = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA1", "return");
-    let aba2 = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA2", "return");
+    let aba1 = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA1",
+        "return",
+    );
+    let aba2 = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/table/tables/mockRenewLeaseABA2",
+        "return",
+    );
     assert_eq!(int_rows(&mut tk, "select * from t_lease"), [vec![1, 1]]);
 
     // Make the cache data stale after writing: read lock-> write lock

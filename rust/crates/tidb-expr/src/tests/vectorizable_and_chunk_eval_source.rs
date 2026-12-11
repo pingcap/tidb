@@ -21,11 +21,11 @@ use tidb_datatype::{Decimal, FieldType, FieldTypeCode, MySqlDuration, Time, Time
 use super::*;
 use crate::column::Column;
 use crate::constant::Constant;
-use tidb_exprctx::context::NoColumns;
 use crate::evaluator::EvaluatorSuite;
 use crate::expression::Expression;
 use crate::scalar_function::ScalarFunction;
 use tidb_ast::CiString;
+use tidb_exprctx::context::NoColumns;
 
 /// GO PORT of `pkg/expression/expression_test.go:196 TestVectorizable`.
 ///
@@ -51,7 +51,8 @@ fn test_vectorizable_over_go_expression_table() {
             name,
             FieldType::new(FieldTypeCode::LongLong),
             args,
-        ).unwrap()
+        )
+        .unwrap()
     }
     fn column(unique_id: i64, code: FieldTypeCode) -> Expression {
         Expression::Column(Column::new(unique_id, FieldType::new(code)))
@@ -252,8 +253,10 @@ fn test_eval_expr_column_projected_through_both_modes_agrees() {
         let transfer_suite = EvaluatorSuite::new(vec![expression.clone()], false);
         let cell_by_cell_suite = EvaluatorSuite::new(vec![expression], true);
 
-        let mut transferred = Chunk::new_chunk_with_capacity(std::slice::from_ref(field_type), ROWS);
-        let mut recalculated = Chunk::new_chunk_with_capacity(std::slice::from_ref(field_type), ROWS);
+        let mut transferred =
+            Chunk::new_chunk_with_capacity(std::slice::from_ref(field_type), ROWS);
+        let mut recalculated =
+            Chunk::new_chunk_with_capacity(std::slice::from_ref(field_type), ROWS);
         transfer_suite
             .run(&NoColumns, &mut input.clone(), &mut transferred)
             .expect("transfer evaluation must succeed");

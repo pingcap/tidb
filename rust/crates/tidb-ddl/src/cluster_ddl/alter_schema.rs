@@ -201,7 +201,8 @@ pub fn modify_schema_default_placement<S: MetaSnapshot>(
         if let Some(ignored) = check_ignore_placement_ddl(job_context) {
             return Ok(Some(ignored));
         }
-        let reference = check_and_normalize_placement_policy(snapshot, policy_ref_named(placement_policy))?;
+        let reference =
+            check_and_normalize_placement_policy(snapshot, policy_ref_named(placement_policy))?;
         let policy = reference
             .as_ref()
             .map(|reference| reference.read().name.lowercase().to_owned());
@@ -257,8 +258,7 @@ pub(super) fn on_modify_schema_charset_and_collate(
             )
         })?;
     // Go `checkSchemaExistAndCancelNotExistJob`.
-    let Some(database) = job_schema(txn, active.job.schema_id)?
-    else {
+    let Some(database) = job_schema(txn, active.job.schema_id)? else {
         return Err(cancel_ddl_job(
             active,
             DdlPlanError::from(
@@ -287,7 +287,9 @@ pub(super) fn on_modify_schema_charset_and_collate(
     } else {
         let reference = args.read().policy_ref.get();
         // Double check the policy still exists while the job runs.
-        placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(txn, active, &reference)?;
+        placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(
+            txn, active, &reference,
+        )?;
         let wanted = reference.as_ref().map(|reference| reference.read().clone());
         let current = info
             .placement_policy_ref
@@ -397,11 +399,17 @@ pub(crate) fn check_schema_read_only_compatibility() -> Result<(), DdlPlanError>
     let servers = tidb_domain_serverinfo::serverinfo_syncer::get_all_server_info_global()
         .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)))?;
     if servers.is_empty() {
-        return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
-            "cannot determine whether all TiDB nodes support database read-only mode".to_owned(),
-        )));
+        return Err(DdlPlanError::from_mysql_error(
+            tidb_terror::MysqlError::unknown(
+                "cannot determine whether all TiDB nodes support database read-only mode"
+                    .to_owned(),
+            ),
+        ));
     }
-    if servers.values().any(|server| !server.static_info.schema_read_only) {
+    if servers
+        .values()
+        .any(|server| !server.static_info.schema_read_only)
+    {
         return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
             "some TiDB nodes do not support database read-only mode; finish upgrading all nodes before enabling it"
                 .to_owned(),
@@ -471,14 +479,16 @@ fn get_uncommitted_txn_ids(
     trx_table_name: &str,
     ddl_start_ts: u64,
 ) -> Result<std::collections::BTreeSet<i64>, DdlPlanError> {
-    let curr_ts = pool
-        .current_version()
-        .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error.to_string())))?;
+    let curr_ts = pool.current_version().map_err(|error| {
+        DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error.to_string()))
+    })?;
     let sql = format!(
         "SELECT RELATED_TABLE_IDS, ID FROM INFORMATION_SCHEMA.{trx_table_name} WHERE ID != {ddl_start_ts} AND ID < {curr_ts}"
     );
     let started = std::time::Instant::now();
-    let rows = pool.exec_restricted_sql(&sql).map_err(DdlPlanError::from_mysql_error)?;
+    let rows = pool
+        .exec_restricted_sql(&sql)
+        .map_err(DdlPlanError::from_mysql_error)?;
     let query_dur = started.elapsed();
     let meta = txn.meta();
     let mut ids = std::collections::BTreeSet::new();
@@ -498,7 +508,9 @@ fn get_uncommitted_txn_ids(
             // A transaction can retain IDs dropped after MDL was disabled:
             // read the target database's authoritative metadata so those and
             // other databases' IDs are skipped without hiding storage errors.
-            let table = meta.table(target_db_id, id).map_err(|error| job_meta_error(&meta, error))?;
+            let table = meta
+                .table(target_db_id, id)
+                .map_err(|error| job_meta_error(&meta, error))?;
             if table.is_some() {
                 ids.insert(txn_id);
                 break;
@@ -516,7 +528,8 @@ fn get_uncommitted_txn_ids(
             tidb_log::Field::new(
                 "parse time",
                 tidb_log::Value::Duration(
-                    i64::try_from(started.elapsed().saturating_sub(query_dur).as_nanos()).unwrap_or(i64::MAX),
+                    i64::try_from(started.elapsed().saturating_sub(query_dur).as_nanos())
+                        .unwrap_or(i64::MAX),
                 ),
             ),
         ],
@@ -552,14 +565,22 @@ pub(super) fn on_modify_schema_read_only(
             DdlPlanError::from(
                 tidb_dbterror::CLASS_SCHEMA
                     .new_std(tidb_errno::errcode::ErrBadDB)
-                    .generate(format!("Unknown database '(Schema ID {})'", active.job.schema_id)),
+                    .generate(format!(
+                        "Unknown database '(Schema ID {})'",
+                        active.job.schema_id
+                    )),
             ),
         ));
     };
     let mut info = database.read().clone();
 
     if active.job.schema_state == SchemaState::NONE && info.read_only == read_only {
-        active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, 0, Some(GoShared::new(info)));
+        active.job.finish_db_job(
+            JobState::DONE,
+            SchemaState::PUBLIC,
+            0,
+            Some(GoShared::new(info)),
+        );
         return Ok(action_step(job_only_write(active.job.id, Vec::new())));
     }
     // A failed step discards its metadata writes but persists job progress.
@@ -572,7 +593,8 @@ pub(super) fn on_modify_schema_read_only(
                    info: &tidb_model::DBInfo|
      -> Result<(i64, SchemaDiff), DdlPlanError> {
         let meta = txn.meta();
-        meta.update_database(info).map_err(|error| job_meta_error(&meta, error))?;
+        meta.update_database(info)
+            .map_err(|error| job_meta_error(&meta, error))?;
         let action_type = active.job.type_;
         update_schema_version(
             &meta,
@@ -591,22 +613,35 @@ pub(super) fn on_modify_schema_read_only(
         info.read_only = read_only;
         let (schema_version, diff) = publish(txn, active, &info)?;
         let mut injected = Ok(());
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockErrorOnModifySchemaReadOnly2ReadWrite", |_| {
-            injected = Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
-                "mock error at read only to read write".to_owned(),
-            )));
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/ddl/mockErrorOnModifySchemaReadOnly2ReadWrite",
+            |_| {
+                injected = Err(DdlPlanError::from_mysql_error(
+                    tidb_terror::MysqlError::unknown(
+                        "mock error at read only to read write".to_owned(),
+                    ),
+                ));
+            },
+        );
         injected?;
-        active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(GoShared::new(info)));
+        active.job.finish_db_job(
+            JobState::DONE,
+            SchemaState::PUBLIC,
+            schema_version,
+            Some(GoShared::new(info)),
+        );
         let mut write = job_only_write(active.job.id, Vec::new());
         write.schema_version = schema_version;
         write.diff = diff;
         return Ok(action_step(write));
     }
     let mut trx_table_name = "CLUSTER_TIDB_TRX";
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", |_| {
-        trx_table_name = "TIDB_TRX";
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL",
+        |_| {
+            trx_table_name = "TIDB_TRX";
+        },
+    );
 
     match active.job.schema_state {
         SchemaState::NONE => {
@@ -624,11 +659,14 @@ pub(super) fn on_modify_schema_read_only(
                 Err(error) => return Err(cancel_ddl_job(active, error)),
             };
             let mut injected = Ok(());
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockErrorOnModifySchemaReadOnlyStateNone", |_| {
-                injected = Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
-                    "mock error at StateNone".to_owned(),
-                )));
-            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/ddl/mockErrorOnModifySchemaReadOnlyStateNone",
+                |_| {
+                    injected = Err(DdlPlanError::from_mysql_error(
+                        tidb_terror::MysqlError::unknown("mock error at StateNone".to_owned()),
+                    ));
+                },
+            );
             injected?;
             let mut write = job_only_write(active.job.id, Vec::new());
             write.schema_version = schema_version;
@@ -637,7 +675,8 @@ pub(super) fn on_modify_schema_read_only(
         }
         SchemaState::PENDING_READ_ONLY => {
             let pool = sessions.sess_pool.as_ref();
-            let mut uncommitted = get_uncommitted_txn_ids(txn, pool, info.id, trx_table_name, ddl_start_ts);
+            let mut uncommitted =
+                get_uncommitted_txn_ids(txn, pool, info.id, trx_table_name, ddl_start_ts);
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockErrorOnModifySchemaReadOnlyStatePendingReadOnly", |_| {
                 uncommitted = Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
                     "mock error at StatePendingReadOnly".to_owned(),
@@ -649,7 +688,11 @@ pub(super) fn on_modify_schema_read_only(
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 // The cluster table enumerates all connections even with an
                 // ID predicate, so confirm the whole pending set in one scan.
-                let ids = uncommitted.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+                let ids = uncommitted
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
                 let rows = pool
                     .exec_restricted_sql(&format!(
                         "SELECT ID FROM INFORMATION_SCHEMA.{trx_table_name} WHERE ID IN ({ids})"
@@ -672,10 +715,18 @@ pub(super) fn on_modify_schema_read_only(
                     }
                     still_active
                 });
-                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/checkUncommittedTxns", &mut uncommitted);
+                tidb_failpoint::inject_call(
+                    "github.com/pingcap/tidb/pkg/ddl/checkUncommittedTxns",
+                    &mut uncommitted,
+                );
             }
             let (schema_version, diff) = publish(txn, active, &info)?;
-            active.job.finish_db_job(JobState::DONE, SchemaState::PUBLIC, schema_version, Some(GoShared::new(info)));
+            active.job.finish_db_job(
+                JobState::DONE,
+                SchemaState::PUBLIC,
+                schema_version,
+                Some(GoShared::new(info)),
+            );
             let mut write = job_only_write(active.job.id, Vec::new());
             write.schema_version = schema_version;
             write.diff = diff;
@@ -703,10 +754,13 @@ pub(super) fn rollback_modify_schema_read_only(
         .map_err(|error| job_meta_error(&meta, error))?;
     let args = tidb_model::get_modify_schema_args(&mut active.job)
         .map_err(|error| DdlPlanError::Encode(error.to_string()))?
-        .ok_or_else(|| DdlPlanError::Encode("ALTER DATABASE READ ONLY job has nil args".to_owned()))?;
+        .ok_or_else(|| {
+            DdlPlanError::Encode("ALTER DATABASE READ ONLY job has nil args".to_owned())
+        })?;
     let mut info = database.unwrap_or_default();
     info.read_only = !args.read().read_only.get();
-    meta.update_database(&info).map_err(|error| job_meta_error(&meta, error))?;
+    meta.update_database(&info)
+        .map_err(|error| job_meta_error(&meta, error))?;
     let action_type = active.job.type_;
     let (schema_version, diff) = update_schema_version(
         &meta,
@@ -721,7 +775,8 @@ pub(super) fn rollback_modify_schema_read_only(
     active.job.schema_state = SchemaState::NONE;
     if active.job.error.is_none() {
         active.job.error = Some(GoShared::new(
-            tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+            tidb_dbterror::ERR_CANCELLED_DDL_JOB
+                .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
         ));
     }
     let mut write = job_only_write(active.job.id, Vec::new());
@@ -752,7 +807,9 @@ pub(super) fn check_schema_read_only_before_job(
         };
         let id = latest.read().id;
         let meta = txn.meta();
-        let stored = meta.database(id).map_err(|error| job_meta_error(&meta, error));
+        let stored = meta
+            .database(id)
+            .map_err(|error| job_meta_error(&meta, error));
         tidb_failpoint::inject_call(
             "github.com/pingcap/tidb/pkg/ddl/afterSchemaReadOnlyPrecheckRead",
             &mut (job.id, stored.is_err()),
@@ -760,8 +817,11 @@ pub(super) fn check_schema_read_only_before_job(
         if let Some(stored) = stored? {
             if stored.read_only {
                 return Err(DdlPlanError::from(
-                    tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE
-                        .gen_with_stack_by_args(&[stored.name.original().to_owned().into()]),
+                    tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[stored
+                        .name
+                        .original()
+                        .to_owned()
+                        .into()]),
                 ));
             }
         }

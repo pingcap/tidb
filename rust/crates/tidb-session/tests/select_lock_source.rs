@@ -30,7 +30,8 @@ fn a_left_joins_null_side_locks_handle_zero_like_go() {
     tk.must_exec("insert into t1 values (1, 5)");
     let mut tk2 = tk.new_tk();
     tk.must_exec("begin pessimistic");
-    tk.must_query("select * from t1 left join t2 on t1.c = t2.c for update").check(["1 5 <nil> <nil>"]);
+    tk.must_query("select * from t1 left join t2 on t1.c = t2.c for update")
+        .check(["1 5 <nil> <nil>"]);
     for (sql, locked) in [
         ("select * from t2 where id = 0 for update nowait", true),
         ("select * from t1 where id = 1 for update nowait", true),

@@ -16,39 +16,61 @@ fn test_sql_calc_found_rows_plan_cache() {
     tk.must_exec("insert into found_meta values (1,1),(1,2),(2,1)");
     tk.must_exec("prepare st from 'select SQL_CALC_FOUND_ROWS id from found_rows force index(category) where category >= ? order by id limit ? offset ?'");
     tk.must_exec("set @category=1, @count=1, @offset=0");
-    tk.must_query("execute st using @category, @count, @offset").check(["1"]);
-    tk.must_query("select found_rows(), @@last_plan_from_cache").check(["3 0"]);
-    tk.must_query("execute st using @category, @count, @offset").check(["1"]);
-    tk.must_query("select found_rows(), @@last_plan_from_cache").check(["3 1"]);
+    tk.must_query("execute st using @category, @count, @offset")
+        .check(["1"]);
+    tk.must_query("select found_rows(), @@last_plan_from_cache")
+        .check(["3 0"]);
+    tk.must_query("execute st using @category, @count, @offset")
+        .check(["1"]);
+    tk.must_query("select found_rows(), @@last_plan_from_cache")
+        .check(["3 1"]);
     tk.must_exec("prepare joined from 'select SQL_CALC_FOUND_ROWS distinct t.id from found_rows t join found_meta m on t.id=m.id where m.value>=? order by t.id limit ?'");
     tk.must_exec("set @value=1, @count=1");
-    tk.must_query("execute joined using @value,@count").check(["1"]);
+    tk.must_query("execute joined using @value,@count")
+        .check(["1"]);
     tk.must_query("select found_rows()").check(["2"]);
-    tk.must_query("execute joined using @value,@count").check(["1"]);
-    tk.must_query("select found_rows(),@@last_plan_from_cache").check(["2 1"]);
+    tk.must_query("execute joined using @value,@count")
+        .check(["1"]);
+    tk.must_query("select found_rows(),@@last_plan_from_cache")
+        .check(["2 1"]);
     tk.must_exec("set @value=2");
-    tk.must_query("execute joined using @value,@count").check(["1"]);
-    tk.must_query("select found_rows(),@@last_plan_from_cache").check(["1 1"]);
+    tk.must_query("execute joined using @value,@count")
+        .check(["1"]);
+    tk.must_query("select found_rows(),@@last_plan_from_cache")
+        .check(["1 1"]);
 
     tk.must_exec("insert into found_rows values (4, 1)");
-    tk.must_query("execute st using @category, @count, @offset").check(["1"]);
-    tk.must_query("select found_rows(), @@last_plan_from_cache").check(["4 1"]);
+    tk.must_query("execute st using @category, @count, @offset")
+        .check(["1"]);
+    tk.must_query("select found_rows(), @@last_plan_from_cache")
+        .check(["4 1"]);
     tk.must_exec("set @category=2");
-    tk.must_query("execute st using @category, @count, @offset").check(["3"]);
-    tk.must_query("select found_rows(), @@last_plan_from_cache").check(["1 1"]);
+    tk.must_query("execute st using @category, @count, @offset")
+        .check(["3"]);
+    tk.must_query("select found_rows(), @@last_plan_from_cache")
+        .check(["1 1"]);
     tk.must_exec("set @category=1, @count=2, @offset=1");
-    tk.must_query("execute st using @category, @count, @offset").check(["2", "3"]);
+    tk.must_query("execute st using @category, @count, @offset")
+        .check(["2", "3"]);
     tk.must_query("select found_rows()").check(["4"]);
-    tk.must_query("execute st using @category, @count, @offset").check(["2", "3"]);
-    tk.must_query("select found_rows(), @@last_plan_from_cache").check(["4 1"]);
+    tk.must_query("execute st using @category, @count, @offset")
+        .check(["2", "3"]);
+    tk.must_query("select found_rows(), @@last_plan_from_cache")
+        .check(["4 1"]);
     tk.must_exec("delete from found_rows where id=4");
-    tk.must_query("execute st using @category, @count, @offset").check(["2", "3"]);
-    tk.must_query("select found_rows(), @@last_plan_from_cache").check(["3 1"]);
+    tk.must_query("execute st using @category, @count, @offset")
+        .check(["2", "3"]);
+    tk.must_query("select found_rows(), @@last_plan_from_cache")
+        .check(["3 1"]);
     tk.must_exec("alter table found_rows add column extra int default 0");
-    tk.must_query("execute st using @category, @count, @offset").check(["2", "3"]);
-    tk.must_query("select found_rows(), @@last_plan_from_cache").check(["3 0"]);
-    tk.must_query("execute st using @category, @count, @offset").check(["2", "3"]);
-    tk.must_query("select found_rows(), @@last_plan_from_cache").check(["3 1"]);
+    tk.must_query("execute st using @category, @count, @offset")
+        .check(["2", "3"]);
+    tk.must_query("select found_rows(), @@last_plan_from_cache")
+        .check(["3 0"]);
+    tk.must_query("execute st using @category, @count, @offset")
+        .check(["2", "3"]);
+    tk.must_query("select found_rows(), @@last_plan_from_cache")
+        .check(["3 1"]);
 }
 
 /// Go `TestSQLCalcFoundRows`.
@@ -82,17 +104,29 @@ fn test_sql_calc_found_rows() {
     ];
     for (query, rows, total) in cases {
         let result = tk.must_query(query);
-        assert_eq!(result.rows().iter().map(|row| row.join(" ")).collect::<Vec<_>>(), rows.to_vec(), "{query}");
+        assert_eq!(
+            result
+                .rows()
+                .iter()
+                .map(|row| row.join(" "))
+                .collect::<Vec<_>>(),
+            rows.to_vec(),
+            "{query}"
+        );
         tk.must_query("select found_rows()").check([*total]);
     }
-    let result = tk.must_query("select SQL_CALC_FOUND_ROWS id from found_rows order by rand() limit 1");
+    let result =
+        tk.must_query("select SQL_CALC_FOUND_ROWS id from found_rows order by rand() limit 1");
     assert_eq!(result.rows().len(), 1);
     tk.must_query("select found_rows()").check(["3"]);
     tk.must_query("select SQL_CALC_FOUND_ROWS id from found_rows limit 1");
     tk.must_query("show warnings");
     tk.must_query("select found_rows()").check(["3"]);
     tk.must_exec("set sql_mode=''");
-    tk.must_query("select SQL_CALC_FOUND_ROWS distinct category from found_rows order by id limit 1").check(["1"]);
+    tk.must_query(
+        "select SQL_CALC_FOUND_ROWS distinct category from found_rows order by id limit 1",
+    )
+    .check(["1"]);
     tk.must_query("select found_rows()").check(["2"]);
     // aggregate-order-by
     {
@@ -100,7 +134,10 @@ fn test_sql_calc_found_rows() {
         tk.must_exec("use test");
         tk.must_exec("set sql_mode=''");
         for predicate in ["", " where id>10"] {
-            tk.must_query(&format!("select SQL_CALC_FOUND_ROWS 1 from found_rows{predicate} order by count(*) limit 5")).check(["1"]);
+            tk.must_query(&format!(
+                "select SQL_CALC_FOUND_ROWS 1 from found_rows{predicate} order by count(*) limit 5"
+            ))
+            .check(["1"]);
             tk.must_query("select found_rows()").check(["1"]);
         }
     }
@@ -127,7 +164,8 @@ fn a_pessimistic_for_update_keeps_the_preceding_found_rows() {
     tk.must_exec("insert into fr values (1),(2),(3)");
     tk.must_exec("begin");
     tk.must_query("select * from fr").check(["1", "2", "3"]);
-    tk.must_query("select id from fr where id >= 2 for update").check(["2", "3"]);
+    tk.must_query("select id from fr where id >= 2 for update")
+        .check(["2", "3"]);
     tk.must_query("select found_rows()").check(["3"]);
     tk.must_exec("rollback");
 }
@@ -140,13 +178,19 @@ fn test_sql_calc_found_rows_non_prepared_cache() {
     tk.must_exec("set tidb_enable_non_prepared_plan_cache=ON");
     tk.must_exec("create table found_rows (id int primary key, category int, key(category))");
     tk.must_exec("insert into found_rows values (1, 1), (2, 1), (3, 2)");
-    let sql = "select SQL_CALC_FOUND_ROWS id from found_rows where category > 1 order by id limit 1";
+    let sql =
+        "select SQL_CALC_FOUND_ROWS id from found_rows where category > 1 order by id limit 1";
     tk.must_query(sql).check(["3"]);
     tk.must_query("select found_rows()").check(["1"]);
     tk.must_query(sql).check(["3"]);
-    tk.must_query("select found_rows(), @@last_plan_from_cache").check(["1 1"]);
-    tk.must_query("select SQL_CALC_FOUND_ROWS id from found_rows where category > 0 order by id limit 1").check(["1"]);
-    tk.must_query("select found_rows(), @@last_plan_from_cache").check(["3 1"]);
+    tk.must_query("select found_rows(), @@last_plan_from_cache")
+        .check(["1 1"]);
+    tk.must_query(
+        "select SQL_CALC_FOUND_ROWS id from found_rows where category > 0 order by id limit 1",
+    )
+    .check(["1"]);
+    tk.must_query("select found_rows(), @@last_plan_from_cache")
+        .check(["3 1"]);
 }
 
 /// Go `TestSQLCalcFoundRowsStatementSnapshot`: the count branch reads the
@@ -173,17 +217,28 @@ fn test_sql_calc_found_rows_statement_snapshot() {
             let writer_in_call = std::sync::Arc::clone(&writer);
             let _guard = tidb_failpoint::enable_call_for_test(
                 "github.com/pingcap/tidb/pkg/executor/afterCalcFoundRowsData",
-                move |_| writer_in_call.lock().unwrap().must_exec("insert into found_rows values (4)"),
+                move |_| {
+                    writer_in_call
+                        .lock()
+                        .unwrap()
+                        .must_exec("insert into found_rows values (4)")
+                },
             );
             let result = reader.must_query(sql);
             assert_eq!(
-                result.rows().iter().map(|row| row.join(" ")).collect::<Vec<_>>(),
+                result
+                    .rows()
+                    .iter()
+                    .map(|row| row.join(" "))
+                    .collect::<Vec<_>>(),
                 rows.to_vec(),
                 "{isolation}/{name}"
             );
             reader.must_query("select found_rows()").check([*total]);
             drop(_guard);
-            reader.must_query("select count(*) from found_rows").check(["4"]);
+            reader
+                .must_query("select count(*) from found_rows")
+                .check(["4"]);
         }
     }
 }
@@ -289,7 +344,8 @@ fn noop_fallback_shapes(tk: &mut TestKit) {
     for mode in ["ON", "WARN"] {
         tk.must_exec(&format!("set tidb_enable_noop_functions={mode}"));
         // Supported query stays native with no warning.
-        tk.must_query("select SQL_CALC_FOUND_ROWS id from fr_t order by id limit 1").check(["1"]);
+        tk.must_query("select SQL_CALC_FOUND_ROWS id from fr_t order by id limit 1")
+            .check(["1"]);
         tk.must_query("show warnings").check_empty();
         tk.must_query("select found_rows()").check(["4"]);
         // Unsupported shapes fall back to noop.
@@ -305,30 +361,42 @@ fn noop_fallback_shapes(tk: &mut TestKit) {
             tk.must_query("select found_rows()").check(["1"]);
         }
         tk.must_exec("begin");
-        tk.must_query("select SQL_CALC_FOUND_ROWS id from fr_t order by id limit 1 for update").check(["1"]);
+        tk.must_query("select SQL_CALC_FOUND_ROWS id from fr_t order by id limit 1 for update")
+            .check(["1"]);
         check_noop_warnings(tk, mode);
         tk.must_query("select found_rows()").check(["1"]);
-        tk.must_query("select SQL_CALC_FOUND_ROWS id from fr_t where id = 1 for update").check(["1"]);
+        tk.must_query("select SQL_CALC_FOUND_ROWS id from fr_t where id = 1 for update")
+            .check(["1"]);
         check_noop_warnings(tk, mode);
         tk.must_query("select found_rows()").check(["1"]);
         tk.must_exec("rollback");
 
         tk.must_exec("delete from fr_d");
-        tk.must_exec("insert into fr_d select SQL_CALC_FOUND_ROWS id from fr_t order by id limit 1");
+        tk.must_exec(
+            "insert into fr_d select SQL_CALC_FOUND_ROWS id from fr_t order by id limit 1",
+        );
         check_noop_warnings(tk, mode);
         tk.must_query("select id from fr_d").check(["1"]);
 
         tk.must_exec("create or replace view fr_v1 as select SQL_CALC_FOUND_ROWS id from fr_t order by id limit 2");
         check_noop_warnings(tk, mode);
         let create = tk.must_query("show create view fr_v1");
-        assert!(create.rows()[0][1].contains("SQL_CALC_FOUND_ROWS"), "{:?}", create.rows());
+        assert!(
+            create.rows()[0][1].contains("SQL_CALC_FOUND_ROWS"),
+            "{:?}",
+            create.rows()
+        );
         tk.must_query("select id from fr_v1").check(["1", "2"]);
 
-        tk.must_query("select SQL_CALC_FOUND_ROWS id from fr_t where rand() < 2 order by id limit 1").check(["1"]);
+        tk.must_query(
+            "select SQL_CALC_FOUND_ROWS id from fr_t where rand() < 2 order by id limit 1",
+        )
+        .check(["1"]);
         check_noop_warnings(tk, mode);
         tk.must_query("select found_rows()").check(["1"]);
 
-        tk.must_query("select SQL_CALC_FOUND_ROWS @fr_v := id from fr_t order by id limit 1").check(["1"]);
+        tk.must_query("select SQL_CALC_FOUND_ROWS @fr_v := id from fr_t order by id limit 1")
+            .check(["1"]);
         check_noop_warnings(tk, mode);
         tk.must_query("select found_rows()").check(["1"]);
         tk.must_query("select @fr_v").check(["1"]);
@@ -338,7 +406,9 @@ fn noop_fallback_shapes(tk: &mut TestKit) {
     tk.must_exec("set tidb_enable_noop_functions=ON");
     tk.must_exec("prepare st_union from 'select SQL_CALC_FOUND_ROWS id from fr_t union all select id from fr_u order by id limit 1'");
     tk.must_exec("prepare st_win from 'select SQL_CALC_FOUND_ROWS id, row_number() over (order by id) rn from fr_t where id >= ? order by id limit 1'");
-    tk.must_exec("prepare st_lock from 'select SQL_CALC_FOUND_ROWS id from fr_t where id = ? for update'");
+    tk.must_exec(
+        "prepare st_lock from 'select SQL_CALC_FOUND_ROWS id from fr_t where id = ? for update'",
+    );
     tk.must_exec("set @p = 1");
     tk.must_query("execute st_union").check(["1"]);
     tk.must_query("select found_rows()").check(["1"]);
@@ -349,7 +419,8 @@ fn noop_fallback_shapes(tk: &mut TestKit) {
     tk.must_query("select @@last_plan_from_cache").check(["0"]);
     tk.must_query("execute st_lock using @p").check(["1"]);
     tk.must_query("show warnings").check_empty();
-    tk.must_query("select found_rows(), @@last_plan_from_cache").check(["1 0"]);
+    tk.must_query("select found_rows(), @@last_plan_from_cache")
+        .check(["1 0"]);
 
     tk.must_exec("set tidb_enable_noop_functions=WARN");
     tk.must_query("execute st_union").check(["1"]);
@@ -366,7 +437,10 @@ fn noop_fallback_shapes(tk: &mut TestKit) {
     tk.must_get_err_code("execute st_lock using @p", 1235);
     // Views created earlier under ON remain readable when OFF, while recreating is rejected.
     tk.must_query("select id from fr_v1").check(["1", "2"]);
-    tk.must_get_err_code("create view fr_v2 as select SQL_CALC_FOUND_ROWS id from fr_t limit 2", 1235);
+    tk.must_get_err_code(
+        "create view fr_v2 as select SQL_CALC_FOUND_ROWS id from fr_t limit 2",
+        1235,
+    );
 
     // View expansion fallback (including nested views) must not poison prepared ASTs.
     tk.must_exec("create view fr_v_rand as select id from fr_t where rand() < 2");
@@ -411,19 +485,23 @@ fn noop_fallback_shapes(tk: &mut TestKit) {
     // evaluates only once when falling back to noop (and zero times when OFF).
     tk.must_exec("create sequence fr_seq");
     tk.must_exec("create view fr_v_seq as select nextval(fr_seq) as n");
-    tk.must_exec("create view fr_v_seq_exists as select 1 as ok from dual where nextval(fr_seq) > 0");
+    tk.must_exec(
+        "create view fr_v_seq_exists as select 1 as ok from dual where nextval(fr_seq) > 0",
+    );
     tk.must_exec("set tidb_enable_noop_functions=OFF");
     tk.must_get_err_code("select SQL_CALC_FOUND_ROWS (select n from fr_v_seq)", 1235);
     tk.must_get_err_code("select SQL_CALC_FOUND_ROWS 1 from fr_t where exists (select 1 from fr_v_seq_exists) limit 1", 1235);
     tk.must_exec("set tidb_enable_noop_functions=ON");
-    tk.must_query("select SQL_CALC_FOUND_ROWS (select n from fr_v_seq)").check(["1"]);
+    tk.must_query("select SQL_CALC_FOUND_ROWS (select n from fr_v_seq)")
+        .check(["1"]);
     tk.must_query("show warnings").check_empty();
     tk.must_query("select found_rows()").check(["1"]);
     tk.must_query("select SQL_CALC_FOUND_ROWS 1 from fr_t where exists (select 1 from fr_v_seq_exists) order by id limit 1").check(["1"]);
     tk.must_query("show warnings").check_empty();
     tk.must_query("select found_rows()").check(["1"]);
     tk.must_exec("set tidb_enable_noop_functions=WARN");
-    tk.must_query("select SQL_CALC_FOUND_ROWS (select n from fr_v_seq)").check(["3"]);
+    tk.must_query("select SQL_CALC_FOUND_ROWS (select n from fr_v_seq)")
+        .check(["3"]);
     tk.must_query("show warnings").check([NOOP_WARN]);
     tk.must_query("select found_rows()").check(["1"]);
     tk.must_query("select SQL_CALC_FOUND_ROWS 1 from fr_t where exists (select 1 from fr_v_seq_exists) order by id limit 1").check(["1"]);
@@ -453,7 +531,10 @@ fn test_found_rows_after_show_and_explain() {
     {
         let mut tk = tk.new_tk();
         tk.must_exec("use test");
-        for sql in ["explain select * from t limit 1", "describe select * from t limit 1"] {
+        for sql in [
+            "explain select * from t limit 1",
+            "describe select * from t limit 1",
+        ] {
             tk.must_query("select * from t");
             tk.must_query(sql);
             tk.must_query("select found_rows()").check(["3"]);
@@ -506,7 +587,9 @@ fn test_found_rows_after_show_and_explain() {
         for (query, preserve) in cases {
             let mut tk = tk.new_tk();
             tk.must_exec("use test");
-            tk.must_query("select * from t").sort().check(["1", "2", "2"]);
+            tk.must_query("select * from t")
+                .sort()
+                .check(["1", "2", "2"]);
             let rows = tk.must_query(query).rows().len();
             let expected = if preserve { 3 } else { rows };
             let found = tk.must_query("select found_rows()");
@@ -539,7 +622,8 @@ fn test_found_rows_after_show_and_explain() {
         tk.must_query("select count(*) from t").check(["3"]);
         tk.must_query("show warnings").check_empty();
         tk.must_query("select found_rows()").check(["1"]);
-        tk.must_query("select count(*) from t limit 2,3").check_empty();
+        tk.must_query("select count(*) from t limit 2,3")
+            .check_empty();
         tk.must_query("show warnings").check_empty();
         tk.must_query("select found_rows()").check(["0"]);
         tk.must_exec("prepare stmt from 'select found_rows()'");
@@ -578,8 +662,13 @@ fn test_sql_calc_found_rows_cte() {
         tk.must_exec("use test");
         tk.must_exec("set tidb_opt_force_inline_cte=OFF");
         let plain = sql.replacen("SQL_CALC_FOUND_ROWS ", "", 1);
-        let joined = |result: &[Vec<String>]| result.iter().map(|row| row.join(" ")).collect::<Vec<_>>();
-        assert_eq!(joined(tk.must_query(&plain).rows()), rows.to_vec(), "{name}");
+        let joined =
+            |result: &[Vec<String>]| result.iter().map(|row| row.join(" ")).collect::<Vec<_>>();
+        assert_eq!(
+            joined(tk.must_query(&plain).rows()),
+            rows.to_vec(),
+            "{name}"
+        );
         assert_eq!(joined(tk.must_query(sql).rows()), rows.to_vec(), "{name}");
         tk.must_query("select found_rows()").check([*total]);
         if *materialized {
@@ -621,7 +710,10 @@ fn test_sql_calc_found_rows_cte_plan_cache() {
         tk.must_exec("set tidb_enable_prepared_plan_cache=ON");
         tk.must_exec("set tidb_enable_plan_cache_for_subquery=ON");
         tk.must_exec("set tidb_opt_force_inline_cte=OFF");
-        tk.must_exec(&format!("prepare plain from '{}'", sql.replacen("SQL_CALC_FOUND_ROWS ", "", 1)));
+        tk.must_exec(&format!(
+            "prepare plain from '{}'",
+            sql.replacen("SQL_CALC_FOUND_ROWS ", "", 1)
+        ));
         tk.must_exec(&format!("prepare counted from '{sql}'"));
         for value in [2, 2, 3, 3] {
             // Go skips this one: materialized CTE parameter rebinding is
@@ -630,16 +722,27 @@ fn test_sql_calc_found_rows_cte_plan_cache() {
                 continue;
             }
             tk.must_exec(&format!("set @v={value}"));
-            let (rows, total) = if value == 3 { (rows3, total3) } else { (rows2, total2) };
-            let joined = |result: &[Vec<String>]| result.iter().map(|row| row.join(" ")).collect::<Vec<_>>();
+            let (rows, total) = if value == 3 {
+                (rows3, total3)
+            } else {
+                (rows2, total2)
+            };
+            let joined =
+                |result: &[Vec<String>]| result.iter().map(|row| row.join(" ")).collect::<Vec<_>>();
             let plain_rows = joined(tk.must_query("execute plain using @v").rows());
             let plain_hit = tk.must_query("select @@last_plan_from_cache").rows()[0][0].clone();
             let counted_rows = joined(tk.must_query("execute counted using @v").rows());
-            let actual = tk.must_query("select found_rows(),@@last_plan_from_cache").rows().to_vec();
+            let actual = tk
+                .must_query("select found_rows(),@@last_plan_from_cache")
+                .rows()
+                .to_vec();
             assert_eq!(plain_rows, rows.to_vec(), "{name} {value}");
             assert_eq!(counted_rows, rows.to_vec(), "{name} {value}");
             assert_eq!(&actual[0][0], total, "{name} {value}");
-            assert_eq!(actual[0][1], plain_hit, "{name} {value}: SQL_CALC_FOUND_ROWS must not reduce cache eligibility");
+            assert_eq!(
+                actual[0][1], plain_hit,
+                "{name} {value}: SQL_CALC_FOUND_ROWS must not reduce cache eligibility"
+            );
         }
     }
 }
@@ -675,8 +778,14 @@ fn tidb_paging_size_bytes_is_global_only() {
     tk.must_get_err_code("set @@tidb_paging_size_bytes=0", 1229);
     tk.must_query("select /*+ set_var(tidb_paging_size_bytes=1048576) */ @@tidb_paging_size_bytes")
         .check(["4194304"]);
-    let warnings: Vec<String> = tk.must_query("show warnings").rows().iter().map(|row| row[1].clone()).collect();
+    let warnings: Vec<String> = tk
+        .must_query("show warnings")
+        .rows()
+        .iter()
+        .map(|row| row[1].clone())
+        .collect();
     assert_eq!(warnings, ["3637", "1229", "1229"]);
     tk.must_exec("set global tidb_paging_size_bytes=default");
-    tk.must_query("select @@tidb_paging_size_bytes").check(["0"]);
+    tk.must_query("select @@tidb_paging_size_bytes")
+        .check(["0"]);
 }

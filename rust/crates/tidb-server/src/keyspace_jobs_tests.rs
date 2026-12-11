@@ -27,7 +27,10 @@ fn post(handler: &KeyspaceActiveJobsHandler<'_>, body: &str) -> Answer {
 }
 
 fn with_acquire<'a>(acquire: &'a AcquireRuntime<'a>) -> KeyspaceActiveJobsHandler<'a> {
-    KeyspaceActiveJobsHandler { domain: None, acquire_runtime: Some(acquire) }
+    KeyspaceActiveJobsHandler {
+        domain: None,
+        acquire_runtime: Some(acquire),
+    }
 }
 
 /// Go `jobCountTestRuntime`: a runtime over a real mock store's sessions
@@ -42,7 +45,11 @@ impl tidb_domain_sqlsvrapi::Runtime<dyn SessionContext> for TestRuntime {
     fn store(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {
         self.domain.transactions.kv_storage()
     }
-    fn alter_table_mode(&self, _: &Context, _: &tidb_model::AlterTableModeTarget) -> Result<(), String> {
+    fn alter_table_mode(
+        &self,
+        _: &Context,
+        _: &tidb_model::AlterTableModeTarget,
+    ) -> Result<(), String> {
         Err("unused".to_owned())
     }
     fn store_keyspace(&self) -> String {
@@ -55,7 +62,10 @@ impl tidb_domain_sqlsvrapi::Runtime<dyn SessionContext> for TestRuntime {
 
 impl KsRuntimeHandle<dyn SessionContext> for TestRuntime {
     fn release(&self, close_if_idle: bool) {
-        self.events.lock().unwrap().push(format!("release({close_if_idle})"));
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("release({close_if_idle})"));
         if let Some(on_release) = &self.on_release {
             on_release(close_if_idle);
         }
@@ -65,7 +75,10 @@ impl KsRuntimeHandle<dyn SessionContext> for TestRuntime {
     }
 }
 
-fn mock_domain() -> (Arc<tidb_session::domain::mock_store::MockStoreDomain>, Arc<Domain>) {
+fn mock_domain() -> (
+    Arc<tidb_session::domain::mock_store::MockStoreDomain>,
+    Arc<Domain>,
+) {
     let store = tidb_session::domain::mock_store::MockStoreDomain::create().unwrap();
     let domain = Arc::clone(store.factory());
     (store, domain)
@@ -97,9 +110,18 @@ fn test_keyspace_active_jobs_validation_before_checks() {
         assert_eq!(answer.code, 400, "{body}: {}", answer.body);
         assert!(!answer.body.contains("secret"), "{body}: {}", answer.body);
     }
-    assert!(!checked.load(Ordering::Acquire), "invalid request must not check any keyspace");
-    let handler = KeyspaceActiveJobsHandler { domain: None, acquire_runtime: None };
-    assert_eq!(handler.serve_http("GET", "", &Context::background()).code, 405);
+    assert!(
+        !checked.load(Ordering::Acquire),
+        "invalid request must not check any keyspace"
+    );
+    let handler = KeyspaceActiveJobsHandler {
+        domain: None,
+        acquire_runtime: None,
+    };
+    assert_eq!(
+        handler.serve_http("GET", "", &Context::background()).code,
+        405
+    );
 }
 
 /// Go `TestKeyspaceActiveJobs/request body size limit`.
@@ -152,7 +174,11 @@ fn test_keyspace_active_jobs_batch_size_limit() {
     over.push(names[0].clone());
     let answer = post(&with_acquire(&acquire), &body(&over));
     assert_eq!(answer.code, 400);
-    assert!(answer.body.contains("at most 1000 entries"), "{}", answer.body);
+    assert!(
+        answer.body.contains("at most 1000 entries"),
+        "{}",
+        answer.body
+    );
     assert!(checked.lock().unwrap().is_empty());
 }
 
@@ -161,8 +187,11 @@ fn test_keyspace_active_jobs_batch_size_limit() {
 fn test_keyspace_active_jobs_ordered_deduplicated_partial_results() {
     let (_store, domain) = mock_domain();
     let events = Arc::new(Mutex::new(Vec::new()));
-    let runtime: KsRuntime =
-        Arc::new(TestRuntime { domain: Arc::clone(&domain), events: Arc::clone(&events), on_release: None });
+    let runtime: KsRuntime = Arc::new(TestRuntime {
+        domain: Arc::clone(&domain),
+        events: Arc::clone(&events),
+        on_release: None,
+    });
     let calls = Mutex::new(Vec::new());
     let acquire = |_: &Context, ks: &str, _: &str| -> Result<KsRuntime, String> {
         calls.lock().unwrap().push(ks.to_owned());
@@ -171,7 +200,10 @@ fn test_keyspace_active_jobs_ordered_deduplicated_partial_results() {
         }
         Ok(Arc::clone(&runtime))
     };
-    let answer = post(&with_acquire(&acquire), r#"{"keyspaces":["ks2","unavailable","ks2","ks1"]}"#);
+    let answer = post(
+        &with_acquire(&acquire),
+        r#"{"keyspaces":["ks2","unavailable","ks2","ks1"]}"#,
+    );
     assert_eq!(answer.code, 200, "{}", answer.body);
     assert!(answer.json);
     assert_eq!(*calls.lock().unwrap(), ["ks2", "unavailable", "ks1"]);
@@ -184,7 +216,13 @@ fn test_keyspace_active_jobs_ordered_deduplicated_partial_results() {
             {"keyspace":"ks1","ddl_jobs":0,"import_jobs":0}]})
     );
     // Go `WriteData`: `json.MarshalIndent(data, "", " ")`, fields in Go's order.
-    assert!(answer.body.starts_with("{\n \"keyspaces\": [\n  {\n   \"keyspace\": \"ks2\",\n   \"ddl_jobs\": 0,"), "{}", answer.body);
+    assert!(
+        answer.body.starts_with(
+            "{\n \"keyspaces\": [\n  {\n   \"keyspace\": \"ks2\",\n   \"ddl_jobs\": 0,"
+        ),
+        "{}",
+        answer.body
+    );
     assert_eq!(*events.lock().unwrap(), ["release(true)", "release(true)"]);
 }
 
@@ -203,9 +241,13 @@ fn test_keyspace_active_jobs_cancellation_stops_unchecked_work() {
         Err(ctx.err().unwrap().to_string())
     };
     let answer = std::thread::scope(|scope| {
-        let request = scope.spawn(|| with_acquire(&acquire).serve_http("POST", r#"{"keyspaces":["ks1","ks2","ks3"]}"#, &ctx));
+        let request = scope.spawn(|| {
+            with_acquire(&acquire).serve_http("POST", r#"{"keyspaces":["ks1","ks2","ks3"]}"#, &ctx)
+        });
         let cancel_on_exit = OnDrop(|| cancel.cancel());
-        started_rx.recv_timeout(Duration::from_secs(5)).expect("keyspace check did not start");
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("keyspace check did not start");
         drop(cancel_on_exit);
         request.join().unwrap()
     });
@@ -216,7 +258,10 @@ fn test_keyspace_active_jobs_cancellation_stops_unchecked_work() {
     assert_eq!(results.len(), 3);
     for result in results {
         assert_eq!(result["error"], "context canceled", "{result}");
-        assert!(result.get("ddl_jobs").is_none() && result.get("import_jobs").is_none(), "{result}");
+        assert!(
+            result.get("ddl_jobs").is_none() && result.get("import_jobs").is_none(),
+            "{result}"
+        );
     }
 }
 
@@ -241,32 +286,53 @@ fn test_keyspace_active_jobs_overlapping_requests() {
         };
         let (ctx, cancel) = Context::with_cancel(&Context::background());
         std::thread::scope(|scope| {
-            let request = scope.spawn(|| with_acquire(&first).serve_http("POST", r#"{"keyspaces":["ks1"]}"#, &ctx));
+            let request = scope.spawn(|| {
+                with_acquire(&first).serve_http("POST", r#"{"keyspaces":["ks1"]}"#, &ctx)
+            });
             let unblock = OnDrop(|| {
                 let _ = unblock_tx.send(());
             });
-            started_rx.recv_timeout(Duration::from_secs(5)).expect("active request did not start");
+            started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("active request did not start");
             if cancel_request {
                 cancel.cancel();
             }
-            assert_eq!(post(&with_acquire(&second), r#"{"keyspaces":[]}"#).code, 400);
+            assert_eq!(
+                post(&with_acquire(&second), r#"{"keyspaces":[]}"#).code,
+                400
+            );
             let answer = post(&with_acquire(&second), r#"{"keyspaces":["ks2"]}"#);
             assert_eq!(answer.code, 429, "{}", answer.body);
             if cancel_request {
                 std::thread::sleep(Duration::from_millis(100));
-                assert!(!request.is_finished(), "cancellation returned before the worker exited");
+                assert!(
+                    !request.is_finished(),
+                    "cancellation returned before the worker exited"
+                );
                 assert_eq!(
                     post(&with_acquire(&second), r#"{"keyspaces":["ks2"]}"#).code,
                     429,
                     "cancellation must not release admission before the worker exits"
                 );
             }
-            assert_eq!(acquired.load(Ordering::Acquire), 0, "overlapping requests must not open another runtime");
+            assert_eq!(
+                acquired.load(Ordering::Acquire),
+                0,
+                "overlapping requests must not open another runtime"
+            );
             drop(unblock);
             assert_eq!(request.join().unwrap().code, 200);
         });
-        assert_eq!(post(&with_acquire(&second), r#"{"keyspaces":["ks2"]}"#).code, 200);
-        assert_eq!(acquired.load(Ordering::Acquire), 1, "admission must recover after the active request exits");
+        assert_eq!(
+            post(&with_acquire(&second), r#"{"keyspaces":["ks2"]}"#).code,
+            200
+        );
+        assert_eq!(
+            acquired.load(Ordering::Acquire),
+            1,
+            "admission must recover after the active request exits"
+        );
     }
 }
 
@@ -274,7 +340,11 @@ fn test_keyspace_active_jobs_overlapping_requests() {
 /// `mockNumCpu` of 3 (so at most 12 workers).
 #[test]
 fn test_keyspace_active_jobs_concurrency() {
-    tidb_failpoint::enable("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu", "return(3)").unwrap();
+    tidb_failpoint::enable(
+        "github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu",
+        "return(3)",
+    )
+    .unwrap();
     for (raw, want) in [
         ("", 1),
         (r#","concurrency":0"#, 1),
@@ -305,7 +375,9 @@ fn test_keyspace_active_jobs_concurrency() {
             let request = scope.spawn(|| post(&with_acquire(&acquire), &body));
             let unblock = OnDrop(|| drop(unblock_tx.take()));
             for _ in 0..want {
-                started_rx.recv_timeout(Duration::from_secs(5)).expect("workers did not reach requested concurrency");
+                started_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("workers did not reach requested concurrency");
             }
             drop(unblock);
             request.join().unwrap()
@@ -320,12 +392,16 @@ fn test_keyspace_active_jobs_concurrency() {
 fn with_session<T>(domain: &Arc<Domain>, f: impl Fn(&dyn SessionContext) -> T) -> T {
     let mut out = None;
     let pool: Arc<dyn tidb_syssession::Pool<dyn SessionContext>> = domain.dxf_session_pool();
-    pool
-        .with_session(&mut |session: &tidb_syssession::Session<dyn SessionContext>| {
-            out = Some(session.with_session_context(|se| Ok::<_, tidb_syssession::SysSessionError>(f(se)))?);
+    pool.with_session(
+        &mut |session: &tidb_syssession::Session<dyn SessionContext>| {
+            out = Some(
+                session
+                    .with_session_context(|se| Ok::<_, tidb_syssession::SysSessionError>(f(se)))?,
+            );
             Ok(())
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     out.unwrap()
 }
 
@@ -342,7 +418,10 @@ fn test_keyspace_active_jobs_counts() {
     let (_store, domain) = mock_domain();
     let ctx = Context::background();
     with_session(&domain, |se| {
-        assert_eq!(count_active_keyspace_jobs(&ctx, se).unwrap(), KeyspaceJobCounts::default());
+        assert_eq!(
+            count_active_keyspace_jobs(&ctx, se).unwrap(),
+            KeyspaceJobCounts::default()
+        );
         exec(&ctx, se, "begin");
         exec(
             &ctx,
@@ -351,11 +430,19 @@ fn test_keyspace_active_jobs_counts() {
              values (99999,0,'1','1','{}',1,0)",
         );
         assert_eq!(count_active_keyspace_jobs(&ctx, se).unwrap().ddl_jobs, 1);
-        exec(&ctx, se, "delete from mysql.tidb_ddl_job where job_id = 99999");
+        exec(
+            &ctx,
+            se,
+            "delete from mysql.tidb_ddl_job where job_id = 99999",
+        );
         assert_eq!(count_active_keyspace_jobs(&ctx, se).unwrap().ddl_jobs, 0);
-        for (status, active) in
-            [("pending", true), ("running", true), ("finished", false), ("failed", false), ("cancelled", false)]
-        {
+        for (status, active) in [
+            ("pending", true),
+            ("running", true),
+            ("finished", false),
+            ("failed", false),
+            ("cancelled", false),
+        ] {
             exec(
                 &ctx,
                 se,
@@ -365,7 +452,11 @@ fn test_keyspace_active_jobs_counts() {
                      values ('test','t',1,'root','{{}}',0,'{status}','none')"
                 ),
             );
-            assert_eq!(count_active_keyspace_jobs(&ctx, se).unwrap().import_jobs, i64::from(active), "{status}");
+            assert_eq!(
+                count_active_keyspace_jobs(&ctx, se).unwrap().import_jobs,
+                i64::from(active),
+                "{status}"
+            );
             exec(&ctx, se, "delete from mysql.tidb_import_jobs");
         }
         exec(&ctx, se, "rollback");
@@ -395,7 +486,8 @@ fn test_keyspace_active_jobs_response_and_admission_wait_for_teardown() {
             }
         })),
     });
-    let acquire = |_: &Context, _: &str, _: &str| -> Result<KsRuntime, String> { Ok(Arc::clone(&runtime)) };
+    let acquire =
+        |_: &Context, _: &str, _: &str| -> Result<KsRuntime, String> { Ok(Arc::clone(&runtime)) };
     let acquired = AtomicBool::new(false);
     let next = |_: &Context, _: &str, _: &str| -> Result<KsRuntime, String> {
         acquired.store(true, Ordering::Release);
@@ -406,20 +498,37 @@ fn test_keyspace_active_jobs_response_and_admission_wait_for_teardown() {
         let unblock = OnDrop(|| {
             let _ = unblock_tx.send(());
         });
-        let close_if_idle = release_rx.recv_timeout(Duration::from_secs(5)).expect("polling did not release its runtime");
-        assert!(close_if_idle, "polling must start teardown instead of retaining an idle runtime");
+        let close_if_idle = release_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("polling did not release its runtime");
+        assert!(
+            close_if_idle,
+            "polling must start teardown instead of retaining an idle runtime"
+        );
         std::thread::sleep(Duration::from_millis(100));
-        assert!(!request.is_finished(), "polling responded before runtime teardown finished");
+        assert!(
+            !request.is_finished(),
+            "polling responded before runtime teardown finished"
+        );
         let answer = post(&with_acquire(&next), r#"{"keyspaces":["another_ks"]}"#);
         assert_eq!(answer.code, 429, "{}", answer.body);
-        assert!(!acquired.load(Ordering::Acquire), "admission must remain held until teardown finishes");
+        assert!(
+            !acquired.load(Ordering::Acquire),
+            "admission must remain held until teardown finishes"
+        );
         drop(unblock);
         let answer = request.join().unwrap();
         assert_eq!(answer.code, 200, "{}", answer.body);
     });
     assert_eq!(*events.lock().unwrap(), ["release(true)"]);
-    assert_eq!(post(&with_acquire(&next), r#"{"keyspaces":["another_ks"]}"#).code, 200);
-    assert!(acquired.load(Ordering::Acquire), "the next poll must be admitted after teardown finishes");
+    assert_eq!(
+        post(&with_acquire(&next), r#"{"keyspaces":["another_ks"]}"#).code,
+        200
+    );
+    assert!(
+        acquired.load(Ordering::Acquire),
+        "the next poll must be admitted after teardown finishes"
+    );
 }
 
 /// Go `TestDXFMaintenanceAPINotAvailableInUserKeyspace` (classic): the route
@@ -431,6 +540,12 @@ fn test_keyspace_active_jobs_route_not_registered_in_classic() {
     }
     let (_store, domain) = mock_domain();
     let request = "POST /keyspaces/jobs/active HTTP/1.1\r\n\r\n{\"keyspaces\":[\"ks1\"]}";
-    assert!(serve("/keyspaces/jobs/active", request, Some(&domain), &Context::background()).is_none());
+    assert!(serve(
+        "/keyspaces/jobs/active",
+        request,
+        Some(&domain),
+        &Context::background()
+    )
+    .is_none());
     let _ = unavailable;
 }

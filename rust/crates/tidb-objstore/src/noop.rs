@@ -32,7 +32,12 @@ impl Storage for NoopStorage {
     fn open(&self, _: &Context, _: &str, _: Option<&ReaderOption>) -> Result<Box<dyn Reader>> {
         Ok(Box::new(NoopReader))
     }
-    fn walk_dir(&self, _: &Context, _: Option<&WalkOption>, _: &mut dyn FnMut(&str, i64) -> Result<()>) -> Result<()> {
+    fn walk_dir(
+        &self,
+        _: &Context,
+        _: Option<&WalkOption>,
+        _: &mut dyn FnMut(&str, i64) -> Result<()>,
+    ) -> Result<()> {
         Ok(())
     }
     fn uri(&self) -> String {

@@ -75,7 +75,8 @@ pub struct AccountLockTelemetryInfo {
 impl TelemetryInfo {
     /// Go's `if b.Ti.PartitionTelemetry == nil { ... = &PartitionTelemetryInfo{} }`.
     pub fn partition_telemetry(&mut self) -> &mut PartitionTelemetryInfo {
-        self.partition_telemetry.get_or_insert_with(PartitionTelemetryInfo::default)
+        self.partition_telemetry
+            .get_or_insert_with(PartitionTelemetryInfo::default)
     }
 
     /// Go's `if b.Ti.AccountLockTelemetry == nil { ... }`.

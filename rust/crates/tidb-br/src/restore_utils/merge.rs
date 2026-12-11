@@ -196,10 +196,10 @@ pub fn merge_and_rewrite_file_ranges(
 mod tests {
     use std::sync::Arc;
 
-    use tidb_tablecodec::table_key::encode_index_seek_key;
-    use tidb_tablecodec::table_key::RecordHandle;
     use tidb_codec::{encode_int, INT_FLAG};
+    use tidb_tablecodec::table_key::encode_index_seek_key;
     use tidb_tablecodec::table_key::encode_row_key;
+    use tidb_tablecodec::table_key::RecordHandle;
 
     use super::*;
 
@@ -219,17 +219,23 @@ mod tests {
             })
         };
         let files = [file(0x33), file(0x44)];
-        let panic = std::panic::catch_unwind(|| merge_and_rewrite_file_ranges(&files, None, 0, 0)).unwrap_err();
+        let panic = std::panic::catch_unwind(|| merge_and_rewrite_file_ranges(&files, None, 0, 0))
+            .unwrap_err();
         let message = panic
             .downcast_ref::<String>()
             .cloned()
             .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
             .unwrap();
         assert!(
-            message.starts_with("there are two files having the same start key, but different end key"),
+            message.starts_with(
+                "there are two files having the same start key, but different end key"
+            ),
             "{message}"
         );
-        assert!(!message.contains("741122") && !message.contains("116, 17, 34"), "{message}");
+        assert!(
+            !message.contains("741122") && !message.contains("116, 17, 34"),
+            "{message}"
+        );
     }
 
     #[test]

@@ -55,10 +55,11 @@ impl NotificationClient for EtcdCommandClient {
             if let Some(error) = ctx.err() {
                 return Err(error.to_string());
             }
-            match self
-                .etcd_cli
-                .put_with_timeout(key.as_bytes(), data.as_bytes(), KEY_OP_DEFAULT_TIMEOUT)
-            {
+            match self.etcd_cli.put_with_timeout(
+                key.as_bytes(),
+                data.as_bytes(),
+                KEY_OP_DEFAULT_TIMEOUT,
+            ) {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     tidb_logutil::bg_logger().warn(

@@ -38,12 +38,12 @@
 fn test_ctx_with_handle_truncate_err_level() {
     use std::sync::Arc;
 
+    use tidb_datatype::DEFAULT_STATEMENT_FLAGS;
+    use tidb_errctx::{ErrGroup, Level, LevelMap};
     use tidb_exprstatic::{
         ctx_with_handle_truncate_err_level, with_connection_id, with_err_level_map, with_eval_ctx,
         with_location, with_type_flags, EvalContext, ExprContext,
     };
-    use tidb_datatype::DEFAULT_STATEMENT_FLAGS;
-    use tidb_errctx::{ErrGroup, Level, LevelMap};
     use tidb_timeutil::TimeZone;
 
     for level in [Level::Warn, Level::Ignore, Level::Error] {

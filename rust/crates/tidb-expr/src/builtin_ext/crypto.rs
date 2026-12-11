@@ -197,7 +197,11 @@ impl ZlibInflater {
         }
     }
 
-    pub(crate) fn decode(&mut self, payload: &[u8], ctx: &dyn Columns) -> Result<Option<&[u8]>, EvalError> {
+    pub(crate) fn decode(
+        &mut self,
+        payload: &[u8],
+        ctx: &dyn Columns,
+    ) -> Result<Option<&[u8]>, EvalError> {
         if payload.is_empty() {
             return Ok(Some(&[]));
         }
@@ -215,7 +219,11 @@ impl ZlibInflater {
         let charged = match self.tracker.as_ref().and_then(Option::as_ref) {
             Some(stmt) if length > 0 => {
                 let _ = stmt.tracker.consume(length as i64);
-                if let Some(error) = stmt.killer.as_ref().and_then(|killer| killer.handle_signal()) {
+                if let Some(error) = stmt
+                    .killer
+                    .as_ref()
+                    .and_then(|killer| killer.handle_signal())
+                {
                     let _ = stmt.tracker.consume(-(length as i64));
                     return Err(EvalError::Conversion(error));
                 }
@@ -420,9 +428,9 @@ pub(crate) fn password_hash(value: &Datum, ctx: &dyn Columns) -> Result<Datum, E
         &crate::expression_errors::ERR_DEPRECATED_SYNTAX_NO_REPLACEMENT,
         "PASSWORD is deprecated and will be removed in a future release.",
     );
-    Ok(Datum::new_string_datum(tidb_parser::auth::encode_password_bytes(
-        &bytes,
-    )))
+    Ok(Datum::new_string_datum(
+        tidb_parser::auth::encode_password_bytes(&bytes),
+    ))
 }
 
 /// The deterministic MySQL 3.21 stream cipher used by TiDB's deprecated
@@ -484,7 +492,9 @@ impl tidb_password_validation::GlobalVarAccessor for EvalGlobalVars<'_> {
     type Error = EvalError;
 
     fn get_global_sys_var(&self, name: &str) -> Result<String, Self::Error> {
-        self.0.get_global_sys_var(name).map_err(crate::builtin_ext::misc::opt_prop_error)
+        self.0
+            .get_global_sys_var(name)
+            .map_err(crate::builtin_ext::misc::opt_prop_error)
     }
 }
 
@@ -506,7 +516,10 @@ fn identity_username(identity: &str) -> &str {
 /// Go `builtinValidatePasswordStrengthSig.evalInt`: the user and session
 /// first; a password under four characters is 0 before the globals are
 /// read.
-pub(crate) fn validate_password_strength(value: &Datum, ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn validate_password_strength(
+    value: &Datum,
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     let user = password_validation_user(ctx)?;
     let vars = tidb_expropt::SessionVarsPropReader
         .get_session_vars(ctx)
@@ -514,7 +527,12 @@ pub(crate) fn validate_password_strength(value: &Datum, ctx: &dyn Columns) -> Re
     let Some(password) = sql_string_bytes(value)? else {
         return Ok(Datum::Null);
     };
-    if tidb_goruntime::GoString::from_bytes(password).to_utf8_lossy_go().chars().count() < 4 {
+    if tidb_goruntime::GoString::from_bytes(password)
+        .to_utf8_lossy_go()
+        .chars()
+        .count()
+        < 4
+    {
         return Ok(Datum::Int(0));
     }
     let globals = EvalGlobalVars(&*vars);
@@ -540,7 +558,10 @@ pub(crate) fn password_validation_user(
 
 /// Go `variable.TiDBOptOn(globalVars.GetGlobalSysVar(ValidatePasswordEnable))`.
 pub(crate) fn password_validation_enabled(globals: &EvalGlobalVars<'_>) -> Result<bool, EvalError> {
-    let value = tidb_password_validation::GlobalVarAccessor::get_global_sys_var(globals, "validate_password.enable")?;
+    let value = tidb_password_validation::GlobalVarAccessor::get_global_sys_var(
+        globals,
+        "validate_password.enable",
+    )?;
     Ok(value.eq_ignore_ascii_case("ON") || value == "1")
 }
 
@@ -552,11 +573,12 @@ pub(crate) fn validate_password_strength_with_user(
     user: Option<&tidb_password_validation::PasswordUser>,
 ) -> Result<Datum, EvalError> {
     use tidb_password_validation as password_validation;
-    let Some(password) = sql_string_bytes(value)? else { return Ok(Datum::Null); };
+    let Some(password) = sql_string_bytes(value)? else {
+        return Ok(Datum::Null);
+    };
     let password = tidb_goruntime::GoString::from_bytes(password);
-    let warning =
-        password_validation::validate_user_name_in_password(&password, user, globals)
-            .map_err(password_eval_error)?;
+    let warning = password_validation::validate_user_name_in_password(&password, user, globals)
+        .map_err(password_eval_error)?;
     if !warning.is_empty() {
         return Ok(Datum::Int(0));
     }
@@ -589,7 +611,9 @@ pub(crate) fn hash_unary<const N: usize>(
     digest: impl FnOnce(&[u8]) -> [u8; N],
 ) -> Result<Datum, EvalError> {
     match hash_input(v)? {
-        Some(bytes) => Ok(Datum::new_string_datum(go_hex::encode_to_string(&digest(&bytes)))),
+        Some(bytes) => Ok(Datum::new_string_datum(go_hex::encode_to_string(&digest(
+            &bytes,
+        )))),
         None => Ok(Datum::Null),
     }
 }
@@ -646,11 +670,11 @@ fn hash_input(value: &Datum) -> Result<Option<Cow<'_, [u8]>>, EvalError> {
         Datum::MinNotNull | Datum::MaxValue => {
             return Err(EvalError::Unsupported("range sentinel hash argument"));
         }
-        other => Some(Cow::Owned(
-            other
-                .to_bytes()
-                .map_err(|_| EvalError::Unsupported("datum hash argument"))?,
-        )),
+        other => {
+            Some(Cow::Owned(other.to_bytes().map_err(|_| {
+                EvalError::Unsupported("datum hash argument")
+            })?))
+        }
     })
 }
 
@@ -670,8 +694,9 @@ pub(crate) fn sha2_hash(arg: &Datum, len: &Datum) -> Result<Datum, EvalError> {
         return Ok(Datum::Null);
     };
     let mut output = [0; 128];
-    Ok(sha2_hex(&bytes, n, &mut output)
-        .map_or(Datum::Null, |len| Datum::new_string_datum(output[..len].to_vec())))
+    Ok(sha2_hex(&bytes, n, &mut output).map_or(Datum::Null, |len| {
+        Datum::new_string_datum(output[..len].to_vec())
+    }))
 }
 
 pub(crate) fn sha2_hex(bytes: &[u8], bits: i64, output: &mut [u8; 128]) -> Option<usize> {
@@ -686,7 +711,10 @@ pub(crate) fn sha2_hex(bytes: &[u8], bits: i64, output: &mut [u8; 128]) -> Optio
             _ => None,
         };
         if let Some(algorithm) = algorithm {
-            return Some(go_hex::encode(output, digest::digest(algorithm, bytes).as_ref()));
+            return Some(go_hex::encode(
+                output,
+                digest::digest(algorithm, bytes).as_ref(),
+            ));
         }
     }
     Some(match bits {
@@ -786,7 +814,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
-    use super::{ZlibInflater, dispatch};
+    use super::{dispatch, ZlibInflater};
     use crate::{Columns, Datum, Decimal, EvalError};
 
     fn call(name: &str, vals: &[Datum]) -> Datum {
@@ -1084,7 +1112,9 @@ mod tests {
         assert_eq!(
             call(
                 "UNCOMPRESS",
-                &[Datum::new_string_datum(vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])]
+                &[Datum::new_string_datum(vec![
+                    0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF
+                ])]
             ),
             Datum::Null
         );

@@ -9,7 +9,9 @@ use crate::support::quoted_string_integer_rows as rows;
 #[test]
 fn first_positions_the_new_column() {
     let mut session = Session::new();
-    session.run("create table t (a int primary key, b int)").unwrap();
+    session
+        .run("create table t (a int primary key, b int)")
+        .unwrap();
     session.run("insert into t values (1, 10)").unwrap();
 
     session

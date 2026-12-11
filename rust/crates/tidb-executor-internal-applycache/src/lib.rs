@@ -77,7 +77,9 @@ impl<V> ApplyCache<V> {
     }
 
     fn lock(&self) -> MutexGuard<'_, SimpleLruCache<Vec<u8>, CacheEntry<V>>> {
-        self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Go `Get`: the cached value, marked most recently used.
@@ -89,7 +91,12 @@ impl<V> ApplyCache<V> {
     ///
     /// # Errors
     /// The tracker's kill (Go's `Consume` panic).
-    pub fn set(&self, key: impl Into<Vec<u8>>, value: V, value_memory: i64) -> Result<bool, KillStop> {
+    pub fn set(
+        &self,
+        key: impl Into<Vec<u8>>,
+        value: V,
+        value_memory: i64,
+    ) -> Result<bool, KillStop> {
         self.set_shared(key, Arc::new(value), value_memory)
     }
 
@@ -100,7 +107,12 @@ impl<V> ApplyCache<V> {
     ///
     /// # Errors
     /// The tracker's kill (Go's `Consume` panic).
-    pub fn set_shared(&self, key: impl Into<Vec<u8>>, value: Arc<V>, value_memory: i64) -> Result<bool, KillStop> {
+    pub fn set_shared(
+        &self,
+        key: impl Into<Vec<u8>>,
+        value: Arc<V>,
+        value_memory: i64,
+    ) -> Result<bool, KillStop> {
         let key = key.into();
         let mem = apply_cache_kv_mem(&key, value_memory);
         if mem > self.mem_capacity {
@@ -141,13 +153,19 @@ mod tests {
     #[test]
     fn test_apply_cache_replacement() {
         // A one-byte key plus the value's memory.
-        let (small, large, oversized) = (Arc::new("small"), Arc::new("large"), Arc::new("oversized"));
+        let (small, large, oversized) =
+            (Arc::new("small"), Arc::new("large"), Arc::new("oversized"));
         let (small_value, large_value, oversized_value) = (100_i64, 200_i64, 400_i64);
         let small_mem = 1 + small_value;
         let large_mem = 1 + large_value;
         let cache = ApplyCache::new(2 * small_mem);
         let set = |key: &str, value: &Arc<&'static str>, memory: i64| {
-            assert!(cache.set_shared(key.as_bytes(), Arc::clone(value), memory).unwrap(), "{key}");
+            assert!(
+                cache
+                    .set_shared(key.as_bytes(), Arc::clone(value), memory)
+                    .unwrap(),
+                "{key}"
+            );
         };
         let get = |key: &str| cache.get(key.as_bytes());
         let size = || cache.lock().size();
@@ -177,7 +195,9 @@ mod tests {
 
         // A rejected replacement preserves both the old entry and LRU order.
         let keys: Vec<Vec<u8>> = cache.lock().keys().into_iter().cloned().collect();
-        assert!(!cache.set_shared(b"a".as_slice(), Arc::clone(&oversized), oversized_value).unwrap());
+        assert!(!cache
+            .set_shared(b"a".as_slice(), Arc::clone(&oversized), oversized_value)
+            .unwrap());
         let after: Vec<Vec<u8>> = cache.lock().keys().into_iter().cloned().collect();
         assert_eq!(keys, after);
         assert_eq!(cache.get_mem_tracker().bytes_consumed(), 2 * small_mem);

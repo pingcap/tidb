@@ -14,9 +14,7 @@
 
 //! `pkg/expression/builtin_fts.go`: the full-text search function classes.
 
-use crate::builtin::{
-    new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass,
-};
+use crate::builtin::{new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass};
 use crate::expression::Expression;
 use crate::wrap_cast::type_of;
 use crate::EvalError;
@@ -48,7 +46,10 @@ impl FunctionClass for FtsMatchWordFunctionClass {
         if !matches!(arg_against.value, Datum::String(_)) {
             return Err(not_supported_yet("match against a non-constant string"));
         }
-        if args[1..].iter().any(|arg| !matches!(arg, Expression::Column(_))) {
+        if args[1..]
+            .iter()
+            .any(|arg| !matches!(arg, Expression::Column(_)))
+        {
             return Err(not_supported_yet("not matching a column"));
         }
         let mut bf = new_base_builtin_func_with_tp(
@@ -80,10 +81,16 @@ impl FunctionClass for FtsMysqlMatchAgainstFunctionClass {
             return Err(not_supported_yet("match against a non-string constant"));
         }
         let args_match = &args[1..];
-        if args_match.iter().any(|arg| !matches!(arg, Expression::Column(_))) {
+        if args_match
+            .iter()
+            .any(|arg| !matches!(arg, Expression::Column(_)))
+        {
             return Err(not_supported_yet("not matching a column"));
         }
-        if args_match.iter().any(|arg| type_of(arg).eval_type() != EvalType::String) {
+        if args_match
+            .iter()
+            .any(|arg| type_of(arg).eval_type() != EvalType::String)
+        {
             return Err(not_supported_yet(
                 "Doesn't support match search on a non-string column without fulltext index",
             ));

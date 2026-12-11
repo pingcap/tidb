@@ -44,10 +44,10 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod meta_errors;
 pub mod element;
 pub mod error;
 pub mod key;
+pub mod meta_errors;
 pub mod transaction;
 pub mod value;
 

@@ -31,10 +31,18 @@ pub struct SchemaChangeEvent {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct JsonSchemaChangeEvent {
     /// Go master `MLogTableInfo`.
-    #[serde(rename = "mlog_table_info", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "mlog_table_info",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     mlog_table_info: Option<Box<TableInfo>>,
     /// Go master `OldMLogTableInfo`.
-    #[serde(rename = "old_mlog_table_info", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "old_mlog_table_info",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     old_mlog_table_info: Option<Box<TableInfo>>,
     #[serde(
         rename = "mini_db_info",
@@ -174,7 +182,11 @@ impl SchemaChangeEvent {
 
     /// Go master `NewAlterMaterializedViewRefreshEvent`: an MV refresh metadata change.
     pub fn alter_materialized_view_refresh(table: TableInfo, old_table: TableInfo) -> Self {
-        Self::with_table_and_old(ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH, table, old_table)
+        Self::with_table_and_old(
+            ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH,
+            table,
+            old_table,
+        )
     }
 
     /// Go master `GetAlterMaterializedViewRefreshInfo`.
@@ -185,7 +197,11 @@ impl SchemaChangeEvent {
 
     /// Go master `NewAlterMaterializedViewAttributesEvent`: an MV attributes change.
     pub fn alter_materialized_view_attributes(table: TableInfo, old_table: TableInfo) -> Self {
-        Self::with_table_and_old(ActionType::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES, table, old_table)
+        Self::with_table_and_old(
+            ActionType::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES,
+            table,
+            old_table,
+        )
     }
 
     /// Go master `GetAlterMaterializedViewAttributesInfo`.
@@ -196,7 +212,11 @@ impl SchemaChangeEvent {
 
     /// Go master `NewAlterMaterializedViewLogPurgeEvent`: an MLog purge metadata change.
     pub fn alter_materialized_view_log_purge(table: TableInfo, old_table: TableInfo) -> Self {
-        Self::with_table_and_old(ActionType::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE, table, old_table)
+        Self::with_table_and_old(
+            ActionType::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE,
+            table,
+            old_table,
+        )
     }
 
     /// Go master `GetAlterMaterializedViewLogPurgeInfo`.
@@ -214,7 +234,11 @@ impl SchemaChangeEvent {
         mlog: Option<TableInfo>,
         old_mlog: Option<TableInfo>,
     ) -> Self {
-        let mut event = Self::with_table_and_old(ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER, table, old_table);
+        let mut event = Self::with_table_and_old(
+            ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
+            table,
+            old_table,
+        );
         event.inner.mlog_table_info = mlog.map(Box::new);
         event.inner.old_mlog_table_info = old_mlog.map(Box::new);
         event
@@ -222,9 +246,14 @@ impl SchemaChangeEvent {
 
     /// Go master `GetMViewRefreshOutOfPlaceCutoverMLogInfo`: "the replacement
     /// output logs, or nil for a target without its own MLog".
-    pub fn get_mview_refresh_out_of_place_cutover_mlog_info(&self) -> (Option<&TableInfo>, Option<&TableInfo>) {
+    pub fn get_mview_refresh_out_of_place_cutover_mlog_info(
+        &self,
+    ) -> (Option<&TableInfo>, Option<&TableInfo>) {
         self.assert_type(ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER);
-        (self.inner.mlog_table_info.as_deref(), self.inner.old_mlog_table_info.as_deref())
+        (
+            self.inner.mlog_table_info.as_deref(),
+            self.inner.old_mlog_table_info.as_deref(),
+        )
     }
 
     /// Go master `GetMViewRefreshOutOfPlaceCutoverInfo`: the new and old
@@ -409,7 +438,11 @@ impl SchemaChangeEvent {
     }
 
     /// Go `NewAddPartitioningEvent`.
-    pub fn new_add_partitioning_event(old_table_id: i64, table: TableInfo, added: PartitionInfo) -> Self {
+    pub fn new_add_partitioning_event(
+        old_table_id: i64,
+        table: TableInfo,
+        added: PartitionInfo,
+    ) -> Self {
         let mut event = Self::with_partitions(
             ActionType::ACTION_ALTER_TABLE_PARTITIONING,
             table,
@@ -817,7 +850,10 @@ mod tests {
         let (modified_table, columns, analyzed) = event.get_modify_column_info();
         assert_eq!((modified_table.id, columns[0].id, analyzed), (3, 11, true));
 
-        let event = round_trip(SchemaChangeEvent::new_add_partition_event(table(4), partition(41)));
+        let event = round_trip(SchemaChangeEvent::new_add_partition_event(
+            table(4),
+            partition(41),
+        ));
         assert_eq!(
             (
                 event.get_add_partition_info().0.id,
@@ -841,7 +877,10 @@ mod tests {
             (4, 42, 41)
         );
 
-        let event = round_trip(SchemaChangeEvent::new_drop_partition_event(table(4), partition(42)));
+        let event = round_trip(SchemaChangeEvent::new_drop_partition_event(
+            table(4),
+            partition(42),
+        ));
         assert_eq!(
             (
                 event.get_drop_partition_info().0.id,

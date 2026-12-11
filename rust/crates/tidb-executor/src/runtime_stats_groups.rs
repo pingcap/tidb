@@ -30,7 +30,10 @@ impl RuntimeStatsWithSnapshot {
 
 impl RuntimeStats for RuntimeStatsWithSnapshot {
     fn string(&self) -> String {
-        self.snapshot.as_ref().map(ToString::to_string).unwrap_or_default()
+        self.snapshot
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default()
     }
 
     fn merge(&mut self, other: &dyn RuntimeStats) {
@@ -63,9 +66,13 @@ impl RuntimeStats for RuntimeStatsWithSnapshot {
     /// Go's promoted `SnapshotRuntimeStats.GetPointResponseStats`, which
     /// handles a nil embedded snapshot.
     fn point_response_stats(&self) -> Option<tikv_client::PointResponseStats> {
-        Some(self.snapshot.as_ref().map_or_else(tikv_client::PointResponseStats::default, |snapshot| {
-            snapshot.point_response_stats()
-        }))
+        Some(
+            self.snapshot
+                .as_ref()
+                .map_or_else(tikv_client::PointResponseStats::default, |snapshot| {
+                    snapshot.point_response_stats()
+                }),
+        )
     }
 }
 
@@ -83,8 +90,16 @@ impl RuntimeStats for ApplyJoinRuntimeStats {
     fn string(&self) -> String {
         let snapshot = &self.snapshot;
         let concurrency = tidb_execdetails::RuntimeStatsWithConcurrencyInfo::default();
-        let name = if snapshot.concurrency > 1 { "Concurrency" } else { "concurrency" };
-        let num = if snapshot.concurrency > 1 { snapshot.concurrency } else { 0 };
+        let name = if snapshot.concurrency > 1 {
+            "Concurrency"
+        } else {
+            "concurrency"
+        };
+        let num = if snapshot.concurrency > 1 {
+            snapshot.concurrency
+        } else {
+            0
+        };
         concurrency.set_concurrency_info(vec![tidb_execdetails::ConcurrencyInfo::new(
             name,
             i64::try_from(num).unwrap_or(i64::MAX),
@@ -199,5 +214,4 @@ impl Executor for RegisterStatsOnClose {
     fn new_first_chunk(&self) -> tidb_chunk::chunk::Chunk {
         self.child.new_first_chunk()
     }
-
 }

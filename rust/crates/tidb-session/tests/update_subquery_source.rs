@@ -15,5 +15,6 @@ fn correlated_subquery_drives_the_assignment() {
     tk.must_exec("update t set b = (select max(v) from s where s.k = t.a)");
     assert_eq!(tk.affected_rows(), 2);
 
-    tk.must_query("select a, b from t order by a").check(["1 111", "2 222"]);
+    tk.must_query("select a, b from t order by a")
+        .check(["1 111", "2 222"]);
 }

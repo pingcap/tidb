@@ -18,8 +18,12 @@
 use crate::support::testkit::{set_tiflash_replica, TestKit};
 
 fn mpp_session(tk: &mut TestKit) {
-    tk.must_exec("set tidb_allow_mpp = on, tidb_enforce_mpp = on, tidb_isolation_read_engines = 'tiflash'");
-    tk.must_exec("set tidb_broadcast_join_threshold_size = 0, tidb_broadcast_join_threshold_count = 0");
+    tk.must_exec(
+        "set tidb_allow_mpp = on, tidb_enforce_mpp = on, tidb_isolation_read_engines = 'tiflash'",
+    );
+    tk.must_exec(
+        "set tidb_broadcast_join_threshold_size = 0, tidb_broadcast_join_threshold_count = 0",
+    );
 }
 
 fn plan_tree(tk: &mut TestKit, sql: &str) -> String {
@@ -47,7 +51,10 @@ fn test_mpp_projection_drops_shuffle_key() {
     }
     tk.must_exec("analyze table b, c, dd");
     mpp_session(&mut tk);
-    let plan = plan_tree(&mut tk, "select b.d from c join b on c.d = b.d where exists (select 1 from dd where dd.i = b.d)");
+    let plan = plan_tree(
+        &mut tk,
+        "select b.d from c join b on c.d = b.d where exists (select 1 from dd where dd.i = b.d)",
+    );
     for want in ["mpp[tiflash]", "semi join", "cast(test.b.d,"] {
         assert!(plan.contains(want), "{want}:\n{plan}");
     }
@@ -81,7 +88,9 @@ fn test_mpp_rollup_repartitions_after_expand() {
             && window[1].contains("ExchangeReceiver")
             && window[2].contains("ExchangeSender")
             && window[2].contains("HashPartition")
-            && window[2].trim_end().ends_with("Hash Cols: [name: Column, collate: binary]")
+            && window[2]
+                .trim_end()
+                .ends_with("Hash Cols: [name: Column, collate: binary]")
             && window[3].contains("Expand ")
             && window[3].contains("level-projection:[<nil>->Column,")
     });
@@ -122,7 +131,11 @@ fn test_mpp_projection_with_composite_shuffle_join() {
     // children is an ExchangeReceiver over a hash sender on both keys.
     let join = rows
         .iter()
-        .position(|row| row[0].contains("HashJoin") && row[4].contains("equal:[eq(") && row[4].matches("eq(").count() == 2)
+        .position(|row| {
+            row[0].contains("HashJoin")
+                && row[4].contains("equal:[eq(")
+                && row[4].matches("eq(").count() == 2
+        })
         .unwrap_or_else(|| panic!("missing upper shuffle join on both equalities: {rows:#?}"));
     // The tree text indents each level by two columns: the join's children
     // sit one level below it, and each receiver's sender right after it.
@@ -144,6 +157,9 @@ fn test_mpp_projection_with_composite_shuffle_join() {
         "[name: test.l.a, collate: binary], [name: test.l.b, collate: binary]",
         "[name: test.r.c, collate: binary], [name: test.r.d, collate: binary]",
     ]) {
-        assert!(sender.contains("HashPartition") && sender.contains(want), "{want}: {sender}\n{rows:#?}");
+        assert!(
+            sender.contains("HashPartition") && sender.contains(want),
+            "{want}: {sender}\n{rows:#?}"
+        );
     }
 }

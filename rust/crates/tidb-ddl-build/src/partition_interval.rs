@@ -28,7 +28,6 @@ use tidb_terror::MysqlError;
 /// `mysql.PartitionCountLimit`.
 const PARTITION_COUNT_LIMIT: usize = 8192;
 
-
 fn parse(text: &str) -> Result<Expr, MysqlError> {
     tidb_model::generated_expr::parse_expression(text).map_err(|error| {
         tidb_terror::MysqlError::from_terror(&tidb_util::misc::syntax_error(error.message))
@@ -68,7 +67,9 @@ fn convert(
             None => Ok(converted.value),
             Some(error) => Err(error.message().to_owned()),
         })
-        .map_err(|error| tidb_terror::MysqlError::from_terror(&tidb_util::misc::syntax_error(error)))
+        .map_err(|error| {
+            tidb_terror::MysqlError::from_terror(&tidb_util::misc::syntax_error(error))
+        })
 }
 
 fn compare(left: &Datum, right: &Datum) -> Result<std::cmp::Ordering, MysqlError> {
@@ -83,9 +84,7 @@ fn compare(left: &Datum, right: &Datum) -> Result<std::cmp::Ordering, MysqlError
 
 fn value_string(value: &Datum) -> Result<String, MysqlError> {
     value.sql_string().map_err(|error| {
-        tidb_terror::MysqlError::from_terror(&tidb_util::misc::syntax_error(format!(
-            "{error:?}"
-        )))
+        tidb_terror::MysqlError::from_terror(&tidb_util::misc::syntax_error(format!("{error:?}")))
     })
 }
 
@@ -375,29 +374,29 @@ fn compare_partition_definitions(
         let name = &defined.name;
         if !defined.sub_partitions.is_empty() {
             return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
-                    (format!("partition {name} does have unsupported subpartitions"))
-                        .to_string()
-                        .into(),
-                ]),
+                &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[(format!(
+                    "partition {name} does have unsupported subpartitions"
+                ))
+                .to_string()
+                .into()]),
             ));
         }
         if !defined.options.is_empty() {
             return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
-                    (format!("partition {name} does have unsupported options"))
-                        .to_string()
-                        .into(),
-                ]),
+                &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[(format!(
+                    "partition {name} does have unsupported options"
+                ))
+                .to_string()
+                .into()]),
             ));
         }
         let PartitionDefinitionClause::LessThan(defined_values) = &defined.clause else {
             return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
-                    (format!("partition {name} does not have the right type for LESS THAN"))
-                        .to_string()
-                        .into(),
-                ]),
+                &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[(format!(
+                    "partition {name} does not have the right type for LESS THAN"
+                ))
+                .to_string()
+                .into()]),
             ));
         };
         let PartitionDefinitionClause::LessThan(generated_values) = &generated.clause else {
@@ -407,13 +406,13 @@ fn compare_partition_definitions(
             (PartitionValue::MaxValue, PartitionValue::MaxValue) => continue,
             (PartitionValue::MaxValue, _) | (_, PartitionValue::MaxValue) => {
                 return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(
-                        &[(format!(
+                    &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
+                        (format!(
                             "partition {name} differs between generated and defined for MAXVALUE"
                         ))
                         .to_string()
-                        .into()],
-                    ),
+                        .into(),
+                    ]),
                 ))
             }
             (PartitionValue::Expr(defined), PartitionValue::Expr(generated)) => {
@@ -427,24 +426,25 @@ fn compare_partition_definitions(
                 )?;
                 if !matches!(equal, Datum::Int(1)) {
                     return Err(MysqlError::from_terror(
-                        &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
-                            .gen_with_stack_by_args(&[(format!(
+                        &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
+                            (format!(
                         "partition {name} differs between generated and defined for expression"
                     ))
                             .to_string()
-                            .into()]),
+                            .into(),
+                        ]),
                     ));
                 }
             }
             _ => {
                 return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(
-                        &[(format!(
+                    &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
+                        (format!(
                             "partition {name} differs between generated and defined for expression"
                         ))
                         .to_string()
-                        .into()],
-                    ),
+                        .into(),
+                    ]),
                 ))
             }
         }

@@ -52,7 +52,10 @@ fn mock_store() -> UnistoreClusterStack {
 fn eventually(timeout: Duration, tick: Duration, mut condition: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + timeout;
     while !condition() {
-        assert!(std::time::Instant::now() < deadline, "the condition was not met in {timeout:?}");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the condition was not met in {timeout:?}"
+        );
         std::thread::sleep(tick);
     }
 }
@@ -61,10 +64,18 @@ fn eventually(timeout: Duration, tick: Duration, mut condition: impl FnMut() -> 
 fn get_test_scheduler_ext(ctrl: &Arc<Controller>) -> Arc<MockSchedulerExtension> {
     let mock_scheduler = MockSchedulerExtension::new(ctrl);
     mock_scheduler.ret_times("OnTick", Times::Any, ());
-    mock_scheduler.ret_times("GetEligibleInstances", Times::Any, Ok::<Vec<String>, SchedulerError>(Vec::new()));
+    mock_scheduler.ret_times(
+        "GetEligibleInstances",
+        Times::Any,
+        Ok::<Vec<String>, SchedulerError>(Vec::new()),
+    );
     mock_scheduler.ret_times("IsRetryableErr", Times::Any, true);
     mock_scheduler.ret_times("GetNextStep", Times::Any, STEP_DONE);
-    mock_scheduler.ret_times("OnNextSubtasksBatch", Times::Any, Ok::<Vec<Vec<u8>>, SchedulerError>(Vec::new()));
+    mock_scheduler.ret_times(
+        "OnNextSubtasksBatch",
+        Times::Any,
+        Ok::<Vec<Vec<u8>>, SchedulerError>(Vec::new()),
+    );
     mock_scheduler.ret_times("OnDone", Times::Any, Ok::<(), SchedulerError>(()));
     mock_scheduler
 }
@@ -73,18 +84,28 @@ fn get_test_scheduler_ext(ctrl: &Arc<Controller>) -> Arc<MockSchedulerExtension>
 fn get_number_example_scheduler_ext(ctrl: &Arc<Controller>) -> Arc<MockSchedulerExtension> {
     let mock_scheduler = MockSchedulerExtension::new(ctrl);
     mock_scheduler.ret_times("OnTick", Times::Any, ());
-    mock_scheduler.ret_times("GetEligibleInstances", Times::Any, Ok::<Vec<String>, SchedulerError>(Vec::new()));
+    mock_scheduler.ret_times(
+        "GetEligibleInstances",
+        Times::Any,
+        Ok::<Vec<String>, SchedulerError>(Vec::new()),
+    );
     mock_scheduler.ret_times("IsRetryableErr", Times::Any, true);
     mock_scheduler.expect("GetNextStep", Times::Any, |input| {
-        if input.downcast_ref::<TaskBase>().expect("GetNextStep gets the task").step == STEP_INIT {
+        if input
+            .downcast_ref::<TaskBase>()
+            .expect("GetNextStep gets the task")
+            .step
+            == STEP_INIT
+        {
             STEP_ONE
         } else {
             STEP_DONE
         }
     });
     mock_scheduler.expect("OnNextSubtasksBatch", Times::Any, |input| {
-        let (task, _, _) =
-            input.downcast_ref::<(Mutex<Task>, usize, Step)>().expect("OnNextSubtasksBatch gets (task, node count, step)");
+        let (task, _, _) = input
+            .downcast_ref::<(Mutex<Task>, usize, Step)>()
+            .expect("OnNextSubtasksBatch gets (task, node count, step)");
         let step = task.lock().unwrap().base.step;
         if step == STEP_INIT {
             let metas = vec![vec![b'1']; SUBTASK_CNT];
@@ -117,7 +138,10 @@ fn mock_scheduler_manager(
         Arc::clone(&mgr) as Arc<dyn tidb_dxf_scheduler::TaskManager>,
         "host:port",
         *NODE_RESOURCE_FOR_TEST,
-        stack.factory.server_info().expect("the node publishes its server info"),
+        stack
+            .factory
+            .server_info()
+            .expect("the node publishes its server info"),
     );
     tidb_dxf_scheduler::register_scheduler_factory(
         TASK_TYPE_EXAMPLE,
@@ -130,7 +154,10 @@ fn mock_scheduler_manager(
         }),
     );
     if let Some(cleaner) = cleaner {
-        tidb_dxf_scheduler::register_cleaner_factory(TASK_TYPE_EXAMPLE, Arc::new(move || Arc::clone(&cleaner)));
+        tidb_dxf_scheduler::register_cleaner_factory(
+            TASK_TYPE_EXAMPLE,
+            Arc::new(move || Arc::clone(&cleaner)),
+        );
     }
     (sch, mgr)
 }
@@ -138,7 +165,10 @@ fn mock_scheduler_manager(
 /// Go `deleteTasks`.
 fn delete_tasks(stack: &UnistoreClusterStack, task_id: i64) {
     let mut tk = stack.factory.open_session(session_context(420)).unwrap();
-    rows(&mut tk, &format!("delete from mysql.tidb_global_task where id = {task_id}"));
+    rows(
+        &mut tk,
+        &format!("delete from mysql.tidb_global_task where id = {task_id}"),
+    );
 }
 
 /// Go `TestTaskFailInManager`.
@@ -147,34 +177,81 @@ fn test_task_fail_in_manager() {
     let stack = mock_store();
     let ctrl = Controller::new();
 
-    let (sch_manager, mgr) = mock_scheduler_manager(&stack, Some(get_test_scheduler_ext(&ctrl)), None);
-    mgr.init_meta(&tidb_gocontext::Context::background(), ":4000", &tidb_dxf_handle::get_target_scope()).unwrap();
+    let (sch_manager, mgr) =
+        mock_scheduler_manager(&stack, Some(get_test_scheduler_ext(&ctrl)), None);
+    mgr.init_meta(
+        &tidb_gocontext::Context::background(),
+        ":4000",
+        &tidb_dxf_handle::get_target_scope(),
+    )
+    .unwrap();
     let factory_ctrl = Arc::clone(&ctrl);
     tidb_dxf_scheduler::register_scheduler_factory(
         TASK_TYPE_EXAMPLE,
         Arc::new(move |_, _, _| {
             let mock_scheduler = MockScheduler::new(&factory_ctrl);
-            mock_scheduler.ret("Init", Err::<(), SchedulerError>(err("mock scheduler init error")));
+            mock_scheduler.ret(
+                "Init",
+                Err::<(), SchedulerError>(err("mock scheduler init error")),
+            );
             mock_scheduler
         }),
     );
     sch_manager.start();
 
     // unknown task type
-    let task_id = mgr.create_task(&tidb_gocontext::Context::background(), "test", &TaskType::new("test-type"), "", 1, "", 0, &ExtraParams::default(), &[]).unwrap();
+    let task_id = mgr
+        .create_task(
+            &tidb_gocontext::Context::background(),
+            "test",
+            &TaskType::new("test-type"),
+            "",
+            1,
+            "",
+            0,
+            &ExtraParams::default(),
+            &[],
+        )
+        .unwrap();
     eventually(Duration::from_secs(10), Duration::from_millis(300), || {
-        let task = mgr.get_task_by_id(&tidb_gocontext::Context::background(), task_id).unwrap();
+        let task = mgr
+            .get_task_by_id(&tidb_gocontext::Context::background(), task_id)
+            .unwrap();
         task.base.state == TASK_STATE_FAILED
-            && task.error.as_ref().is_some_and(|err| err.to_string().contains("unknown task type"))
+            && task
+                .error
+                .as_ref()
+                .is_some_and(|err| err.to_string().contains("unknown task type"))
     });
 
     // scheduler init error
-    let ks = if tidb_config_kerneltype::is_next_gen() { tidb_keyspace::SYSTEM } else { "" };
-    let task_id = mgr.create_task(&tidb_gocontext::Context::background(), "test2", &TASK_TYPE_EXAMPLE, ks, 1, "", 0, &ExtraParams::default(), &[]).unwrap();
+    let ks = if tidb_config_kerneltype::is_next_gen() {
+        tidb_keyspace::SYSTEM
+    } else {
+        ""
+    };
+    let task_id = mgr
+        .create_task(
+            &tidb_gocontext::Context::background(),
+            "test2",
+            &TASK_TYPE_EXAMPLE,
+            ks,
+            1,
+            "",
+            0,
+            &ExtraParams::default(),
+            &[],
+        )
+        .unwrap();
     eventually(Duration::from_secs(10), Duration::from_millis(300), || {
-        let task = mgr.get_task_by_id(&tidb_gocontext::Context::background(), task_id).unwrap();
+        let task = mgr
+            .get_task_by_id(&tidb_gocontext::Context::background(), task_id)
+            .unwrap();
         task.base.state == TASK_STATE_FAILED
-            && task.error.as_ref().is_some_and(|err| err.to_string().contains("mock scheduler init error"))
+            && task
+                .error
+                .as_ref()
+                .is_some_and(|err| err.to_string().contains("mock scheduler init error"))
     });
 
     sch_manager.stop();
@@ -202,7 +279,13 @@ impl Drop for StopScheduler {
 }
 
 /// Go `checkSchedule`.
-fn check_schedule(task_cnt: usize, is_succ: bool, is_cancel: bool, is_subtask_cancel: bool, is_pause_and_resume: bool) {
+fn check_schedule(
+    task_cnt: usize,
+    is_succ: bool,
+    is_cancel: bool,
+    is_subtask_cancel: bool,
+    is_pause_and_resume: bool,
+) {
     // test scheduleTaskLoop
     // test parallelism control
     let restore_max_concurrent_task: Option<Box<dyn FnOnce()>> =
@@ -213,20 +296,33 @@ fn check_schedule(task_cnt: usize, is_succ: bool, is_cancel: bool, is_subtask_ca
 
     let keyspace = stack.factory.store_keyspace();
     let scope = tidb_dxf_handle::get_target_scope();
-    let (sch, mgr) = mock_scheduler_manager(&stack, Some(get_number_example_scheduler_ext(&ctrl)), None);
-    mgr.init_meta(&tidb_gocontext::Context::background(), ":4000", &scope).unwrap();
+    let (sch, mgr) =
+        mock_scheduler_manager(&stack, Some(get_number_example_scheduler_ext(&ctrl)), None);
+    mgr.init_meta(&tidb_gocontext::Context::background(), ":4000", &scope)
+        .unwrap();
     sch.start();
-    let _stop = StopScheduler { sch: Arc::clone(&sch), restore_max_concurrent_task, ctrl: Arc::clone(&ctrl) };
+    let _stop = StopScheduler {
+        sch: Arc::clone(&sch),
+        restore_max_concurrent_task,
+        ctrl: Arc::clone(&ctrl),
+    };
 
     // 3s
     let check_get_running_task_cnt = |expected: usize| {
-        eventually(Duration::from_secs(5), Duration::from_millis(50), || sch.get_running_task_cnt() == expected);
+        eventually(Duration::from_secs(5), Duration::from_millis(50), || {
+            sch.get_running_task_cnt() == expected
+        });
     };
 
     let check_task_running_cnt = || {
         let mut tasks = Vec::new();
         eventually(Duration::from_secs(5), Duration::from_millis(50), || {
-            tasks = mgr.get_task_bases_in_states(&tidb_gocontext::Context::background(), &[TASK_STATE_RUNNING]).unwrap();
+            tasks = mgr
+                .get_task_bases_in_states(
+                    &tidb_gocontext::Context::background(),
+                    &[TASK_STATE_RUNNING],
+                )
+                .unwrap();
             tasks.len() == task_cnt
         });
         tasks
@@ -236,8 +332,18 @@ fn check_schedule(task_cnt: usize, is_succ: bool, is_cancel: bool, is_subtask_ca
         for (i, &task_id) in task_ids.iter().enumerate() {
             assert_eq!(task_id, tasks[i].id);
             eventually(Duration::from_secs(5), Duration::from_millis(50), || {
-                let cnt_by_states = mgr.get_subtask_cnt_group_by_states(&tidb_gocontext::Context::background(), task_id, STEP_ONE).unwrap();
-                SUBTASK_CNT as i64 == cnt_by_states.get(&SUBTASK_STATE_PENDING).copied().unwrap_or(0)
+                let cnt_by_states = mgr
+                    .get_subtask_cnt_group_by_states(
+                        &tidb_gocontext::Context::background(),
+                        task_id,
+                        STEP_ONE,
+                    )
+                    .unwrap();
+                SUBTASK_CNT as i64
+                    == cnt_by_states
+                        .get(&SUBTASK_STATE_PENDING)
+                        .copied()
+                        .unwrap_or(0)
             });
         }
     };
@@ -245,8 +351,19 @@ fn check_schedule(task_cnt: usize, is_succ: bool, is_cancel: bool, is_subtask_ca
     // Mock add tasks.
     let mut task_ids = Vec::with_capacity(task_cnt);
     for i in 0..task_cnt {
-        let task_id =
-            mgr.create_task(&tidb_gocontext::Context::background(), &i.to_string(), &TASK_TYPE_EXAMPLE, keyspace, 0, &scope, 0, &ExtraParams::default(), &[]).unwrap();
+        let task_id = mgr
+            .create_task(
+                &tidb_gocontext::Context::background(),
+                &i.to_string(),
+                &TASK_TYPE_EXAMPLE,
+                keyspace,
+                0,
+                &scope,
+                0,
+                &ExtraParams::default(),
+                &[],
+            )
+            .unwrap();
         task_ids.push(task_id);
     }
     // test OnNextSubtasksBatch.
@@ -256,7 +373,17 @@ fn check_schedule(task_cnt: usize, is_succ: bool, is_cancel: bool, is_subtask_ca
     // test parallelism control
     if task_cnt == 1 {
         let task_id = mgr
-            .create_task(&tidb_gocontext::Context::background(), &task_cnt.to_string(), &TASK_TYPE_EXAMPLE, keyspace, 0, &scope, 0, &ExtraParams::default(), &[])
+            .create_task(
+                &tidb_gocontext::Context::background(),
+                &task_cnt.to_string(),
+                &TASK_TYPE_EXAMPLE,
+                keyspace,
+                0,
+                &scope,
+                0,
+                &ExtraParams::default(),
+                &[],
+            )
             .unwrap();
         check_get_running_task_cnt(task_cnt);
         // Clean the task.
@@ -267,12 +394,21 @@ fn check_schedule(task_cnt: usize, is_succ: bool, is_cancel: bool, is_subtask_ca
     // test DetectTaskLoop
     let check_get_task_state = |expected_state: TaskState| {
         eventually(Duration::from_secs(10), Duration::from_millis(100), || {
-            let tasks = mgr.get_task_bases_in_states(&tidb_gocontext::Context::background(), std::slice::from_ref(&expected_state)).unwrap();
+            let tasks = mgr
+                .get_task_bases_in_states(
+                    &tidb_gocontext::Context::background(),
+                    std::slice::from_ref(&expected_state),
+                )
+                .unwrap();
             if tasks.len() == task_cnt {
                 return true;
             }
-            let history_tasks =
-                testutil::get_tasks_from_history_in_states(&tidb_gocontext::Context::background(), &mgr, std::slice::from_ref(&expected_state)).unwrap();
+            let history_tasks = testutil::get_tasks_from_history_in_states(
+                &tidb_gocontext::Context::background(),
+                &mgr,
+                std::slice::from_ref(&expected_state),
+            )
+            .unwrap();
             tasks.len() + history_tasks.len() == task_cnt
         });
     };
@@ -280,7 +416,14 @@ fn check_schedule(task_cnt: usize, is_succ: bool, is_cancel: bool, is_subtask_ca
     if is_succ {
         // Mock subtasks succeed.
         for i in 1..=(SUBTASK_CNT * task_cnt) as i64 {
-            mgr.update_subtask_state_and_error(&tidb_gocontext::Context::background(), ":4000", i, &SUBTASK_STATE_SUCCEED, None).unwrap();
+            mgr.update_subtask_state_and_error(
+                &tidb_gocontext::Context::background(),
+                ":4000",
+                i,
+                &SUBTASK_STATE_SUCCEED,
+                None,
+            )
+            .unwrap();
         }
         check_get_task_state(TASK_STATE_SUCCEED);
         assert_eq!(tasks.len(), task_cnt);
@@ -289,33 +432,60 @@ fn check_schedule(task_cnt: usize, is_succ: bool, is_cancel: bool, is_subtask_ca
         return;
     }
 
-    let subtasks_map: HashMap<i64, Vec<SubtaskBase>> =
-        task_ids.iter().map(|&task_id| (task_id, mgr.get_active_subtasks(&tidb_gocontext::Context::background(), task_id).unwrap())).collect();
+    let subtasks_map: HashMap<i64, Vec<SubtaskBase>> = task_ids
+        .iter()
+        .map(|&task_id| {
+            (
+                task_id,
+                mgr.get_active_subtasks(&tidb_gocontext::Context::background(), task_id)
+                    .unwrap(),
+            )
+        })
+        .collect();
 
     if is_cancel {
         for &task_id in &task_ids {
-            mgr.cancel_task(&tidb_gocontext::Context::background(), task_id).unwrap();
+            mgr.cancel_task(&tidb_gocontext::Context::background(), task_id)
+                .unwrap();
         }
     } else if is_pause_and_resume {
         for i in 0..task_cnt {
-            let found = mgr.pause_task(&tidb_gocontext::Context::background(), &i.to_string()).unwrap();
+            let found = mgr
+                .pause_task(&tidb_gocontext::Context::background(), &i.to_string())
+                .unwrap();
             assert!(found);
         }
         for sts in subtasks_map.values() {
             for st in sts {
-                mgr.update_subtask_state_and_error(&tidb_gocontext::Context::background(), ":4000", st.id, &SUBTASK_STATE_PAUSED, None).unwrap();
+                mgr.update_subtask_state_and_error(
+                    &tidb_gocontext::Context::background(),
+                    ":4000",
+                    st.id,
+                    &SUBTASK_STATE_PAUSED,
+                    None,
+                )
+                .unwrap();
             }
         }
         check_get_task_state(TASK_STATE_PAUSED);
         for i in 0..task_cnt {
-            let found = mgr.resume_task(&tidb_gocontext::Context::background(), &i.to_string()).unwrap();
+            let found = mgr
+                .resume_task(&tidb_gocontext::Context::background(), &i.to_string())
+                .unwrap();
             assert!(found);
         }
 
         // Mock subtasks succeed.
         for sts in subtasks_map.values() {
             for st in sts {
-                mgr.update_subtask_state_and_error(&tidb_gocontext::Context::background(), ":4000", st.id, &SUBTASK_STATE_SUCCEED, None).unwrap();
+                mgr.update_subtask_state_and_error(
+                    &tidb_gocontext::Context::background(),
+                    ":4000",
+                    st.id,
+                    &SUBTASK_STATE_SUCCEED,
+                    None,
+                )
+                .unwrap();
             }
         }
         check_get_task_state(TASK_STATE_SUCCEED);
@@ -323,12 +493,26 @@ fn check_schedule(task_cnt: usize, is_succ: bool, is_cancel: bool, is_subtask_ca
     } else if is_subtask_cancel {
         // Mock a subtask canceled
         for sts in subtasks_map.values() {
-            mgr.update_subtask_state_and_error(&tidb_gocontext::Context::background(), ":4000", sts[0].id, &SUBTASK_STATE_CANCELED, None).unwrap();
+            mgr.update_subtask_state_and_error(
+                &tidb_gocontext::Context::background(),
+                ":4000",
+                sts[0].id,
+                &SUBTASK_STATE_CANCELED,
+                None,
+            )
+            .unwrap();
         }
     } else {
         // Mock a subtask fails.
         for sts in subtasks_map.values() {
-            mgr.update_subtask_state_and_error(&tidb_gocontext::Context::background(), ":4000", sts[0].id, &SUBTASK_STATE_FAILED, None).unwrap();
+            mgr.update_subtask_state_and_error(
+                &tidb_gocontext::Context::background(),
+                ":4000",
+                sts[0].id,
+                &SUBTASK_STATE_FAILED,
+                None,
+            )
+            .unwrap();
         }
     }
 
@@ -336,7 +520,8 @@ fn check_schedule(task_cnt: usize, is_succ: bool, is_cancel: bool, is_subtask_ca
     assert_eq!(tasks.len(), task_cnt);
     for task in &tasks {
         let subtasks = mgr
-            .get_subtasks_by_exec_id_and_step_and_states(&tidb_gocontext::Context::background(), 
+            .get_subtasks_by_exec_id_and_step_and_states(
+                &tidb_gocontext::Context::background(),
                 ":4000",
                 task.id,
                 task.step,
@@ -344,7 +529,14 @@ fn check_schedule(task_cnt: usize, is_succ: bool, is_cancel: bool, is_subtask_ca
             )
             .unwrap();
         for subtask in subtasks {
-            mgr.update_subtask_state_and_error(&tidb_gocontext::Context::background(), ":4000", subtask.base.id, &SUBTASK_STATE_CANCELED, None).unwrap();
+            mgr.update_subtask_state_and_error(
+                &tidb_gocontext::Context::background(),
+                ":4000",
+                subtask.base.id,
+                &SUBTASK_STATE_CANCELED,
+                None,
+            )
+            .unwrap();
         }
     }
     check_get_task_state(TASK_STATE_REVERTED);
@@ -427,11 +619,22 @@ fn test_on_reverting_drains_next_step_paused_subtasks() {
     // (every 1.5s) ticking just before the schedule loop (every 3s) starts
     // the scheduler; both fire at 3s, so the balancer may see the reverting
     // task first. Answer it as Go `GetTestSchedulerExt` does.
-    mock_ext.ret_times("GetEligibleInstances", Times::Any, Ok::<Vec<String>, SchedulerError>(Vec::new()));
+    mock_ext.ret_times(
+        "GetEligibleInstances",
+        Times::Any,
+        Ok::<Vec<String>, SchedulerError>(Vec::new()),
+    );
     mock_ext.expect("OnDone", tidb_gomock::ONCE, move |input| {
-        let got_task = input.downcast_ref::<Mutex<Task>>().expect("OnDone gets the task").lock().unwrap().clone();
+        let got_task = input
+            .downcast_ref::<Mutex<Task>>()
+            .expect("OnDone gets the task")
+            .lock()
+            .unwrap()
+            .clone();
         let mgr = tidb_dxf_storage::get_task_manager().unwrap();
-        let subtasks = mgr.get_subtasks_with_history(&Context::background(), got_task.base.id, STEP_TWO).unwrap();
+        let subtasks = mgr
+            .get_subtasks_with_history(&Context::background(), got_task.base.id, STEP_TWO)
+            .unwrap();
         assert_eq!(subtasks.len(), 1);
         assert_eq!(subtasks[0].base.state, SUBTASK_STATE_CANCELED);
         on_done_verified.send(()).unwrap();
@@ -444,26 +647,57 @@ fn test_on_reverting_drains_next_step_paused_subtasks() {
 
     let keyspace = stack.factory.store_keyspace();
     let task_id = mgr
-        .create_task(&ctx, "next-step-paused-revert", &TASK_TYPE_EXAMPLE, keyspace, 1, &scope, 0, &ExtraParams::default(), b"{}")
+        .create_task(
+            &ctx,
+            "next-step-paused-revert",
+            &TASK_TYPE_EXAMPLE,
+            keyspace,
+            1,
+            &scope,
+            0,
+            &ExtraParams::default(),
+            b"{}",
+        )
         .unwrap();
     let task = mgr.get_task_by_id(&ctx, task_id).unwrap();
-    mgr.switch_task_step(&ctx, &task, &TASK_STATE_RUNNING, STEP_ONE, &[]).unwrap();
-    let paused_id = testutil::insert_subtask(&mgr, task_id, STEP_TWO, ":4000", Some(b""), &SUBTASK_STATE_PAUSED, &TASK_TYPE_EXAMPLE, 1);
+    mgr.switch_task_step(&ctx, &task, &TASK_STATE_RUNNING, STEP_ONE, &[])
+        .unwrap();
+    let paused_id = testutil::insert_subtask(
+        &mgr,
+        task_id,
+        STEP_TWO,
+        ":4000",
+        Some(b""),
+        &SUBTASK_STATE_PAUSED,
+        &TASK_TYPE_EXAMPLE,
+        1,
+    );
     let revert_err = std::io::Error::other("revert err");
-    mgr.revert_task(&ctx, task_id, &TASK_STATE_RUNNING, Some(&revert_err)).unwrap();
+    mgr.revert_task(&ctx, task_id, &TASK_STATE_RUNNING, Some(&revert_err))
+        .unwrap();
 
     sch_manager.start();
-    let _stop = StopScheduler { sch: Arc::clone(&sch_manager), restore_max_concurrent_task: None, ctrl: Arc::clone(&ctrl) };
+    let _stop = StopScheduler {
+        sch: Arc::clone(&sch_manager),
+        restore_max_concurrent_task: None,
+        ctrl: Arc::clone(&ctrl),
+    };
 
     on_done_wait
         .recv_timeout(Duration::from_secs(10))
         .expect("timed out waiting for OnDone after draining next-step paused subtask");
 
     eventually(Duration::from_secs(10), Duration::from_millis(100), || {
-        mgr.get_task_by_id_with_history(&ctx, task_id).unwrap().base.state == TASK_STATE_REVERTED
+        mgr.get_task_by_id_with_history(&ctx, task_id)
+            .unwrap()
+            .base
+            .state
+            == TASK_STATE_REVERTED
     });
 
-    let subtasks = mgr.get_subtasks_with_history(&ctx, task_id, STEP_TWO).unwrap();
+    let subtasks = mgr
+        .get_subtasks_with_history(&ctx, task_id, STEP_TWO)
+        .unwrap();
     assert_eq!(subtasks.len(), 1);
     assert_eq!(subtasks[0].base.id, paused_id);
     assert_eq!(subtasks[0].base.state, SUBTASK_STATE_CANCELED);
@@ -475,26 +709,34 @@ fn test_on_reverting_drains_next_step_paused_subtasks() {
 #[test]
 fn test_manager_schedule_loop() {
     // Mock 16 cpu node.
-    tidb_failpoint::enable("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu", "return(16)").unwrap();
+    tidb_failpoint::enable(
+        "github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu",
+        "return(16)",
+    )
+    .unwrap();
     let ctrl = Controller::new();
 
     let stack = mock_store();
     let _dist_task_loop = stack.factory.init_dist_task_loop().unwrap();
     let keyspace = stack.factory.store_keyspace();
-    eventually(Duration::from_secs(10), Duration::from_millis(100), || tidb_dxf_storage::get_task_manager().is_ok());
+    eventually(Duration::from_secs(10), Duration::from_millis(100), || {
+        tidb_dxf_storage::get_task_manager().is_ok()
+    });
 
     let task_mgr = tidb_dxf_storage::get_task_manager().unwrap();
 
     let concurrencies = [4, 6, 16, 2, 4, 4];
     // The test keeps the senders: unwinding closes the channels, so a
     // scheduler still waiting returns (Go's `<-ch` on a closed channel).
-    let (wait_channels, receivers): (HashMap<String, crossbeam_channel::Sender<()>>, HashMap<String, crossbeam_channel::Receiver<()>>) =
-        (0..concurrencies.len())
-            .map(|i| {
-                let (sender, receiver) = crossbeam_channel::bounded(0);
-                ((format!("key/{i}"), sender), (format!("key/{i}"), receiver))
-            })
-            .unzip();
+    let (wait_channels, receivers): (
+        HashMap<String, crossbeam_channel::Sender<()>>,
+        HashMap<String, crossbeam_channel::Receiver<()>>,
+    ) = (0..concurrencies.len())
+        .map(|i| {
+            let (sender, receiver) = crossbeam_channel::bounded(0);
+            ((format!("key/{i}"), sender), (format!("key/{i}"), receiver))
+        })
+        .unzip();
     let factory_ctrl = Arc::clone(&ctrl);
     let factory_task_mgr = Arc::clone(&task_mgr);
     let factory_wait_channels = Arc::new(receivers);
@@ -505,7 +747,11 @@ fn test_manager_schedule_loop() {
             // below 2 are for balancer loop, it's async, cannot determine how
             // many times it will be called.
             mock_scheduler.ret_times("GetTask", Times::Any, Arc::new(task.clone()));
-            mock_scheduler.ret_times("GetEligibleInstances", Times::Any, Ok::<Vec<String>, SchedulerError>(Vec::new()));
+            mock_scheduler.ret_times(
+                "GetEligibleInstances",
+                Times::Any,
+                Ok::<Vec<String>, SchedulerError>(Vec::new()),
+            );
             mock_scheduler.ret("Init", Ok::<(), SchedulerError>(()));
             let task_mgr = Arc::clone(&factory_task_mgr);
             let wait_channels = Arc::clone(&factory_wait_channels);
@@ -539,7 +785,12 @@ fn test_manager_schedule_loop() {
         }),
     );
     let get_running_task_keys = || {
-        let tasks = task_mgr.get_task_bases_in_states(&tidb_gocontext::Context::background(), &[TASK_STATE_RUNNING]).unwrap();
+        let tasks = task_mgr
+            .get_task_bases_in_states(
+                &tidb_gocontext::Context::background(),
+                &[TASK_STATE_RUNNING],
+            )
+            .unwrap();
         let mut task_keys: Vec<String> = tasks.into_iter().map(|task| task.key).collect();
         task_keys.sort();
         task_keys
@@ -549,7 +800,12 @@ fn test_manager_schedule_loop() {
     if !tidb_config_kerneltype::is_next_gen() {
         // in this test, we only test scheduler manager, so we add a subtask takes 16
         // slots to avoid reserve by slots, and make sure below test cases works.
-        let server_infos = stack.factory.server_info().unwrap().get_all_server_info().unwrap();
+        let server_infos = stack
+            .factory
+            .server_info()
+            .unwrap()
+            .get_all_server_info()
+            .unwrap();
         for s in server_infos.values() {
             let exec_id = tidb_util_disttask::generate_exec_id(s);
             testutil::insert_subtask(
@@ -565,7 +821,17 @@ fn test_manager_schedule_loop() {
         }
         for (i, &concurrency) in concurrencies.iter().enumerate() {
             task_mgr
-                .create_task(&tidb_gocontext::Context::background(), &format!("key/{i}"), &TASK_TYPE_EXAMPLE, keyspace, concurrency, "", 1, &ExtraParams::default(), b"{}")
+                .create_task(
+                    &tidb_gocontext::Context::background(),
+                    &format!("key/{i}"),
+                    &TASK_TYPE_EXAMPLE,
+                    keyspace,
+                    concurrency,
+                    "",
+                    1,
+                    &ExtraParams::default(),
+                    b"{}",
+                )
                 .unwrap();
         }
         eventually(Duration::from_secs(10), Duration::from_millis(100), || {
@@ -588,7 +854,9 @@ fn test_manager_schedule_loop() {
         for i in 2..concurrencies.len() {
             wait_channels[&format!("key/{i}")].send(()).unwrap();
         }
-        eventually(Duration::from_secs(10), Duration::from_millis(100), || get_running_task_keys().is_empty());
+        eventually(Duration::from_secs(10), Duration::from_millis(100), || {
+            get_running_task_keys().is_empty()
+        });
     }
     tidb_failpoint::disable("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu");
     ctrl.finish();
@@ -602,22 +870,61 @@ fn test_scheduler_cleaner_drains_bounded_batches() {
     let ctrl = Controller::new();
     let mock_cleaner = MockCleaner::new(&ctrl);
 
-    let (sch, mgr) = mock_scheduler_manager(&stack, None, Some(Arc::clone(&mock_cleaner) as Arc<dyn tidb_dxf_scheduler::Cleaner>));
-    mgr.init_meta(&tidb_gocontext::Context::background(), ":4000", &tidb_dxf_handle::get_target_scope()).unwrap();
+    let (sch, mgr) = mock_scheduler_manager(
+        &stack,
+        None,
+        Some(Arc::clone(&mock_cleaner) as Arc<dyn tidb_dxf_scheduler::Cleaner>),
+    );
+    mgr.init_meta(
+        &tidb_gocontext::Context::background(),
+        ":4000",
+        &tidb_dxf_handle::get_target_scope(),
+    )
+    .unwrap();
     mock_cleaner.ret_times("Clean", Times::N(3), Ok::<(), SchedulerError>(()));
     for task_key in ["cleanup-batch-0", "cleanup-batch-1", "cleanup-batch-2"] {
         let task_id = mgr
-            .create_task(&tidb_gocontext::Context::background(), task_key, &TASK_TYPE_EXAMPLE, &testutil::get_task_ks(), 1, &tidb_dxf_handle::get_target_scope(), 1, &ExtraParams::default(), &[])
+            .create_task(
+                &tidb_gocontext::Context::background(),
+                task_key,
+                &TASK_TYPE_EXAMPLE,
+                &testutil::get_task_ks(),
+                1,
+                &tidb_dxf_handle::get_target_scope(),
+                1,
+                &ExtraParams::default(),
+                &[],
+            )
             .unwrap();
-        let task = mgr.get_task_by_id(&tidb_gocontext::Context::background(), task_id).unwrap();
-        mgr.switch_task_step(&tidb_gocontext::Context::background(), &task, &TASK_STATE_RUNNING, STEP_ONE, &[]).unwrap();
-        mgr.succeed_task(&tidb_gocontext::Context::background(), task_id).unwrap();
+        let task = mgr
+            .get_task_by_id(&tidb_gocontext::Context::background(), task_id)
+            .unwrap();
+        mgr.switch_task_step(
+            &tidb_gocontext::Context::background(),
+            &task,
+            &TASK_STATE_RUNNING,
+            STEP_ONE,
+            &[],
+        )
+        .unwrap();
+        mgr.succeed_task(&tidb_gocontext::Context::background(), task_id)
+            .unwrap();
     }
 
     sch.do_clean();
-    let history_tasks = testutil::get_tasks_from_history_in_states(&tidb_gocontext::Context::background(), &mgr, &[TASK_STATE_SUCCEED]).unwrap();
+    let history_tasks = testutil::get_tasks_from_history_in_states(
+        &tidb_gocontext::Context::background(),
+        &mgr,
+        &[TASK_STATE_SUCCEED],
+    )
+    .unwrap();
     assert_eq!(history_tasks.len(), 3);
-    let active_tasks = mgr.get_task_bases_in_states(&tidb_gocontext::Context::background(), &[TASK_STATE_SUCCEED]).unwrap();
+    let active_tasks = mgr
+        .get_task_bases_in_states(
+            &tidb_gocontext::Context::background(),
+            &[TASK_STATE_SUCCEED],
+        )
+        .unwrap();
     assert!(active_tasks.is_empty());
     sch.stop();
     ctrl.finish();
@@ -647,32 +954,75 @@ fn test_scheduler_cleaner() {
         Some(get_number_example_scheduler_ext(&ctrl)),
         Some(Arc::clone(&mock_cleaner) as Arc<dyn tidb_dxf_scheduler::Cleaner>),
     );
-    mgr.init_meta(&tidb_gocontext::Context::background(), ":4000", &target_scope).unwrap();
+    mgr.init_meta(
+        &tidb_gocontext::Context::background(),
+        ":4000",
+        &target_scope,
+    )
+    .unwrap();
     mock_cleaner.ret_times("Clean", Times::Any, Ok::<(), SchedulerError>(()));
     sch.start();
-    let task_id = mgr.create_task(&tidb_gocontext::Context::background(), "test", &TASK_TYPE_EXAMPLE, &testutil::get_task_ks(), 1, &target_scope, 1, &ExtraParams::default(), &[]).unwrap();
+    let task_id = mgr
+        .create_task(
+            &tidb_gocontext::Context::background(),
+            "test",
+            &TASK_TYPE_EXAMPLE,
+            &testutil::get_task_ks(),
+            1,
+            &target_scope,
+            1,
+            &ExtraParams::default(),
+            &[],
+        )
+        .unwrap();
 
     let check_task_running = || {
         eventually(Duration::from_secs(5), Duration::from_millis(50), || {
-            mgr.get_task_base_by_id(&tidb_gocontext::Context::background(), task_id).unwrap().state == TASK_STATE_RUNNING
+            mgr.get_task_base_by_id(&tidb_gocontext::Context::background(), task_id)
+                .unwrap()
+                .state
+                == TASK_STATE_RUNNING
         });
     };
 
     let check_subtask_cnt = |task_id: i64| {
         eventually(Duration::from_secs(5), Duration::from_millis(50), || {
-            let cnt_by_states = mgr.get_subtask_cnt_group_by_states(&tidb_gocontext::Context::background(), task_id, STEP_ONE).unwrap();
-            SUBTASK_CNT as i64 == cnt_by_states.get(&SUBTASK_STATE_PENDING).copied().unwrap_or(0)
+            let cnt_by_states = mgr
+                .get_subtask_cnt_group_by_states(
+                    &tidb_gocontext::Context::background(),
+                    task_id,
+                    STEP_ONE,
+                )
+                .unwrap();
+            SUBTASK_CNT as i64
+                == cnt_by_states
+                    .get(&SUBTASK_STATE_PENDING)
+                    .copied()
+                    .unwrap_or(0)
         });
     };
 
     check_task_running();
     check_subtask_cnt(task_id);
     for i in 1..=SUBTASK_CNT as i64 {
-        mgr.update_subtask_state_and_error(&tidb_gocontext::Context::background(), ":4000", i, &SUBTASK_STATE_SUCCEED, None).unwrap();
+        mgr.update_subtask_state_and_error(
+            &tidb_gocontext::Context::background(),
+            ":4000",
+            i,
+            &SUBTASK_STATE_SUCCEED,
+            None,
+        )
+        .unwrap();
     }
     sch.do_clean();
     eventually(Duration::from_secs(50), Duration::from_millis(300), || {
-        !testutil::get_tasks_from_history_in_states(&tidb_gocontext::Context::background(), &mgr, &[TASK_STATE_SUCCEED]).unwrap().is_empty()
+        !testutil::get_tasks_from_history_in_states(
+            &tidb_gocontext::Context::background(),
+            &mgr,
+            &[TASK_STATE_SUCCEED],
+        )
+        .unwrap()
+        .is_empty()
     });
     sch.stop();
     ctrl.finish();

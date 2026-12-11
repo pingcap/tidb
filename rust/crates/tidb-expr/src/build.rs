@@ -20,8 +20,8 @@
 //! construction records one immutable signature, then evaluation follows it.
 
 use tidb_ast::{CastType, Expr};
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
+use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 
 use crate::coerce::coerce_str;
 use crate::EvalError;
@@ -133,9 +133,9 @@ impl BuildContext {
                     ..
                 } if charset.eq_ignore_ascii_case("binary") => binary_string_type(),
                 CastType::Char { .. } => self.character_string_type(),
-                CastType::Signed
-                | CastType::Unsigned
-                | CastType::Year => FieldType::new(FieldTypeCode::LongLong),
+                CastType::Signed | CastType::Unsigned | CastType::Year => {
+                    FieldType::new(FieldTypeCode::LongLong)
+                }
                 CastType::Decimal { .. } => FieldType::new(FieldTypeCode::NewDecimal),
                 CastType::Double | CastType::Float => FieldType::new(FieldTypeCode::Double),
                 CastType::Vector { dimensions } => {
@@ -295,8 +295,8 @@ pub(crate) fn go_utf8_rune_count(bytes: &[u8]) -> usize {
 mod tests {
     use super::{BuildContext, StringLengthFunction, StringLengthSignature};
     use crate::Datum;
+    use tidb_charset::Collation;
     use tidb_datatype::{FieldType, FieldTypeCode};
-use tidb_charset::Collation;
 
     fn binary_type() -> FieldType {
         FieldType::new(FieldTypeCode::VarString).with_collation(Collation::Binary)
@@ -318,12 +318,18 @@ use tidb_charset::Collation;
 
         assert_eq!(utf8.signature(), StringLengthSignature::Length);
         assert_eq!(binary.signature(), StringLengthSignature::Length);
-        assert_eq!(utf8.eval(&Datum::new_string_datum("你好")), Ok(Datum::Int(6)));
+        assert_eq!(
+            utf8.eval(&Datum::new_string_datum("你好")),
+            Ok(Datum::Int(6))
+        );
         assert_eq!(
             binary.eval(&Datum::new_bytes_datum(vec![0xff, 0, b'a'])),
             Ok(Datum::Int(3))
         );
-        assert_eq!(utf8.eval(&Datum::new_string_datum("a\0b")), Ok(Datum::Int(3)));
+        assert_eq!(
+            utf8.eval(&Datum::new_string_datum("a\0b")),
+            Ok(Datum::Int(3))
+        );
         assert_eq!(utf8.eval(&Datum::Null), Ok(Datum::Null));
     }
 
@@ -347,8 +353,14 @@ use tidb_charset::Collation;
 
         // Runtime metadata must not re-select the signature: a character
         // datum follows the explicitly binary field type.
-        assert_eq!(binary.eval(&Datum::new_string_datum("33")), Ok(Datum::Int(2)));
-        assert_eq!(binary.eval(&Datum::new_string_datum("CAFÉ")), Ok(Datum::Int(5)));
+        assert_eq!(
+            binary.eval(&Datum::new_string_datum("33")),
+            Ok(Datum::Int(2))
+        );
+        assert_eq!(
+            binary.eval(&Datum::new_string_datum("CAFÉ")),
+            Ok(Datum::Int(5))
+        );
         assert_eq!(binary.eval(&Datum::new_string_datum("")), Ok(Datum::Int(0)));
         assert_eq!(binary.eval(&Datum::Null), Ok(Datum::Null));
     }

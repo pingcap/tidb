@@ -87,9 +87,9 @@ use tidb_execdetails::exec_details::{
     get_ia_remote_read_segment_stats, CommitDetails, CommitDetailsInner, CopExecDetails,
     CopTasksSummary, ExecDetails, ResolveLockDetail, ScanDetail, TimeDetail,
 };
+use tidb_hack::go_to_lower;
 use tidb_plancodec::{BINARY_PLAN_DISCARDED_ENCODED, PLAN_DISCARDED_ENCODED};
 use tidb_ppcpuusage::CpuUsages;
-use tidb_hack::go_to_lower;
 use tikv_client::util::ExecDetailsSnapshot;
 use tikv_client::RuDetails;
 
@@ -1054,11 +1054,17 @@ pub fn marshal_stmt_record_with_evicted(
     let output;
     let r = match tidb_mysql::errors::redaction_mode() {
         tidb_mysql::errors::RedactionMode::Enabled => {
-            output = StmtRecord { sample_sql: r.normalized_sql.clone(), ..r.clone() };
+            output = StmtRecord {
+                sample_sql: r.normalized_sql.clone(),
+                ..r.clone()
+            };
             &output
         }
         tidb_mysql::errors::RedactionMode::Marker => {
-            output = StmtRecord { sample_sql: tidb_redact::string("MARKER", &r.sample_sql), ..r.clone() };
+            output = StmtRecord {
+                sample_sql: tidb_redact::string("MARKER", &r.sample_sql),
+                ..r.clone()
+            };
             &output
         }
         tidb_mysql::errors::RedactionMode::Disabled => r,

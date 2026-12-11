@@ -34,8 +34,7 @@ use tidb_copr::query_transport::{send_request, QueryOperation, QueryRuntimeError
 use crate::{
     analyze_request_source, analyze_result_metadata, checksum_result_metadata,
     select_result_metadata, select_with_runtime_stats, RequestSource, RequestType, SelectInput,
-    SelectResultMetadata, TransportRequest,
-    WarningCollector,
+    SelectResultMetadata, TransportRequest, WarningCollector,
 };
 
 /// Immutable metadata presented to the injected transport for one send.
@@ -180,7 +179,9 @@ impl<T: QueryTransport> InjectedQueryRuntime<T> {
         &mut self,
         request: &TransportRequest,
         in_restricted_sql: bool,
-        dctx: Option<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+        dctx: Option<
+            std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>,
+        >,
         plan_id: i64,
     ) -> Result<QuerySelectResult<T::Response>, QueryRuntimeError> {
         let collect_execution_info = tidb_config::config_tree::config::get_global_config()
@@ -272,7 +273,6 @@ pub fn select_with_runtime_stats_over_client(
         Some(collector_enabled),
     ))
 }
-
 
 impl QueryDispatch {
     /// The dispatch a `kv.Client.Send` presents to its transport for a

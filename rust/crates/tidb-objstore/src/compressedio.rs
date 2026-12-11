@@ -47,7 +47,9 @@ pub fn parse_compress_type(compress_type: &str) -> Result<CompressType> {
         "gzip" | "gz" => Ok(CompressType::Gzip),
         "snappy" => Ok(CompressType::Snappy),
         "zstd" | "zst" => Ok(CompressType::Zstd),
-        _ => Err(Error::other(format!("unknown compress type {compress_type}"))),
+        _ => Err(Error::other(format!(
+            "unknown compress type {compress_type}"
+        ))),
     }
 }
 
@@ -62,7 +64,9 @@ pub fn new_reader<'a, R: Read + Send + 'a>(
         // Go's gzip.Reader reads concatenated members.
         CompressType::Gzip => Some(Box::new(flate2::read::MultiGzDecoder::new(r))),
         CompressType::Snappy => Some(Box::new(snap::read::FrameDecoder::new(r))),
-        CompressType::Zstd => Some(Box::new(zstd::stream::read::Decoder::new(r).map_err(Error::from)?)),
+        CompressType::Zstd => Some(Box::new(
+            zstd::stream::read::Decoder::new(r).map_err(Error::from)?,
+        )),
         CompressType::NoCompression => None,
     })
 }
@@ -92,9 +96,15 @@ impl<W: Write + Send> CompressWriter for zstd::stream::write::Encoder<'static, W
 }
 
 /// Go `NewWriter`; `None` for `NoCompression`.
-pub fn new_writer<W: Write + Send + 'static>(compress_type: CompressType, w: W) -> Option<Box<dyn CompressWriter>> {
+pub fn new_writer<W: Write + Send + 'static>(
+    compress_type: CompressType,
+    w: W,
+) -> Option<Box<dyn CompressWriter>> {
     match compress_type {
-        CompressType::Gzip => Some(Box::new(flate2::write::GzEncoder::new(w, flate2::Compression::default()))),
+        CompressType::Gzip => Some(Box::new(flate2::write::GzEncoder::new(
+            w,
+            flate2::Compression::default(),
+        ))),
         CompressType::Snappy => Some(Box::new(snap::write::FrameEncoder::new(w))),
         CompressType::Zstd => zstd::stream::write::Encoder::new(w, 0)
             .ok()
@@ -109,7 +119,10 @@ struct SharedSink(Arc<Mutex<Vec<u8>>>);
 
 impl Write for SharedSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(buf);
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
         Ok(buf.len())
     }
 
@@ -135,7 +148,11 @@ impl Buffer {
     pub fn new(chunk_size: usize, compress_type: CompressType) -> Self {
         let sink = SharedSink(Arc::new(Mutex::new(Vec::with_capacity(chunk_size))));
         let writer = new_writer(compress_type, sink.clone()).expect("a compressed buffer");
-        Self { sink, cap: chunk_size, writer }
+        Self {
+            sink,
+            cap: chunk_size,
+            writer,
+        }
     }
 
     /// Go `Write`.
@@ -147,7 +164,11 @@ impl Buffer {
     /// Go `Len`.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.sink.0.lock().unwrap_or_else(PoisonError::into_inner).len()
+        self.sink
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     /// Go `Len() == 0`.
@@ -200,6 +221,9 @@ mod tests {
             assert_eq!(out, "hello world", "{ty:?}");
         }
         assert_eq!(parse_compress_type("zst").unwrap(), CompressType::Zstd);
-        assert_eq!(parse_compress_type("lz4").unwrap_err().to_string(), "unknown compress type lz4");
+        assert_eq!(
+            parse_compress_type("lz4").unwrap_err().to_string(),
+            "unknown compress type lz4"
+        );
     }
 }

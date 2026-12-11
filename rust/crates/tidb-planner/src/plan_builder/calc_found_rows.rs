@@ -54,7 +54,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         result
     }
 
-    fn build_select_with_found_rows_inner(&mut self, select: &SelectStmt) -> Result<LogicalPlan, PlanError> {
+    fn build_select_with_found_rows_inner(
+        &mut self,
+        select: &SelectStmt,
+    ) -> Result<LogicalPlan, PlanError> {
         let mut count_select = select.clone();
         count_select.limit = None;
         count_select.order_by = Vec::new();
@@ -89,7 +92,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             distinct: false,
             args: vec![Expr::Int("1".to_owned())],
         };
-        let (count, _) = self.build_aggregation(count, &[count_agg], Vec::new(), &BTreeMap::new())?;
+        let (count, _) =
+            self.build_aggregation(count, &[count_agg], Vec::new(), &BTreeMap::new())?;
         // buildAggregation also exposes FIRST_ROW expressions for its input
         // columns. Retain only COUNT, allowing normal column pruning to
         // discard those inputs.
@@ -108,7 +112,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             vec![Expression::Column(count_column.clone())],
         );
         projection.base.set_children(vec![count]);
-        projection.base.base.set_schema(Some(Schema::new(vec![count_column])));
+        projection
+            .base
+            .base
+            .set_schema(Some(Schema::new(vec![count_column])));
         projection.base.base.set_output_names(names);
         self.found_rows_plan = Some(LogicalPlan::Projection(projection));
         Ok(plan)
@@ -133,7 +140,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             ctx.set_ignore_calc_found_rows();
             if let Some(warning) = warning {
                 ctx.append_warning_once_parts(
-                    tidb_expr::expression_errors::ERR_FUNCTIONS_NOOP_IMPL.code().value() as u16,
+                    tidb_expr::expression_errors::ERR_FUNCTIONS_NOOP_IMPL
+                        .code()
+                        .value() as u16,
                     warning.message(),
                 );
             }

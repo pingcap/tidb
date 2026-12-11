@@ -71,7 +71,12 @@ impl KvChecksum {
     }
 
     /// Go `MakeKVChecksumWithKeyspace`.
-    pub fn make_kv_checksum_with_keyspace(keyspace: &[u8], bytes: u64, kvs: u64, checksum: u64) -> Self {
+    pub fn make_kv_checksum_with_keyspace(
+        keyspace: &[u8],
+        bytes: u64,
+        kvs: u64,
+        checksum: u64,
+    ) -> Self {
         Self {
             base: update_ecma(0, keyspace),
             prefix_len: keyspace.len() as isize,
@@ -196,7 +201,10 @@ impl KvGroupChecksum {
     pub fn with_keyspace(keyspace: &[u8]) -> Self {
         let mut m = HashMap::with_capacity(8);
         m.insert(DATA_KV_GROUP_ID, KvChecksum::with_keyspace(keyspace));
-        Self { m, keyspace: keyspace.to_vec() }
+        Self {
+            m,
+            keyspace: keyspace.to_vec(),
+        }
     }
 
     /// Go `NewKVGroupChecksumForAdd`. It cannot be used with
@@ -204,7 +212,10 @@ impl KvGroupChecksum {
     pub fn new_kv_group_checksum_for_add() -> Self {
         let mut m = HashMap::with_capacity(8);
         m.insert(DATA_KV_GROUP_ID, KvChecksum::new());
-        Self { m, keyspace: Vec::new() }
+        Self {
+            m,
+            keyspace: Vec::new(),
+        }
     }
 
     /// Go `KVGroupChecksum.UpdateOneDataKV`. It does not re-check that the

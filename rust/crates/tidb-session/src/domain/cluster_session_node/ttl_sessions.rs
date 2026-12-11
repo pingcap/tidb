@@ -22,7 +22,9 @@ use tidb_datatype::SessionTimeZone;
 use tidb_timeutil::TimeZone;
 use tidb_ttl_ttlworker::{InfoSchemaRef, Row, SessionVars, Store, TtlSessionContext};
 
-use super::sessions::{ClusterStatsSessionContext, ClusterStatsSessionState, ClusterStatsSqlExecutor};
+use super::sessions::{
+    ClusterStatsSessionContext, ClusterStatsSessionState, ClusterStatsSqlExecutor,
+};
 use super::Domain;
 
 fn time_zone_of(zone: SessionTimeZone) -> TimeZone {
@@ -36,11 +38,9 @@ fn time_zone_of(zone: SessionTimeZone) -> TimeZone {
 pub(super) fn read_system(state: &ClusterStatsSessionState, name: &str) -> Result<String, String> {
     state
         .with_session(|session| {
-            session
-                .session
-                .vars()
-                .get_system(name)
-                .map_err(|error| tidb_domain_core::sys_session::stats_session_error(format!("{error:?}")))
+            session.session.vars().get_system(name).map_err(|error| {
+                tidb_domain_core::sys_session::stats_session_error(format!("{error:?}"))
+            })
         })
         .map_err(|error| error.to_string())
 }
@@ -48,11 +48,9 @@ pub(super) fn read_system(state: &ClusterStatsSessionState, name: &str) -> Resul
 pub(super) fn read_global(state: &ClusterStatsSessionState, name: &str) -> Result<String, String> {
     state
         .with_session(|session| {
-            session
-                .session
-                .vars()
-                .get_global(name)
-                .map_err(|error| tidb_domain_core::sys_session::stats_session_error(format!("{error:?}")))
+            session.session.vars().get_global(name).map_err(|error| {
+                tidb_domain_core::sys_session::stats_session_error(format!("{error:?}"))
+            })
         })
         .map_err(|error| error.to_string())
 }
@@ -88,7 +86,12 @@ impl tidb_timer_tablestore::store::SessionContext for ClusterStatsSessionContext
 impl tidb_ttl_ttlworker::SysSessionContext for ClusterStatsSessionContext {
     fn ttl_session_context(&self) -> Arc<dyn TtlSessionContext> {
         let (killer, domain) = self
-            .with_session(|session| Ok((session.session.sql_killer(), Arc::clone(session.node.domain()))))
+            .with_session(|session| {
+                Ok((
+                    session.session.sql_killer(),
+                    Arc::clone(session.node.domain()),
+                ))
+            })
             .expect("a pooled system session is open");
         Arc::new(TtlClusterSessionContext {
             state: Arc::clone(&self.state),
@@ -124,8 +127,14 @@ impl tidb_ttl_ttlworker::InfoSchema for CatalogInfoSchema {
         self.0.schema_meta_version()
     }
 
-    fn list_ttl_tables(&self) -> Vec<(tidb_ast::CiString, Vec<tidb_model::GoShared<tidb_model::TableInfo>>)> {
-        self.0.list_tables_with_special_attribute(|table| table.ttl_info.is_some())
+    fn list_ttl_tables(
+        &self,
+    ) -> Vec<(
+        tidb_ast::CiString,
+        Vec<tidb_model::GoShared<tidb_model::TableInfo>>,
+    )> {
+        self.0
+            .list_tables_with_special_attribute(|table| table.ttl_info.is_some())
     }
 
     fn table_info_by_name(
@@ -134,7 +143,8 @@ impl tidb_ttl_ttlworker::InfoSchema for CatalogInfoSchema {
         table: &tidb_ast::CiString,
     ) -> Result<tidb_model::GoShared<tidb_model::TableInfo>, String> {
         self.0
-            .try_table_info_by_name(schema.original(), table.original()).map_err(|e| e.to_string())?
+            .try_table_info_by_name(schema.original(), table.original())
+            .map_err(|e| e.to_string())?
             .map(|(_, table)| table)
             .ok_or_else(|| {
                 // Go `infoschema.ErrTableNotExists.FastGenByArgs(schema, table)`.
@@ -163,7 +173,9 @@ impl tidb_ttl::session::SessionContext for TtlClusterSessionContext {
     }
 
     fn get_latest_info_schema(&self) -> InfoSchemaRef {
-        InfoSchemaRef(Arc::new(CatalogInfoSchema(self.domain.catalog.get_latest())))
+        InfoSchemaRef(Arc::new(CatalogInfoSchema(
+            self.domain.catalog.get_latest(),
+        )))
     }
 
     /// Go `SessionInfoSchema()`: the schema the session's statements run
@@ -238,24 +250,36 @@ impl SessionVars for TtlClusterSessionContext {
     }
 
     fn enable_async_commit(&self) -> bool {
-        read_system(&self.state, tidb_vardef::tidb_vars::TIDB_ENABLE_ASYNC_COMMIT)
-            .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
+        read_system(
+            &self.state,
+            tidb_vardef::tidb_vars::TIDB_ENABLE_ASYNC_COMMIT,
+        )
+        .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value))
     }
 
     fn isolation_read_engines_are_all(&self) -> bool {
-        read_system(&self.state, tidb_vardef::tidb_vars::TIDB_ISOLATION_READ_ENGINES).is_ok_and(|value| {
+        read_system(
+            &self.state,
+            tidb_vardef::tidb_vars::TIDB_ISOLATION_READ_ENGINES,
+        )
+        .is_ok_and(|value| {
             let engines: Vec<&str> = value.split(',').map(str::trim).collect();
-            ["tidb", "tikv", "tiflash"]
-                .iter()
-                .all(|engine| engines.iter().any(|candidate| candidate.eq_ignore_ascii_case(engine)))
+            ["tidb", "tikv", "tiflash"].iter().all(|engine| {
+                engines
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(engine))
+            })
         })
     }
 
     fn distsql_scan_concurrency(&self) -> i64 {
-        read_system(&self.state, tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY)
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(tidb_vardef::defaults::DEF_DIST_SQL_SCAN_CONCURRENCY)
+        read_system(
+            &self.state,
+            tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY,
+        )
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(tidb_vardef::defaults::DEF_DIST_SQL_SCAN_CONCURRENCY)
     }
 
     fn enable_paging(&self) -> bool {
@@ -268,6 +292,7 @@ impl SessionVars for TtlClusterSessionContext {
     }
 
     fn set_internal_sql_scan_user_table(&self, value: bool) {
-        self.internal_sql_scan_user_table.store(value, Ordering::SeqCst);
+        self.internal_sql_scan_user_table
+            .store(value, Ordering::SeqCst);
     }
 }

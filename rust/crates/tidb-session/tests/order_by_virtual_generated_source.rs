@@ -17,7 +17,10 @@ fn virtual_column_orders_and_filters() {
         .unwrap();
 
     // b values are 20, 4, 12 — the sort follows them.
-    assert_eq!(rows(&mut session, "select id from t order by b"), "Int(2);Int(3);Int(1)");
+    assert_eq!(
+        rows(&mut session, "select id from t order by b"),
+        "Int(2);Int(3);Int(1)"
+    );
     assert_eq!(
         rows(&mut session, "select id from t order by b desc"),
         "Int(1);Int(3);Int(2)"

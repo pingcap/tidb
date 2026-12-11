@@ -230,13 +230,13 @@ impl<'sql> Parser<'sql> {
                 AdminStmt::CancelImportJob(job_id),
             )))
         } else if self.is_kw("CREATE") && self.is_kw_at(1, "PROCEDURE") {
-            Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::CreateProcedure(
-                Box::new(self.parse_create_procedure()?),
-            ))))
+            Ok(Stmt::Admin(tidb_ast::NodeBox::new(
+                AdminStmt::CreateProcedure(Box::new(self.parse_create_procedure()?)),
+            )))
         } else if self.is_kw("DROP") && self.is_kw_at(1, "PROCEDURE") {
-            Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::DropProcedure(
-                Box::new(self.parse_drop_procedure()?),
-            ))))
+            Ok(Stmt::Admin(tidb_ast::NodeBox::new(
+                AdminStmt::DropProcedure(Box::new(self.parse_drop_procedure()?)),
+            )))
         } else if self.is_kw("LOCK") && (self.is_kw_at(1, "TABLE") || self.is_kw_at(1, "TABLES")) {
             Ok(Stmt::Ddl(tidb_ast::NodeBox::new(DdlStmt::LockTables(
                 Box::new(self.parse_lock_tables()?),
@@ -323,9 +323,9 @@ impl<'sql> Parser<'sql> {
             && self.is_kw_at(3, "LOCK")
         {
             // Go's `CleanupTableLockStmt` is a `DDLNode`.
-            Ok(Stmt::Ddl(tidb_ast::NodeBox::new(DdlStmt::CleanupTableLock(
-                Box::new(self.parse_admin_cleanup_table_lock()?),
-            ))))
+            Ok(Stmt::Ddl(tidb_ast::NodeBox::new(
+                DdlStmt::CleanupTableLock(Box::new(self.parse_admin_cleanup_table_lock()?)),
+            )))
         } else if self.is_kw("ADMIN") {
             Ok(Stmt::Admin(tidb_ast::NodeBox::new(
                 self.parse_admin_statement()?,
@@ -423,9 +423,9 @@ impl<'sql> Parser<'sql> {
                 Box::new(self.parse_alter_sequence()?),
             ))))
         } else if self.is_kw("ALTER") && self.is_kw_at(1, "INSTANCE") {
-            Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::AlterInstance(
-                Box::new(self.parse_alter_instance()?),
-            ))))
+            Ok(Stmt::Admin(tidb_ast::NodeBox::new(
+                AdminStmt::AlterInstance(Box::new(self.parse_alter_instance()?)),
+            )))
         } else if self.is_kw("ALTER") && self.is_kw_at(1, "RANGE") {
             Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::AlterRange(
                 Box::new(self.parse_alter_range()?),
@@ -573,7 +573,9 @@ impl<'sql> Parser<'sql> {
         } else if self.is_kw("SHOW") && self.is_kw_at(1, "CREATE") && self.is_kw_at(2, "USER") {
             let mut show = tidb_ast::ShowStmt::new(tidb_ast::ShowStmtType::CreateUser);
             show.user = Some(crate::user::parse_show_create_user(self)?);
-            Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Show(Box::new(show)))))
+            Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Show(
+                Box::new(show),
+            ))))
         } else if self.is_kw("SHOW") && self.ident_like_literal_is_at(1, "GRANTS") {
             Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Show(
                 Box::new(self.parse_show_grants()?),
@@ -583,9 +585,9 @@ impl<'sql> Parser<'sql> {
                 || ((self.is_kw_at(1, "GLOBAL") || self.is_kw_at(1, "SESSION"))
                     && self.token_literal_is_at(2, "BINDINGS")))
         {
-            Ok(Stmt::Admin(tidb_ast::NodeBox::new(
-                AdminStmt::Show(Box::new(self.parse_show_bindings()?)),
-            )))
+            Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Show(
+                Box::new(self.parse_show_bindings()?),
+            ))))
         } else if self.is_kw("SHOW")
             && (self.ident_like_literal_is_at(1, "BR")
                 || self.ident_like_literal_is_at(1, "BACKUP"))
@@ -641,11 +643,11 @@ impl<'sql> Parser<'sql> {
         } else if self.is_kw("START") && self.is_kw_at(1, "TRANSACTION") {
             self.advance(); // START
             self.advance(); // TRANSACTION
-                         // Mirrors Go's `parseBeginStmt` directly. `READ WRITE` and
-                         // `WITH CONSISTENT SNAPSHOT` are intentionally represented by
-                         // the all-default payload because Go restores both as a bare
-                         // `START TRANSACTION`; read-only/AS OF and causal consistency
-                         // are AST-visible and cannot be collapsed.
+                            // Mirrors Go's `parseBeginStmt` directly. `READ WRITE` and
+                            // `WITH CONSISTENT SNAPSHOT` are intentionally represented by
+                            // the all-default payload because Go restores both as a bare
+                            // `START TRANSACTION`; read-only/AS OF and causal consistency
+                            // are AST-visible and cannot be collapsed.
             let mut begin = BeginStmt::default();
             if self.is_kw("READ") {
                 self.advance();

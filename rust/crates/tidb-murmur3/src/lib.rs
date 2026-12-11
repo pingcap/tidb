@@ -87,9 +87,7 @@ mod tests {
     #[test]
     fn murmur3_tail_lengths_are_all_distinct() {
         let data = b"0123456789abcdef";
-        let hashes: Vec<u32> = (0..=data.len())
-            .map(|n| sum32(&data[..n]))
-            .collect();
+        let hashes: Vec<u32> = (0..=data.len()).map(|n| sum32(&data[..n])).collect();
         let mut sorted = hashes.clone();
         sorted.sort_unstable();
         sorted.dedup();

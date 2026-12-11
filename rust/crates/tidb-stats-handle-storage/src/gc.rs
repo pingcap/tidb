@@ -54,7 +54,11 @@ pub fn delete_table_stats_from_kv<C: StatsSessionContext + ?Sized>(
                 &[SqlArg::Unsigned(start_ts), SqlArg::Signed(stats_id)],
             )?;
         } else {
-            exec_rows(sctx, "delete from mysql.stats_histograms where table_id = %?", &id)?;
+            exec_rows(
+                sctx,
+                "delete from mysql.stats_histograms where table_id = %?",
+                &id,
+            )?;
         }
         for sql in [
             "delete from mysql.stats_buckets where table_id = %?",
@@ -102,9 +106,12 @@ pub fn gc_stats<C: StatsSessionContext + ?Sized>(
         return Ok(());
     }
 
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/storage/injectGCStatsLastTSOffset", |value| {
-        offset = u64::try_from(value.int()).unwrap_or(0);
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/statistics/handle/storage/injectGCStatsLastTSOffset",
+        |value| {
+            offset = u64::try_from(value.int()).unwrap_or(0);
+        },
+    );
     let gc_ver = now - offset;
     let last_gc = get_last_gc_timestamp(sctx)?;
     let (rows, _) = exec_rows(
@@ -181,7 +188,9 @@ fn gc_table_stats<C: StatsSessionContext + ?Sized>(
                 "remove stats in GC due to dropped table",
                 &[Field::new("tableID", Value::I64(physical_id))],
             );
-            return wrap_txn(sctx, |sctx| delete_table_stats_from_kv(sctx, &[physical_id], false));
+            return wrap_txn(sctx, |sctx| {
+                delete_table_stats_from_kv(sctx, &[physical_id], false)
+            });
         }
         // The table has already been deleted in stats and acknowledged to
         // all tidb, so its meta info goes now.
@@ -196,12 +205,20 @@ fn gc_table_stats<C: StatsSessionContext + ?Sized>(
     for row in rows {
         let (is_index, hist_id) = (datum_i64(row.first()), datum_i64(row.get(1)));
         let find = if is_index == 1 {
-            table.indices.iter_deref().any(|index| index.read().id == hist_id)
+            table
+                .indices
+                .iter_deref()
+                .any(|index| index.read().id == hist_id)
         } else {
-            table.columns.iter_deref().any(|column| column.read().id == hist_id)
+            table
+                .columns
+                .iter_deref()
+                .any(|column| column.read().id == hist_id)
         };
         if !find {
-            wrap_txn(sctx, |sctx| delete_hist_stats_from_kv(sctx, physical_id, hist_id, is_index))?;
+            wrap_txn(sctx, |sctx| {
+                delete_hist_stats_from_kv(sctx, physical_id, hist_id, is_index)
+            })?;
         }
     }
     Ok(())

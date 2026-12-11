@@ -69,7 +69,9 @@ pub(crate) fn tidb_decode_key(value: &Datum, ctx: &dyn crate::Columns) -> Result
     let input = value
         .sql_bytes()
         .map_err(|_| EvalError::IncorrectArguments("tidb_decode_key".to_owned()))?;
-    let is = tidb_expropt::InfoSchemaPropReader.get_latest_info_schema(ctx).map_err(opt_prop_error)?;
+    let is = tidb_expropt::InfoSchemaPropReader
+        .get_latest_info_schema(ctx)
+        .map_err(opt_prop_error)?;
     let Some(decode) = DECODE_KEY_FROM_STRING.get() else {
         return Ok(Datum::new_string_datum(input));
     };
@@ -93,7 +95,9 @@ pub(crate) fn opt_prop_error(error: tidb_expropt::ExprOptError) -> EvalError {
 /// `GetPrivilegeChecker(ctx)`, then `RequestVerification("", "", "",
 /// mysql.ProcessPriv)`.
 pub fn check_process_privilege(ctx: &dyn crate::Columns) -> Result<(), EvalError> {
-    let priv_checker = tidb_expropt::PrivilegeCheckerPropReader.get_privilege_checker(ctx).map_err(opt_prop_error)?;
+    let priv_checker = tidb_expropt::PrivilegeCheckerPropReader
+        .get_privilege_checker(ctx)
+        .map_err(opt_prop_error)?;
     if !priv_checker.request_verification("", "", "", tidb_mysql::ProcessPriv) {
         return Err(err_specific_access_denied());
     }
@@ -111,15 +115,32 @@ fn err_specific_access_denied_for(privilege: &str) -> EvalError {
 /// Go `builtinTiDBEncodeRecordKeySig.evalString` (`index` false) and
 /// `builtinTiDBEncodeIndexKeySig.evalString`: the lower-case hex of the
 /// record or index key the names and values give, NULL for a NULL name.
-pub(crate) fn tidb_encode_key(values: &[Datum], index: bool, ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
-    let is = tidb_expropt::InfoSchemaPropReader.get_latest_info_schema(ctx).map_err(opt_prop_error)?;
-    let encode = if index { &ENCODE_INDEX_KEY_FROM_ROW } else { &ENCODE_RECORD_KEY_FROM_ROW };
+pub(crate) fn tidb_encode_key(
+    values: &[Datum],
+    index: bool,
+    ctx: &dyn crate::Columns,
+) -> Result<Datum, EvalError> {
+    let is = tidb_expropt::InfoSchemaPropReader
+        .get_latest_info_schema(ctx)
+        .map_err(opt_prop_error)?;
+    let encode = if index {
+        &ENCODE_INDEX_KEY_FROM_ROW
+    } else {
+        &ENCODE_RECORD_KEY_FROM_ROW
+    };
     let Some(encode) = encode.get() else {
         return Err(EvalError::Raw(
-            if index { "EncodeIndexKeyFromRow is not initialized" } else { "EncodeRecordKeyFromRow is not initialized" }.to_owned(),
+            if index {
+                "EncodeIndexKeyFromRow is not initialized"
+            } else {
+                "EncodeRecordKeyFromRow is not initialized"
+            }
+            .to_owned(),
         ));
     };
-    let priv_checker = tidb_expropt::PrivilegeCheckerPropReader.get_privilege_checker(ctx).map_err(opt_prop_error)?;
+    let priv_checker = tidb_expropt::PrivilegeCheckerPropReader
+        .get_privilege_checker(ctx)
+        .map_err(opt_prop_error)?;
     let names = if index { 3 } else { 2 };
     let mut evaluated = Vec::with_capacity(names);
     for value in &values[..names] {
@@ -135,20 +156,30 @@ pub(crate) fn tidb_encode_key(values: &[Datum], index: bool, ctx: &dyn crate::Co
         values: &values[names..],
     };
     match encode(ctx, &*priv_checker, &*is, &args) {
-        Ok(key) => Ok(Datum::new_string_datum(key.iter().map(|byte| format!("{byte:02x}")).collect::<String>())),
+        Ok(key) => Ok(Datum::new_string_datum(
+            key.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+        )),
         Err(tidb_exprctx::EncodeKeyError::Eval(error)) => Err(error),
         // Go `ErrTableaccessDenied.FastGenByArgs("SELECT",
         // sv.User.AuthUsername, sv.User.AuthHostname, tblName)`.
         Err(tidb_exprctx::EncodeKeyError::SpecificAccessDenied) => {
-            let user = tidb_expropt::SessionVarsPropReader.get_session_vars(ctx).map_err(opt_prop_error)?.user();
-            let (user, host) =
-                user.as_deref().map_or(("", ""), |user| (user.auth_username.as_str(), user.auth_hostname.as_str()));
-            Err(EvalError::Conversion(tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
-                "SELECT".into(),
-                user.to_owned().into(),
-                host.to_owned().into(),
-                args.table.to_owned().into(),
-            ])))
+            let user = tidb_expropt::SessionVarsPropReader
+                .get_session_vars(ctx)
+                .map_err(opt_prop_error)?
+                .user();
+            let (user, host) = user.as_deref().map_or(("", ""), |user| {
+                (user.auth_username.as_str(), user.auth_hostname.as_str())
+            });
+            Err(EvalError::Conversion(
+                tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
+                    "SELECT".into(),
+                    user.to_owned().into(),
+                    host.to_owned().into(),
+                    args.table.to_owned().into(),
+                ]),
+            ))
         }
     }
 }
@@ -157,7 +188,9 @@ pub(crate) fn tidb_encode_key(values: &[Datum], index: bool, ctx: &dyn crate::Co
 /// hex-encoded key, and, for an index key, its temporary index key's when
 /// that holds anything, as a JSON array of `{"key", "mvcc"}`.
 pub(crate) fn tidb_mvcc_info(key: &Datum, ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
-    let priv_checker = tidb_expropt::PrivilegeCheckerPropReader.get_privilege_checker(ctx).map_err(opt_prop_error)?;
+    let priv_checker = tidb_expropt::PrivilegeCheckerPropReader
+        .get_privilege_checker(ctx)
+        .map_err(opt_prop_error)?;
     if !priv_checker.request_verification("", "", "", tidb_mysql::SuperPriv) {
         return Err(err_specific_access_denied_for("SUPER"));
     }
@@ -166,7 +199,9 @@ pub(crate) fn tidb_mvcc_info(key: &Datum, ctx: &dyn crate::Columns) -> Result<Da
     };
     let s = String::from_utf8_lossy(&s).into_owned();
     let mut encoded_key = tidb_goruntime::go_hex::decode_string(&s).map_err(EvalError::Raw)?;
-    let store = tidb_expropt::KvStorePropReader.get_kv_store(ctx).map_err(opt_prop_error)?;
+    let store = tidb_expropt::KvStorePropReader
+        .get_kv_store(ctx)
+        .map_err(opt_prop_error)?;
     let Some(h_store) = store.as_helper_storage() else {
         return Err(EvalError::Raw("storage is not a helper.Storage".to_owned()));
     };
@@ -176,28 +211,40 @@ pub(crate) fn tidb_mvcc_info(key: &Datum, ctx: &dyn crate::Columns) -> Result<Da
         h_store
             .mvcc_get_by_key(key)
             .map(|response| {
-                let has_info = response
-                    .info
-                    .as_ref()
-                    .is_some_and(|info| !info.writes.is_empty() || !info.values.is_empty() || info.lock.is_some());
+                let has_info = response.info.as_ref().is_some_and(|info| {
+                    !info.writes.is_empty() || !info.values.is_empty() || info.lock.is_some()
+                });
                 (tidb_kv::mvcc_json::marshal(&response), has_info)
             })
             .map_err(EvalError::Raw)
     };
     let (resp, _) = get_mvcc(&encoded_key)?;
     // Go `json.Marshal` of `[]*mvccInfoResult{{Key, Resp}}`.
-    let entry = |key: &str, resp: &str| format!("{{\"key\":{},\"mvcc\":{resp}}}", serde_json::Value::from(key));
+    let entry = |key: &str, resp: &str| {
+        format!(
+            "{{\"key\":{},\"mvcc\":{resp}}}",
+            serde_json::Value::from(key)
+        )
+    };
     let mut mvcc_info = vec![entry(&s, &resp)];
-    if tidb_tablecodec::table_key::is_index_key(&encoded_key) && !tidb_tablecodec::table_key::is_temp_index_key(&encoded_key) {
+    if tidb_tablecodec::table_key::is_index_key(&encoded_key)
+        && !tidb_tablecodec::table_key::is_temp_index_key(&encoded_key)
+    {
         tidb_tablecodec::index_key_to_temp_index_key(&mut encoded_key)
             .map_err(|error| EvalError::Raw(format!("{error:?}")))?;
-        let hex_str: String = encoded_key.iter().map(|byte| format!("{byte:02x}")).collect();
+        let hex_str: String = encoded_key
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         let (res, has_info) = get_mvcc(&encoded_key)?;
         if has_info {
             mvcc_info.push(entry(&hex_str, &res));
         }
     }
-    Ok(Datum::new_string_datum(format!("[{}]", mvcc_info.join(","))))
+    Ok(Datum::new_string_datum(format!(
+        "[{}]",
+        mvcc_info.join(",")
+    )))
 }
 
 /// Go `builtinTiDBDecodeSQLDigestsSig.evalString`: the JSON array of
@@ -244,13 +291,17 @@ pub(crate) fn tidb_decode_sql_digests(
     let mut retriever = crate::expr_util::SqlDigestTextRetriever::new();
     for item in &items {
         if let Some(digest) = item.as_str() {
-            retriever.sql_digests_map.insert(digest.to_owned(), String::new());
+            retriever
+                .sql_digests_map
+                .insert(digest.to_owned(), String::new());
         }
     }
     // Go bounds the query with a context timed out at `max_execution_time`
     // (20s at most), which it reads from `GetSessionVars`; the restricted
     // SQL executor takes no deadline here, so only the executor is read.
-    let exec = tidb_expropt::SqlExecutorPropReader.get_sql_executor(ctx).map_err(opt_prop_error)?;
+    let exec = tidb_expropt::SqlExecutorPropReader
+        .get_sql_executor(ctx)
+        .map_err(opt_prop_error)?;
     if let Err(error) = retriever.retrieve_global(exec.as_ref()) {
         // Go `errUnknown.FastGen(...)` (1105), the builtin answering NULL.
         ctx.append_warning(
@@ -601,7 +652,9 @@ pub(crate) fn is_uuid_bytes(value: &[u8]) -> bool {
     // The parser requires ASCII in every accepted spelling, except for the
     // two ignored bytes around its 38-byte form. Go checks those for space.
     if value.len() == 38
-        && [value[0], value[37]].into_iter().any(|byte| matches!(byte, b' ' | b'\t'..=b'\r'))
+        && [value[0], value[37]]
+            .into_iter()
+            .any(|byte| matches!(byte, b' ' | b'\t'..=b'\r'))
     {
         return false;
     }
@@ -623,7 +676,9 @@ fn uuid_body_is_hex(body: &[u8]) -> bool {
 #[inline]
 fn uuid_hex<const N: usize>(bytes: &[u8; N]) -> bool {
     // A fixed-size reduction lets the compiler check the bytes in parallel.
-    bytes.iter().fold(true, |valid, byte| valid & byte.is_ascii_hexdigit())
+    bytes
+        .iter()
+        .fold(true, |valid, byte| valid & byte.is_ascii_hexdigit())
 }
 
 /// `UUID_VERSION(value)`, ported from `builtinUUIDVersionSig.evalInt` in
@@ -648,9 +703,11 @@ pub(crate) fn uuid_timestamp(value: &Datum) -> Result<Datum, EvalError> {
     let Some(value) = uuid_input(value)? else {
         return Ok(Datum::Null);
     };
-    Ok(uuid_timestamp_micros(&value)?.map_or(Datum::Null, |micros| {
-        Datum::Decimal(Decimal::from_scaled_i128(i128::from(micros), 6))
-    }))
+    Ok(
+        uuid_timestamp_micros(&value)?.map_or(Datum::Null, |micros| {
+            Datum::Decimal(Decimal::from_scaled_i128(i128::from(micros), 6))
+        }),
+    )
 }
 
 pub(crate) fn uuid_timestamp_micros(value: &[u8]) -> Result<Option<i64>, EvalError> {
@@ -687,13 +744,13 @@ fn uuid_input(value: &Datum) -> Result<Option<Cow<'_, [u8]>>, EvalError> {
 }
 
 fn valid_uuid_body<'a>(value: &'a [u8], function: &'static str) -> Result<&'a [u8], EvalError> {
-    uuid_body(value).filter(|body| uuid_body_is_hex(body)).ok_or_else(|| {
-        EvalError::WrongValueForType {
+    uuid_body(value)
+        .filter(|body| uuid_body_is_hex(body))
+        .ok_or_else(|| EvalError::WrongValueForType {
             value_class: "string",
             value: String::from_utf8_lossy(value).into_owned(),
             function,
-        }
-    })
+        })
 }
 
 fn uuid_version_nibble(body: &[u8]) -> u8 {
@@ -798,8 +855,8 @@ mod tests {
     fn eval_builtin_func(name: &str, vals: &[Datum]) -> Option<Result<Datum, crate::EvalError>> {
         crate::tests::eval_builtin_func(name, vals, &crate::NoColumns)
     }
+    use tidb_charset::Collation;
     use tidb_datatype::{BinaryLiteral, MysqlEnum, MysqlSet};
-use tidb_charset::Collation;
 
     #[derive(Default)]
     struct WarningContext(RefCell<Vec<(u16, String)>>);
@@ -884,9 +941,15 @@ use tidb_charset::Collation;
         assert!(eval_builtin_func("ANY_VALUE", &[]).is_none());
         assert!(eval_builtin_func("ANY_VALUE", &[Datum::Int(1), Datum::Int(2)]).is_none());
         assert!(eval_builtin_func("NAME_CONST", &[]).is_none());
-        assert!(eval_builtin_func("NAME_CONST", &[Datum::new_string_datum("name".to_string())]).is_none());
+        assert!(
+            eval_builtin_func("NAME_CONST", &[Datum::new_string_datum("name".to_string())])
+                .is_none()
+        );
         assert!(eval_builtin_func("NAME_CONST", &[Datum::Int(1)]).is_none());
-        assert!(eval_builtin_func("NAME_CONST", &[Datum::Int(1), Datum::Int(2), Datum::Int(3)]).is_none());
+        assert!(
+            eval_builtin_func("NAME_CONST", &[Datum::Int(1), Datum::Int(2), Datum::Int(3)])
+                .is_none()
+        );
     }
 
     /// Exact scalar vectors from `TestNameConst` in
@@ -906,14 +969,23 @@ use tidb_charset::Collation;
         let cases = [
             (Datum::new_string_datum("test_int"), Datum::Int(3)),
             (Datum::new_string_datum("test_uint"), Datum::UInt(u64::MAX)),
-            (Datum::new_string_datum("test_float"), Datum::Real(source_float)),
-            (Datum::new_string_datum("test_string"), Datum::new_string_datum("TiDB")),
+            (
+                Datum::new_string_datum("test_float"),
+                Datum::Real(source_float),
+            ),
+            (
+                Datum::new_string_datum("test_string"),
+                Datum::new_string_datum("TiDB"),
+            ),
             (
                 Datum::new_string_datum("test_binary"),
                 Datum::new_bytes_datum(vec![0, 0xff, 0x80]),
             ),
             (Datum::new_string_datum("test_null"), Datum::Null),
-            (Datum::new_string_datum("test_decimal"), Datum::Decimal(decimal)),
+            (
+                Datum::new_string_datum("test_decimal"),
+                Datum::Decimal(decimal),
+            ),
             // A NULL label is accepted by Go's ETString conversion; it does
             // not alter the value returned by NAME_CONST.
             (Datum::Null, Datum::Int(-7)),
@@ -958,11 +1030,12 @@ use tidb_charset::Collation;
                 .expect("NULL must evaluate"),
             Datum::Null
         );
-        assert!(
-            eval_builtin_func("UUID_VERSION", &[Datum::new_string_datum("abc".to_string())])
-                .expect("UUID_VERSION must dispatch")
-                .is_err()
-        );
+        assert!(eval_builtin_func(
+            "UUID_VERSION",
+            &[Datum::new_string_datum("abc".to_string())]
+        )
+        .expect("UUID_VERSION must dispatch")
+        .is_err());
     }
 
     /// Exact vectors from `TestIsUUID` in
@@ -1053,13 +1126,18 @@ use tidb_charset::Collation;
 
     #[test]
     fn uuid_metadata_accepts_go_non_utf8_wrappers() {
-        let value = Datum::new_string_datum(b"\xff00000000-0000-7000-8000-000000000000\xfe".as_slice());
+        let value =
+            Datum::new_string_datum(b"\xff00000000-0000-7000-8000-000000000000\xfe".as_slice());
         assert_eq!(
-            eval_builtin_func("UUID_VERSION", std::slice::from_ref(&value)).unwrap().unwrap(),
+            eval_builtin_func("UUID_VERSION", std::slice::from_ref(&value))
+                .unwrap()
+                .unwrap(),
             Datum::Int(7)
         );
         assert_eq!(
-            eval_builtin_func("UUID_TIMESTAMP", &[value]).unwrap().unwrap(),
+            eval_builtin_func("UUID_TIMESTAMP", &[value])
+                .unwrap()
+                .unwrap(),
             Datum::Decimal(crate::Decimal::from_literal("0.000000"))
         );
     }
@@ -1082,9 +1160,12 @@ use tidb_charset::Collation;
                 crate::Decimal::from_literal(want)
             };
             assert_eq!(
-                eval_builtin_func("UUID_TIMESTAMP", &[Datum::new_string_datum(text.to_string())])
-                    .expect("UUID_TIMESTAMP must dispatch")
-                    .expect("timestamp UUID must evaluate"),
+                eval_builtin_func(
+                    "UUID_TIMESTAMP",
+                    &[Datum::new_string_datum(text.to_string())]
+                )
+                .expect("UUID_TIMESTAMP must dispatch")
+                .expect("timestamp UUID must evaluate"),
                 Datum::Decimal(expected),
                 "UUID_TIMESTAMP({text:?})"
             );
@@ -1097,9 +1178,12 @@ use tidb_charset::Collation;
             "ffffffff-ffff-ffff-ffff-ffffffffffff",
         ] {
             assert_eq!(
-                eval_builtin_func("UUID_TIMESTAMP", &[Datum::new_string_datum(text.to_string())])
-                    .expect("UUID_TIMESTAMP must dispatch")
-                    .expect("valid non-timestamp UUID must evaluate"),
+                eval_builtin_func(
+                    "UUID_TIMESTAMP",
+                    &[Datum::new_string_datum(text.to_string())]
+                )
+                .expect("UUID_TIMESTAMP must dispatch")
+                .expect("valid non-timestamp UUID must evaluate"),
                 Datum::Null,
                 "UUID_TIMESTAMP({text:?})"
             );
@@ -1110,11 +1194,12 @@ use tidb_charset::Collation;
                 .expect("NULL must evaluate"),
             Datum::Null
         );
-        assert!(
-            eval_builtin_func("UUID_TIMESTAMP", &[Datum::new_string_datum("abc".to_string())])
-                .expect("UUID_TIMESTAMP must dispatch")
-                .is_err()
-        );
+        assert!(eval_builtin_func(
+            "UUID_TIMESTAMP",
+            &[Datum::new_string_datum("abc".to_string())]
+        )
+        .expect("UUID_TIMESTAMP must dispatch")
+        .is_err());
     }
 
     /// Exact success/NULL/error vectors from `TestUUIDToBin` and
@@ -1160,9 +1245,12 @@ use tidb_charset::Collation;
             Datum::Bytes(swapped.clone())
         );
         assert_eq!(
-            eval_builtin_func("UUID_TO_BIN", &[Datum::new_string_datum(canonical), Datum::Null],)
-                .expect("UUID_TO_BIN must dispatch")
-                .expect("NULL swap flag defaults to zero"),
+            eval_builtin_func(
+                "UUID_TO_BIN",
+                &[Datum::new_string_datum(canonical), Datum::Null],
+            )
+            .expect("UUID_TO_BIN must dispatch")
+            .expect("NULL swap flag defaults to zero"),
             Datum::Bytes(normal.clone())
         );
         // Go records a truncation warning for the textual flag "a" but its
@@ -1171,7 +1259,10 @@ use tidb_charset::Collation;
         assert_eq!(
             eval_builtin_func(
                 "UUID_TO_BIN",
-                &[Datum::new_string_datum(canonical), Datum::new_string_datum("a")],
+                &[
+                    Datum::new_string_datum(canonical),
+                    Datum::new_string_datum("a")
+                ],
             )
             .expect("UUID_TO_BIN must dispatch")
             .expect("textual flag coercion must evaluate"),
@@ -1405,10 +1496,17 @@ use tidb_charset::Collation;
 
     /// A region store over canned MVCC records, keyed by encoded key.
     #[derive(Debug, Default)]
-    struct MvccRegions(std::collections::HashMap<Vec<u8>, tikv_client::proto::kvrpcpb::MvccGetByKeyResponse>);
+    struct MvccRegions(
+        std::collections::HashMap<Vec<u8>, tikv_client::proto::kvrpcpb::MvccGetByKeyResponse>,
+    );
 
     impl tidb_kv::region_map::RegionStore for MvccRegions {
-        fn split_regions(&self, _: Vec<Vec<u8>>, _: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
+        fn split_regions(
+            &self,
+            _: Vec<Vec<u8>>,
+            _: bool,
+            _: Option<i64>,
+        ) -> (Vec<u64>, Option<String>) {
             unreachable!()
         }
 
@@ -1420,11 +1518,18 @@ use tidb_charset::Collation;
             unreachable!()
         }
 
-        fn load_regions_in_key_range(&self, _: &[u8], _: &[u8]) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
+        fn load_regions_in_key_range(
+            &self,
+            _: &[u8],
+            _: &[u8],
+        ) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
             unreachable!()
         }
 
-        fn mvcc_get_by_key(&self, key: &[u8]) -> Result<tikv_client::proto::kvrpcpb::MvccGetByKeyResponse, String> {
+        fn mvcc_get_by_key(
+            &self,
+            key: &[u8],
+        ) -> Result<tikv_client::proto::kvrpcpb::MvccGetByKeyResponse, String> {
             Ok(self.0.get(key).cloned().unwrap_or_default())
         }
     }
@@ -1434,7 +1539,9 @@ use tidb_charset::Collation;
 
     impl tidb_expropt::KvStorage for MvccStore {
         fn as_helper_storage(&self) -> Option<&dyn tidb_kv::region_map::RegionStore> {
-            self.0.as_ref().map(|regions| regions as &dyn tidb_kv::region_map::RegionStore)
+            self.0
+                .as_ref()
+                .map(|regions| regions as &dyn tidb_kv::region_map::RegionStore)
         }
     }
 
@@ -1442,7 +1549,13 @@ use tidb_charset::Collation;
     struct SuperChecker(bool);
 
     impl tidb_expropt::PrivilegeChecker for SuperChecker {
-        fn request_verification(&self, _: &str, _: &str, _: &str, _: tidb_mysql::PrivilegeType) -> bool {
+        fn request_verification(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: tidb_mysql::PrivilegeType,
+        ) -> bool {
             self.0
         }
 
@@ -1457,10 +1570,18 @@ use tidb_charset::Collation;
     impl MvccContext {
         fn new(super_privilege: bool, store: Option<MvccRegions>) -> Self {
             let mut props = tidb_expropt::OptionalEvalPropProviders::new();
-            let store: std::sync::Arc<dyn tidb_expropt::KvStorage> = std::sync::Arc::new(MvccStore(store));
-            props.add(std::sync::Arc::new(tidb_expropt::KvStorePropProvider::new(move || std::sync::Arc::clone(&store))));
-            let checker: std::sync::Arc<dyn tidb_expropt::PrivilegeChecker> = std::sync::Arc::new(SuperChecker(super_privilege));
-            props.add(std::sync::Arc::new(tidb_expropt::PrivilegeCheckerProvider::new(move || std::sync::Arc::clone(&checker))));
+            let store: std::sync::Arc<dyn tidb_expropt::KvStorage> =
+                std::sync::Arc::new(MvccStore(store));
+            props.add(std::sync::Arc::new(tidb_expropt::KvStorePropProvider::new(
+                move || std::sync::Arc::clone(&store),
+            )));
+            let checker: std::sync::Arc<dyn tidb_expropt::PrivilegeChecker> =
+                std::sync::Arc::new(SuperChecker(super_privilege));
+            props.add(std::sync::Arc::new(
+                tidb_expropt::PrivilegeCheckerProvider::new(move || {
+                    std::sync::Arc::clone(&checker)
+                }),
+            ));
             MvccContext(props)
         }
     }
@@ -1484,7 +1605,8 @@ use tidb_charset::Collation;
     #[test]
     fn tidb_decode_sql_digests_asks_process_through_the_privilege_checker() {
         let digests = Datum::new_string_datum("[]".to_owned());
-        let error = super::tidb_decode_sql_digests(&digests, None, &MvccContext::new(false, None)).unwrap_err();
+        let error = super::tidb_decode_sql_digests(&digests, None, &MvccContext::new(false, None))
+            .unwrap_err();
         assert!(format!("{error:?}").contains("PROCESS"), "{error:?}");
         let error = super::tidb_decode_sql_digests(&digests, None, &crate::NoColumns).unwrap_err();
         assert!(
@@ -1502,26 +1624,41 @@ use tidb_charset::Collation;
     /// SUPER is required, and the key is Go's `hex.DecodeString`.
     #[test]
     fn tidb_mvcc_info_answers_the_key_and_its_temp_index_key() {
-        let eval = |ctx: &MvccContext, key: &str| super::tidb_mvcc_info(&Datum::new_string_datum(key.to_owned()), ctx);
+        let eval = |ctx: &MvccContext, key: &str| {
+            super::tidb_mvcc_info(&Datum::new_string_datum(key.to_owned()), ctx)
+        };
         let text = |datum: Datum| match datum {
             Datum::String(s) => String::from_utf8(s.bytes().to_vec()).unwrap(),
             other => panic!("a string, not {other:?}"),
         };
-        let record_key = tidb_tablecodec::table_key::encode_row_key_with_handle(1, &tidb_tablecodec::table_key::RecordHandle::Int(1));
+        let record_key = tidb_tablecodec::table_key::encode_row_key_with_handle(
+            1,
+            &tidb_tablecodec::table_key::RecordHandle::Int(1),
+        );
         let mut index_key = tidb_tablecodec::table_key::encode_table_index_prefix(1, 2);
         index_key.extend_from_slice(b"\x03\x80\x00\x00\x00\x00\x00\x00\x01");
         let mut temp_key = index_key.clone();
         tidb_tablecodec::index_key_to_temp_index_key(&mut temp_key).unwrap();
         let response = tikv_client::proto::kvrpcpb::MvccGetByKeyResponse {
             info: Some(tikv_client::proto::kvrpcpb::MvccInfo {
-                writes: vec![tikv_client::proto::kvrpcpb::MvccWrite { start_ts: 1, commit_ts: 2, ..Default::default() }],
+                writes: vec![tikv_client::proto::kvrpcpb::MvccWrite {
+                    start_ts: 1,
+                    commit_ts: 2,
+                    ..Default::default()
+                }],
                 ..Default::default()
             }),
             ..Default::default()
         };
         let write = tidb_kv::mvcc_json::marshal(&response);
         assert!(write.contains("\"commit_ts\":2"), "{write}");
-        let mut regions = MvccRegions([(record_key.clone(), response.clone()), (index_key.clone(), response.clone())].into());
+        let mut regions = MvccRegions(
+            [
+                (record_key.clone(), response.clone()),
+                (index_key.clone(), response.clone()),
+            ]
+            .into(),
+        );
         let ctx = MvccContext::new(true, Some(MvccRegions(regions.0.clone())));
         assert_eq!(
             text(eval(&ctx, &hex(&record_key)).unwrap()),
@@ -1536,7 +1673,11 @@ use tidb_charset::Collation;
         let ctx = MvccContext::new(true, Some(regions));
         assert_eq!(
             text(eval(&ctx, &hex(&index_key)).unwrap()),
-            format!(r#"[{{"key":"{}","mvcc":{write}}},{{"key":"{}","mvcc":{write}}}]"#, hex(&index_key), hex(&temp_key))
+            format!(
+                r#"[{{"key":"{}","mvcc":{write}}},{{"key":"{}","mvcc":{write}}}]"#,
+                hex(&index_key),
+                hex(&temp_key)
+            )
         );
         assert!(matches!(
             eval(&ctx, "7g").unwrap_err(),
@@ -1547,9 +1688,18 @@ use tidb_charset::Collation;
         assert!(format!("{:?}", eval(&ctx, &hex(&record_key)).unwrap_err()).contains("SUPER"));
         // A store that is not a `helper.Storage`.
         let error = eval(&MvccContext::new(true, None), &hex(&record_key)).unwrap_err();
-        assert!(matches!(error, crate::EvalError::Raw(message) if message == "storage is not a helper.Storage"));
+        assert!(
+            matches!(error, crate::EvalError::Raw(message) if message == "storage is not a helper.Storage")
+        );
         // A context without the properties: Go's `getPropProvider` error.
-        let error = super::tidb_mvcc_info(&Datum::new_string_datum(hex(&record_key)), &crate::NoColumns).unwrap_err();
-        assert!(matches!(error, crate::EvalError::Raw(ref message) if message.contains("not exists in EvalContext")), "{error:?}");
+        let error = super::tidb_mvcc_info(
+            &Datum::new_string_datum(hex(&record_key)),
+            &crate::NoColumns,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, crate::EvalError::Raw(ref message) if message.contains("not exists in EvalContext")),
+            "{error:?}"
+        );
     }
 }

@@ -28,7 +28,10 @@ use super::unistore_cop::cop_backed_stack;
 
 /// The point reads (`Get` / `BatchGet` keys) the store receives while `run`
 /// runs.
-fn point_reads(stack: &crate::domain::unistore_node::UnistoreClusterStack, run: impl FnOnce()) -> usize {
+fn point_reads(
+    stack: &crate::domain::unistore_node::UnistoreClusterStack,
+    run: impl FnOnce(),
+) -> usize {
     use tikv_client::proto::kvrpcpb;
     let keys = Arc::new(Mutex::new(0));
     let counted = Arc::clone(&keys);
@@ -54,7 +57,10 @@ fn point_reads(stack: &crate::domain::unistore_node::UnistoreClusterStack, run: 
 /// when the query is done.
 fn handle_query(session: &mut crate::Session, query: &str) {
     let statements = session.split_statements(query, true).unwrap();
-    session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap();
+    session
+        .node_conn()
+        .prefetch_point_plan_keys(&statements, query)
+        .unwrap();
     for (index, statement) in statements.iter().enumerate() {
         session.set_point_plan_value(Some(index));
         rows(session, statement);
@@ -74,36 +80,60 @@ fn handle_query(session: &mut crate::Session, query: &str) {
 #[test]
 fn a_prefetched_point_write_takes_its_prefetched_plan_like_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(91)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(91))
+        .expect("session opens");
     rows(&mut session, "use test");
-    rows(&mut session, "create table t(id int primary key, v int, u varchar(10), unique key(u))");
+    rows(
+        &mut session,
+        "create table t(id int primary key, v int, u varchar(10), unique key(u))",
+    );
     rows(&mut session, "insert into t values (1,1,'a'),(2,2,'b')");
     rows(&mut session, "set sql_mode=''");
     let warnings = |session: &mut crate::Session| text(session, "show warnings");
 
     rows(&mut session, "begin pessimistic");
-    handle_query(&mut session, "update t set v=v+1 where id=2; update t set v=v+1 where id='1x'");
+    handle_query(
+        &mut session,
+        "update t set v=v+1 where id=2; update t set v=v+1 where id='1x'",
+    );
     assert!(warnings(&mut session).is_empty());
     rows(&mut session, "commit");
 
     rows(&mut session, "begin optimistic");
-    handle_query(&mut session, "update t set v=v+1 where id=2; delete from t where id='2x'");
+    handle_query(
+        &mut session,
+        "update t set v=v+1 where id=2; delete from t where id='2x'",
+    );
     assert!(warnings(&mut session).is_empty());
     rows(&mut session, "rollback");
 
-    handle_query(&mut session, "update t set v=v+1 where id=2; update t set v=v+1 where id='1x'");
+    handle_query(
+        &mut session,
+        "update t set v=v+1 where id=2; update t set v=v+1 where id='1x'",
+    );
     assert_eq!(
         warnings(&mut session),
         ["Warning 1292 Truncated incorrect DOUBLE value: '1x'"; 2]
     );
-    assert_eq!(text(&mut session, "select * from t order by id"), ["1 3 a", "2 4 b"]);
+    assert_eq!(
+        text(&mut session, "select * from t order by id"),
+        ["1 3 a", "2 4 b"]
+    );
 
     // A point SELECT takes its prefetched plan too (captured likewise).
     rows(&mut session, "begin pessimistic");
-    handle_query(&mut session, "select v from t where id=2; select v from t where id='1x'");
+    handle_query(
+        &mut session,
+        "select v from t where id=2; select v from t where id='1x'",
+    );
     assert!(warnings(&mut session).is_empty());
     rows(&mut session, "commit");
-    handle_query(&mut session, "select v from t where id=2; select v from t where id='1x'");
+    handle_query(
+        &mut session,
+        "select v from t where id=2; select v from t where id='1x'",
+    );
     assert_eq!(
         warnings(&mut session),
         ["Warning 1292 Truncated incorrect DOUBLE value: '1x'"; 2]
@@ -113,35 +143,72 @@ fn a_prefetched_point_write_takes_its_prefetched_plan_like_go() {
 fn text(session: &mut crate::Session, sql: &str) -> Vec<String> {
     rows(session, sql)
         .into_iter()
-        .map(|row| row.iter().map(crate::user_table::datum_text).collect::<Vec<_>>().join(" "))
+        .map(|row| {
+            row.iter()
+                .map(crate::user_table::datum_text)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
         .collect()
 }
 
 #[test]
 fn a_multi_statement_query_prefetches_its_point_writes_like_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(91)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(91))
+        .expect("session opens");
     rows(&mut session, "use test");
-    rows(&mut session, "set @@tidb_enable_clustered_index = 'INT_ONLY'");
-    rows(&mut session, "create table prefetch (a int, b int, c int, primary key (a, b))");
-    rows(&mut session, "insert prefetch values (1, 1, 1), (2, 2, 2), (3, 3, 3)");
+    rows(
+        &mut session,
+        "set @@tidb_enable_clustered_index = 'INT_ONLY'",
+    );
+    rows(
+        &mut session,
+        "create table prefetch (a int, b int, c int, primary key (a, b))",
+    );
+    rows(
+        &mut session,
+        "insert prefetch values (1, 1, 1), (2, 2, 2), (3, 3, 3)",
+    );
     let query = "update prefetch set c = c + 1 where a = 1 and b = 1;\
                  update prefetch set c = c + 1 where a = 2 and b = 2;\
                  update prefetch set c = c + 1 where a = 3 and b = 3;";
 
     // Outside a transaction Go prefetches nothing.
     let statements = session.split_statements(query, true).unwrap();
-    assert_eq!(point_reads(&stack, || session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap()), 0);
+    assert_eq!(
+        point_reads(&stack, || session
+            .node_conn()
+            .prefetch_point_plan_keys(&statements, query)
+            .unwrap()),
+        0
+    );
 
     rows(&mut session, "begin optimistic");
-    rows(&mut session, "update prefetch set c = c + 1 where a = 2 and b = 2");
+    rows(
+        &mut session,
+        "update prefetch set c = c + 1 where a = 2 and b = 2",
+    );
     // A `use` statement anywhere in the query stops the prefetch.
     let with_use = format!("use test;{query}");
     let used = session.split_statements(&with_use, true).unwrap();
-    assert_eq!(point_reads(&stack, || session.node_conn().prefetch_point_plan_keys(&used, &with_use).unwrap()), 0);
+    assert_eq!(
+        point_reads(&stack, || session
+            .node_conn()
+            .prefetch_point_plan_keys(&used, &with_use)
+            .unwrap()),
+        0
+    );
     let statements = session.split_statements(query, true).unwrap();
     // The prefetch reads the unique index keys, then the rows they name.
-    let prefetched = point_reads(&stack, || session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap());
+    let prefetched = point_reads(&stack, || {
+        session
+            .node_conn()
+            .prefetch_point_plan_keys(&statements, query)
+            .unwrap()
+    });
     assert!(prefetched > 0);
     // The statements read nothing more from the store.
     assert_eq!(
@@ -153,7 +220,10 @@ fn a_multi_statement_query_prefetches_its_point_writes_like_go() {
         0
     );
     rows(&mut session, "commit");
-    assert_eq!(text(&mut session, "select * from prefetch"), ["1 1 2", "2 2 4", "3 3 4"]);
+    assert_eq!(
+        text(&mut session, "select * from prefetch"),
+        ["1 1 2", "2 2 4", "3 3 4"]
+    );
 
     // Without the prefetch each point write reads its own keys.
     rows(&mut session, "begin optimistic");
@@ -169,21 +239,42 @@ fn a_multi_statement_query_prefetches_its_point_writes_like_go() {
     // Pessimistic: the prefetch locks the keys, and the query's result is
     // Go's.
     rows(&mut session, "begin pessimistic");
-    rows(&mut session, "update prefetch set c = c + 1 where a = 2 and b = 2");
+    rows(
+        &mut session,
+        "update prefetch set c = c + 1 where a = 2 and b = 2",
+    );
     handle_query(&mut session, query);
     rows(&mut session, "commit");
-    assert_eq!(text(&mut session, "select * from prefetch"), ["1 1 3", "2 2 6", "3 3 5"]);
+    assert_eq!(
+        text(&mut session, "select * from prefetch"),
+        ["1 1 3", "2 2 6", "3 3 5"]
+    );
 }
 
 #[test]
 fn a_multi_statement_query_prefetches_batch_and_partitioned_deletes_like_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(92)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(92))
+        .expect("session opens");
     rows(&mut session, "use test");
-    rows(&mut session, "create table prefetch (a int primary key, b int)");
-    rows(&mut session, "insert prefetch values (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)");
-    rows(&mut session, "create table prefetch_p (a int primary key, b int) partition by hash(a) partitions 4");
-    rows(&mut session, "insert prefetch_p values (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)");
+    rows(
+        &mut session,
+        "create table prefetch (a int primary key, b int)",
+    );
+    rows(
+        &mut session,
+        "insert prefetch values (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)",
+    );
+    rows(
+        &mut session,
+        "create table prefetch_p (a int primary key, b int) partition by hash(a) partitions 4",
+    );
+    rows(
+        &mut session,
+        "insert prefetch_p values (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)",
+    );
     for (table, query) in [
         ("prefetch", "delete from prefetch where a in (2,3);delete from prefetch where a in (4,5);"),
         (
@@ -213,7 +304,10 @@ fn a_multi_statement_query_prefetches_batch_and_partitioned_deletes_like_go() {
 /// rows as text.
 fn query_text(session: &mut crate::Session, query: &str) -> Vec<Vec<String>> {
     let statements = session.split_statements(query, true).unwrap();
-    session.node_conn().prefetch_point_plan_keys(&statements, query).unwrap();
+    session
+        .node_conn()
+        .prefetch_point_plan_keys(&statements, query)
+        .unwrap();
     let mut answers = Vec::new();
     for (index, statement) in statements.iter().enumerate() {
         session.set_point_plan_value(Some(index));
@@ -229,28 +323,52 @@ fn query_text(session: &mut crate::Session, query: &str) -> Vec<Vec<String>> {
 #[test]
 fn non_prepared_plan_cache_multi_statements() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(91)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(91))
+        .expect("session opens");
     rows(&mut session, "use test");
     rows(&mut session, "CREATE TABLE test (id INT, value INT)");
     rows(&mut session, "INSERT INTO test VALUES (1, 5)");
     rows(&mut session, "SET tidb_enable_non_prepared_plan_cache = ON");
 
     // Non-prepared plan cache works for standalone statements.
-    assert_eq!(query_text(&mut session, "SELECT value FROM test WHERE value < 6"), [["5"]]);
-    assert_eq!(query_text(&mut session, "SELECT value FROM test WHERE value < 7"), [["5"]]);
-    assert_eq!(query_text(&mut session, "SELECT @@last_plan_from_cache"), [["1"]]);
+    assert_eq!(
+        query_text(&mut session, "SELECT value FROM test WHERE value < 6"),
+        [["5"]]
+    );
+    assert_eq!(
+        query_text(&mut session, "SELECT value FROM test WHERE value < 7"),
+        [["5"]]
+    );
+    assert_eq!(
+        query_text(&mut session, "SELECT @@last_plan_from_cache"),
+        [["1"]]
+    );
 
     // The same cacheable statement shape can use the non-prepared plan cache
     // when it is sent as part of one multi-statement request.
     assert_eq!(
-        query_text(&mut session, "SELECT value FROM test WHERE value < 8; SELECT value FROM test WHERE value < 9"),
+        query_text(
+            &mut session,
+            "SELECT value FROM test WHERE value < 8; SELECT value FROM test WHERE value < 9"
+        ),
         [["5", "5"]]
     );
-    assert_eq!(query_text(&mut session, "SELECT @@last_plan_from_cache"), [["1"]]);
+    assert_eq!(
+        query_text(&mut session, "SELECT @@last_plan_from_cache"),
+        [["1"]]
+    );
 
     // The multi-statement flag must not leak to the next request.
-    assert_eq!(query_text(&mut session, "SELECT value FROM test WHERE value < 10"), [["5"]]);
-    assert_eq!(query_text(&mut session, "SELECT @@last_plan_from_cache"), [["1"]]);
+    assert_eq!(
+        query_text(&mut session, "SELECT value FROM test WHERE value < 10"),
+        [["5"]]
+    );
+    assert_eq!(
+        query_text(&mut session, "SELECT @@last_plan_from_cache"),
+        [["1"]]
+    );
 }
 
 /// Go `TestNonPreparedPlanCacheMultiStatementsPointGet` (Go 9abd970a126): a
@@ -260,20 +378,35 @@ fn non_prepared_plan_cache_multi_statements() {
 #[test]
 fn non_prepared_plan_cache_multi_statements_point_get() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(91)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(91))
+        .expect("session opens");
     rows(&mut session, "use test");
-    rows(&mut session, "CREATE TABLE test (id INT PRIMARY KEY, value INT)");
+    rows(
+        &mut session,
+        "CREATE TABLE test (id INT PRIMARY KEY, value INT)",
+    );
     rows(&mut session, "INSERT INTO test VALUES (1, 10), (2, 20)");
     rows(&mut session, "SET tidb_enable_non_prepared_plan_cache = ON");
     rows(&mut session, "BEGIN OPTIMISTIC");
 
     // Activate the transaction so the following multi-statement request
     // prebuilds a PointGet plan for each statement.
-    assert_eq!(query_text(&mut session, "SELECT COUNT(*) FROM test"), [["2"]]);
     assert_eq!(
-        query_text(&mut session, "SELECT value FROM test WHERE id = 1; SELECT value FROM test WHERE id = 2"),
+        query_text(&mut session, "SELECT COUNT(*) FROM test"),
+        [["2"]]
+    );
+    assert_eq!(
+        query_text(
+            &mut session,
+            "SELECT value FROM test WHERE id = 1; SELECT value FROM test WHERE id = 2"
+        ),
         [["10", "20"]]
     );
-    assert_eq!(query_text(&mut session, "SELECT @@last_plan_from_cache"), [["0"]]);
+    assert_eq!(
+        query_text(&mut session, "SELECT @@last_plan_from_cache"),
+        [["0"]]
+    );
     rows(&mut session, "ROLLBACK");
 }

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `streamhelper/advancer_cliext.go`: the task events the advancer
 //! follows, from etcd watches over the task and pause keys, and the global
 //! checkpoint it reads and writes.
@@ -83,7 +82,13 @@ impl std::fmt::Display for TaskEvent {
 
 /// Go `errorEvent`.
 fn error_event(err: errors::Error) -> TaskEvent {
-    TaskEvent { type_: EventType::Err, name: String::new(), info: None, ranges: Vec::new(), err: Some(err) }
+    TaskEvent {
+        type_: EventType::Err,
+        name: String::new(),
+        info: None,
+        ranges: Vec::new(),
+        err: Some(err),
+    }
 }
 
 /// Go `StreamMeta`.
@@ -97,7 +102,12 @@ pub trait StreamMeta: Send + Sync {
     ///
     /// # Errors
     /// The write error.
-    fn upload_v3_global_checkpoint_for_task(&self, ctx: &Context, task_name: &str, checkpoint: u64) -> Result<()>;
+    fn upload_v3_global_checkpoint_for_task(
+        &self,
+        ctx: &Context,
+        task_name: &str,
+        checkpoint: u64,
+    ) -> Result<()>;
     /// Go `GetGlobalCheckpointForTask`.
     ///
     /// # Errors
@@ -117,8 +127,11 @@ pub trait StreamMeta: Send + Sync {
 
 /// Go `metadataRequestTimeouts`: one request's attempts, each under its
 /// own deadline.
-const METADATA_REQUEST_TIMEOUTS: [Duration; 3] =
-    [Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(15)];
+const METADATA_REQUEST_TIMEOUTS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(15),
+];
 
 /// Go `runMetadataRequestWithRetry`: each attempt runs under the next of
 /// [`METADATA_REQUEST_TIMEOUTS`], and a failed one is retried only when it
@@ -137,12 +150,23 @@ fn run_metadata_request_with_retry<T>(
         };
         let retryable = attempt + 1 < METADATA_REQUEST_TIMEOUTS.len()
             && ctx.err().is_none()
-            && errors::cause(err.as_ref()).downcast_ref::<RetryableMetaError>().is_some();
-        let mut log_fields = vec![Field::new("category", Value::Str("log backup advancer".into()))];
+            && errors::cause(err.as_ref())
+                .downcast_ref::<RetryableMetaError>()
+                .is_some();
+        let mut log_fields = vec![Field::new(
+            "category",
+            Value::Str("log backup advancer".into()),
+        )];
         log_fields.extend_from_slice(fields);
         log_fields.push(Field::new("attempt", Value::U64(attempt as u64 + 1)));
-        log_fields.push(Field::new("max-attempts", Value::U64(METADATA_REQUEST_TIMEOUTS.len() as u64)));
-        log_fields.push(Field::new("timeout", Value::Duration(timeout.as_nanos() as i64)));
+        log_fields.push(Field::new(
+            "max-attempts",
+            Value::U64(METADATA_REQUEST_TIMEOUTS.len() as u64),
+        ));
+        log_fields.push(Field::new(
+            "timeout",
+            Value::Duration(timeout.as_nanos() as i64),
+        ));
         log_fields.push(Field::new("retry", Value::Bool(retryable)));
         log_fields.push(Field::new("error", Value::Str(err.to_string())));
         tidb_log::warn(warn_message, &log_fields);
@@ -192,7 +216,10 @@ impl AdvancerExt {
         } else if let Some(n) = key.strip_prefix(&pause_prefix) {
             (pause_prefix.as_str(), n.to_owned())
         } else {
-            return Err(errors::annotatef(&ERR_INVALID_ARGUMENT, format!("the path isn't a task/pause path ({key})")));
+            return Err(errors::annotatef(
+                &ERR_INVALID_ARGUMENT,
+                format!("the path isn't a task/pause path ({key})"),
+            ));
         };
         let is_task = prefix == task_prefix;
         let type_ = match (event.deleted, is_task) {
@@ -201,10 +228,17 @@ impl AdvancerExt {
             (false, false) => EventType::Pause,
             (true, false) => EventType::Resume,
         };
-        let mut te = TaskEvent { type_, name, info: None, ranges: Vec::new(), err: None };
+        let mut te = TaskEvent {
+            type_,
+            name,
+            info: None,
+            ranges: Vec::new(),
+            err: None,
+        };
         // Go decodes the task of a delete event too (its value is empty).
         if is_task {
-            let info = StreamBackupTaskInfo::decode(event.value.as_slice()).map_err(|e| errors::errorf(e.to_string()))?;
+            let info = StreamBackupTaskInfo::decode(event.value.as_slice())
+                .map_err(|e| errors::errorf(e.to_string()))?;
             te.ranges = self.meta.task_by_info(info.clone()).ranges()?;
             te.info = Some(info);
         }
@@ -237,9 +271,16 @@ impl AdvancerExt {
     /// Go `startListen`: the task and pause watches from `rev`, until `ctx`
     /// is done or a watch fails; the failure (or `ctx`'s error) is the last
     /// event.
-    fn start_listen(&self, ctx: &Context, rev: i64, ch: crossbeam_channel::Sender<TaskEvent>) -> Result<()> {
+    fn start_listen(
+        &self,
+        ctx: &Context,
+        rev: i64,
+        ch: crossbeam_channel::Sender<TaskEvent>,
+    ) -> Result<()> {
         let stopped = Arc::new(AtomicBool::new(false));
-        let handler = |ext: Self, ch: crossbeam_channel::Sender<TaskEvent>, stopped: Arc<AtomicBool>| {
+        let handler = |ext: Self,
+                       ch: crossbeam_channel::Sender<TaskEvent>,
+                       stopped: Arc<AtomicBool>| {
             move |resp: &tidb_pd_client::WatchResponse| {
                 if stopped.load(Ordering::SeqCst) {
                     return;
@@ -264,7 +305,9 @@ impl AdvancerExt {
                 }
             }
         };
-        let cancelled = |ctx: Context, stopped: Arc<AtomicBool>| move || ctx.err().is_some() || stopped.load(Ordering::SeqCst);
+        let cancelled = |ctx: Context, stopped: Arc<AtomicBool>| {
+            move || ctx.err().is_some() || stopped.load(Ordering::SeqCst)
+        };
         let task_watch = self.meta.client.watch_prefix(
             prefix_of_task().as_bytes(),
             rev,
@@ -286,7 +329,9 @@ impl AdvancerExt {
                 let _ = ctx.done().recv();
                 stopped.store(true, Ordering::SeqCst);
                 drop((task_watch, pause_watch));
-                let err = ctx.err().map_or_else(|| errors::errorf("EOF"), |e| Arc::new(e) as errors::Error);
+                let err = ctx
+                    .err()
+                    .map_or_else(|| errors::errorf("EOF"), |e| Arc::new(e) as errors::Error);
                 let _ = ch.send(error_event(err));
             })
             .map_err(|e| errors::errorf(e.to_string()))?;
@@ -353,7 +398,12 @@ impl AdvancerExt {
     ///
     /// # Errors
     /// The read or write error.
-    pub fn upload_v3_global_checkpoint_for_task(&self, ctx: &Context, task_name: &str, checkpoint: u64) -> Result<()> {
+    pub fn upload_v3_global_checkpoint_for_task(
+        &self,
+        ctx: &Context,
+        task_name: &str,
+        checkpoint: u64,
+    ) -> Result<()> {
         let key = global_checkpoint_of(task_name);
         let old = self.get_global_checkpoint_for_task(ctx, task_name)?;
         if checkpoint < old {
@@ -383,7 +433,11 @@ impl AdvancerExt {
                 {
                     return Err(deadline_exceeded());
                 }
-                self.meta.client.put_with_timeout(key.as_bytes(), &checkpoint.to_be_bytes(), timeout)?;
+                self.meta.client.put_with_timeout(
+                    key.as_bytes(),
+                    &checkpoint.to_be_bytes(),
+                    timeout,
+                )?;
                 // The put landed, but its answer did not: the next attempt
                 // writes the same checkpoint again.
                 if tidb_failpoint::eval(
@@ -402,15 +456,26 @@ impl AdvancerExt {
     ///
     /// # Errors
     /// The delete error.
-    pub fn clear_v3_global_checkpoint_for_task(&self, _ctx: &Context, task_name: &str) -> Result<()> {
-        self.meta.client.delete(global_checkpoint_of(task_name).as_bytes())
+    pub fn clear_v3_global_checkpoint_for_task(
+        &self,
+        _ctx: &Context,
+        task_name: &str,
+    ) -> Result<()> {
+        self.meta
+            .client
+            .delete(global_checkpoint_of(task_name).as_bytes())
     }
 
     /// Go `MetaDataClient.PauseTask`.
     ///
     /// # Errors
     /// The write error.
-    pub fn pause_task(&self, _ctx: &Context, task_name: &str, opts: Vec<PauseTaskOption>) -> Result<()> {
+    pub fn pause_task(
+        &self,
+        _ctx: &Context,
+        task_name: &str,
+        opts: Vec<PauseTaskOption>,
+    ) -> Result<()> {
         self.meta.pause_task(task_name, opts)
     }
 }
@@ -456,18 +521,38 @@ mod tests {
 
         fn get_prefix(&self, prefix: &[u8]) -> Result<PrefixRead> {
             let kvs = self.kvs.lock().unwrap();
-            Ok((kvs.iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect(), 0))
+            Ok((
+                kvs.iter()
+                    .filter(|(k, _)| k.starts_with(prefix))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                0,
+            ))
         }
 
-        fn scan(&self, from: &[u8], to: &[u8], limit: usize) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
+        fn scan(
+            &self,
+            from: &[u8],
+            to: &[u8],
+            limit: usize,
+        ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool)> {
             let kvs = self.kvs.lock().unwrap();
-            let mut in_range = kvs.iter().filter(|(k, _)| k.as_slice() >= from && k.as_slice() < to);
-            let page = in_range.by_ref().take(limit).map(|(k, v)| (k.clone(), v.clone())).collect();
+            let mut in_range = kvs
+                .iter()
+                .filter(|(k, _)| k.as_slice() >= from && k.as_slice() < to);
+            let page = in_range
+                .by_ref()
+                .take(limit)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             Ok((page, in_range.next().is_some()))
         }
 
         fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-            self.kvs.lock().unwrap().insert(key.to_vec(), value.to_vec());
+            self.kvs
+                .lock()
+                .unwrap()
+                .insert(key.to_vec(), value.to_vec());
             Ok(())
         }
 
@@ -494,7 +579,12 @@ mod tests {
 
     fn ext() -> (AdvancerExt, Arc<MemMeta>) {
         let meta = Arc::new(MemMeta::default());
-        (AdvancerExt { meta: MetaDataClient::new(Arc::clone(&meta) as Arc<dyn MetaStore>) }, meta)
+        (
+            AdvancerExt {
+                meta: MetaDataClient::new(Arc::clone(&meta) as Arc<dyn MetaStore>),
+            },
+            meta,
+        )
     }
 
     /// Go `testGetGlobalCheckpointRetriesTimeout`.
@@ -502,12 +592,17 @@ mod tests {
     fn test_get_global_checkpoint_retries_timeout() {
         let (ext, _) = ext();
         let ctx = Context::background();
-        ext.upload_v3_global_checkpoint_for_task(&ctx, "checkpoint_get_retry", 200).unwrap();
+        ext.upload_v3_global_checkpoint_for_task(&ctx, "checkpoint_get_retry", 200)
+            .unwrap();
         let _fp = tidb_failpoint::enable_for_test(
             "github.com/pingcap/tidb/br/pkg/streamhelper/advancer_get_global_checkpoint_request_timeout",
             "2*return(true)",
         );
-        assert_eq!(ext.get_global_checkpoint_for_task(&ctx, "checkpoint_get_retry").unwrap(), 200);
+        assert_eq!(
+            ext.get_global_checkpoint_for_task(&ctx, "checkpoint_get_retry")
+                .unwrap(),
+            200
+        );
     }
 
     /// Go `testUploadGlobalCheckpointRetriesTimeout`.
@@ -519,8 +614,13 @@ mod tests {
             "github.com/pingcap/tidb/br/pkg/streamhelper/advancer_upload_global_checkpoint_request_timeout",
             "2*return(true)",
         );
-        ext.upload_v3_global_checkpoint_for_task(&ctx, "checkpoint_upload_retry", 300).unwrap();
-        assert_eq!(ext.get_global_checkpoint_for_task(&ctx, "checkpoint_upload_retry").unwrap(), 300);
+        ext.upload_v3_global_checkpoint_for_task(&ctx, "checkpoint_upload_retry", 300)
+            .unwrap();
+        assert_eq!(
+            ext.get_global_checkpoint_for_task(&ctx, "checkpoint_upload_retry")
+                .unwrap(),
+            300
+        );
     }
 
     /// Go `testUploadGlobalCheckpointRetriesCommitTimeout`: a put whose
@@ -536,10 +636,12 @@ mod tests {
                 "github.com/pingcap/tidb/br/pkg/streamhelper/advancer_upload_global_checkpoint_commit_timeout",
                 "1*return(true)",
             );
-            ext.upload_v3_global_checkpoint_for_task(&ctx, task, 400).unwrap();
+            ext.upload_v3_global_checkpoint_for_task(&ctx, task, 400)
+                .unwrap();
         }
         assert_eq!(ext.get_global_checkpoint_for_task(&ctx, task).unwrap(), 400);
-        ext.upload_v3_global_checkpoint_for_task(&ctx, task, 350).unwrap();
+        ext.upload_v3_global_checkpoint_for_task(&ctx, task, 350)
+            .unwrap();
         assert_eq!(ext.get_global_checkpoint_for_task(&ctx, task).unwrap(), 400);
     }
 
@@ -550,14 +652,26 @@ mod tests {
         let (ext, meta) = ext();
         let ctx = Context::background();
         *meta.fail_next.lock().unwrap() = 2;
-        assert_eq!(ext.get_global_checkpoint_for_task(&ctx, "deadlines").unwrap(), 0);
+        assert_eq!(
+            ext.get_global_checkpoint_for_task(&ctx, "deadlines")
+                .unwrap(),
+            0
+        );
         let secs = |s| Duration::from_secs(s);
-        assert_eq!(*meta.timeouts.lock().unwrap(), [secs(5), secs(10), secs(15)]);
+        assert_eq!(
+            *meta.timeouts.lock().unwrap(),
+            [secs(5), secs(10), secs(15)]
+        );
 
         meta.timeouts.lock().unwrap().clear();
         *meta.fail_next.lock().unwrap() = 3;
-        let err = ext.get_global_checkpoint_for_task(&ctx, "deadlines").unwrap_err();
-        assert!(err.to_string().contains("context deadline exceeded"), "{err}");
+        let err = ext
+            .get_global_checkpoint_for_task(&ctx, "deadlines")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("context deadline exceeded"),
+            "{err}"
+        );
         assert_eq!(meta.timeouts.lock().unwrap().len(), 3);
     }
 }

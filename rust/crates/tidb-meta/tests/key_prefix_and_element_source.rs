@@ -180,12 +180,20 @@ fn key_parse_failures_preserve_go_error_class_message_and_partial_value() {
 
 #[test]
 fn key_parse_stops_at_go_unsigned_overflow() {
-    use tidb_meta::MetaError;
     use tidb_meta::error::IntegerParseFailure;
+    use tidb_meta::MetaError;
 
     for (token, failure, partial) in [
-        ("18446744073709551616x", IntegerParseFailure::Range, i64::MAX),
-        ("-18446744073709551616x", IntegerParseFailure::Range, i64::MIN),
+        (
+            "18446744073709551616x",
+            IntegerParseFailure::Range,
+            i64::MAX,
+        ),
+        (
+            "-18446744073709551616x",
+            IntegerParseFailure::Range,
+            i64::MIN,
+        ),
         ("18446744073709551615x", IntegerParseFailure::Syntax, 0),
         ("9223372036854775808x", IntegerParseFailure::Syntax, 0),
     ] {

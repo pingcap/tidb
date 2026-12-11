@@ -16,8 +16,8 @@
 //! `pkg/distsql/request_builder.go::TableHandlesToKVRanges`.
 
 use tidb_codec::encode_int_to_cmp_uint;
-use tidb_tablecodec::table_key::encode_row_key;
 use tidb_kv::{Handle, KeyRange};
+use tidb_tablecodec::table_key::encode_row_key;
 
 /// Converts sorted handles into canonical row-key ranges and row-count hints.
 ///

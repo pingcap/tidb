@@ -52,9 +52,9 @@ pub use crate::region::{RegionId, RegionVerId, RegionWithLeader, StoreId};
 pub use crate::region_cache::StoreLiveness;
 pub use crate::region_cache::{
     change_pd_region_meta_circuit_breaker_settings, set_region_cache_ttl_secs,
-    set_region_cache_ttl_with_jitter, InvalidReason, PdRegionMetaCircuitBreakerSettings, RegionCache,
-    TiFlashLabelFilter, TiFlashRpcContextUnavailableDetail, TiFlashRpcContextUnavailableReason,
-    TiFlashSelectionError,
+    set_region_cache_ttl_with_jitter, InvalidReason, PdRegionMetaCircuitBreakerSettings,
+    RegionCache, TiFlashLabelFilter, TiFlashRpcContextUnavailableDetail,
+    TiFlashRpcContextUnavailableReason, TiFlashSelectionError,
 };
 #[doc(hidden)]
 pub use crate::region_cache::{
@@ -1255,8 +1255,16 @@ impl KvStore {
         let inner = TransactionClient::new_with_pd_client(pd.clone(), config.clone()).await?;
         let (inner, runtime) = finish_store_construction(
             inner,
-            StoreRuntime::new(pd.clone(), pd_endpoints, &config, String::new(), pd.keyspace_meta().cloned()).await,
-        ).await?;
+            StoreRuntime::new(
+                pd.clone(),
+                pd_endpoints,
+                &config,
+                String::new(),
+                pd.keyspace_meta().cloned(),
+            )
+            .await,
+        )
+        .await?;
         inner.attach_safe_point_cache(runtime.safe_point_cache());
         Ok(Self { inner, runtime })
     }
@@ -1330,7 +1338,6 @@ impl<PdC: PdClient> KvStore<PdC> {
     pub fn is_keyspace_using_keyspace_level_gc(&self) -> bool {
         crate::pd::is_keyspace_using_keyspace_level_gc(self.runtime.keyspace_meta.as_ref())
     }
-
 
     /// Returns the PD/routing client owned by this store.
     pub fn pd_client(&self) -> Arc<PdC> {
@@ -1546,7 +1553,11 @@ impl<PdC: PdClient> KvStore<PdC> {
         // client-go `interceptedClient.SendRequest`: the ctx's interceptor
         // (`interceptor.GetRPCInterceptorFromCtx`) runs around the send.
         let response = match crate::interceptor::get_rpc_interceptor_from_ctx(&trace_context) {
-            None => client.dispatch_with_timeout(&*request, Some(timeout)).await?,
+            None => {
+                client
+                    .dispatch_with_timeout(&*request, Some(timeout))
+                    .await?
+            }
             Some(interceptor) => {
                 let request: &dyn Request = &*request;
                 let client = &client;
@@ -1649,9 +1660,14 @@ impl<PdC: PdClient> KvStore<PdC> {
         // request plans in this client both operate on physical keys. Encode
         // once before routing; retries retain those same physical keys.
         use crate::request::EncodeKeyspace as _;
-        pending = pending.into_iter().map(|key| {
-            Key::from(key).encode_keyspace(self.inner.keyspace(), KeyMode::Txn).into()
-        }).collect();
+        pending = pending
+            .into_iter()
+            .map(|key| {
+                Key::from(key)
+                    .encode_keyspace(self.inner.keyspace(), KeyMode::Txn)
+                    .into()
+            })
+            .collect();
         let pd = self.inner.pd_client();
         let mut region_ids = Vec::with_capacity(pending.len());
         let retry_budget = (pending.len() as u64).saturating_mul(20_000).min(120_000);
@@ -3544,7 +3560,10 @@ mod tests {
                 _resource_group_name: &str,
                 request: crate::resource_control::RequestInfo,
             ) -> Result<crate::resource_control::RequestWaitResult> {
-                self.predicted.lock().unwrap().push(request.predicted_read_bytes());
+                self.predicted
+                    .lock()
+                    .unwrap()
+                    .push(request.predicted_read_bytes());
                 // Refuse admission: the request never reaches the mock
                 // store, which does not serve coprocessor reads.
                 Err(Error::StringError("recorded".to_owned()))
@@ -3597,7 +3616,14 @@ mod tests {
             1_000,
         )));
         let result = store
-            .send_req_ctx_with_stats(backoffer, request, &region_id, Duration::from_secs(5), None, 4096)
+            .send_req_ctx_with_stats(
+                backoffer,
+                request,
+                &region_id,
+                Duration::from_secs(5),
+                None,
+                4096,
+            )
             .await;
         crate::disable_resource_control();
         crate::unset_resource_control_interceptor();

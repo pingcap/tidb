@@ -32,5 +32,8 @@ fn enforced_and_not_enforced_coexist() {
 
     // chk_c is NOT enforced: a row violating only chk_c passes.
     session.run("insert into t values (2, 2, 5)").unwrap();
-    assert_eq!(rows(&mut session, "select a, b, c from t order by a"), "2|2|5");
+    assert_eq!(
+        rows(&mut session, "select a, b, c from t order by a"),
+        "2|2|5"
+    );
 }

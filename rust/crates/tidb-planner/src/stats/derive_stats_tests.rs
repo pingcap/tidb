@@ -27,13 +27,13 @@ use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
 
-use tidb_planner_core_cost::SELECTION_FACTOR;
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::PlanIdAllocator;
+use tidb_planner_core_cost::SELECTION_FACTOR;
 use tidb_planner_property::stats_info::StatsInfo;
 
-use tidb_planner_core_operator_logicalop::apply::LogicalApply;
 use tidb_planner_core_operator_logicalop::aggregation::LogicalAggregation;
+use tidb_planner_core_operator_logicalop::apply::LogicalApply;
 use tidb_planner_core_operator_logicalop::data_source::DataSource;
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
@@ -75,7 +75,13 @@ fn stated_source(
 /// source: every public column and index, with `Idx2ColUniqueIDs` mapped
 /// onto the source schema.
 fn attach_pseudo_collection(op: &mut DataSource) {
-    let schema = op.base.base.schema().expect("source schema").columns.clone();
+    let schema = op
+        .base
+        .base
+        .schema()
+        .expect("source schema")
+        .columns
+        .clone();
     let profile = op.table_stats.take().expect("table stats");
     let rows = profile.row_count();
     let columns = op
@@ -97,7 +103,8 @@ fn attach_pseudo_collection(op: &mut DataSource) {
         .iter()
         .map(|index| {
             let ids = index
-                .read().columns
+                .read()
+                .columns
                 .iter_deref()
                 .map_while(|column| op.schema_column_for_index_column(&column.read()))
                 .map(|column| column.unique_id)
@@ -110,7 +117,6 @@ fn attach_pseudo_collection(op: &mut DataSource) {
         .table_indices()
         .iter()
         .map(|index| {
-
             (
                 index.read().id,
                 tidb_stats::index::Index {
@@ -134,7 +140,10 @@ fn attach_pseudo_collection(op: &mut DataSource) {
     coll.pseudo = true;
     for (id, ids) in index_columns {
         if let Some(first) = ids.first() {
-            coll.col_unique_id_to_idx_ids.entry(*first).or_default().push(id);
+            coll.col_unique_id_to_idx_ids
+                .entry(*first)
+                .or_default()
+                .push(id);
         }
         coll.idx_to_col_unique_ids.insert(id, ids);
     }
@@ -172,7 +181,10 @@ fn eq_condition(left: i64, right: i64) -> ScalarFunction {
             Expression::Column(column(left)),
             Expression::Column(column(right)),
         ],
-    ).unwrap().into_scalar_function().unwrap()
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap()
 }
 
 #[test]
@@ -182,10 +194,12 @@ fn a_selection_scales_its_source_by_gos_flat_factor() {
     // profile is its (pre-scaled) table stats.
     let allocator = PlanIdAllocator::new();
     let source = stated_source(&allocator, &[1, 2], 100.0, &[(1, 10.0), (2, 50.0)]);
-    let mut selection = LogicalPlan::Selection(tidb_planner_core_operator_logicalop::selection::LogicalSelection::new(
-        base(&allocator, "Selection", None),
-        Vec::new(),
-    ));
+    let mut selection = LogicalPlan::Selection(
+        tidb_planner_core_operator_logicalop::selection::LogicalSelection::new(
+            base(&allocator, "Selection", None),
+            Vec::new(),
+        ),
+    );
     selection.set_children(vec![source]);
 
     let (stats, _) = derive(&mut selection).expect("a stated chain derives");
@@ -243,11 +257,13 @@ fn an_unported_override_still_refuses_by_its_go_name() {
     // The scan overrides remain refused: they bottom out in
     // `deriveStatsByFilter` + the ranger, which is access-path work.
     let allocator = PlanIdAllocator::new();
-    let mut scan = LogicalPlan::TableScan(tidb_planner_core_operator_logicalop::table_scan::LogicalTableScan::new(base(
-        &allocator,
-        "TableScan",
-        None,
-    )));
+    let mut scan = LogicalPlan::TableScan(
+        tidb_planner_core_operator_logicalop::table_scan::LogicalTableScan::new(base(
+            &allocator,
+            "TableScan",
+            None,
+        )),
+    );
     let error = derive(&mut scan).expect_err("an unported override must refuse");
     let rendered = format!("{error:?}");
     assert!(
@@ -314,12 +330,7 @@ fn a_join_uses_the_session_group_ndv_skew_ratio() {
     // ratio 0 estimate uses 1000; ratio 1 uses 1000 * sqrt(500).
     let derive_join = |ratio| {
         let allocator = PlanIdAllocator::new();
-        let left = stated_source(
-            &allocator,
-            &[1, 2],
-            100_000.0,
-            &[(1, 1000.0), (2, 500.0)],
-        );
+        let left = stated_source(&allocator, &[1, 2], 100_000.0, &[(1, 1000.0), (2, 500.0)]);
         let right = stated_source(
             &allocator,
             &[11, 12],
@@ -351,12 +362,7 @@ fn a_join_uses_the_session_group_ndv_skew_ratio() {
 fn a_group_by_uses_the_session_group_ndv_skew_ratio() {
     let derive_aggregation = |ratio| {
         let allocator = PlanIdAllocator::new();
-        let source = stated_source(
-            &allocator,
-            &[1, 2],
-            100_000.0,
-            &[(1, 1000.0), (2, 500.0)],
-        );
+        let source = stated_source(&allocator, &[1, 2], 100_000.0, &[(1, 1000.0), (2, 500.0)]);
         let mut aggregation = LogicalAggregation::new(
             base(&allocator, "Aggregation", Some(schema_of(&[100]))),
             Vec::new(),
@@ -381,12 +387,7 @@ fn a_group_by_uses_the_session_group_ndv_skew_ratio() {
 fn a_multi_column_projection_uses_the_session_group_ndv_skew_ratio() {
     let derive_projection = |ratio| {
         let allocator = PlanIdAllocator::new();
-        let source = stated_source(
-            &allocator,
-            &[1, 2],
-            100_000.0,
-            &[(1, 1000.0), (2, 500.0)],
-        );
+        let source = stated_source(&allocator, &[1, 2], 100_000.0, &[(1, 1000.0), (2, 500.0)]);
         let projection = LogicalProjection::new(
             base(&allocator, "Projection", Some(schema_of(&[100]))),
             vec![Expression::ScalarFunction(eq_condition(1, 2))],
@@ -505,7 +506,9 @@ fn depth_costs_no_host_stack() {
     // detach one level at a time so each drop is shallow.
     let mut cursor = plan;
     loop {
-        let dummy = LogicalPlan::TableDual(tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::default());
+        let dummy = LogicalPlan::TableDual(
+            tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::default(),
+        );
         if cursor.children().is_empty() {
             break;
         }
@@ -544,14 +547,14 @@ fn a_pushed_equality_charges_gos_pseudo_rate() {
         unreachable!()
     };
     op.columns = vec![tidb_model::GoShared::new({
-            let info = tidb_model::ColumnInfo {
-                id: 1,
-                name: tidb_ast::CiString::new("a"),
-                state: tidb_model::SchemaState::PUBLIC,
-                ..tidb_model::ColumnInfo::default()
-            };
-            info
-        })];
+        let info = tidb_model::ColumnInfo {
+            id: 1,
+            name: tidb_ast::CiString::new("a"),
+            state: tidb_model::SchemaState::PUBLIC,
+            ..tidb_model::ColumnInfo::default()
+        };
+        info
+    })];
     op.pushed_down_conds = vec![Expression::ScalarFunction(eq_condition_to_constant(1, 7))];
     attach_pseudo_collection(op);
 
@@ -574,14 +577,14 @@ fn two_pseudo_bounds_form_one_column_range() {
         unreachable!()
     };
     op.columns = vec![tidb_model::GoShared::new({
-            let info = tidb_model::ColumnInfo {
-                id: 1,
-                name: tidb_ast::CiString::new("a"),
-                state: tidb_model::SchemaState::PUBLIC,
-                ..tidb_model::ColumnInfo::default()
-            };
-            info
-        })];
+        let info = tidb_model::ColumnInfo {
+            id: 1,
+            name: tidb_ast::CiString::new("a"),
+            state: tidb_model::SchemaState::PUBLIC,
+            ..tidb_model::ColumnInfo::default()
+        };
+        info
+    })];
     op.pushed_down_conds = vec![
         Expression::ScalarFunction(comparison_condition_to_constant("ge", 1, 1)),
         Expression::ScalarFunction(comparison_condition_to_constant("le", 1, 3)),
@@ -622,7 +625,10 @@ fn comparison_condition_to_constant(name: &str, col: i64, value: i64) -> ScalarF
                 FieldType::new(FieldTypeCode::Long),
             )),
         ],
-    ).unwrap().into_scalar_function().unwrap()
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap()
 }
 
 #[test]
@@ -636,14 +642,14 @@ fn pseudo_column_range_quota_changes_statistics_cover() {
             unreachable!()
         };
         op.columns = vec![tidb_model::GoShared::new({
-                let info = tidb_model::ColumnInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("a"),
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                };
-                info
-            })];
+            let info = tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("a"),
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            };
+            info
+        })];
         op.pushed_down_conds = vec![
             Expression::ScalarFunction(comparison_condition_to_constant("ge", 1, 1)),
             Expression::ScalarFunction(comparison_condition_to_constant("le", 1, 3)),
@@ -668,7 +674,8 @@ fn partial_dnf_index_range_preserves_logical_statistics_cover() {
     op.columns = ["a", "b"]
         .iter()
         .enumerate()
-        .map(|(i, name)| tidb_model::GoShared::new({
+        .map(|(i, name)| {
+            tidb_model::GoShared::new({
                 let info = tidb_model::ColumnInfo {
                     id: i as i64 + 1,
                     name: tidb_ast::CiString::new((*name).to_owned()),
@@ -676,7 +683,8 @@ fn partial_dnf_index_range_preserves_logical_statistics_cover() {
                     ..tidb_model::ColumnInfo::default()
                 };
                 info
-            }))
+            })
+        })
         .collect();
     op.set_table_indices(vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
         id: 8,
@@ -687,7 +695,8 @@ fn partial_dnf_index_range_preserves_logical_statistics_cover() {
             offset: 0,
             length: -1,
             ..tidb_model::IndexColumn::default()
-        }].into(),
+        }]
+        .into(),
         ..tidb_model::IndexInfo::default()
     })]);
     let branch = |value| {
@@ -699,14 +708,16 @@ fn partial_dnf_index_range_preserves_logical_statistics_cover() {
                 Expression::ScalarFunction(eq_condition_to_constant(1, value)),
                 Expression::ScalarFunction(eq_condition(2, 1)),
             ],
-        ).unwrap()
+        )
+        .unwrap()
     };
     op.pushed_down_conds = vec![tidb_expr::new_function_base(
         &tidb_exprctx::NoColumns,
         "or",
         FieldType::new(FieldTypeCode::Long),
         vec![branch(1), branch(3)],
-    ).unwrap()];
+    )
+    .unwrap()];
     attach_pseudo_collection(op);
     for (factor, expected) in [(0.8, 16.0), (0.25, 5.0)] {
         let mut plan = source.clone();
@@ -735,14 +746,14 @@ fn deriving_a_data_source_fills_each_index_path_row_count_from_its_collection() 
         unreachable!()
     };
     op.columns = vec![tidb_model::GoShared::new({
-            let info = tidb_model::ColumnInfo {
-                id: 1,
-                name: tidb_ast::CiString::new("a"),
-                state: tidb_model::SchemaState::PUBLIC,
-                ..tidb_model::ColumnInfo::default()
-            };
-            info
-        })];
+        let info = tidb_model::ColumnInfo {
+            id: 1,
+            name: tidb_ast::CiString::new("a"),
+            state: tidb_model::SchemaState::PUBLIC,
+            ..tidb_model::ColumnInfo::default()
+        };
+        info
+    })];
     op.set_table_indices(vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
         id: 8,
         name: tidb_ast::CiString::new("ia"),
@@ -752,16 +763,23 @@ fn deriving_a_data_source_fills_each_index_path_row_count_from_its_collection() 
             offset: 0,
             length: -1,
             ..tidb_model::IndexColumn::default()
-        }].into(),
+        }]
+        .into(),
         ..tidb_model::IndexInfo::default()
     })]);
-    op.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::index_path(op.table_indices()[0].clone())];
+    op.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::index_path(
+        op.table_indices()[0].clone(),
+    )];
     op.pushed_down_conds = vec![Expression::ScalarFunction(eq_condition_to_constant(1, 7))];
     op.all_possible_access_paths[0].row_estimate = Some(tidb_stats::default_row_est(1.0));
     attach_pseudo_collection(op);
     let context = crate::rule::rule_tests::test_context(&allocator);
     let (plan, result) =
-        tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(source, Vec::new(), &context);
+        tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(
+            source,
+            Vec::new(),
+            &context,
+        );
     result.expect("derives");
     let LogicalPlan::DataSource(op) = plan else {
         unreachable!()
@@ -803,14 +821,14 @@ fn deriving_an_index_path_records_the_index_in_the_used_stats_ledger() {
             unreachable!()
         };
         op.columns = vec![tidb_model::GoShared::new({
-                let info = tidb_model::ColumnInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("a"),
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                };
-                info
-            })];
+            let info = tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("a"),
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            };
+            info
+        })];
         op.set_table_indices(vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
             id: 8,
             name: tidb_ast::CiString::new("ia"),
@@ -820,10 +838,13 @@ fn deriving_an_index_path_records_the_index_in_the_used_stats_ledger() {
                 offset: 0,
                 length: -1,
                 ..tidb_model::IndexColumn::default()
-            }].into(),
+            }]
+            .into(),
             ..tidb_model::IndexInfo::default()
         })]);
-        op.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::index_path(op.table_indices()[0].clone())];
+        op.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::index_path(
+            op.table_indices()[0].clone(),
+        )];
         op.pushed_down_conds = conditions
             .into_iter()
             .map(Expression::ScalarFunction)
@@ -833,7 +854,11 @@ fn deriving_an_index_path_records_the_index_in_the_used_stats_ledger() {
         let mut context = crate::rule::rule_tests::test_context(&allocator);
         context.used_stats_recorder = Some(&recorder);
         let (_, result) =
-            tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(source, Vec::new(), &context);
+            tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(
+                source,
+                Vec::new(),
+                &context,
+            );
         result.expect("derives");
         let physical_id = recorder.0.borrow().first().map(|record| record.0);
         assert!(
@@ -841,8 +866,10 @@ fn deriving_an_index_path_records_the_index_in_the_used_stats_ledger() {
                 .0
                 .borrow()
                 .iter()
-                .any(|(_, item, is_index, in_pseudo)| (*item, *is_index, *in_pseudo)
-                    == (8, true, true)),
+                .any(
+                    |(_, item, is_index, in_pseudo)| (*item, *is_index, *in_pseudo)
+                        == (8, true, true)
+                ),
             "index 8 is recorded, got {:?} for table {physical_id:?}",
             recorder.0.borrow()
         );
@@ -868,13 +895,26 @@ fn derive_stats_by_filter_uses_mlog_commit_ts_selectivity() {
         physical << 18
     }
     let allocator = PlanIdAllocator::new();
-    let mut commit_ts = Column::new(1, tidb_model::ColumnInfo::new_extra_commit_ts_col_info().field_type);
+    let mut commit_ts = Column::new(
+        1,
+        tidb_model::ColumnInfo::new_extra_commit_ts_col_info().field_type,
+    );
     commit_ts.id = tidb_model::column::EXTRA_COMMIT_TS_ID;
-    let mut source = DataSource::new(base(&allocator, "DataSource", Some(Schema::new(vec![commit_ts.clone()]))), 100, "mlog");
+    let mut source = DataSource::new(
+        base(
+            &allocator,
+            "DataSource",
+            Some(Schema::new(vec![commit_ts.clone()])),
+        ),
+        100,
+        "mlog",
+    );
     source.table_info = Some(tidb_model::GoShared::new(tidb_model::TableInfo {
         id: 100,
         name: CiString::new("mlog"),
-        materialized_view_log: Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewLogInfo::default())),
+        materialized_view_log: Some(tidb_model::GoShared::new(
+            tidb_model::table::MaterializedViewLogInfo::default(),
+        )),
         ..tidb_model::TableInfo::default()
     }));
     source.table_stats = Some(StatsInfo::new(100.0, []));
@@ -902,6 +942,12 @@ fn derive_stats_by_filter_uses_mlog_commit_ts_selectivity() {
     });
     let mut context = crate::rule::rule_tests::test_context(&allocator);
     context.eval_context = &estimation;
-    let (stats, _) = plan.recursive_derive_stats_with_context(&[], &context).unwrap();
-    assert!((stats.row_count() - 30.0).abs() < 0.0001, "{}", stats.row_count());
+    let (stats, _) = plan
+        .recursive_derive_stats_with_context(&[], &context)
+        .unwrap();
+    assert!(
+        (stats.row_count() - 30.0).abs() < 0.0001,
+        "{}",
+        stats.row_count()
+    );
 }

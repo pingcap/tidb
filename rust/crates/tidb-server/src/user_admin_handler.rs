@@ -68,7 +68,9 @@ pub(crate) fn serve(
         Handler::Create
     } else {
         let rest = rest.strip_prefix('/')?;
-        let (username, tail) = rest.split_once('/').map_or((rest, ""), |(user, tail)| (user, tail));
+        let (username, tail) = rest
+            .split_once('/')
+            .map_or((rest, ""), |(user, tail)| (user, tail));
         // Gorilla's `{username}` matches one non-empty path segment.
         if username.is_empty() {
             return None;
@@ -88,7 +90,9 @@ pub(crate) fn serve(
     Some(match handler {
         Handler::Create => create_user(&request, domain, &config),
         Handler::Delete(username) => delete_user(&request, domain, &config, username.trim()),
-        Handler::ResetPassword(username) => reset_password(&request, domain, &config, username.trim()),
+        Handler::ResetPassword(username) => {
+            reset_password(&request, domain, &config, username.trim())
+        }
         Handler::Roles(username) => grant_roles(&request, domain, &config, username.trim()),
     })
 }
@@ -128,7 +132,11 @@ fn json_string(value: &str) -> String {
 
 /// Go `statusResponse{Status, Message}`, marshalled in field order.
 fn status_response(message: &str) -> String {
-    format!(r#"{{"status":{},"message":{}}}"#, json_string("success"), json_string(message))
+    format!(
+        r#"{{"status":{},"message":{}}}"#,
+        json_string("success"),
+        json_string(message)
+    )
 }
 
 /// Go `json.NewDecoder(req.Body).Decode(&payload)`, `io.EOF` accepted: the
@@ -137,7 +145,10 @@ fn decode_body<T: serde::de::DeserializeOwned + Default>(body: &str) -> Result<T
     if body.trim().is_empty() {
         return Ok(T::default());
     }
-    match serde_json::Deserializer::from_str(body).into_iter::<T>().next() {
+    match serde_json::Deserializer::from_str(body)
+        .into_iter::<T>()
+        .next()
+    {
         Some(Ok(value)) => Ok(value),
         Some(Err(error)) => Err(format!("invalid request body: {error}")),
         None => Ok(T::default()),
@@ -159,14 +170,29 @@ struct AdminSession(tidb_session::Session);
 impl AdminSession {
     fn open(domain: Option<&std::sync::Arc<Domain>>) -> Result<Self, String> {
         let domain = domain.ok_or_else(|| "the status server has no domain".to_owned())?;
-        domain.open_system_session().map(Self).map_err(|error| MysqlError::from(error).error_string())
+        domain
+            .open_system_session()
+            .map(Self)
+            .map_err(|error| MysqlError::from(error).error_string())
     }
 
     /// Go `ExecuteInternal(ctx, sql, args...)`: the statement's rows.
-    fn execute(&mut self, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<tidb_datatype::Datum>>, MysqlError> {
-        let sql = tidb_sqlescape::escape_sql_text(sql, args).map_err(|error| MysqlError::unknown(error.to_string()))?;
-        let stmt = self.0.parse_at_statement_boundary(&sql).map_err(|error| MysqlError::unknown(error.to_string()))?;
-        let result = self.0.node_conn().execute_stmt(&sql, &stmt).map_err(MysqlError::from)?;
+    fn execute(
+        &mut self,
+        sql: &str,
+        args: &[SqlArg<'_>],
+    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, MysqlError> {
+        let sql = tidb_sqlescape::escape_sql_text(sql, args)
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
+        let stmt = self
+            .0
+            .parse_at_statement_boundary(&sql)
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
+        let result = self
+            .0
+            .node_conn()
+            .execute_stmt(&sql, &stmt)
+            .map_err(MysqlError::from)?;
         let mut rows = Vec::new();
         if let Some(mut result) = result {
             let source = result.source();
@@ -188,30 +214,52 @@ impl AdminSession {
         Ok(!self
             .execute(
                 "SELECT 1 FROM mysql.user WHERE User = %? AND Host = %? LIMIT 1",
-                &[SqlArg::String(username.as_bytes()), SqlArg::String(host.as_bytes())],
+                &[
+                    SqlArg::String(username.as_bytes()),
+                    SqlArg::String(host.as_bytes()),
+                ],
             )?
             .is_empty())
     }
 
     /// Go `countLoginCapableUsers`.
     fn count_login_capable_users(&mut self) -> Result<i64, MysqlError> {
-        let rows = self.execute("SELECT COUNT(*) FROM mysql.user WHERE Account_locked = 'N'", &[])?;
-        Ok(rows.first().and_then(|row| row.first()).map_or(0, tidb_datatype::Datum::get_int64))
+        let rows = self.execute(
+            "SELECT COUNT(*) FROM mysql.user WHERE Account_locked = 'N'",
+            &[],
+        )?;
+        Ok(rows
+            .first()
+            .and_then(|row| row.first())
+            .map_or(0, tidb_datatype::Datum::get_int64))
     }
 
     /// Go `se.GetAdvisoryLock(name, timeout)`: `GET_LOCK` over the same
     /// session-owned lock; a timeout is Go's `ErrLockWaitTimeout`.
     fn get_advisory_lock(&mut self, name: &str, timeout: i64) -> Result<(), MysqlError> {
-        let rows = self.execute("SELECT GET_LOCK(%?, %?)", &[SqlArg::String(name.as_bytes()), SqlArg::Signed(timeout)])?;
-        if rows.first().and_then(|row| row.first()).map_or(0, tidb_datatype::Datum::get_int64) == 1 {
+        let rows = self.execute(
+            "SELECT GET_LOCK(%?, %?)",
+            &[SqlArg::String(name.as_bytes()), SqlArg::Signed(timeout)],
+        )?;
+        if rows
+            .first()
+            .and_then(|row| row.first())
+            .map_or(0, tidb_datatype::Datum::get_int64)
+            == 1
+        {
             return Ok(());
         }
-        Err(MysqlError::from_terror(&tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT))
+        Err(MysqlError::from_terror(
+            &tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT,
+        ))
     }
 
     /// Go `se.ReleaseAdvisoryLock(name)`.
     fn release_advisory_lock(&mut self, name: &str) {
-        let _ = self.execute("SELECT RELEASE_LOCK(%?)", &[SqlArg::String(name.as_bytes())]);
+        let _ = self.execute(
+            "SELECT RELEASE_LOCK(%?)",
+            &[SqlArg::String(name.as_bytes())],
+        );
     }
 }
 
@@ -232,7 +280,10 @@ fn reset_password(
         write_error_with_code(code, &error)
     };
     if request.method != "POST" {
-        return fail(StatusCode::METHOD_NOT_ALLOWED, "only POST is supported".to_owned());
+        return fail(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "only POST is supported".to_owned(),
+        );
     }
     if let Err(error) = require_mtls(config) {
         return fail(StatusCode::FORBIDDEN, error);
@@ -269,7 +320,10 @@ fn reset_password(
     audit_user_admin_stmt(request, &audit_stmt, None);
     tidb_logutil::bg_logger().info(
         "internal user password reset",
-        &[tidb_log::Field::new("user", tidb_log::Value::Str(username.to_owned()))],
+        &[tidb_log::Field::new(
+            "user",
+            tidb_log::Value::Str(username.to_owned()),
+        )],
     );
     write_data(&status_response("Password reset done."))
 }
@@ -286,7 +340,10 @@ fn delete_user(
         write_error_with_code(code, &error)
     };
     if request.method != "DELETE" {
-        return fail(StatusCode::METHOD_NOT_ALLOWED, "only DELETE is supported".to_owned());
+        return fail(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "only DELETE is supported".to_owned(),
+        );
     }
     if let Err(error) = require_mtls(config) {
         return fail(StatusCode::FORBIDDEN, error);
@@ -298,11 +355,16 @@ fn delete_user(
         Ok(se) => se,
         Err(error) => return fail(StatusCode::INTERNAL_SERVER_ERROR, error),
     };
-    if let Err(error) = se.get_advisory_lock(USER_ADMIN_DELETE_LOCK, USER_ADMIN_LOCK_TIMEOUT_IN_SECONDS) {
+    if let Err(error) =
+        se.get_advisory_lock(USER_ADMIN_DELETE_LOCK, USER_ADMIN_LOCK_TIMEOUT_IN_SECONDS)
+    {
         // Go `errors.Annotate(err, "failed to acquire user admin delete lock")`.
         return fail(
             StatusCode::CONFLICT,
-            format!("failed to acquire user admin delete lock: {}", error.error_string()),
+            format!(
+                "failed to acquire user admin delete lock: {}",
+                error.error_string()
+            ),
         );
     }
     let response = (|| {
@@ -317,20 +379,29 @@ fn delete_user(
         match se.count_login_capable_users() {
             Err(error) => return fail(StatusCode::INTERNAL_SERVER_ERROR, error.error_string()),
             Ok(users) if users <= 1 => {
-                return fail(StatusCode::CONFLICT, "user cannot be deleted: last user".to_owned());
+                return fail(
+                    StatusCode::CONFLICT,
+                    "user cannot be deleted: last user".to_owned(),
+                );
             }
             Ok(_) => {}
         }
         if let Err(error) = se.execute(
             "DROP USER %?@%?",
-            &[SqlArg::String(username.as_bytes()), SqlArg::String(DEFAULT_USER_HOST.as_bytes())],
+            &[
+                SqlArg::String(username.as_bytes()),
+                SqlArg::String(DEFAULT_USER_HOST.as_bytes()),
+            ],
         ) {
             return fail(StatusCode::CONFLICT, error.error_string());
         }
         audit_user_admin_stmt(request, &audit_stmt, None);
         tidb_logutil::bg_logger().info(
             "internal user deleted",
-            &[tidb_log::Field::new("user", tidb_log::Value::Str(username.to_owned()))],
+            &[tidb_log::Field::new(
+                "user",
+                tidb_log::Value::Str(username.to_owned()),
+            )],
         );
         StatusCode::NO_CONTENT.into_response()
     })();
@@ -355,7 +426,11 @@ fn create_user(
         write_error_with_code(code, &error)
     };
     if request.method != "POST" {
-        return fail(&audit_stmt, StatusCode::METHOD_NOT_ALLOWED, "only POST is supported".to_owned());
+        return fail(
+            &audit_stmt,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "only POST is supported".to_owned(),
+        );
     }
     if let Err(error) = require_mtls(config) {
         return fail(&audit_stmt, StatusCode::FORBIDDEN, error);
@@ -368,15 +443,31 @@ fn create_user(
     let password = payload.password.as_str();
     audit_stmt = build_create_user_audit_sql(username, DEFAULT_USER_HOST);
     if username.is_empty() || password.trim().is_empty() {
-        return fail(&audit_stmt, StatusCode::BAD_REQUEST, "missing username or password".to_owned());
+        return fail(
+            &audit_stmt,
+            StatusCode::BAD_REQUEST,
+            "missing username or password".to_owned(),
+        );
     }
     let mut se = match AdminSession::open(domain) {
         Ok(se) => se,
         Err(error) => return fail(&audit_stmt, StatusCode::INTERNAL_SERVER_ERROR, error),
     };
     match se.user_host_exists(username, DEFAULT_USER_HOST) {
-        Err(error) => return fail(&audit_stmt, StatusCode::INTERNAL_SERVER_ERROR, error.error_string()),
-        Ok(true) => return fail(&audit_stmt, StatusCode::CONFLICT, "user already exists".to_owned()),
+        Err(error) => {
+            return fail(
+                &audit_stmt,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.error_string(),
+            )
+        }
+        Ok(true) => {
+            return fail(
+                &audit_stmt,
+                StatusCode::CONFLICT,
+                "user already exists".to_owned(),
+            )
+        }
         Ok(false) => {}
     }
     if let Err(error) = se.execute(
@@ -397,7 +488,10 @@ fn create_user(
     audit_user_admin_stmt(request, &audit_stmt, None);
     tidb_logutil::bg_logger().info(
         "internal user created",
-        &[tidb_log::Field::new("user", tidb_log::Value::Str(username.to_owned()))],
+        &[tidb_log::Field::new(
+            "user",
+            tidb_log::Value::Str(username.to_owned()),
+        )],
     );
     // Go `createUserResponse`, `time.Now().UTC().Format(time.RFC3339)`.
     let created_at = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -434,13 +528,21 @@ fn grant_roles(
         write_error_with_code(code, &error)
     };
     if request.method != "POST" {
-        return fail(&audit_stmt, StatusCode::METHOD_NOT_ALLOWED, "only POST is supported".to_owned());
+        return fail(
+            &audit_stmt,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "only POST is supported".to_owned(),
+        );
     }
     if let Err(error) = require_mtls(config) {
         return fail(&audit_stmt, StatusCode::FORBIDDEN, error);
     }
     if username.is_empty() {
-        return fail(&audit_stmt, StatusCode::BAD_REQUEST, "missing username".to_owned());
+        return fail(
+            &audit_stmt,
+            StatusCode::BAD_REQUEST,
+            "missing username".to_owned(),
+        );
     }
     let mut payload: BindRolesRequest = match decode_body(request.body) {
         Ok(payload) => payload,
@@ -451,20 +553,41 @@ fn grant_roles(
     }
     let roles = normalize_role_list(&payload.roles);
     if roles.is_empty() {
-        return fail(&audit_stmt, StatusCode::BAD_REQUEST, "roles must not be empty".to_owned());
+        return fail(
+            &audit_stmt,
+            StatusCode::BAD_REQUEST,
+            "roles must not be empty".to_owned(),
+        );
     }
     let role_idents = match parse_role_list(&roles) {
         Ok(idents) => idents,
         Err(error) => return fail(&audit_stmt, StatusCode::BAD_REQUEST, error),
     };
-    audit_stmt = build_grant_role_sql(&role_idents[0].0, &role_idents[0].1, username, DEFAULT_USER_HOST);
+    audit_stmt = build_grant_role_sql(
+        &role_idents[0].0,
+        &role_idents[0].1,
+        username,
+        DEFAULT_USER_HOST,
+    );
     let mut se = match AdminSession::open(domain) {
         Ok(se) => se,
         Err(error) => return fail(&audit_stmt, StatusCode::INTERNAL_SERVER_ERROR, error),
     };
     match se.user_host_exists(username, DEFAULT_USER_HOST) {
-        Err(error) => return fail(&audit_stmt, StatusCode::INTERNAL_SERVER_ERROR, error.error_string()),
-        Ok(false) => return fail(&audit_stmt, StatusCode::NOT_FOUND, "user not found".to_owned()),
+        Err(error) => {
+            return fail(
+                &audit_stmt,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.error_string(),
+            )
+        }
+        Ok(false) => {
+            return fail(
+                &audit_stmt,
+                StatusCode::NOT_FOUND,
+                "user not found".to_owned(),
+            )
+        }
         Ok(true) => {}
     }
     for (name, host) in &role_idents {
@@ -478,7 +601,11 @@ fn grant_roles(
                 SqlArg::String(DEFAULT_USER_HOST.as_bytes()),
             ],
         ) {
-            return fail(&stmt_text, StatusCode::INTERNAL_SERVER_ERROR, error.error_string());
+            return fail(
+                &stmt_text,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                error.error_string(),
+            );
         }
         audit_user_admin_stmt(request, &stmt_text, None);
     }
@@ -486,7 +613,10 @@ fn grant_roles(
         "internal roles granted",
         &[
             tidb_log::Field::new("user", tidb_log::Value::Str(username.to_owned())),
-            tidb_log::Field::new("roles", tidb_log::Value::Str(format!("[{}]", roles.join(" ")))),
+            tidb_log::Field::new(
+                "roles",
+                tidb_log::Value::Str(format!("[{}]", roles.join(" "))),
+            ),
         ],
     );
     write_data(&status_response("Roles granted to user."))
@@ -561,12 +691,20 @@ fn build_drop_user_audit_sql(username: &str) -> String {
     }
     tidb_sqlescape::must_escape_sql_text(
         "DROP USER %?@%?",
-        &[SqlArg::String(username.as_bytes()), SqlArg::String(DEFAULT_USER_HOST.as_bytes())],
+        &[
+            SqlArg::String(username.as_bytes()),
+            SqlArg::String(DEFAULT_USER_HOST.as_bytes()),
+        ],
     )
 }
 
 /// Go `buildGrantRoleSQL`.
-fn build_grant_role_sql(role_name: &str, role_host: &str, username: &str, user_host: &str) -> String {
+fn build_grant_role_sql(
+    role_name: &str,
+    role_host: &str,
+    username: &str,
+    user_host: &str,
+) -> String {
     tidb_sqlescape::must_escape_sql_text(
         "GRANT %?@%? TO %?@%?",
         &[
@@ -587,7 +725,10 @@ fn audit_user_admin_stmt(request: &UserAdminRequest<'_>, stmt_text: &str, error:
         Err(error) => {
             tidb_logutil::bg_logger().warn(
                 "failed to get extensions for audit log",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(format!("{error:?}")))],
+                &[tidb_log::Field::new(
+                    "error",
+                    tidb_log::Value::Str(format!("{error:?}")),
+                )],
             );
             return;
         }
@@ -607,7 +748,11 @@ fn audit_user_admin_stmt(request: &UserAdminRequest<'_>, stmt_text: &str, error:
         digest,
         error: error.map(str::to_owned),
     };
-    let tp = if error.is_some() { tidb_extension::StmtEventTp::Error } else { tidb_extension::StmtEventTp::Success };
+    let tp = if error.is_some() {
+        tidb_extension::StmtEventTp::Error
+    } else {
+        tidb_extension::StmtEventTp::Success
+    };
     session_extensions.on_stmt_event(tp, &info);
 }
 
@@ -640,7 +785,10 @@ fn parse_stmt_node(sql: &str) -> Option<tidb_ast::Stmt> {
 /// Go `auditUserFromRequest`.
 fn audit_user_from_request(
     peer: &StatusPeer,
-) -> (Option<tidb_parser::auth::UserIdentity>, Option<tidb_variable::connection_info::ConnectionInfo>) {
+) -> (
+    Option<tidb_parser::auth::UserIdentity>,
+    Option<tidb_variable::connection_info::ConnectionInfo>,
+) {
     let (host, port) = split_host_port(&peer.remote_addr);
     let user = peer.client_common_name.clone();
     let connection_type = if peer.tls {
@@ -759,25 +907,47 @@ mod tests {
     /// Go's audit text carries `******`, never the password.
     #[test]
     fn audit_statements_are_redacted() {
-        assert_eq!(build_create_user_audit_sql("testuser", "%"), "CREATE USER 'testuser'@'%' IDENTIFIED BY '******'");
-        assert_eq!(build_alter_user_password_audit_sql("testuser", "%"), "ALTER USER 'testuser'@'%' IDENTIFIED BY '******'");
-        assert_eq!(build_create_user_audit_sql(" ", "%"), AUDIT_CREATE_USER_ACTION);
-        assert_eq!(build_alter_user_password_audit_sql("", "%"), AUDIT_RESET_PASSWORD_ACTION);
+        assert_eq!(
+            build_create_user_audit_sql("testuser", "%"),
+            "CREATE USER 'testuser'@'%' IDENTIFIED BY '******'"
+        );
+        assert_eq!(
+            build_alter_user_password_audit_sql("testuser", "%"),
+            "ALTER USER 'testuser'@'%' IDENTIFIED BY '******'"
+        );
+        assert_eq!(
+            build_create_user_audit_sql(" ", "%"),
+            AUDIT_CREATE_USER_ACTION
+        );
+        assert_eq!(
+            build_alter_user_password_audit_sql("", "%"),
+            AUDIT_RESET_PASSWORD_ACTION
+        );
         assert_eq!(build_drop_user_audit_sql("u"), "DROP USER 'u'@'%'");
         assert_eq!(build_drop_user_audit_sql(""), AUDIT_DROP_USER_ACTION);
-        assert_eq!(build_grant_role_sql("r", "%", "u", "%"), "GRANT 'r'@'%' TO 'u'@'%'");
+        assert_eq!(
+            build_grant_role_sql("r", "%", "u", "%"),
+            "GRANT 'r'@'%' TO 'u'@'%'"
+        );
         // The parsed node keeps no authentication string for audit extensions.
-        let Some(tidb_ast::Stmt::Admin(admin)) = parse_stmt_node(&build_create_user_audit_sql("u", "%")) else {
+        let Some(tidb_ast::Stmt::Admin(admin)) =
+            parse_stmt_node(&build_create_user_audit_sql("u", "%"))
+        else {
             panic!("a CREATE USER statement");
         };
-        let tidb_ast::AdminStmt::CreateUser { users, .. } = admin.as_ref() else { panic!("CREATE USER") };
+        let tidb_ast::AdminStmt::CreateUser { users, .. } = admin.as_ref() else {
+            panic!("CREATE USER")
+        };
         assert!(users.iter().all(|spec| spec.auth.is_none()));
     }
 
     /// Go `normalizeRoleList` and `splitRole`.
     #[test]
     fn roles_are_normalized_and_split() {
-        let roles: Vec<String> = [" r1 ", "r1", "", "r2@h"].iter().map(|role| (*role).to_owned()).collect();
+        let roles: Vec<String> = [" r1 ", "r1", "", "r2@h"]
+            .iter()
+            .map(|role| (*role).to_owned())
+            .collect();
         assert_eq!(normalize_role_list(&roles), ["r1", "r2@h"]);
         assert_eq!(split_role("r"), Ok(("r".to_owned(), "%".to_owned())));
         assert_eq!(split_role("r@h"), Ok(("r".to_owned(), "h".to_owned())));

@@ -20,10 +20,10 @@ use std::sync::{Mutex, PoisonError};
 
 use serde::Serialize;
 use tidb_log::{Field, Value};
-use tikv_client::metrics::{get_txn_commit_counter, TxnCommitCounter};
 use tidb_metrics::telemetry as m;
 use tidb_model::{TableCacheStatusType, TempTableType};
 use tidb_vardef::tidb_vars;
+use tikv_client::metrics::{get_txn_commit_counter, TxnCommitCounter};
 
 use crate::ttl::{get_ttl_usage_info, TtlUsageCounter};
 use crate::Session;
@@ -105,7 +105,6 @@ pub struct ResourceControlUsage {
 /// Go `getFeatureUsage`.
 pub fn get_feature_usage(sctx: &mut dyn Session) -> Result<FeatureUsage, String> {
     let new_cluster_index = match get_cluster_index_usage_info(sctx) {
-
         Ok(usage) => usage,
         Err(error) => {
             tidb_logutil::bg_logger().info(
@@ -165,7 +164,9 @@ fn collect_feature_usage_from_infoschema(ctx: &dyn Session, usage: &mut FeatureU
         if db_info.placement_policy_ref.is_some() {
             usage.placement_policy_usage.num_db_with_policies += 1;
         }
-        let Ok(tables) = is.schema_table_infos(db_info.name.original()) else { return; };
+        let Ok(tables) = is.schema_table_infos(db_info.name.original()) else {
+            return;
+        };
         for tb_info in tables {
             let tb_info = tb_info.read();
             if tb_info.temp_table_type != TempTableType::NONE {
@@ -185,14 +186,17 @@ fn collect_feature_usage_from_infoschema(ctx: &dyn Session, usage: &mut FeatureU
             };
             for partition_info in partitions.read().definitions.snapshot() {
                 if partition_info.placement_policy_ref.is_some() {
-                    usage.placement_policy_usage.num_partition_with_explicit_policies += 1;
+                    usage
+                        .placement_policy_usage
+                        .num_partition_with_explicit_policies += 1;
                 }
             }
         }
     }
     usage.placement_policy_usage.num_placement_policies += is.policies().count() as u64;
     usage.resource_control_usage.num_resource_groups = is.resource_groups().count() as u64;
-    usage.resource_control_usage.enabled = tidb_vardef::ENABLE_RESOURCE_CONTROL.load(Ordering::Relaxed);
+    usage.resource_control_usage.enabled =
+        tidb_vardef::ENABLE_RESOURCE_CONTROL.load(Ordering::Relaxed);
 }
 
 /// Go `NewClusterIndexUsage`: the clustered-index usage of all the tables.
@@ -278,12 +282,32 @@ struct InitialCounters {
 }
 
 static INITIAL: Mutex<InitialCounters> = Mutex::new(InitialCounters {
-    txn_commit: TxnCommitCounter { two_pc: 0, async_commit: 0, one_pc: 0 },
-    cte: m::CteUsageCounter { non_recursive_cte_used: 0, recursive_used: 0, non_cte_used: 0 },
-    account_lock: m::AccountLockCounter { lock_user: 0, unlock_user: 0, create_or_alter_user: 0 },
-    non_transactional: m::NonTransactionalStmtCounter { delete_count: 0, update_count: 0, insert_count: 0 },
-    multi_schema_change: m::MultiSchemaChangeUsageCounter { multi_schema_change_used: 0 },
-    exchange_partition: m::ExchangePartitionUsageCounter { exchange_partition_cnt: 0 },
+    txn_commit: TxnCommitCounter {
+        two_pc: 0,
+        async_commit: 0,
+        one_pc: 0,
+    },
+    cte: m::CteUsageCounter {
+        non_recursive_cte_used: 0,
+        recursive_used: 0,
+        non_cte_used: 0,
+    },
+    account_lock: m::AccountLockCounter {
+        lock_user: 0,
+        unlock_user: 0,
+        create_or_alter_user: 0,
+    },
+    non_transactional: m::NonTransactionalStmtCounter {
+        delete_count: 0,
+        update_count: 0,
+        insert_count: 0,
+    },
+    multi_schema_change: m::MultiSchemaChangeUsageCounter {
+        multi_schema_change_used: 0,
+    },
+    exchange_partition: m::ExchangePartitionUsageCounter {
+        exchange_partition_cnt: 0,
+    },
     table_partition: m::TablePartitionUsageCounter {
         table_partition_cnt: 0,
         table_partition_list_cnt: 0,
@@ -309,7 +333,9 @@ static INITIAL: Mutex<InitialCounters> = Mutex::new(InitialCounters {
         flashback_cluster_used: 0,
         dist_reorg_used: 0,
     },
-    index_merge: m::IndexMergeUsageCounter { index_merge_used: 0 },
+    index_merge: m::IndexMergeUsageCounter {
+        index_merge_used: 0,
+    },
     store_batch_copr: m::StoreBatchCoprCounter {
         batch_size: 0,
         batched_query: 0,
@@ -317,7 +343,10 @@ static INITIAL: Mutex<InitialCounters> = Mutex::new(InitialCounters {
         batched_count: 0,
         batched_fallback_count: 0,
     },
-    fair_locking_usage: m::FairLockingUsageCounter { txn_fair_locking_used: 0, txn_fair_locking_effective: 0 },
+    fair_locking_usage: m::FairLockingUsageCounter {
+        txn_fair_locking_used: 0,
+        txn_fair_locking_effective: 0,
+    },
 });
 
 fn initial() -> std::sync::MutexGuard<'static, InitialCounters> {
@@ -326,7 +355,8 @@ fn initial() -> std::sync::MutexGuard<'static, InitialCounters> {
 
 /// Go `GetGlobalSystemVar(...) == On`, false on an error.
 fn global_on(ctx: &dyn Session, name: &str) -> bool {
-    ctx.get_global_sys_var(name).is_ok_and(|value| value == tidb_vardef::global_sysvar_initial::ON)
+    ctx.get_global_sys_var(name)
+        .is_ok_and(|value| value == tidb_vardef::global_sysvar_initial::ON)
 }
 
 /// Go `getTxnUsageInfo`.
@@ -336,7 +366,9 @@ pub fn get_txn_usage_info(ctx: &dyn Session) -> TxnUsage {
     let initial = initial();
     let diff = get_txn_commit_counter().subtract(initial.txn_commit);
     let mutation_checker_used = global_on(ctx, tidb_vars::TIDB_ENABLE_MUTATION_CHECKER);
-    let assertion_used = ctx.get_global_sys_var(tidb_vars::TIDB_TXN_ASSERTION_LEVEL).unwrap_or_default();
+    let assertion_used = ctx
+        .get_global_sys_var(tidb_vars::TIDB_TXN_ASSERTION_LEVEL)
+        .unwrap_or_default();
     let rc_check_ts_used = global_on(ctx, tidb_vars::TIDB_RC_READ_CHECK_TS);
     let rc_write_check_ts_used = global_on(ctx, tidb_vars::TIDB_RC_WRITE_CHECK_TS);
     let fair_locking_used = global_on(ctx, tidb_vars::TIDB_PESSIMISTIC_TRANSACTION_FAIR_LOCKING);
@@ -352,7 +384,8 @@ pub fn get_txn_usage_info(ctx: &dyn Session) -> TxnUsage {
         savepoint_counter: m::get_savepoint_stmt_counter() - initial.savepoint_stmt,
         lazy_unique_check_set_counter: m::get_lazy_pessimistic_unique_check_set_counter()
             - initial.lazy_pessimistic_unique_check_set,
-        fair_locking_usage_counter: m::get_fair_locking_usage_counter().sub(initial.fair_locking_usage),
+        fair_locking_usage_counter: m::get_fair_locking_usage_counter()
+            .sub(initial.fair_locking_usage),
     }
 }
 
@@ -378,7 +411,8 @@ pub(crate) fn post_savepoint_count() {
 
 /// Go `postReportLazyPessimisticUniqueCheckSetCount`.
 pub(crate) fn post_report_lazy_pessimistic_unique_check_set_count() {
-    initial().lazy_pessimistic_unique_check_set = m::get_lazy_pessimistic_unique_check_set_counter();
+    initial().lazy_pessimistic_unique_check_set =
+        m::get_lazy_pessimistic_unique_check_set_counter();
 }
 
 /// Go `postReportFairLockingUsageCounter`.

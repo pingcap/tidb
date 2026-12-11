@@ -34,10 +34,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
-use crate::{
-    GetOptions, Getter, Key, KvIterator, MemStorage, Mutator, Retriever,
-};
-
+use crate::{GetOptions, Getter, Key, KvIterator, MemStorage, Mutator, Retriever};
 
 /// Go `kv.Storage` as `kv.RunInNewTxn` reads through it.
 pub trait KvStorage: Send + Sync + fmt::Debug {
@@ -66,7 +63,9 @@ pub trait KvStorage: Send + Sync + fmt::Debug {
         _source_type: &str,
         _f: &mut dyn FnMut(u64, &mut dyn TableStorage) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
-        Err(StorageError::Backend("this storage runs no new write transaction".to_owned()))
+        Err(StorageError::Backend(
+            "this storage runs no new write transaction".to_owned(),
+        ))
     }
 }
 
@@ -95,7 +94,6 @@ impl fmt::Display for StorageError {
         }
     }
 }
-
 
 impl StorageError {
     /// Go `ToSQLError`: an error with a TiDB identity keeps it (`kv.ErrNotExist`
@@ -129,8 +127,6 @@ impl From<crate::MemStorageError> for StorageError {
         }
     }
 }
-
-
 
 /// A forward iterator over a storage range, with the error type erased.
 ///
@@ -583,7 +579,10 @@ pub trait TableStorage: fmt::Debug + Send + Sync {
     /// `isStaleness`): this backend's readers over `snapshot` alone, without
     /// the transaction's staged writes. `None` for a backend with no
     /// snapshot half.
-    fn snapshot_reader_at(&self, _snapshot: Box<dyn crate::cluster_storage::ClusterSnapshot>) -> Option<Box<dyn TableStorage>> {
+    fn snapshot_reader_at(
+        &self,
+        _snapshot: Box<dyn crate::cluster_storage::ClusterSnapshot>,
+    ) -> Option<Box<dyn TableStorage>> {
         None
     }
 }
@@ -969,10 +968,14 @@ mod tests {
     #[test]
     fn storage_errors_reach_sql_as_go_sends_them() {
         let not_found = StorageError::NotFound.to_mysql_error();
-        assert_eq!(not_found, tidb_terror::MysqlError::from_terror(&crate::ERR_NOT_EXIST));
+        assert_eq!(
+            not_found,
+            tidb_terror::MysqlError::from_terror(&crate::ERR_NOT_EXIST)
+        );
         assert_eq!(not_found.code, 8021);
         assert_eq!(StorageError::NotFound.to_string(), not_found.to_string());
-        let backend = StorageError::Backend("scanner iterator is invalid".to_owned()).to_mysql_error();
+        let backend =
+            StorageError::Backend("scanner iterator is invalid".to_owned()).to_mysql_error();
         assert_eq!(backend.code, 1105);
         assert_eq!(backend.to_string(), "scanner iterator is invalid");
     }
@@ -995,7 +998,9 @@ mod tests {
         let mut iterator = store.iter(Some(&key(b"z")), None).unwrap();
         assert_eq!(
             iterator.next(),
-            Err(StorageError::Backend("Art: iterator is finished".to_owned()))
+            Err(StorageError::Backend(
+                "Art: iterator is finished".to_owned()
+            ))
         );
     }
 

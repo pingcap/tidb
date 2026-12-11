@@ -211,9 +211,15 @@ pub fn construct_result_of_show_create_table(
         let mut clause = format!(
             "  {} {}",
             escape_name(column.read().name.original(), ansi_quotes),
-            column.read().field_type.type_desc(STRICT_INTEGER_DISPLAY_WIDTH)
+            column
+                .read()
+                .field_type
+                .type_desc(STRICT_INTEGER_DISPLAY_WIDTH)
         );
-        clause.push_str(&column_charset_clause(&column.read().field_type, table_charset));
+        clause.push_str(&column_charset_clause(
+            &column.read().field_type,
+            table_charset,
+        ));
         let not_null = column.read().field_type.flags() & NOT_NULL_FLAG != 0;
         if table.auto_increment_offset() == Some(offset) {
             // Go writes the pair together for an auto column and prints no
@@ -253,7 +259,8 @@ pub fn construct_result_of_show_create_table(
         // Go prints nothing for a column carrying NoDefaultValueFlag; absent
         // that flag, a nullable column with no stored default reports NULL.
         if !column
-            .read().field_type
+            .read()
+            .field_type
             .has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE)
         {
             match &column.default_value {
@@ -279,7 +286,12 @@ pub fn construct_result_of_show_create_table(
                             .map_err(|_| {
                                 DriverError::from(
                                     tidb_table::table_errors::ERR_GET_DEFAULT_FAILED
-                                        .gen_with_stack_by_args(&[column.read().name.original().to_owned().into()]),
+                                        .gen_with_stack_by_args(&[column
+                                            .read()
+                                            .name
+                                            .original()
+                                            .to_owned()
+                                            .into()]),
                                 )
                             })?
                             .unwrap_or_default()
@@ -305,7 +317,8 @@ pub fn construct_result_of_show_create_table(
             }
         }
         if column
-            .read().field_type
+            .read()
+            .field_type
             .has_flag(tidb_datatype::FieldTypeFlags::ON_UPDATE_NOW)
         {
             clause.push_str(" ON UPDATE CURRENT_TIMESTAMP");
@@ -355,7 +368,12 @@ pub fn construct_result_of_show_create_table(
     if primary_emitted_from_handles {
         let columns = handle_columns
             .iter()
-            .map(|offset| escape_name(&table.columns()[*offset].read().name.original(), ansi_quotes))
+            .map(|offset| {
+                escape_name(
+                    &table.columns()[*offset].read().name.original(),
+                    ansi_quotes,
+                )
+            })
             .collect::<Vec<_>>()
             .join(",");
         clauses.push(format!(
@@ -408,19 +426,29 @@ pub fn construct_result_of_show_create_table(
         // prints them after each key part.
         let full_text_column_syntax = index.read().full_text_info.as_ref().is_some_and(|info| {
             let info = info.read();
-            info.parser_type.is_empty() && info.index_fields.as_ref().is_some_and(|fields| !fields.is_empty())
+            info.parser_type.is_empty()
+                && info
+                    .index_fields
+                    .as_ref()
+                    .is_some_and(|fields| !fields.is_empty())
         });
         let no_backslash_escapes = ctx.sql_mode().no_backslash_escapes;
-        let table = if is_hypo { hypo_table.as_ref().unwrap_or(table) } else { table };
+        let table = if is_hypo {
+            hypo_table.as_ref().unwrap_or(table)
+        } else {
+            table
+        };
         let columns = index
             .column_offsets
             .iter()
             .enumerate()
             .map(|(position, offset)| {
-                let mut text = index_part_text(table, *offset, index.prefix_length(position), ansi_quotes);
+                let mut text =
+                    index_part_text(table, *offset, index.prefix_length(position), ansi_quotes);
                 if full_text_column_syntax {
                     let column_id = table.columns()[*offset].read().id;
-                    let full_text_info = index.read().full_text_info.clone().expect("checked above");
+                    let full_text_info =
+                        index.read().full_text_info.clone().expect("checked above");
                     let parser_specs = full_text_info
                         .read()
                         .index_fields_for_column(column_id)
@@ -470,7 +498,10 @@ pub fn construct_result_of_show_create_table(
                 .column_offsets
                 .first()
                 .map_or(0, |offset| table.columns()[*offset].read().id);
-            if let Some(field) = full_text_info.read().primary_index_field_for_column(column_id) {
+            if let Some(field) = full_text_info
+                .read()
+                .primary_index_field_for_column(column_id)
+            {
                 clause.push_str(" WITH PARSER ");
                 clause.push_str(&format_full_text_index_field(&field, no_backslash_escapes));
             }
@@ -512,8 +543,8 @@ pub fn construct_result_of_show_create_table(
     // written. `RESTRICT` is the stored form of NO ACTION/SET DEFAULT/no
     // clause, so the three are indistinguishable here -- the one place this
     // engine's collapse of them is visible.
-for foreign_key in table.meta().read().foreign_keys.iter_deref() {
-    let foreign_key = foreign_key.read();
+    for foreign_key in table.meta().read().foreign_keys.iter_deref() {
+        let foreign_key = foreign_key.read();
         if foreign_key.state != tidb_model::SchemaState::PUBLIC {
             continue;
         }
@@ -537,18 +568,17 @@ for foreign_key in table.meta().read().foreign_keys.iter_deref() {
         // Without this a cross-schema constraint printed back as a
         // same-schema one, which is a `SHOW CREATE TABLE` output no server
         // could replay into the table it came from.
-        let target =
-            if foreign_key.ref_schema.original().is_empty()
-                || foreign_key.ref_schema.original().go_lower_eq(database)
-            {
+        let target = if foreign_key.ref_schema.original().is_empty()
+            || foreign_key.ref_schema.original().go_lower_eq(database)
+        {
+            escape_name(foreign_key.ref_table.original(), ansi_quotes)
+        } else {
+            format!(
+                "{}.{}",
+                escape_name(foreign_key.ref_schema.original(), ansi_quotes),
                 escape_name(foreign_key.ref_table.original(), ansi_quotes)
-            } else {
-                format!(
-                    "{}.{}",
-                    escape_name(foreign_key.ref_schema.original(), ansi_quotes),
-                    escape_name(foreign_key.ref_table.original(), ansi_quotes)
-                )
-            };
+            )
+        };
         let mut clause = format!(
             "  CONSTRAINT {} FOREIGN KEY ({columns}) REFERENCES {target} ({referenced})",
             escape_name(foreign_key.name.original(), ansi_quotes),
@@ -743,7 +773,10 @@ fn region_split_text(table: &crate::TableCommon, ansi_quotes: bool) -> String {
     }
     let mut text = String::new();
     if let Some(policy) = table.table_split_policy() {
-        text.push_str(&format!("\n/*T![region_split] SPLIT {} */", bounds(&policy)));
+        text.push_str(&format!(
+            "\n/*T![region_split] SPLIT {} */",
+            bounds(&policy)
+        ));
     }
     for index in table.indexes() {
         let Some(policy) = table.index_split_policy(index.read().id) else {
@@ -754,7 +787,10 @@ fn region_split_text(table: &crate::TableCommon, ansi_quotes: bool) -> String {
         let target = if index.read().name.original() == "PRIMARY" {
             "PRIMARY KEY".to_owned()
         } else {
-            format!("INDEX {}", escape_name(index.read().name.original(), ansi_quotes))
+            format!(
+                "INDEX {}",
+                escape_name(index.read().name.original(), ansi_quotes)
+            )
         };
         text.push_str(&format!(
             "\n/*T![region_split] SPLIT {target} {} */",
@@ -850,7 +886,9 @@ fn ttl_clause_text(table: &crate::TableCommon) -> String {
 /// Go `AppendPartitionInfo`'s `defaultPartitionDefinitions`
 /// (`ddl/partition.go:5147-5159`): whether a HASH/KEY table's partitions are
 /// still exactly the ones `PARTITIONS n` would generate.
-fn hash_definitions_are_default(definitions: &[tidb_model::partition::PartitionDefinition]) -> bool {
+fn hash_definitions_are_default(
+    definitions: &[tidb_model::partition::PartitionDefinition],
+) -> bool {
     definitions.iter().enumerate().all(|(ordinal, definition)| {
         definition.name.original() == format!("p{ordinal}")
             && definition.comment.is_empty()
@@ -874,7 +912,11 @@ fn partition_clause_text(table: &crate::TableCommon, ansi_quotes: bool) -> Strin
     let definitions = pi.definitions.snapshot();
     let head = format!("\nPARTITION BY {} ({})", partition.kind.sql(), pi.expr);
     let defs = || {
-        tidb_ddl_build::table_partition::append_partition_defs(&definitions, &partition.kind, ansi_quotes)
+        tidb_ddl_build::table_partition::append_partition_defs(
+            &definitions,
+            &partition.kind,
+            ansi_quotes,
+        )
     };
     // Go `writeColumnListToBuffer` escapes each partition column by the
     // session's sql_mode.
@@ -923,13 +965,14 @@ fn partition_clause_text(table: &crate::TableCommon, ansi_quotes: bool) -> Strin
         }
         // Go prints ` COLUMNS(` for the typed forms, with MySQL's two spaces
         // after LIST (`ddl/partition.go:5185`).
-        crate::PartitionKind::RangeColumns { .. }
-        | crate::PartitionKind::ListColumns { .. } => format!(
-            "\nPARTITION BY {} COLUMNS({}){}",
-            partition.kind.sql(),
-            column_list(),
-            defs()
-        ),
+        crate::PartitionKind::RangeColumns { .. } | crate::PartitionKind::ListColumns { .. } => {
+            format!(
+                "\nPARTITION BY {} COLUMNS({}){}",
+                partition.kind.sql(),
+                column_list(),
+                defs()
+            )
+        }
         // Go `AppendPartitionInfo` has no NONE special case: `Columns` is
         // empty, so it takes the `else` branch and prints
         // `PARTITION BY NONE (<Expr>)` with the definition list.
@@ -975,8 +1018,8 @@ fn column_charset_clause(
 mod full_text_index_field_tests {
     use super::format_full_text_index_field;
     use tidb_model::index::{
-        full_text_parser_type, FullTextIndexFieldInfo, FullTextIndexFieldOption, FullTextNgramOption,
-        FullTextPathHierarchyOption,
+        full_text_parser_type, FullTextIndexFieldInfo, FullTextIndexFieldOption,
+        FullTextNgramOption, FullTextPathHierarchyOption,
     };
 
     fn field(analyzer_type: &str) -> FullTextIndexFieldInfo {
@@ -992,9 +1035,18 @@ mod full_text_index_field_tests {
 
     #[test]
     fn formats_each_analyzer_like_go() {
-        assert_eq!(format_full_text_index_field(&field(full_text_parser_type::STANDARD_V1), false), "STANDARD");
-        assert_eq!(format_full_text_index_field(&field(full_text_parser_type::EXACT_VALUE_V1), false), "EXACT");
-        assert_eq!(format_full_text_index_field(&field("BOGUS"), false), "INVALID");
+        assert_eq!(
+            format_full_text_index_field(&field(full_text_parser_type::STANDARD_V1), false),
+            "STANDARD"
+        );
+        assert_eq!(
+            format_full_text_index_field(&field(full_text_parser_type::EXACT_VALUE_V1), false),
+            "EXACT"
+        );
+        assert_eq!(
+            format_full_text_index_field(&field("BOGUS"), false),
+            "INVALID"
+        );
 
         let mut ngram = field(full_text_parser_type::NGRAM_V1);
         // Without stored options, the defaults print.
@@ -1020,14 +1072,31 @@ mod full_text_index_field_tests {
         );
 
         let mut path = field(full_text_parser_type::PATH_HIERARCHY_V1);
-        assert_eq!(format_full_text_index_field(&path, false), "PATH_HIERARCHY(DELIMITER = '/')");
-        path.index_field_option.path_hierarchy =
-            Some(Box::new(FullTextPathHierarchyOption { delimiter: ".".to_owned() }));
-        assert_eq!(format_full_text_index_field(&path, false), "PATH_HIERARCHY(DELIMITER = '.')");
+        assert_eq!(
+            format_full_text_index_field(&path, false),
+            "PATH_HIERARCHY(DELIMITER = '/')"
+        );
+        path.index_field_option.path_hierarchy = Some(Box::new(FullTextPathHierarchyOption {
+            delimiter: ".".to_owned(),
+        }));
+        assert_eq!(
+            format_full_text_index_field(&path, false),
+            "PATH_HIERARCHY(DELIMITER = '.')"
+        );
         // Go `format.OutputFormat` doubles a quote and escapes a newline;
         // NO_BACKSLASH_ESCAPES only doubles the quote.
-        path.index_field_option.path_hierarchy.as_mut().unwrap().delimiter = "'\n".to_owned();
-        assert_eq!(format_full_text_index_field(&path, false), "PATH_HIERARCHY(DELIMITER = '''\\n')");
-        assert_eq!(format_full_text_index_field(&path, true), "PATH_HIERARCHY(DELIMITER = '''\n')");
+        path.index_field_option
+            .path_hierarchy
+            .as_mut()
+            .unwrap()
+            .delimiter = "'\n".to_owned();
+        assert_eq!(
+            format_full_text_index_field(&path, false),
+            "PATH_HIERARCHY(DELIMITER = '''\\n')"
+        );
+        assert_eq!(
+            format_full_text_index_field(&path, true),
+            "PATH_HIERARCHY(DELIMITER = '''\n')"
+        );
     }
 }

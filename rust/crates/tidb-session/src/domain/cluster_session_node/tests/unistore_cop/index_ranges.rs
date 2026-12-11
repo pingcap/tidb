@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Index and handle ranges (Go `pkg/util/ranger`, `pkg/planner` access
 //! paths): the ranges Go builds and prints, multi-column and multi-range
 //! scans agreeing with a full scan, the handle dimension a non-unique index
@@ -35,13 +34,17 @@ fn ids(tk: &mut Session, sql: &str) -> Vec<i64> {
 }
 
 fn sorted(tk: &mut Session, sql: &str) -> Vec<String> {
-    let mut out = q(tk, sql).into_iter().map(|row| row.join(" ")).collect::<Vec<_>>();
+    let mut out = q(tk, sql)
+        .into_iter()
+        .map(|row| row.join(" "))
+        .collect::<Vec<_>>();
     out.sort();
     out
 }
 
 fn bare(name: &str) -> String {
-    name.trim_start_matches(|ch| matches!(ch, ' ' | '└' | '├' | '│' | '─')).to_owned()
+    name.trim_start_matches(|ch| matches!(ch, ' ' | '└' | '├' | '│' | '─'))
+        .to_owned()
 }
 
 /// An ordered LIMIT over a clustered prefix keeps order on the table range;
@@ -56,8 +59,14 @@ fn ordered_limit_adjusts_the_common_handle_scan_estimate() {
         "INSERT INTO new_order VALUES (1,1,1),(2,1,1),(1,2,1),(1,1,2)",
     ]);
     let plan = explain_brief(&mut tk, "SELECT no_o_id FROM new_order WHERE no_w_id=1 AND no_d_id=1 ORDER BY no_o_id LIMIT 1 FOR UPDATE");
-    let scan = plan.iter().find(|row| row[0].contains("TableRangeScan")).unwrap_or_else(|| panic!("{plan:#?}"));
-    assert!(scan[4].contains("range:[1 1,1 1]") && scan[4].contains("keep order:true"), "{plan:#?}");
+    let scan = plan
+        .iter()
+        .find(|row| row[0].contains("TableRangeScan"))
+        .unwrap_or_else(|| panic!("{plan:#?}"));
+    assert!(
+        scan[4].contains("range:[1 1,1 1]") && scan[4].contains("keep order:true"),
+        "{plan:#?}"
+    );
 
     exec_all(&mut tk, &[
         "CREATE TABLE orders (o_id INT NOT NULL, o_d_id INT NOT NULL, o_w_id INT NOT NULL, o_c_id INT, o_entry_d DATETIME, o_carrier_id INT, o_ol_cnt INT, o_all_local INT, PRIMARY KEY (o_w_id, o_d_id, o_id) CLUSTERED, KEY idx_order (o_w_id, o_d_id, o_c_id, o_id))",
@@ -68,13 +77,42 @@ fn ordered_limit_adjusts_the_common_handle_scan_estimate() {
     // keeps the reverse order. The IndexLookUp with an embedded limit Go picks
     // under TPC-C statistics belongs to its statistics-loaded casetests.
     let plan = explain_brief(&mut tk, "SELECT o_id, o_carrier_id, o_entry_d FROM orders WHERE o_w_id=1 AND o_d_id=1 AND o_c_id=1 ORDER BY o_id DESC LIMIT 1");
-    assert_eq!(plan.iter().map(|row| bare(&row[0])).collect::<Vec<_>>(), ["Projection", "TopN", "TableReader", "TopN", "Selection", "TableRangeScan"], "{plan:#?}");
-    assert_eq!(plan[3][4], "test.orders.o_id:desc, offset:0, count:1", "{plan:#?}");
+    assert_eq!(
+        plan.iter().map(|row| bare(&row[0])).collect::<Vec<_>>(),
+        [
+            "Projection",
+            "TopN",
+            "TableReader",
+            "TopN",
+            "Selection",
+            "TableRangeScan"
+        ],
+        "{plan:#?}"
+    );
+    assert_eq!(
+        plan[3][4], "test.orders.o_id:desc, offset:0, count:1",
+        "{plan:#?}"
+    );
     let offset_sql = "SELECT o_id, o_carrier_id, o_entry_d FROM orders WHERE o_w_id=1 AND o_d_id=1 AND o_c_id=1 ORDER BY o_id DESC LIMIT 1,1";
     assert_eq!(q(&mut tk, offset_sql), [["1", "NULL", "NULL"]]);
     let plan = explain_brief(&mut tk, offset_sql);
-    assert_eq!(plan.iter().map(|row| bare(&row[0])).collect::<Vec<_>>(), ["Projection", "Limit", "TableReader", "Limit", "Selection", "TableRangeScan"], "{plan:#?}");
-    assert_eq!((plan[1][4].as_str(), plan[3][4].as_str()), ("offset:1, count:1", "offset:0, count:2"), "{plan:#?}");
+    assert_eq!(
+        plan.iter().map(|row| bare(&row[0])).collect::<Vec<_>>(),
+        [
+            "Projection",
+            "Limit",
+            "TableReader",
+            "Limit",
+            "Selection",
+            "TableRangeScan"
+        ],
+        "{plan:#?}"
+    );
+    assert_eq!(
+        (plan[1][4].as_str(), plan[3][4].as_str()),
+        ("offset:1, count:1", "offset:0, count:2"),
+        "{plan:#?}"
+    );
     assert!(plan[5][4].contains("keep order:true, desc"), "{plan:#?}");
 }
 
@@ -88,8 +126,18 @@ fn non_covering_random_points_use_index_lookup_without_identity_projection() {
     ]);
     let sql = "SELECT id, k, c, pad FROM lookup_shape WHERE k IN (1, 2)";
     let plan = explain_brief(&mut tk, sql);
-    assert_eq!(plan.iter().map(|row| row[0].as_str()).collect::<Vec<_>>(), ["IndexLookUp", "├─IndexRangeScan(Build)", "└─TableRowIDScan(Probe)"]);
-    assert_eq!(plan.iter().map(|row| row[2].as_str()).collect::<Vec<_>>(), ["root", "cop[tikv]", "cop[tikv]"]);
+    assert_eq!(
+        plan.iter().map(|row| row[0].as_str()).collect::<Vec<_>>(),
+        [
+            "IndexLookUp",
+            "├─IndexRangeScan(Build)",
+            "└─TableRowIDScan(Probe)"
+        ]
+    );
+    assert_eq!(
+        plan.iter().map(|row| row[2].as_str()).collect::<Vec<_>>(),
+        ["root", "cop[tikv]", "cop[tikv]"]
+    );
     assert_eq!(q(&mut tk, sql).len(), 2);
 }
 
@@ -103,9 +151,15 @@ fn multi_column_and_multi_range_scans_read_the_same_rows_as_a_full_scan() {
     ]);
     for (sql, want) in [
         ("SELECT id FROM m WHERE a = 1 AND b > 1", &[2, 3][..]),
-        ("SELECT id FROM m WHERE a = 1 AND b BETWEEN 1 AND 5", &[1, 2][..]),
+        (
+            "SELECT id FROM m WHERE a = 1 AND b BETWEEN 1 AND 5",
+            &[1, 2][..],
+        ),
         ("SELECT id FROM m WHERE a IN (1, 3) AND b = 5", &[2, 5][..]),
-        ("SELECT id FROM m WHERE (a = 1 AND b = 5) OR (a = 3 AND b = 5)", &[2, 5][..]),
+        (
+            "SELECT id FROM m WHERE (a = 1 AND b = 5) OR (a = 3 AND b = 5)",
+            &[2, 5][..],
+        ),
         ("SELECT id FROM m WHERE a IS NULL", &[6][..]),
         ("SELECT id FROM m WHERE a = 2 AND b IS NULL", &[7][..]),
         ("SELECT id FROM m WHERE a = 1 AND id > 1", &[2, 3][..]),
@@ -118,10 +172,13 @@ fn multi_column_and_multi_range_scans_read_the_same_rows_as_a_full_scan() {
 fn index_range_scans() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 733);
-    exec_all(&mut tk, &[
-        "CREATE TABLE r (id BIGINT PRIMARY KEY, score BIGINT, KEY score_idx (score))",
-        "INSERT INTO r VALUES (1, 10), (2, 20), (3, 30), (4, 20), (5, NULL)",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE r (id BIGINT PRIMARY KEY, score BIGINT, KEY score_idx (score))",
+            "INSERT INTO r VALUES (1, 10), (2, 20), (3, 30), (4, 20), (5, NULL)",
+        ],
+    );
     for (sql, want) in [
         ("SELECT id FROM r WHERE score > 15", &[2, 3, 4][..]),
         ("SELECT id FROM r WHERE score >= 20", &[2, 3, 4][..]),
@@ -129,8 +186,14 @@ fn index_range_scans() {
         ("SELECT id FROM r WHERE score <= 10", &[1][..]),
         ("SELECT id FROM r WHERE score = 20", &[2, 4][..]),
         ("SELECT id FROM r WHERE 15 < score", &[2, 3, 4][..]),
-        ("SELECT id FROM r WHERE score > 10 AND score < 30", &[2, 4][..]),
-        ("SELECT id FROM r WHERE score >= 20 AND score <= 20", &[2, 4][..]),
+        (
+            "SELECT id FROM r WHERE score > 10 AND score < 30",
+            &[2, 4][..],
+        ),
+        (
+            "SELECT id FROM r WHERE score >= 20 AND score <= 20",
+            &[2, 4][..],
+        ),
         ("SELECT id FROM r WHERE score > -100", &[1, 2, 3, 4][..]),
         ("SELECT id FROM r WHERE score IS NULL", &[5][..]),
         ("SELECT id FROM r WHERE score > 15 AND id = 3", &[3][..]),
@@ -147,7 +210,13 @@ fn index_range_scans() {
 fn index_range_scan_over_a_unique_index() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 734);
-    exec_all(&mut tk, &["CREATE TABLE u2 (id BIGINT PRIMARY KEY, code BIGINT UNIQUE)", "INSERT INTO u2 VALUES (1, 100), (2, 200), (3, 300), (4, NULL)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE u2 (id BIGINT PRIMARY KEY, code BIGINT UNIQUE)",
+            "INSERT INTO u2 VALUES (1, 100), (2, 200), (3, 300), (4, NULL)",
+        ],
+    );
     assert_eq!(ids(&mut tk, "SELECT id FROM u2 WHERE code >= 200"), [2, 3]);
     assert_eq!(ids(&mut tk, "SELECT id FROM u2 WHERE code IS NULL"), [4]);
 }
@@ -157,30 +226,70 @@ fn index_range_scan_over_a_unique_index() {
 fn index_ranges_are_built_the_way_go_builds_them() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 735);
-    rows(&mut tk, "CREATE TABLE q (id BIGINT PRIMARY KEY, score BIGINT, note VARCHAR(8), KEY s (score))");
+    rows(
+        &mut tk,
+        "CREATE TABLE q (id BIGINT PRIMARY KEY, score BIGINT, note VARCHAR(8), KEY s (score))",
+    );
     let range_of = |tk: &mut Session, sql: &str| {
         let plan = explain_brief(tk, sql);
-        plan.iter().find(|row| row[0].contains("IndexRangeScan")).map(|row| row[4].split(", keep order").next().unwrap().to_owned())
+        plan.iter()
+            .find(|row| row[0].contains("IndexRangeScan"))
+            .map(|row| row[4].split(", keep order").next().unwrap().to_owned())
     };
-    assert_eq!(range_of(&mut tk, "SELECT id FROM q WHERE score > 5").as_deref(), Some("range:(5,+inf]"));
-    assert_eq!(range_of(&mut tk, "SELECT id FROM q WHERE score < 5").as_deref(), Some("range:[-inf,5)"));
-    assert_eq!(range_of(&mut tk, "SELECT id FROM q WHERE score > 5 AND score <= 9").as_deref(), Some("range:(5,9]"));
-    assert_eq!(range_of(&mut tk, "SELECT id FROM q WHERE score > 1 OR score < 0").as_deref(), Some("range:[-inf,0), (1,+inf]"));
-    assert_eq!(plan_lines(&mut tk, "SELECT id FROM q WHERE score > NULL"), ["TableDual\t0.00\troot\t\trows:0"]);
-    assert!(plan_lines(&mut tk, "SELECT id FROM q WHERE note = 'x'").iter().all(|line| !line.contains("index:")));
-    assert!(plan_lines(&mut tk, "SELECT id FROM q").iter().any(|line| line.contains("IndexFullScan") && line.contains("index:s(score)")));
+    assert_eq!(
+        range_of(&mut tk, "SELECT id FROM q WHERE score > 5").as_deref(),
+        Some("range:(5,+inf]")
+    );
+    assert_eq!(
+        range_of(&mut tk, "SELECT id FROM q WHERE score < 5").as_deref(),
+        Some("range:[-inf,5)")
+    );
+    assert_eq!(
+        range_of(&mut tk, "SELECT id FROM q WHERE score > 5 AND score <= 9").as_deref(),
+        Some("range:(5,9]")
+    );
+    assert_eq!(
+        range_of(&mut tk, "SELECT id FROM q WHERE score > 1 OR score < 0").as_deref(),
+        Some("range:[-inf,0), (1,+inf]")
+    );
+    assert_eq!(
+        plan_lines(&mut tk, "SELECT id FROM q WHERE score > NULL"),
+        ["TableDual\t0.00\troot\t\trows:0"]
+    );
+    assert!(plan_lines(&mut tk, "SELECT id FROM q WHERE note = 'x'")
+        .iter()
+        .all(|line| !line.contains("index:")));
+    assert!(plan_lines(&mut tk, "SELECT id FROM q")
+        .iter()
+        .any(|line| line.contains("IndexFullScan") && line.contains("index:s(score)")));
 }
 
 #[test]
 fn a_like_over_a_case_insensitive_index_returns_gos_rows() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 736);
-    exec_all(&mut tk, &[
-        "CREATE TABLE ci (a VARCHAR(50) COLLATE utf8mb4_general_ci, KEY idx (a))",
-        "INSERT INTO ci VALUES ('ab`q'), ('abAq'), ('abzz'), ('abcq'), ('abéxx')",
-    ]);
-    for (pattern, want) in [("abé%", "abéxx"), ("ab`%", "ab`q"), ("abA%", "abAq"), ("aba%", "abAq"), ("abz%", "abzz")] {
-        assert_eq!(sorted(&mut tk, &format!("SELECT a FROM ci WHERE a LIKE '{pattern}'")), [want], "{pattern}");
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE ci (a VARCHAR(50) COLLATE utf8mb4_general_ci, KEY idx (a))",
+            "INSERT INTO ci VALUES ('ab`q'), ('abAq'), ('abzz'), ('abcq'), ('abéxx')",
+        ],
+    );
+    for (pattern, want) in [
+        ("abé%", "abéxx"),
+        ("ab`%", "ab`q"),
+        ("abA%", "abAq"),
+        ("aba%", "abAq"),
+        ("abz%", "abzz"),
+    ] {
+        assert_eq!(
+            sorted(
+                &mut tk,
+                &format!("SELECT a FROM ci WHERE a LIKE '{pattern}'")
+            ),
+            [want],
+            "{pattern}"
+        );
     }
 }
 
@@ -188,8 +297,17 @@ fn a_like_over_a_case_insensitive_index_returns_gos_rows() {
 fn a_like_with_trailing_spaces_starts_at_the_trimmed_key() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 737);
-    exec_all(&mut tk, &["CREATE TABLE bn (a VARCHAR(50) COLLATE utf8mb4_bin, KEY idx (a))", "INSERT INTO bn VALUES ('abc  '), ('abc  x'), ('abc'), ('abd')"]);
-    assert_eq!(sorted(&mut tk, "SELECT a FROM bn WHERE a LIKE 'abc  %'"), ["abc  ", "abc  x"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE bn (a VARCHAR(50) COLLATE utf8mb4_bin, KEY idx (a))",
+            "INSERT INTO bn VALUES ('abc  '), ('abc  x'), ('abc'), ('abd')",
+        ],
+    );
+    assert_eq!(
+        sorted(&mut tk, "SELECT a FROM bn WHERE a LIKE 'abc  %'"),
+        ["abc  ", "abc  x"]
+    );
 }
 
 /// A non-unique index ranges on the clustered handle behind its columns.
@@ -197,11 +315,25 @@ fn a_like_with_trailing_spaces_starts_at_the_trimmed_key() {
 fn a_non_unique_index_ranges_on_the_clustered_handle_too() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 738);
-    rows(&mut tk, "CREATE TABLE t1 (c1 INT PRIMARY KEY, c2 INT, c3 INT, INDEX c2 (c2))");
-    let plan = plan_lines(&mut tk, "SELECT * FROM t1 WHERE c1 > 1 AND c2 = 1 AND c3 < 1");
-    assert!(plan.iter().any(|line| line.contains("index:c2(c2)") && line.contains("range:(1 1,1 +inf]")), "{plan:?}");
+    rows(
+        &mut tk,
+        "CREATE TABLE t1 (c1 INT PRIMARY KEY, c2 INT, c3 INT, INDEX c2 (c2))",
+    );
+    let plan = plan_lines(
+        &mut tk,
+        "SELECT * FROM t1 WHERE c1 > 1 AND c2 = 1 AND c3 < 1",
+    );
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("index:c2(c2)") && line.contains("range:(1 1,1 +inf]")),
+        "{plan:?}"
+    );
     let plan = plan_lines(&mut tk, "SELECT * FROM t1 WHERE c2 = 1");
-    assert!(plan.iter().any(|line| line.contains("index:c2(c2)") && line.contains("range:[1,1]")), "{plan:?}");
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("index:c2(c2)") && line.contains("range:[1,1]")),
+        "{plan:?}"
+    );
 }
 
 #[test]
@@ -213,21 +345,60 @@ fn a_handle_range_reads_the_rows_a_full_scan_reads() {
         "INSERT INTO h VALUES (-9, 1, 0), (-1, 1, 0), (0, 1, 0), (1, 1, 0), (2, 1, 0), (3, 1, 0), (4, 2, 0), (5, NULL, 0), (6, -1, 0), (7, 0, 0)",
     ]);
     for predicate in [
-        "c2 = 1 AND c1 > 1", "c2 = 1 AND c1 >= 1", "c2 = 1 AND c1 < 0", "c2 = 1 AND c1 <= -1",
-        "c2 = 1 AND c1 BETWEEN -1 AND 2", "c2 = 1 AND c1 > -100", "c2 = 1 AND c1 <> 0",
-        "c2 IN (1, 2) AND c1 > 0", "c2 = -1 AND c1 > 0", "c2 = 0 AND c1 > 0", "c2 IS NULL AND c1 > 0",
-        "c2 = 1 AND c1 > 3", "c2 = 1 AND c1 > 100",
+        "c2 = 1 AND c1 > 1",
+        "c2 = 1 AND c1 >= 1",
+        "c2 = 1 AND c1 < 0",
+        "c2 = 1 AND c1 <= -1",
+        "c2 = 1 AND c1 BETWEEN -1 AND 2",
+        "c2 = 1 AND c1 > -100",
+        "c2 = 1 AND c1 <> 0",
+        "c2 IN (1, 2) AND c1 > 0",
+        "c2 = -1 AND c1 > 0",
+        "c2 = 0 AND c1 > 0",
+        "c2 IS NULL AND c1 > 0",
+        "c2 = 1 AND c1 > 3",
+        "c2 = 1 AND c1 > 100",
     ] {
         assert_eq!(
-            ids(&mut tk, &format!("SELECT c1 FROM h USE INDEX (c2) WHERE {predicate}")),
-            ids(&mut tk, &format!("SELECT c1 FROM h IGNORE INDEX (c2) WHERE {predicate}")),
+            ids(
+                &mut tk,
+                &format!("SELECT c1 FROM h USE INDEX (c2) WHERE {predicate}")
+            ),
+            ids(
+                &mut tk,
+                &format!("SELECT c1 FROM h IGNORE INDEX (c2) WHERE {predicate}")
+            ),
             "{predicate}"
         );
     }
-    assert_eq!(ids(&mut tk, "SELECT c1 FROM h USE INDEX (c2) WHERE c2 = 1 AND c1 > 1"), [2, 3]);
-    assert_eq!(ids(&mut tk, "SELECT c1 FROM h USE INDEX (c2) WHERE c2 = 1 AND c1 <= -1"), [-9, -1]);
-    assert_eq!(ids(&mut tk, "SELECT c1 FROM h USE INDEX (c2) WHERE c2 = 1 AND c1 BETWEEN -1 AND 2"), [-1, 0, 1, 2]);
-    assert_eq!(ids(&mut tk, "SELECT c1 FROM h USE INDEX (c2) WHERE c2 IS NULL AND c1 > 0"), [5]);
+    assert_eq!(
+        ids(
+            &mut tk,
+            "SELECT c1 FROM h USE INDEX (c2) WHERE c2 = 1 AND c1 > 1"
+        ),
+        [2, 3]
+    );
+    assert_eq!(
+        ids(
+            &mut tk,
+            "SELECT c1 FROM h USE INDEX (c2) WHERE c2 = 1 AND c1 <= -1"
+        ),
+        [-9, -1]
+    );
+    assert_eq!(
+        ids(
+            &mut tk,
+            "SELECT c1 FROM h USE INDEX (c2) WHERE c2 = 1 AND c1 BETWEEN -1 AND 2"
+        ),
+        [-1, 0, 1, 2]
+    );
+    assert_eq!(
+        ids(
+            &mut tk,
+            "SELECT c1 FROM h USE INDEX (c2) WHERE c2 IS NULL AND c1 > 0"
+        ),
+        [5]
+    );
 }
 
 /// A unique index carries no handle dimension: Go answers with a Point_Get
@@ -236,10 +407,28 @@ fn a_handle_range_reads_the_rows_a_full_scan_reads() {
 fn a_unique_index_gets_no_handle_dimension() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 740);
-    exec_all(&mut tk, &["CREATE TABLE u (c1 BIGINT PRIMARY KEY, c2 BIGINT, UNIQUE KEY uc2 (c2))", "INSERT INTO u VALUES (1, 10), (2, 20), (3, 30)"]);
-    let plan = plan_lines(&mut tk, "SELECT * FROM u USE INDEX (uc2) WHERE c2 = 20 AND c1 > 1");
-    assert!(plan.iter().all(|line| !line.contains("range:(20 1")), "{plan:?}");
-    assert_eq!(ids(&mut tk, "SELECT c1 FROM u USE INDEX (uc2) WHERE c2 = 20 AND c1 > 1"), [2]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE u (c1 BIGINT PRIMARY KEY, c2 BIGINT, UNIQUE KEY uc2 (c2))",
+            "INSERT INTO u VALUES (1, 10), (2, 20), (3, 30)",
+        ],
+    );
+    let plan = plan_lines(
+        &mut tk,
+        "SELECT * FROM u USE INDEX (uc2) WHERE c2 = 20 AND c1 > 1",
+    );
+    assert!(
+        plan.iter().all(|line| !line.contains("range:(20 1")),
+        "{plan:?}"
+    );
+    assert_eq!(
+        ids(
+            &mut tk,
+            "SELECT c1 FROM u USE INDEX (uc2) WHERE c2 = 20 AND c1 > 1"
+        ),
+        [2]
+    );
 }
 
 #[test]
@@ -251,8 +440,15 @@ fn an_unsigned_clustered_handle_gets_no_handle_dimension() {
         "INSERT INTO hu VALUES (1, 1), (9223372036854775807, 1), (9223372036854775808, 1), (18446744073709551615, 1)",
     ]);
     assert_eq!(
-        sorted(&mut tk, "SELECT c1 FROM hu USE INDEX (c2) WHERE c2 = 1 AND c1 > 1"),
-        ["18446744073709551615", "9223372036854775807", "9223372036854775808"]
+        sorted(
+            &mut tk,
+            "SELECT c1 FROM hu USE INDEX (c2) WHERE c2 = 1 AND c1 > 1"
+        ),
+        [
+            "18446744073709551615",
+            "9223372036854775807",
+            "9223372036854775808"
+        ]
     );
 }
 
@@ -260,10 +456,29 @@ fn an_unsigned_clustered_handle_gets_no_handle_dimension() {
 fn a_handle_that_is_already_a_key_part_is_not_appended_again() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 742);
-    exec_all(&mut tk, &["CREATE TABLE hd (c1 BIGINT PRIMARY KEY, c2 INT, INDEX c2c1 (c2, c1))", "INSERT INTO hd VALUES (1, 1), (2, 1), (3, 1)"]);
-    let plan = plan_lines(&mut tk, "SELECT * FROM hd USE INDEX (c2c1) WHERE c2 = 1 AND c1 > 1");
-    assert!(plan.iter().any(|line| line.contains("index:c2c1(c2, c1)") && line.contains("range:(1 1,1 +inf]")), "{plan:?}");
-    assert_eq!(ids(&mut tk, "SELECT c1 FROM hd USE INDEX (c2c1) WHERE c2 = 1 AND c1 > 1"), [2, 3]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE hd (c1 BIGINT PRIMARY KEY, c2 INT, INDEX c2c1 (c2, c1))",
+            "INSERT INTO hd VALUES (1, 1), (2, 1), (3, 1)",
+        ],
+    );
+    let plan = plan_lines(
+        &mut tk,
+        "SELECT * FROM hd USE INDEX (c2c1) WHERE c2 = 1 AND c1 > 1",
+    );
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("index:c2c1(c2, c1)") && line.contains("range:(1 1,1 +inf]")),
+        "{plan:?}"
+    );
+    assert_eq!(
+        ids(
+            &mut tk,
+            "SELECT c1 FROM hd USE INDEX (c2c1) WHERE c2 = 1 AND c1 > 1"
+        ),
+        [2, 3]
+    );
 }
 
 #[test]
@@ -274,11 +489,28 @@ fn a_prefix_key_part_takes_the_handle_dimension_behind_it() {
         "CREATE TABLE hp (c1 BIGINT PRIMARY KEY, s VARCHAR(20), INDEX sp (s(3)))",
         "INSERT INTO hp VALUES (1, 'abcdef'), (2, 'abcdef'), (3, 'abcdef'), (4, 'abcxyz'), (5, 'zzz')",
     ]);
-    assert_eq!(ids(&mut tk, "SELECT c1 FROM hp USE INDEX (sp) WHERE s = 'abcdef' AND c1 > 1"), [2, 3]);
-    for predicate in ["s = 'abcdef' AND c1 > 1", "s = 'abcdef' AND c1 < 3", "s = 'abcxyz' AND c1 > 1", "s = 'zzz' AND c1 >= 5"] {
+    assert_eq!(
+        ids(
+            &mut tk,
+            "SELECT c1 FROM hp USE INDEX (sp) WHERE s = 'abcdef' AND c1 > 1"
+        ),
+        [2, 3]
+    );
+    for predicate in [
+        "s = 'abcdef' AND c1 > 1",
+        "s = 'abcdef' AND c1 < 3",
+        "s = 'abcxyz' AND c1 > 1",
+        "s = 'zzz' AND c1 >= 5",
+    ] {
         assert_eq!(
-            ids(&mut tk, &format!("SELECT c1 FROM hp USE INDEX (sp) WHERE {predicate}")),
-            ids(&mut tk, &format!("SELECT c1 FROM hp IGNORE INDEX (sp) WHERE {predicate}")),
+            ids(
+                &mut tk,
+                &format!("SELECT c1 FROM hp USE INDEX (sp) WHERE {predicate}")
+            ),
+            ids(
+                &mut tk,
+                &format!("SELECT c1 FROM hp IGNORE INDEX (sp) WHERE {predicate}")
+            ),
             "{predicate}"
         );
     }
@@ -288,8 +520,20 @@ fn a_prefix_key_part_takes_the_handle_dimension_behind_it() {
 fn a_handle_that_leads_its_index_is_not_appended_behind_it() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 744);
-    exec_all(&mut tk, &["CREATE TABLE hr (c1 BIGINT PRIMARY KEY, c2 INT, INDEX c1c2 (c1, c2))", "INSERT INTO hr VALUES (1, 2), (2, 2), (3, 2)"]);
-    assert_eq!(ids(&mut tk, "SELECT c1 FROM hr USE INDEX (c1c2) WHERE c1 = 1 AND c2 = 2"), [1]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE hr (c1 BIGINT PRIMARY KEY, c2 INT, INDEX c1c2 (c1, c2))",
+            "INSERT INTO hr VALUES (1, 2), (2, 2), (3, 2)",
+        ],
+    );
+    assert_eq!(
+        ids(
+            &mut tk,
+            "SELECT c1 FROM hr USE INDEX (c1c2) WHERE c1 = 1 AND c2 = 2"
+        ),
+        [1]
+    );
 }
 
 /// DESC over the handle walks the range backwards under a Limit, no TopN.
@@ -297,14 +541,29 @@ fn a_handle_that_leads_its_index_is_not_appended_behind_it() {
 fn a_descending_handle_limit_answers_the_largest_ids() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 745);
-    exec_all(&mut tk, &["CREATE TABLE walk (id BIGINT PRIMARY KEY, v INT)", "INSERT INTO walk VALUES (1,10),(2,20),(3,30),(5,50),(100,1)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE walk (id BIGINT PRIMARY KEY, v INT)",
+            "INSERT INTO walk VALUES (1,10),(2,20),(3,30),(5,50),(100,1)",
+        ],
+    );
     let sql = "SELECT id FROM walk WHERE id > 1 ORDER BY id DESC LIMIT 2";
     assert_eq!(q(&mut tk, sql), [["100"], ["5"]]);
     let plan = explain_brief(&mut tk, sql);
     let names = plan.iter().map(|row| bare(&row[0])).collect::<Vec<_>>();
-    assert!(names.iter().all(|name| !name.starts_with("TopN")), "{names:?}");
-    assert!(names.iter().any(|name| name.starts_with("Limit")), "{names:?}");
-    let scan = plan.iter().find(|row| row[0].contains("TableRangeScan") || row[0].contains("TableFullScan")).expect("a table scan");
+    assert!(
+        names.iter().all(|name| !name.starts_with("TopN")),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name.starts_with("Limit")),
+        "{names:?}"
+    );
+    let scan = plan
+        .iter()
+        .find(|row| row[0].contains("TableRangeScan") || row[0].contains("TableFullScan"))
+        .expect("a table scan");
     assert!(scan[4].contains("keep order:true, desc"), "{plan:#?}");
 }
 
@@ -312,25 +571,55 @@ fn a_descending_handle_limit_answers_the_largest_ids() {
 fn an_ascending_handle_order_limit_pushes_a_limit_not_a_topn() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 746);
-    exec_all(&mut tk, &["CREATE TABLE walk (id BIGINT PRIMARY KEY, v INT)", "INSERT INTO walk VALUES (1,10),(2,20),(3,30),(5,50),(100,1)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE walk (id BIGINT PRIMARY KEY, v INT)",
+            "INSERT INTO walk VALUES (1,10),(2,20),(3,30),(5,50),(100,1)",
+        ],
+    );
     let sql = "SELECT id FROM walk ORDER BY id LIMIT 2";
     assert_eq!(q(&mut tk, sql), [["1"], ["2"]]);
-    let names = explain_brief(&mut tk, sql).iter().map(|row| bare(&row[0])).collect::<Vec<_>>();
-    assert!(names.iter().all(|name| !name.starts_with("TopN")), "{names:?}");
-    assert!(names.iter().any(|name| name.starts_with("Limit")), "{names:?}");
+    let names = explain_brief(&mut tk, sql)
+        .iter()
+        .map(|row| bare(&row[0]))
+        .collect::<Vec<_>>();
+    assert!(
+        names.iter().all(|name| !name.starts_with("TopN")),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name.starts_with("Limit")),
+        "{names:?}"
+    );
 }
 
 #[test]
 fn partial_index_topn_eliminates_identity_projection() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 747);
-    exec_all(&mut tk, &[
-        "CREATE TABLE flex_plan (a INT, b INT, c INT, d INT, KEY idx_ab (a, b DESC, d))",
-        "INSERT INTO flex_plan VALUES (1,10,3,1),(1,10,2,2),(1,9,1,3),(2,20,1,4)",
-    ]);
-    let names = explain_brief(&mut tk, "SELECT * FROM flex_plan WHERE a=1 AND b>0 ORDER BY b DESC, c ASC LIMIT 2").iter().map(|row| row[0].clone()).collect::<Vec<_>>();
-    assert!(names.first().is_some_and(|name| name.starts_with("TopN")), "{names:?}");
-    assert!(names.iter().all(|name| !name.starts_with("Projection")), "{names:?}");
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE flex_plan (a INT, b INT, c INT, d INT, KEY idx_ab (a, b DESC, d))",
+            "INSERT INTO flex_plan VALUES (1,10,3,1),(1,10,2,2),(1,9,1,3),(2,20,1,4)",
+        ],
+    );
+    let names = explain_brief(
+        &mut tk,
+        "SELECT * FROM flex_plan WHERE a=1 AND b>0 ORDER BY b DESC, c ASC LIMIT 2",
+    )
+    .iter()
+    .map(|row| row[0].clone())
+    .collect::<Vec<_>>();
+    assert!(
+        names.first().is_some_and(|name| name.starts_with("TopN")),
+        "{names:?}"
+    );
+    assert!(
+        names.iter().all(|name| !name.starts_with("Projection")),
+        "{names:?}"
+    );
 }
 
 #[test]
@@ -341,7 +630,8 @@ fn ordered_covering_index_merges_separate_prefix_ranges() {
         "CREATE TABLE group_scan (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL, KEY ab (a, b))",
         "INSERT INTO group_scan VALUES (1,1,10),(2,1,50),(3,2,20),(4,2,40),(5,4,30),(6,4,60),(7,3,70)",
     ]);
-    let sql = "SELECT b FROM group_scan FORCE INDEX (ab) WHERE a IN (1,2,4) ORDER BY b DESC LIMIT 5";
+    let sql =
+        "SELECT b FROM group_scan FORCE INDEX (ab) WHERE a IN (1,2,4) ORDER BY b DESC LIMIT 5";
     let (result, ops) = tidb_kv::storage::capture_storage_ops(|| q(&mut tk, sql));
     assert_eq!(result, [["60"], ["50"], ["40"], ["30"], ["20"]]);
     assert_eq!(ops.cop_scans, 3, "{:#?}", explain_brief(&mut tk, sql));

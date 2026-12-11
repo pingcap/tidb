@@ -14,8 +14,8 @@
 
 //! Behavioral tests retained from the Go source inventory.
 
-use tidb_planner_core_operator_logicalop::{data_source::DataSource, BaseLogicalPlan};
 use tidb_planner_core_base::PlanIdAllocator;
+use tidb_planner_core_operator_logicalop::{data_source::DataSource, BaseLogicalPlan};
 
 /// GO PORT of `pkg/planner/core/logical_plans_test.go:761 TestAllocID`.
 ///
@@ -32,7 +32,15 @@ use tidb_planner_core_base::PlanIdAllocator;
 #[test]
 fn alloc_id_two_inits_get_consecutive_ids_from_one_allocator() {
     let allocator = PlanIdAllocator::new();
-    let p_a = DataSource::new(BaseLogicalPlan::new(&allocator, DataSource::TYPE, 0), 48, "t");
-    let p_b = DataSource::new(BaseLogicalPlan::new(&allocator, DataSource::TYPE, 0), 48, "t");
+    let p_a = DataSource::new(
+        BaseLogicalPlan::new(&allocator, DataSource::TYPE, 0),
+        48,
+        "t",
+    );
+    let p_b = DataSource::new(
+        BaseLogicalPlan::new(&allocator, DataSource::TYPE, 0),
+        48,
+        "t",
+    );
     assert_eq!(p_b.base.base.id(), p_a.base.base.id() + 1);
 }

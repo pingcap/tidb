@@ -1040,7 +1040,10 @@ fn cast_and_convert() {
             "'abc' regexp '['",
             "Got error 'error parsing regexp: missing closing ]: `[`' from regexp",
         ),
-        ("'abc' regexp ''", "Got error 'Empty pattern is invalid' from regexp"),
+        (
+            "'abc' regexp ''",
+            "Got error 'Empty pattern is invalid' from regexp",
+        ),
     ] {
         let got = e(expr);
         assert!(got.starts_with("Conversion("), "expr: {expr}: {got}");

@@ -177,9 +177,8 @@ impl Router {
         let mut targets: HashMap<ObjectKey, ObjectName> = HashMap::with_capacity(objects.len());
         let mut seen_sources = std::collections::HashSet::with_capacity(objects.len());
         for object in objects {
-            let normalized = normalize_object(object).map_err(|err| {
-                errors::errorf(format!("invalid restore object: {err}"))
-            })?;
+            let normalized = normalize_object(object)
+                .map_err(|err| errors::errorf(format!("invalid restore object: {err}")))?;
             let source_key = key_of(&normalized);
             if !seen_sources.insert(source_key) {
                 continue;
@@ -258,7 +257,13 @@ fn key_of(object: &ObjectName) -> ObjectKey {
 fn canonicalize(rules: &[Rule]) -> Vec<String> {
     let mut canonical: Vec<String> = rules
         .iter()
-        .map(|rule| format!("{}:{}", format_object(&rule.source), format_object(&rule.target)))
+        .map(|rule| {
+            format!(
+                "{}:{}",
+                format_object(&rule.source),
+                format_object(&rule.target)
+            )
+        })
         .collect();
     canonical.sort();
     canonical

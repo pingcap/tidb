@@ -15,7 +15,9 @@
 //! Go `pkg/sessiontxn/isolation/serializable.go`.
 
 use super::txn_start_ts;
-use crate::{error_action, no_idea, StmtErrorAction, StmtErrorHandlePoint, TxnContext, TxnContextProvider};
+use crate::{
+    error_action, no_idea, StmtErrorAction, StmtErrorHandlePoint, TxnContext, TxnContextProvider,
+};
 use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
@@ -77,14 +79,18 @@ impl TxnContextProvider for PessimisticSerializableTxnContextProvider {
         &mut self,
         cx: &mut dyn TxnContext,
     ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
-        self.txn.snapshot_for(cx.locking_read()).map_err(SqlQueryError::unknown)
+        self.txn
+            .snapshot_for(cx.locking_read())
+            .map_err(SqlQueryError::unknown)
     }
 
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         cx: &mut dyn TxnContext,
     ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
-        self.txn.snapshot_for(cx.locking_read()).map_err(SqlQueryError::unknown)
+        self.txn
+            .snapshot_for(cx.locking_read())
+            .map_err(SqlQueryError::unknown)
     }
 
     /// "In oracle-like serializable isolation, we do not retry encountering

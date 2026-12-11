@@ -77,7 +77,9 @@ pub fn init_stats(
     pool.call_with_sctx(
         &mut |sctx| {
             result = match mode {
-                InitialStatsLoad::Lite => init_stats_lite_with_session(sctx, &is, &cache, table_ids),
+                InitialStatsLoad::Lite => {
+                    init_stats_lite_with_session(sctx, &is, &cache, table_ids)
+                }
                 InitialStatsLoad::IndexFull => {
                     init_stats_with_session(sctx, &pool, &is, &cache, table_ids)
                 }
@@ -127,13 +129,16 @@ fn is_null(row: &[Datum], index: usize) -> bool {
 
 /// Go `row.GetBytes(i)`: a NULL reads as no bytes.
 fn bytes(row: &[Datum], index: usize) -> &[u8] {
-    row.get(index).and_then(Datum::as_raw_bytes).unwrap_or_default()
+    row.get(index)
+        .and_then(Datum::as_raw_bytes)
+        .unwrap_or_default()
 }
 
 fn select_table_ids(prefix: &str, table_ids: &[i64], suffix: &str) -> String {
     const PREDICATE: &str = " where table_id in (";
-    let mut sql =
-        String::with_capacity(prefix.len() + PREDICATE.len() + table_ids.len() * 8 + 1 + suffix.len());
+    let mut sql = String::with_capacity(
+        prefix.len() + PREDICATE.len() + table_ids.len() * 8 + 1 + suffix.len(),
+    );
     sql.push_str(prefix);
     sql.push_str(PREDICATE);
     tidb_slice::append_comma_separated_i64s(&mut sql, table_ids);
@@ -162,7 +167,9 @@ fn init_stats_meta_4_chunk(is: &InfoSchema, cache: &StatsCacheImpl, rows: &[Vec<
         let table = Table {
             hist_coll: HistColl::new(physical_id, int(row, 3), int(row, 2), 4, 4),
             version: uint(row, 0),
-            existence_map: Some(Arc::new(RwLock::new(ColAndIdxExistenceMap::new_without_size()))),
+            existence_map: Some(Arc::new(RwLock::new(
+                ColAndIdxExistenceMap::new_without_size(),
+            ))),
             last_analyze_version,
             last_stats_hist_version,
             is_pk_handle: target.table.pk_is_handle,
@@ -198,7 +205,10 @@ fn init_stats_histograms_4_chunk_lite(cache: &StatsCacheImpl, rows: &[Vec<Datum>
     let mut table: Option<Table> = None;
     for row in rows {
         let table_id = int(row, 0);
-        if table.as_ref().is_none_or(|table| table.hist_coll.physical_id != table_id) {
+        if table
+            .as_ref()
+            .is_none_or(|table| table.hist_coll.physical_id != table_id)
+        {
             if let Some(done) = table.take() {
                 cache.put(done.hist_coll.physical_id, Arc::new(done));
             }
@@ -219,7 +229,10 @@ fn init_stats_histograms_4_chunk_lite(cache: &StatsCacheImpl, rows: &[Vec<Datum>
         if stats_ver != tidb_stats::stats_version::VERSION_0 {
             table.hist_coll.stats_version = stats_ver as i32;
         }
-        let existence = table.existence_map.as_ref().expect("init stats builds the existence map");
+        let existence = table
+            .existence_map
+            .as_ref()
+            .expect("init stats builds the existence map");
         if is_index > 0 {
             existence
                 .write()
@@ -261,7 +274,10 @@ fn init_stats_histograms_4_chunk(
     let mut tbl_info: Option<&StatsTarget> = None;
     for row in rows {
         let (table_id, stats_ver) = (int(row, 0), int(row, 8));
-        if table.as_ref().is_none_or(|table| table.hist_coll.physical_id != table_id) {
+        if table
+            .as_ref()
+            .is_none_or(|table| table.hist_coll.physical_id != table_id)
+        {
             tbl_info = None;
             if let Some(done) = table.take() {
                 cache.put(done.hist_coll.physical_id, Arc::new(done));
@@ -283,9 +299,19 @@ fn init_stats_histograms_4_chunk(
         if stats_ver != tidb_stats::stats_version::VERSION_0 {
             table.hist_coll.stats_version = stats_ver as i32;
         }
-        let (id, ndv, null_count, version, tot_col_size) =
-            (int(row, 2), int(row, 3), int(row, 5), uint(row, 4), int(row, 7));
-        let existence = Arc::clone(table.existence_map.as_ref().expect("init stats builds the existence map"));
+        let (id, ndv, null_count, version, tot_col_size) = (
+            int(row, 2),
+            int(row, 3),
+            int(row, 5),
+            uint(row, 4),
+            int(row, 7),
+        );
+        let existence = Arc::clone(
+            table
+                .existence_map
+                .as_ref()
+                .expect("init stats builds the existence map"),
+        );
         if int(row, 1) > 0 {
             let Some(idx_info) = target
                 .table
@@ -410,7 +436,9 @@ fn gen_init_stats_histograms_sql(options: &GenHistSqlOptions<'_>) -> String {
     let select_prefix = "select /*+ ORDER_INDEX(mysql.stats_histograms,tbl) */ HIGH_PRIORITY table_id, is_index, hist_id, distinct_count, version, null_count, cm_sketch, tot_col_size, stats_ver, correlation from mysql.stats_histograms";
     let order_suffix = " order by table_id";
     match options {
-        GenHistSqlOptions::TableIds(ids) if ids.is_empty() => format!("{select_prefix}{order_suffix}"),
+        GenHistSqlOptions::TableIds(ids) if ids.is_empty() => {
+            format!("{select_prefix}{order_suffix}")
+        }
         GenHistSqlOptions::Paging([start, end]) => {
             format!("{select_prefix} where table_id >= {start} and table_id < {end}{order_suffix}")
         }
@@ -442,7 +470,10 @@ fn init_stats_histograms_by_paging(
     total_memory: u64,
 ) -> Result<(), SqlExecError> {
     with_session(pool, |sctx| {
-        let sql = gen_init_stats_histograms_sql(&GenHistSqlOptions::Paging([task.start_tid, task.end_tid]));
+        let sql = gen_init_stats_histograms_sql(&GenHistSqlOptions::Paging([
+            task.start_tid,
+            task.end_tid,
+        ]));
         let (rows, _) = exec_rows(sctx, &sql, &[])?;
         init_stats_histograms_4_chunk(is, cache, &rows, is_full_cache(cache, total_memory));
         cache.wait_for_async_updates();
@@ -555,7 +586,10 @@ fn init_stats_top_n_4_chunk(
     let mut table: Option<Table> = None;
     for row in rows {
         let table_id = int(row, 0);
-        if table.as_ref().is_none_or(|table| table.hist_coll.physical_id != table_id) {
+        if table
+            .as_ref()
+            .is_none_or(|table| table.hist_coll.physical_id != table_id)
+        {
             if let Some(done) = table.take() {
                 mark_all_indexes_full_load_if_no_buckets(&done);
                 cache.put(done.hist_coll.physical_id, Arc::new(done));
@@ -573,7 +607,9 @@ fn init_stats_top_n_4_chunk(
             continue;
         };
         {
-            let mut idx = index.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut idx = index
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if idx.cmsketch.is_none() && idx.stats_version <= tidb_stats::stats_version::VERSION_1 {
                 continue;
             }
@@ -629,7 +665,8 @@ fn init_stats_top_n_by_paging(
     total_memory: u64,
 ) -> Result<(), SqlExecError> {
     with_session(pool, |sctx| {
-        let tables_with_buckets = get_tables_with_buckets_in_range(sctx, [task.start_tid, task.end_tid])?;
+        let tables_with_buckets =
+            get_tables_with_buckets_in_range(sctx, [task.start_tid, task.end_tid])?;
         let sql = gen_init_stats_top_n_sql_for_indexes([task.start_tid, task.end_tid]);
         let (rows, _) = exec_rows(sctx, &sql, &[])?;
         init_stats_top_n_4_chunk(cache, &rows, total_memory, &tables_with_buckets);
@@ -643,7 +680,10 @@ fn init_stats_buckets_4_chunk(cache: &StatsCacheImpl, rows: &[Vec<Datum>]) {
     let mut table: Option<Table> = None;
     for row in rows {
         let (table_id, hist_id) = (int(row, 0), int(row, 1));
-        if table.as_ref().is_none_or(|table| table.hist_coll.physical_id != table_id) {
+        if table
+            .as_ref()
+            .is_none_or(|table| table.hist_coll.physical_id != table_id)
+        {
             if let Some(done) = table.take() {
                 done.hist_coll.set_all_indices_full_load_for_bootstrap();
                 cache.put(done.hist_coll.physical_id, Arc::new(done));
@@ -751,7 +791,9 @@ fn init_stats_with_session(
         let (pool, is, cache) = (Arc::clone(pool), Arc::clone(is), Arc::clone(cache));
         run_range_worker(
             "histogram",
-            move |task| init_stats_histograms_by_paging(pool.as_ref(), &is, &cache, task, total_memory),
+            move |task| {
+                init_stats_histograms_by_paging(pool.as_ref(), &is, &cache, task, total_memory)
+            },
             concurrency,
             &strategy,
         );
@@ -780,11 +822,14 @@ fn init_stats_with_session(
     let start = std::time::Instant::now();
     // Go `initStatsBucketsAndCalcPreScalar` / `initStatsBucketsConcurrently`.
     let mut total_memory = total_memory;
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/mockBucketsLoadMemoryLimit", |value| {
-        if let Some(limit) = value.as_int() {
-            total_memory = u64::try_from(limit).unwrap_or(0);
-        }
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/statistics/handle/mockBucketsLoadMemoryLimit",
+        |value| {
+            if let Some(limit) = value.as_int() {
+                total_memory = u64::try_from(limit).unwrap_or(0);
+            }
+        },
+    );
     if !is_full_cache(cache, total_memory) {
         {
             let (pool, cache) = (Arc::clone(pool), Arc::clone(cache));
@@ -816,7 +861,9 @@ fn log_duration(message: &str, start: std::time::Instant) {
         message,
         &[tidb_log::Field::new(
             "duration",
-            tidb_log::Value::Duration(i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX)),
+            tidb_log::Value::Duration(
+                i64::try_from(start.elapsed().as_nanos()).unwrap_or(i64::MAX),
+            ),
         )],
     );
 }

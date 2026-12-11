@@ -20,15 +20,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tidb_dxf::{
-    Task, TaskBase, TaskType, NODE_RESOURCE_FOR_TEST, STEP_ONE, TASK_STATE_PAUSING, TASK_STATE_REVERTING,
-    TASK_STATE_RUNNING, TASK_TYPE_EXAMPLE,
+    Task, TaskBase, TaskType, NODE_RESOURCE_FOR_TEST, STEP_ONE, TASK_STATE_PAUSING,
+    TASK_STATE_REVERTING, TASK_STATE_RUNNING, TASK_TYPE_EXAMPLE,
 };
 use tidb_dxf_storage::{StorageError, TaskExecInfo};
 use tidb_gocontext::{Context, CtxError};
 
 use crate::mock::{
-    key, storage_err, Controller, MockRuntime, MockRuntimeHandle, MockServer, MockSession, MockTaskExecutor, MockTaskTable,
-    Times, ONCE,
+    key, storage_err, Controller, MockRuntime, MockRuntimeHandle, MockServer, MockSession,
+    MockTaskExecutor, MockTaskTable, Times, ONCE,
 };
 use crate::task_executor::plain;
 use crate::{clear_task_executors, register_task_type, Error, Manager, TaskExecutor};
@@ -36,31 +36,54 @@ use crate::{clear_task_executors, register_task_type, Error, Manager, TaskExecut
 type StorageResult<T> = Result<T, StorageError>;
 
 fn new_manager(ctx: &Context, id: &str, table: &Arc<MockTaskTable>) -> Arc<Manager> {
-    Manager::new(ctx, id, Arc::clone(table) as Arc<dyn crate::TaskTable>, NODE_RESOURCE_FOR_TEST.clone())
+    Manager::new(
+        ctx,
+        id,
+        Arc::clone(table) as Arc<dyn crate::TaskTable>,
+        NODE_RESOURCE_FOR_TEST.clone(),
+    )
 }
 
 /// Go `expectRuntimeFromNewSession` with `newRuntimeWithStore`: the
 /// sessions are of the runtime's store, so `AcquireTaskRuntime` takes the
 /// local-runtime path.
 fn expect_runtime_from_new_session(table: &MockTaskTable, keyspace: &str) {
-    let runtime = Arc::new(MockRuntime { keyspace: keyspace.to_owned(), se_pool: None });
-    let server = MockServer { runtime: Some(runtime), ..MockServer::default() };
-    table.set_session(Arc::new(MockSession { keyspace: keyspace.to_owned(), server: Some(Arc::new(server)) }));
+    let runtime = Arc::new(MockRuntime {
+        keyspace: keyspace.to_owned(),
+        se_pool: None,
+    });
+    let server = MockServer {
+        runtime: Some(runtime),
+        ..MockServer::default()
+    };
+    table.set_session(Arc::new(MockSession {
+        keyspace: keyspace.to_owned(),
+        server: Some(Arc::new(server)),
+    }));
 }
 
 fn exec_info(task: &TaskBase) -> TaskExecInfo {
-    TaskExecInfo { task_base: task.clone(), subtask_concurrency: 0 }
+    TaskExecInfo {
+        task_base: task.clone(),
+        subtask_concurrency: 0,
+    }
 }
 
 fn task_of(base: &TaskBase) -> StorageResult<Task> {
-    Ok(Task { base: base.clone(), ..Task::default() })
+    Ok(Task {
+        base: base.clone(),
+        ..Task::default()
+    })
 }
 
 /// Go `require.Eventually`.
 fn eventually(timeout: Duration, tick: Duration, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;
     while !condition() {
-        assert!(Instant::now() < deadline, "the condition was not met in {timeout:?}");
+        assert!(
+            Instant::now() < deadline,
+            "the condition was not met in {timeout:?}"
+        );
         std::thread::sleep(tick);
     }
 }
@@ -75,7 +98,10 @@ fn test_manage_task_executor() {
     let ctrl = Arc::new(Controller::default());
     let mock_task_table = Arc::new(MockTaskTable::new(&ctrl));
     let m = new_manager(&Context::background(), "test", &mock_task_table);
-    let task = |id| TaskBase { id, ..TaskBase::default() };
+    let task = |id| TaskBase {
+        id,
+        ..TaskBase::default()
+    };
 
     // add executor 1
     let executor1 = MockTaskExecutor::new(&ctrl, "executor1");
@@ -110,8 +136,14 @@ fn test_manage_task_executor() {
     m.add_task_executor(executor1.clone());
     ctrl.ret("PauseSubtasks|test|1", StorageResult::Ok(()));
     m.handle_pausing_task(1).unwrap();
-    ctrl.expect("PauseSubtasks|test|1", ONCE, |_| StorageResult::<()>::Err(storage_err("pause failed")));
-    assert!(m.handle_pausing_task(1).unwrap_err().to_string().contains("pause failed"));
+    ctrl.expect("PauseSubtasks|test|1", ONCE, |_| {
+        StorageResult::<()>::Err(storage_err("pause failed"))
+    });
+    assert!(m
+        .handle_pausing_task(1)
+        .unwrap_err()
+        .to_string()
+        .contains("pause failed"));
     assert!(ctrl.satisfied());
 
     // handle reverting
@@ -144,7 +176,11 @@ fn test_handle_executable_tasks() {
     };
     {
         let task = task.clone();
-        ctrl.expect(mock_internal_executor.key("GetTaskBase"), Times::Any, move |_| task.clone());
+        ctrl.expect(
+            mock_internal_executor.key("GetTaskBase"),
+            Times::Any,
+            move |_| task.clone(),
+        );
     }
 
     let m = new_manager(&Context::background(), id, &mock_task_table);
@@ -162,21 +198,45 @@ fn test_handle_executable_tasks() {
 
     {
         let executor = Arc::clone(&mock_internal_executor);
-        register_task_type(TaskType::new("type"), Arc::new(move |_, _, _| Arc::clone(&executor) as Arc<dyn TaskExecutor>));
+        register_task_type(
+            TaskType::new("type"),
+            Arc::new(move |_, _, _| Arc::clone(&executor) as Arc<dyn TaskExecutor>),
+        );
     }
 
     // executor init failed non retryable
     let executor_err = plain("executor init failed");
-    ctrl.ret(mock_internal_executor.key("Init"), Err::<(), Error>(Arc::clone(&executor_err)));
-    ctrl.ret(format!("{}|executor init failed", mock_internal_executor.key("IsRetryableError")), false);
+    ctrl.ret(
+        mock_internal_executor.key("Init"),
+        Err::<(), Error>(Arc::clone(&executor_err)),
+    );
+    ctrl.ret(
+        format!(
+            "{}|executor init failed",
+            mock_internal_executor.key("IsRetryableError")
+        ),
+        false,
+    );
     ctrl.ret(key::get_task_by_id(task.id), task_of(&task));
-    ctrl.ret(key::fail_subtask(id, task_id, "executor init failed"), StorageResult::Ok(()));
+    ctrl.ret(
+        key::fail_subtask(id, task_id, "executor init failed"),
+        StorageResult::Ok(()),
+    );
     m.handle_executable_tasks(&[exec_info(&task)]);
     assert!(ctrl.satisfied());
 
     // executor init failed retryable
-    ctrl.ret(mock_internal_executor.key("Init"), Err::<(), Error>(Arc::clone(&executor_err)));
-    ctrl.ret(format!("{}|executor init failed", mock_internal_executor.key("IsRetryableError")), true);
+    ctrl.ret(
+        mock_internal_executor.key("Init"),
+        Err::<(), Error>(Arc::clone(&executor_err)),
+    );
+    ctrl.ret(
+        format!(
+            "{}|executor init failed",
+            mock_internal_executor.key("IsRetryableError")
+        ),
+        true,
+    );
     ctrl.ret(key::get_task_by_id(task.id), task_of(&task));
     m.handle_executable_tasks(&[exec_info(&task)]);
     assert!(ctrl.satisfied());
@@ -188,7 +248,9 @@ fn test_handle_executable_tasks() {
     });
     ctrl.ret(key::get_task_by_id(task.id), task_of(&task));
     m.handle_executable_tasks(&[exec_info(&task)]);
-    eventually(Duration::from_secs(5), Duration::from_millis(100), || ctrl.satisfied());
+    eventually(Duration::from_secs(5), Duration::from_millis(100), || {
+        ctrl.satisfied()
+    });
     assert_eq!(m.slot_manager().available_slots(), 10);
     assert!(m.is_executor_started(task_id));
     ctrl.ret(mock_internal_executor.key("Close"), ());
@@ -229,16 +291,37 @@ impl CrossKeyspaceStartCase {
             ..Task::default()
         };
         let server = Arc::new(MockServer::default());
-        ctrl.ret(key::get_task_by_id(task.base.id), StorageResult::Ok(task.clone()));
-        let server_dyn: Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> = server.clone();
-        task_table.set_session(Arc::new(MockSession { keyspace: "SYSTEM".to_owned(), server: Some(server_dyn) }));
-        Self { ctrl, task_table, manager, task, server }
+        ctrl.ret(
+            key::get_task_by_id(task.base.id),
+            StorageResult::Ok(task.clone()),
+        );
+        let server_dyn: Arc<
+            dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>,
+        > = server.clone();
+        task_table.set_session(Arc::new(MockSession {
+            keyspace: "SYSTEM".to_owned(),
+            server: Some(server_dyn),
+        }));
+        Self {
+            ctrl,
+            task_table,
+            manager,
+            task,
+            server,
+        }
     }
 
     /// Go `expectRuntimeAcquiredAndReleased`.
     fn expect_runtime_acquired_and_released(&self) -> Arc<MockRuntimeHandle> {
-        let runtime_handle = Arc::new(MockRuntimeHandle { keyspace: self.task.base.keyspace.clone(), released: Default::default() });
-        self.server.acquire.lock().unwrap().push_back(Ok(Arc::clone(&runtime_handle)));
+        let runtime_handle = Arc::new(MockRuntimeHandle {
+            keyspace: self.task.base.keyspace.clone(),
+            released: Default::default(),
+        });
+        self.server
+            .acquire
+            .lock()
+            .unwrap()
+            .push_back(Ok(Arc::clone(&runtime_handle)));
         runtime_handle
     }
 
@@ -248,12 +331,18 @@ impl CrossKeyspaceStartCase {
     }
 
     fn assert_acquired(&self) {
-        assert_eq!(*self.server.acquired.lock().unwrap(), vec![(self.task.base.keyspace.clone(), self.holder_id())]);
+        assert_eq!(
+            *self.server.acquired.lock().unwrap(),
+            vec![(self.task.base.keyspace.clone(), self.holder_id())]
+        );
     }
 }
 
 fn same_runtime(param: &crate::Param, handle: &Arc<MockRuntimeHandle>) -> bool {
-    let runtime = param.task_runtime.as_ref().expect("the manager hands the task runtime");
+    let runtime = param
+        .task_runtime
+        .as_ref()
+        .expect("the manager hands the task runtime");
     std::ptr::addr_eq(Arc::as_ptr(runtime), Arc::as_ptr(handle))
 }
 
@@ -272,23 +361,35 @@ fn test_start_task_executor_cross_keyspace_runtime() {
         let executor = MockTaskExecutor::new(&tc.ctrl, "executor");
         let (run_tx, run_rx) = crossbeam_channel::bounded::<()>(0);
         {
-            let (task_id, runtime_handle, executor) = (tc.task.base.id, Arc::clone(&runtime_handle), Arc::clone(&executor));
+            let (task_id, runtime_handle, executor) = (
+                tc.task.base.id,
+                Arc::clone(&runtime_handle),
+                Arc::clone(&executor),
+            );
             register_task_type(
                 TASK_TYPE_EXAMPLE,
                 Arc::new(move |_, got_task, param| {
                     assert_eq!(got_task.base.id, task_id);
                     assert!(same_runtime(&param, &runtime_handle));
-                    assert_eq!(param.task_runtime.as_ref().unwrap().store_keyspace(), "user_ks");
+                    assert_eq!(
+                        param.task_runtime.as_ref().unwrap().store_keyspace(),
+                        "user_ks"
+                    );
                     Arc::clone(&executor) as Arc<dyn TaskExecutor>
                 }),
             );
         }
         tc.ctrl.ret(executor.key("Init"), Ok::<(), Error>(()));
         let run_tx = std::sync::Mutex::new(Some(run_tx));
-        tc.ctrl.expect(executor.key("Run"), ONCE, move |_| drop(run_tx.lock().unwrap().take()));
+        tc.ctrl.expect(executor.key("Run"), ONCE, move |_| {
+            drop(run_tx.lock().unwrap().take())
+        });
         {
             let task = tc.task.base.clone();
-            tc.ctrl.expect(executor.key("GetTaskBase"), Times::Any, move |_| task.clone());
+            tc.ctrl
+                .expect(executor.key("GetTaskBase"), Times::Any, move |_| {
+                    task.clone()
+                });
         }
         tc.ctrl.ret(executor.key("Close"), ());
 
@@ -311,20 +412,34 @@ fn test_start_task_executor_cross_keyspace_runtime() {
         let executor = MockTaskExecutor::new(&tc.ctrl, "executor");
         let init_err = plain("init failed");
         {
-            let (task_id, runtime_handle, executor) = (tc.task.base.id, Arc::clone(&runtime_handle), Arc::clone(&executor));
+            let (task_id, runtime_handle, executor) = (
+                tc.task.base.id,
+                Arc::clone(&runtime_handle),
+                Arc::clone(&executor),
+            );
             register_task_type(
                 TASK_TYPE_EXAMPLE,
                 Arc::new(move |_, got_task, param| {
                     assert_eq!(got_task.base.id, task_id);
                     assert!(same_runtime(&param, &runtime_handle));
-                    assert_eq!(param.task_runtime.as_ref().unwrap().store_keyspace(), "user_ks");
+                    assert_eq!(
+                        param.task_runtime.as_ref().unwrap().store_keyspace(),
+                        "user_ks"
+                    );
                     Arc::clone(&executor) as Arc<dyn TaskExecutor>
                 }),
             );
         }
-        tc.ctrl.ret(executor.key("Init"), Err::<(), Error>(init_err));
-        tc.ctrl.ret(format!("{}|init failed", executor.key("IsRetryableError")), false);
-        tc.ctrl.ret(key::fail_subtask("exec-1", tc.task.base.id, "init failed"), StorageResult::Ok(()));
+        tc.ctrl
+            .ret(executor.key("Init"), Err::<(), Error>(init_err));
+        tc.ctrl.ret(
+            format!("{}|init failed", executor.key("IsRetryableError")),
+            false,
+        );
+        tc.ctrl.ret(
+            key::fail_subtask("exec-1", tc.task.base.id, "init failed"),
+            StorageResult::Ok(()),
+        );
 
         assert!(!tc.manager.start_task_executor(&tc.task.base));
         tc.assert_acquired();
@@ -335,7 +450,11 @@ fn test_start_task_executor_cross_keyspace_runtime() {
     // stops when runtime acquisition fails
     {
         let tc = CrossKeyspaceStartCase::new(203, "cross-ks-executor-acquire-fail");
-        tc.server.acquire.lock().unwrap().push_back(Err("acquire failed".to_owned()));
+        tc.server
+            .acquire
+            .lock()
+            .unwrap()
+            .push_back(Err("acquire failed".to_owned()));
         let factory_called = Arc::new(AtomicBool::new(false));
         {
             let factory_called = Arc::clone(&factory_called);
@@ -343,7 +462,9 @@ fn test_start_task_executor_cross_keyspace_runtime() {
                 TASK_TYPE_EXAMPLE,
                 Arc::new(move |_, _, _| {
                     factory_called.store(true, Ordering::SeqCst);
-                    panic!("task executor factory should not be called when runtime acquisition fails");
+                    panic!(
+                        "task executor factory should not be called when runtime acquisition fails"
+                    );
                 }),
             );
         }
@@ -352,7 +473,10 @@ fn test_start_task_executor_cross_keyspace_runtime() {
         tc.assert_acquired();
         assert!(!factory_called.load(Ordering::SeqCst));
         assert!(!tc.manager.is_executor_started(tc.task.base.id));
-        assert_eq!(tc.manager.slot_manager().available_slots(), NODE_RESOURCE_FOR_TEST.total_cpu);
+        assert_eq!(
+            tc.manager.slot_manager().available_slots(),
+            NODE_RESOURCE_FOR_TEST.total_cpu
+        );
         tc.ctrl.finish();
     }
 
@@ -361,14 +485,23 @@ fn test_start_task_executor_cross_keyspace_runtime() {
         let tc = CrossKeyspaceStartCase::new(204, "cross-ks-executor-missing-factory");
         let runtime_handle = tc.expect_runtime_acquired_and_released();
 
-        tc.ctrl.ret(key::fail_subtask("exec-1", tc.task.base.id, "*"), StorageResult::Ok(()));
+        tc.ctrl.ret(
+            key::fail_subtask("exec-1", tc.task.base.id, "*"),
+            StorageResult::Ok(()),
+        );
 
         assert!(!tc.manager.start_task_executor(&tc.task.base));
         tc.assert_acquired();
         assert_eq!(released(&runtime_handle), 1);
         assert!(!tc.manager.is_executor_started(tc.task.base.id));
-        assert_eq!(tc.manager.slot_manager().available_slots(), NODE_RESOURCE_FOR_TEST.total_cpu);
-        assert_eq!(*tc.task_table.failed_subtask_errs.lock().unwrap(), vec!["task type Example not found".to_owned()]);
+        assert_eq!(
+            tc.manager.slot_manager().available_slots(),
+            NODE_RESOURCE_FOR_TEST.total_cpu
+        );
+        assert_eq!(
+            *tc.task_table.failed_subtask_errs.lock().unwrap(),
+            vec!["task type Example not found".to_owned()]
+        );
         tc.ctrl.finish();
     }
     clear_task_executors();
@@ -387,40 +520,67 @@ fn register_executors(executors: &HashMap<i64, Arc<MockTaskExecutor>>) {
 fn test_manager() {
     let ctrl = Arc::new(Controller::default());
     let mock_task_table = Arc::new(MockTaskTable::new(&ctrl));
-    let mock_internal_executors: HashMap<i64, Arc<MockTaskExecutor>> =
-        (1..=3).map(|id| (id, MockTaskExecutor::new(&ctrl, &format!("executor{id}")))).collect();
+    let mock_internal_executors: HashMap<i64, Arc<MockTaskExecutor>> = (1..=3)
+        .map(|id| (id, MockTaskExecutor::new(&ctrl, &format!("executor{id}"))))
+        .collect();
     register_executors(&mock_internal_executors);
     let id = "test";
 
     let m = new_manager(&Context::background(), id, &mock_task_table);
     expect_runtime_from_new_session(&mock_task_table, "");
 
-    let task = |id, state| TaskBase { id, state, step: STEP_ONE, tp: TaskType::new("type"), ..TaskBase::default() };
+    let task = |id, state| TaskBase {
+        id,
+        state,
+        step: STEP_ONE,
+        tp: TaskType::new("type"),
+        ..TaskBase::default()
+    };
     let task1 = task(1, TASK_STATE_RUNNING);
     let task2 = task(2, TASK_STATE_REVERTING);
     let task3 = task(3, TASK_STATE_PAUSING);
 
     ctrl.ret("InitMeta|test|", StorageResult::Ok(()));
-    ctrl.ret("GetTaskExecInfoByExecID|test", StorageResult::Ok(vec![exec_info(&task1), exec_info(&task2), exec_info(&task3)]));
-    ctrl.expect("GetTaskExecInfoByExecID|test", Times::Any, |_| StorageResult::Ok(Vec::<TaskExecInfo>::new()));
+    ctrl.ret(
+        "GetTaskExecInfoByExecID|test",
+        StorageResult::Ok(vec![
+            exec_info(&task1),
+            exec_info(&task2),
+            exec_info(&task3),
+        ]),
+    );
+    ctrl.expect("GetTaskExecInfoByExecID|test", Times::Any, |_| {
+        StorageResult::Ok(Vec::<TaskExecInfo>::new())
+    });
     // task1
     ctrl.ret(key::get_task_by_id(task1.id), task_of(&task1));
     let executor1 = &mock_internal_executors[&task1.id];
     {
         let task1 = task1.clone();
-        ctrl.expect(executor1.key("GetTaskBase"), Times::N(2), move |_| task1.clone());
+        ctrl.expect(executor1.key("GetTaskBase"), Times::N(2), move |_| {
+            task1.clone()
+        });
     }
     ctrl.ret(executor1.key("Init"), Ok::<(), Error>(()));
     ctrl.ret(executor1.key("Run"), ());
     ctrl.ret(executor1.key("Close"), ());
     // task2
-    ctrl.ret(format!("CancelSubtask|{id}|{}", task2.id), StorageResult::Ok(()));
+    ctrl.ret(
+        format!("CancelSubtask|{id}|{}", task2.id),
+        StorageResult::Ok(()),
+    );
     // task3
-    ctrl.expect(format!("PauseSubtasks|{id}|{}", task3.id), Times::Any, |_| StorageResult::Ok(()));
+    ctrl.expect(
+        format!("PauseSubtasks|{id}|{}", task3.id),
+        Times::Any,
+        |_| StorageResult::Ok(()),
+    );
 
     m.init_meta().unwrap();
     m.start().unwrap();
-    eventually(Duration::from_secs(5), Duration::from_millis(100), || ctrl.satisfied());
+    eventually(Duration::from_secs(5), Duration::from_millis(100), || {
+        ctrl.satisfied()
+    });
     m.stop();
     ctrl.finish();
     clear_task_executors();
@@ -434,7 +594,10 @@ fn test_manager_handle_tasks() {
     let mock_internal_executor = MockTaskExecutor::new(&ctrl, "executor");
     {
         let executor = Arc::clone(&mock_internal_executor);
-        register_task_type(TaskType::new("type"), Arc::new(move |_, _, _| Arc::clone(&executor) as Arc<dyn TaskExecutor>));
+        register_task_type(
+            TaskType::new("type"),
+            Arc::new(move |_, _, _| Arc::clone(&executor) as Arc<dyn TaskExecutor>),
+        );
     }
     let id = "test";
 
@@ -443,7 +606,9 @@ fn test_manager_handle_tasks() {
     expect_runtime_from_new_session(&mock_task_table, "");
 
     // failed to get tasks
-    ctrl.expect("GetTaskExecInfoByExecID|test", ONCE, |_| StorageResult::<Vec<TaskExecInfo>>::Err(storage_err("mock err")));
+    ctrl.expect("GetTaskExecInfoByExecID|test", ONCE, |_| {
+        StorageResult::<Vec<TaskExecInfo>>::Err(storage_err("mock err"))
+    });
     assert_eq!(m.task_executor_count(), 0);
     m.handle_tasks();
     assert_eq!(m.task_executor_count(), 0);
@@ -452,7 +617,11 @@ fn test_manager_handle_tasks() {
     // handle pausing tasks
     ctrl.ret(
         "GetTaskExecInfoByExecID|test",
-        StorageResult::Ok(vec![exec_info(&TaskBase { id: 1, state: TASK_STATE_PAUSING, ..TaskBase::default() })]),
+        StorageResult::Ok(vec![exec_info(&TaskBase {
+            id: 1,
+            state: TASK_STATE_PAUSING,
+            ..TaskBase::default()
+        })]),
     );
     ctrl.ret("PauseSubtasks|test|1", StorageResult::Ok(()));
     m.handle_tasks();
@@ -470,29 +639,47 @@ fn test_manager_handle_tasks() {
 
     {
         let task1 = task1.clone();
-        ctrl.expect(mock_internal_executor.key("GetTaskBase"), Times::Any, move |_| task1.clone());
+        ctrl.expect(
+            mock_internal_executor.key("GetTaskBase"),
+            Times::Any,
+            move |_| task1.clone(),
+        );
     }
     // handle pending tasks
-    ctrl.ret("GetTaskExecInfoByExecID|test", StorageResult::Ok(vec![exec_info(&task1)]));
+    ctrl.ret(
+        "GetTaskExecInfoByExecID|test",
+        StorageResult::Ok(vec![exec_info(&task1)]),
+    );
     ctrl.ret(key::get_task_by_id(task1.id), task_of(&task1));
     ctrl.ret(mock_internal_executor.key("Init"), Ok::<(), Error>(()));
     ctrl.expect(mock_internal_executor.key("Run"), ONCE, move |_| {
         let _ = ch_rx.recv();
     });
     m.handle_tasks();
-    eventually(Duration::from_secs(5), Duration::from_millis(100), || ctrl.satisfied());
+    eventually(Duration::from_secs(5), Duration::from_millis(100), || {
+        ctrl.satisfied()
+    });
     assert!(m.is_executor_started(task1.id));
 
     // handle task1 again, no effects
-    ctrl.ret("GetTaskExecInfoByExecID|test", StorageResult::Ok(vec![exec_info(&task1)]));
+    ctrl.ret(
+        "GetTaskExecInfoByExecID|test",
+        StorageResult::Ok(vec![exec_info(&task1)]),
+    );
     m.handle_tasks();
     assert!(ctrl.satisfied());
 
     // task1 changed to reverting, executor will keep running, but context canceled
     task1.state = TASK_STATE_REVERTING;
-    ctrl.ret("GetTaskExecInfoByExecID|test", StorageResult::Ok(vec![exec_info(&task1)]));
+    ctrl.ret(
+        "GetTaskExecInfoByExecID|test",
+        StorageResult::Ok(vec![exec_info(&task1)]),
+    );
     ctrl.ret(mock_internal_executor.key("CancelRunningSubtask"), ());
-    ctrl.ret(format!("CancelSubtask|test|{}", task1.id), StorageResult::Ok(()));
+    ctrl.ret(
+        format!("CancelSubtask|test|{}", task1.id),
+        StorageResult::Ok(()),
+    );
     m.handle_tasks();
     assert!(ctrl.satisfied());
     assert!(m.is_executor_started(task1.id));
@@ -500,7 +687,9 @@ fn test_manager_handle_tasks() {
     // finish task1, executor will be closed
     ctrl.ret(mock_internal_executor.key("Close"), ());
     ch_tx.send(()).unwrap();
-    eventually(Duration::from_secs(5), Duration::from_millis(100), || ctrl.satisfied() && !m.is_executor_started(task1.id));
+    eventually(Duration::from_secs(5), Duration::from_millis(100), || {
+        ctrl.satisfied() && !m.is_executor_started(task1.id)
+    });
 
     m.wait_executors();
     ctrl.finish();
@@ -512,8 +701,9 @@ fn test_manager_handle_tasks() {
 fn test_slot_manager_in_manager() {
     let ctrl = Arc::new(Controller::default());
     let mock_task_table = Arc::new(MockTaskTable::new(&ctrl));
-    let mock_internal_executors: HashMap<i64, Arc<MockTaskExecutor>> =
-        (1..=3).map(|id| (id, MockTaskExecutor::new(&ctrl, &format!("executor{id}")))).collect();
+    let mock_internal_executors: HashMap<i64, Arc<MockTaskExecutor>> = (1..=3)
+        .map(|id| (id, MockTaskExecutor::new(&ctrl, &format!("executor{id}"))))
+        .collect();
     register_executors(&mock_internal_executors);
     let id = "test";
 
@@ -536,12 +726,19 @@ fn test_slot_manager_in_manager() {
     let executor = |id: i64| Arc::clone(&mock_internal_executors[&id]);
     for task in [&task1, &task2, &task3] {
         let base = task.clone();
-        ctrl.expect(executor(task.id).key("GetTaskBase"), Times::Any, move |_| base.clone());
+        ctrl.expect(
+            executor(task.id).key("GetTaskBase"),
+            Times::Any,
+            move |_| base.clone(),
+        );
     }
 
     // init error, allocated slot will be released
     ctrl.ret(key::get_task_by_id(task1.id), task_of(&task1));
-    ctrl.ret(executor(1).key("Init"), Err::<(), Error>(plain("some error")));
+    ctrl.ret(
+        executor(1).key("Init"),
+        Err::<(), Error>(plain("some error")),
+    );
     ctrl.ret(format!("{}|*", executor(1).key("IsRetryableError")), true);
     m.handle_executable_tasks(&[exec_info(&task1)]);
     assert!(ctrl.satisfied());
@@ -570,7 +767,9 @@ fn test_slot_manager_in_manager() {
 
     m.handle_executable_tasks(&[exec_info(&task1), exec_info(&task2)]);
     // task1 alloc resource success
-    eventually(Duration::from_secs(2), Duration::from_millis(300), || ctrl.satisfied());
+    eventually(Duration::from_secs(2), Duration::from_millis(300), || {
+        ctrl.satisfied()
+    });
     assert!(m.is_executor_started(task1.id));
     assert_eq!(m.slot_manager().available_slots(), 0);
     assert_eq!(m.slot_manager().executor_tasks().len(), 1);
@@ -591,7 +790,9 @@ fn test_slot_manager_in_manager() {
 
     m.handle_executable_tasks(&[exec_info(&task1), exec_info(&task2)]);
     // task1 alloc resource success
-    eventually(Duration::from_secs(2), Duration::from_millis(300), || ctrl.satisfied());
+    eventually(Duration::from_secs(2), Duration::from_millis(300), || {
+        ctrl.satisfied()
+    });
     assert!(m.is_executor_started(task1.id));
     assert_eq!(m.slot_manager().available_slots(), 0);
     assert_eq!(m.slot_manager().executor_tasks().len(), 1);
@@ -624,7 +825,9 @@ fn test_slot_manager_in_manager() {
     expect_run(3);
 
     m.handle_executable_tasks(&[exec_info(&task3), exec_info(&task1), exec_info(&task2)]);
-    eventually(Duration::from_secs(2), Duration::from_millis(300), || ctrl.satisfied());
+    eventually(Duration::from_secs(2), Duration::from_millis(300), || {
+        ctrl.satisfied()
+    });
     assert_eq!(m.slot_manager().available_slots(), 8);
     assert_eq!(m.slot_manager().executor_tasks().len(), 2);
     assert!(m.is_executor_started(task2.id));
@@ -647,9 +850,10 @@ fn test_slot_manager_in_manager() {
     ctrl.ret(executor(3).key("Init"), Ok::<(), Error>(()));
     expect_run(3);
     ctrl.ret(key::get_task_by_id(task1.id), task_of(&task1));
-    let before_call_start = {
-        let (m, task1_id, task3) = (Arc::clone(&m), task1.id, task3.clone());
-        tidb_failpoint::enable_call_for_test(
+    let before_call_start =
+        {
+            let (m, task1_id, task3) = (Arc::clone(&m), task1.id, task3.clone());
+            tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/beforeCallStartTaskExecutor",
             move |task| {
                 let task = task.downcast_mut::<TaskBase>().unwrap();
@@ -660,10 +864,12 @@ fn test_slot_manager_in_manager() {
                 }
             },
         )
-    };
+        };
     m.handle_executable_tasks(&[exec_info(&task3), exec_info(&task1), exec_info(&task2)]);
     drop(before_call_start);
-    eventually(Duration::from_secs(2), Duration::from_millis(300), || ctrl.satisfied());
+    eventually(Duration::from_secs(2), Duration::from_millis(300), || {
+        ctrl.satisfied()
+    });
     assert_eq!(m.slot_manager().available_slots(), 2);
     assert_eq!(m.slot_manager().executor_tasks().len(), 1);
     assert_eq!(m.slot_manager().executor_tasks()[0].required_slots, 8);
@@ -701,9 +907,16 @@ fn test_start_task_executor_resolve_task_runtime_from_task_keyspace() {
     let mock_task_table = Arc::new(MockTaskTable::new(&ctrl));
     let m = new_manager(&Context::background(), "test", &mock_task_table);
 
-    let runtime_handle = Arc::new(MockRuntimeHandle { keyspace: TASK_KS.to_owned(), released: Default::default() });
+    let runtime_handle = Arc::new(MockRuntimeHandle {
+        keyspace: TASK_KS.to_owned(),
+        released: Default::default(),
+    });
     let server = Arc::new(MockServer::default());
-    server.acquire.lock().unwrap().push_back(Ok(Arc::clone(&runtime_handle)));
+    server
+        .acquire
+        .lock()
+        .unwrap()
+        .push_back(Ok(Arc::clone(&runtime_handle)));
 
     let mock_executor = MockTaskExecutor::new(&ctrl, "executor");
     let got_store = Arc::new(std::sync::Mutex::new(None::<String>));
@@ -712,19 +925,29 @@ fn test_start_task_executor_resolve_task_runtime_from_task_keyspace() {
         register_task_type(
             task.base.tp.clone(),
             Arc::new(move |_, _, param| {
-                *got_store.lock().unwrap() = Some(param.task_runtime.as_ref().unwrap().store_keyspace());
+                *got_store.lock().unwrap() =
+                    Some(param.task_runtime.as_ref().unwrap().store_keyspace());
                 Arc::clone(&mock_executor) as Arc<dyn TaskExecutor>
             }),
         );
     }
-    ctrl.ret(key::get_task_by_id(task.base.id), StorageResult::Ok(task.clone()));
-    let server_dyn: Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> = server.clone();
-    mock_task_table.set_session(Arc::new(MockSession { keyspace: INSTANCE_KS.to_owned(), server: Some(server_dyn) }));
+    ctrl.ret(
+        key::get_task_by_id(task.base.id),
+        StorageResult::Ok(task.clone()),
+    );
+    let server_dyn: Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> =
+        server.clone();
+    mock_task_table.set_session(Arc::new(MockSession {
+        keyspace: INSTANCE_KS.to_owned(),
+        server: Some(server_dyn),
+    }));
     ctrl.ret(mock_executor.key("Init"), Ok::<(), Error>(()));
     let (run_tx, run_rx) = crossbeam_channel::bounded::<()>(0);
     {
         let task = task.base.clone();
-        ctrl.expect(mock_executor.key("GetTaskBase"), Times::Any, move |_| task.clone());
+        ctrl.expect(mock_executor.key("GetTaskBase"), Times::Any, move |_| {
+            task.clone()
+        });
     }
     ctrl.expect(mock_executor.key("Run"), ONCE, move |_| {
         let _ = run_rx.recv();
@@ -733,7 +956,13 @@ fn test_start_task_executor_resolve_task_runtime_from_task_keyspace() {
 
     assert!(m.start_task_executor(&task.base));
     assert_eq!(got_store.lock().unwrap().as_deref(), Some(TASK_KS));
-    assert_eq!(*server.acquired.lock().unwrap(), vec![(TASK_KS.to_owned(), tidb_dxf_dxfutil::gen_holder_id("executor", task.base.id))]);
+    assert_eq!(
+        *server.acquired.lock().unwrap(),
+        vec![(
+            TASK_KS.to_owned(),
+            tidb_dxf_dxfutil::gen_holder_id("executor", task.base.id)
+        )]
+    );
     drop(run_tx);
     m.wait_executors();
     assert_eq!(released(&runtime_handle), 1);
@@ -764,7 +993,11 @@ fn test_start_task_executor_resolve_task_runtime_error() {
     let m = new_manager(&Context::background(), "test", &mock_task_table);
 
     let server = Arc::new(MockServer::default());
-    server.acquire.lock().unwrap().push_back(Err("ks runtime not found".to_owned()));
+    server
+        .acquire
+        .lock()
+        .unwrap()
+        .push_back(Err("ks runtime not found".to_owned()));
     let factory_called = Arc::new(AtomicBool::new(false));
     {
         let factory_called = Arc::clone(&factory_called);
@@ -777,15 +1010,31 @@ fn test_start_task_executor_resolve_task_runtime_error() {
         );
     }
 
-    ctrl.ret(key::get_task_by_id(task.base.id), StorageResult::Ok(task.clone()));
-    let server_dyn: Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> = server.clone();
-    mock_task_table.set_session(Arc::new(MockSession { keyspace: INSTANCE_KS.to_owned(), server: Some(server_dyn) }));
+    ctrl.ret(
+        key::get_task_by_id(task.base.id),
+        StorageResult::Ok(task.clone()),
+    );
+    let server_dyn: Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> =
+        server.clone();
+    mock_task_table.set_session(Arc::new(MockSession {
+        keyspace: INSTANCE_KS.to_owned(),
+        server: Some(server_dyn),
+    }));
 
     assert!(!m.start_task_executor(&task.base));
-    assert_eq!(*server.acquired.lock().unwrap(), vec![(TASK_KS.to_owned(), tidb_dxf_dxfutil::gen_holder_id("executor", task.base.id))]);
+    assert_eq!(
+        *server.acquired.lock().unwrap(),
+        vec![(
+            TASK_KS.to_owned(),
+            tidb_dxf_dxfutil::gen_holder_id("executor", task.base.id)
+        )]
+    );
     assert!(!factory_called.load(Ordering::SeqCst));
     assert!(!m.is_executor_started(task.base.id));
-    assert_eq!(m.slot_manager().available_slots(), NODE_RESOURCE_FOR_TEST.total_cpu);
+    assert_eq!(
+        m.slot_manager().available_slots(),
+        NODE_RESOURCE_FOR_TEST.total_cpu
+    );
     ctrl.finish();
     clear_task_executors();
 }
@@ -800,19 +1049,25 @@ fn test_manager_init_meta() {
     ctrl.ret("InitMeta|*|*", StorageResult::Ok(()));
     m.init_meta().unwrap();
     assert!(ctrl.satisfied());
-    ctrl.expect("InitMeta|*|*", ONCE, |_| StorageResult::<()>::Err(storage_err("mock err")));
+    ctrl.expect("InitMeta|*|*", ONCE, |_| {
+        StorageResult::<()>::Err(storage_err("mock err"))
+    });
     ctrl.ret("InitMeta|*|*", StorageResult::Ok(()));
     m.init_meta().unwrap();
     assert!(ctrl.satisfied());
 
     // reduceRetrySQLTimes(t, 1)
     let retry_cnt_bak = tidb_dxf_scheduler::RETRY_SQL_TIMES.swap(1, Ordering::SeqCst);
-    ctrl.expect("InitMeta|*|*", ONCE, |_| StorageResult::<()>::Err(storage_err("mock err")));
+    ctrl.expect("InitMeta|*|*", ONCE, |_| {
+        StorageResult::<()>::Err(storage_err("mock err"))
+    });
     assert!(m.init_meta().unwrap_err().to_string().contains("mock err"));
     assert!(ctrl.satisfied());
 
     cancel.cancel();
-    ctrl.expect("InitMeta|*|*", ONCE, |_| StorageResult::<()>::Err(storage_err("mock err")));
+    ctrl.expect("InitMeta|*|*", ONCE, |_| {
+        StorageResult::<()>::Err(storage_err("mock err"))
+    });
     assert!(ctx_canceled(&m.init_meta().unwrap_err()));
     assert!(ctrl.satisfied());
     tidb_dxf_scheduler::RETRY_SQL_TIMES.store(retry_cnt_bak, Ordering::SeqCst);

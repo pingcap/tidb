@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `br/pkg/streamhelper`: the TiDB side of log backup. Every TiDB node
 //! runs the checkpoint advancer under an etcd owner election (Go
 //! `domain.initLogBackup`): the owner collects the region checkpoints of the

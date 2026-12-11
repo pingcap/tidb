@@ -15,11 +15,11 @@
 //! Derivation consumes expression, range and statistics inputs only. Physical
 //! property convergence and task construction belong to `find_best_task`.
 
-use tidb_planner_util::path::AccessPath;
 use super::AccessPathDerivationContext;
-use tidb_planner_core_operator_logicalop::DataSource;
-use tidb_planner_core_base::PlanError;
 use tidb_expr::expression::Expression;
+use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::DataSource;
+use tidb_planner_util::path::AccessPath;
 
 /// Go `isInIndexMergeHints`. Go passes the index's `Name.L` and compares
 /// with `strings.EqualFold` against each hint name as written.
@@ -70,9 +70,15 @@ pub(crate) fn estimate_union_access(
     // Go `estimateCountAfterAccessForIndexMergeOR`: with an MV partial the
     // decided paths unite by `CalcTotalSelectivityForMVIdxPath`.
     let paths = || selected.iter().flat_map(|alternative| alternative.iter());
-    if selected.iter().any(|alternative| is_mv_alternative(alternative)) {
+    if selected
+        .iter()
+        .any(|alternative| is_mv_alternative(alternative))
+    {
         let rows = paths().map(|path| path.count_after_access().unwrap_or(0.0));
-        return ds.table_stats.as_ref().map_or(0.0, |stats| stats.row_count())
+        return ds
+            .table_stats
+            .as_ref()
+            .map_or(0.0, |stats| stats.row_count())
             * super::mv_index::union_selectivity(ds, rows);
     }
     let mut total_rows = paths()
@@ -140,7 +146,9 @@ pub(crate) fn compare_alternatives(
         } else if is_mv_alternative(alternative) {
             // Go cmpAlternatives: every path must be empty or unique-point,
             // and a multi-path alternative compares by its largest count.
-            let index = first.index_info().expect("an MV alternative reads its index");
+            let index = first
+                .index_info()
+                .expect("an MV alternative reads its index");
             let point = alternative.iter().all(|path| {
                 let ranges = &path.ranges;
                 ranges.is_empty()
@@ -162,7 +170,9 @@ pub(crate) fn compare_alternatives(
                 .fold(0.0, f64::max);
             (point, rows, index.read().global)
         } else {
-            let index = first.index_info().expect("an index alternative reads its index");
+            let index = first
+                .index_info()
+                .expect("an index alternative reads its index");
             let ranges = &first.ranges;
             let point = ranges.is_empty()
                 || (index.read().unique
@@ -171,7 +181,11 @@ pub(crate) fn compare_alternatives(
                             && range.high_val.len() == index.read().columns.len()
                     }));
             let rows = first.count_after_access().unwrap_or(0.0);
-            (point, first.count_after_index.unwrap_or(rows), index.read().global)
+            (
+                point,
+                first.count_after_index.unwrap_or(rows),
+                index.read().global,
+            )
         };
         (point, rows, global)
     };
@@ -198,9 +212,11 @@ pub(super) fn estimate_partial_index_ranges(
     path: &AccessPath,
     ctx: &AccessPathDerivationContext<'_>,
 ) -> Result<f64, PlanError> {
-    let index = path.index.as_ref().expect("a partial index path reads its index");
-    estimate_index_ranges(ds, index, &path.ranges, &path.idx_cols, ctx)
-        .map(|estimate| estimate.est)
+    let index = path
+        .index
+        .as_ref()
+        .expect("a partial index path reads its index");
+    estimate_index_ranges(ds, index, &path.ranges, &path.idx_cols, ctx).map(|estimate| estimate.est)
 }
 
 /// Go `detachCondAndBuildRangeForPath`'s `GetRowCountByIndexRanges` over
@@ -231,9 +247,13 @@ pub(crate) fn estimate_index_ranges(
             .any(|range| range.low_val.len() > declared || range.high_val.len() > declared);
     let pruned;
     let ranges = if need_prune_estimate_range {
-        pruned = super::ordinary::prune_estimate_range(execution_ranges, declared).map_err(|error| {
-            PlanError::from(tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[error.to_string().into()]))
-        })?;
+        pruned =
+            super::ordinary::prune_estimate_range(execution_ranges, declared).map_err(|error| {
+                PlanError::from(
+                    tidb_plannererrors::ERR_INTERNAL
+                        .gen_with_stack_by_args(&[error.to_string().into()]),
+                )
+            })?;
         &pruned
     } else {
         execution_ranges
@@ -247,7 +267,10 @@ pub(crate) fn estimate_index_ranges(
                 ds.table_stats
                     .as_ref()
                     .map_or(ranges.len() as f64, |stats| stats.row_count()),
-                source_index.read().unique.then_some(source_index.read().columns.len()),
+                source_index
+                    .read()
+                    .unique
+                    .then_some(source_index.read().columns.len()),
             ),
         ));
     };
@@ -266,8 +289,7 @@ pub(crate) fn estimate_index_ranges(
     )
     .map_err(|error| {
         PlanError::from(
-            tidb_plannererrors::ERR_INTERNAL
-                .gen_with_stack_by_args(&[(error.to_string()).into()]),
+            tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[(error.to_string()).into()]),
         )
     })?;
     if !need_prune_estimate_range {
@@ -275,15 +297,20 @@ pub(crate) fn estimate_index_ranges(
     }
     // Go: "The pruned estimate gives the appended handle predicates no
     // credit; damp it with the handle columns' selectivities."
-    let idx_cols = columns.iter().map(|(column, _)| column.clone()).collect::<Vec<_>>();
-    Ok(tidb_planner_cardinality::selectivity::adjust_row_count_for_appended_handle_columns(
-        hist,
-        execution_ranges,
-        &idx_cols,
-        declared,
-        count,
-        &ctx.estimator_options,
-    ))
+    let idx_cols = columns
+        .iter()
+        .map(|(column, _)| column.clone())
+        .collect::<Vec<_>>();
+    Ok(
+        tidb_planner_cardinality::selectivity::adjust_row_count_for_appended_handle_columns(
+            hist,
+            execution_ranges,
+            &idx_cols,
+            declared,
+            count,
+            &ctx.estimator_options,
+        ),
+    )
 }
 
 /// Go `pathRangesIncludeAppendedHandle`: whether the ranges of a non-unique
@@ -373,7 +400,10 @@ fn generate_and_index_merge_for_normal_index(
                 .iter()
                 .map(Expression::canonical_hash_code)
                 .collect::<Vec<_>>();
-            if access_hashes.iter().all(|hash| used_access.contains_key(hash)) {
+            if access_hashes
+                .iter()
+                .all(|hash| used_access.contains_key(hash))
+            {
                 continue;
             }
             for (hash, access) in access_hashes.into_iter().zip(&path.access_conds) {
@@ -385,8 +415,7 @@ fn generate_and_index_merge_for_normal_index(
         // it must never be marked covered merely by the access condition.
         let mut not_covered = path.table_filters.clone();
         path.index_filters.retain(|condition| {
-            let pushable =
-                ctx.can_exprs_push_down_tikv(std::slice::from_ref(condition));
+            let pushable = ctx.can_exprs_push_down_tikv(std::slice::from_ref(condition));
             if !pushable {
                 not_covered.push(condition.clone());
             }

@@ -42,7 +42,9 @@ impl WaitGroup {
     /// As Go's "negative WaitGroup counter", on a `done` without its `add`.
     pub fn done(&self) {
         let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
-        *count = count.checked_sub(1).expect("sync: negative WaitGroup counter");
+        *count = count
+            .checked_sub(1)
+            .expect("sync: negative WaitGroup counter");
         if *count == 0 {
             self.zero.notify_all();
         }
@@ -52,7 +54,10 @@ impl WaitGroup {
     pub fn wait(&self) {
         let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
         while *count > 0 {
-            count = self.zero.wait(count).unwrap_or_else(PoisonError::into_inner);
+            count = self
+                .zero
+                .wait(count)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 }

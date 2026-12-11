@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Reads through a prefix index (Go `pkg/planner` prefix-column handling,
 //! `tidb_opt_partial_ordered_index_for_topn`,
 //! `tidb_opt_prefix_index_single_scan`): the whole value comes back, the
@@ -25,11 +24,20 @@ use super::sql_kit::*;
 use super::*;
 
 fn prefix_table(tk: &mut Session) {
-    exec_all(tk, &["CREATE TABLE t (a VARCHAR(20), b INT, KEY idx (a(3)))", "INSERT INTO t VALUES ('abcdef', 1), ('abcxyz', 2), ('zzz', 3)"]);
+    exec_all(
+        tk,
+        &[
+            "CREATE TABLE t (a VARCHAR(20), b INT, KEY idx (a(3)))",
+            "INSERT INTO t VALUES ('abcdef', 1), ('abcxyz', 2), ('zzz', 3)",
+        ],
+    );
 }
 
 fn sorted(tk: &mut Session, sql: &str) -> Vec<String> {
-    let mut out = q(tk, sql).into_iter().map(|row| row.join(" ")).collect::<Vec<_>>();
+    let mut out = q(tk, sql)
+        .into_iter()
+        .map(|row| row.join(" "))
+        .collect::<Vec<_>>();
     out.sort();
     out
 }
@@ -39,7 +47,10 @@ fn selecting_the_indexed_column_returns_the_whole_value_not_the_prefix() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 710);
     prefix_table(&mut tk);
-    assert_eq!(sorted(&mut tk, "SELECT a FROM t WHERE a = 'abcdef'"), ["abcdef"]);
+    assert_eq!(
+        sorted(&mut tk, "SELECT a FROM t WHERE a = 'abcdef'"),
+        ["abcdef"]
+    );
 }
 
 #[test]
@@ -47,8 +58,14 @@ fn two_rows_sharing_a_prefix_are_told_apart_by_the_residual_predicate() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 711);
     prefix_table(&mut tk);
-    assert_eq!(sorted(&mut tk, "SELECT a FROM t WHERE a = 'abcdef'"), ["abcdef"]);
-    assert_eq!(sorted(&mut tk, "SELECT a FROM t WHERE a = 'abcxyz'"), ["abcxyz"]);
+    assert_eq!(
+        sorted(&mut tk, "SELECT a FROM t WHERE a = 'abcdef'"),
+        ["abcdef"]
+    );
+    assert_eq!(
+        sorted(&mut tk, "SELECT a FROM t WHERE a = 'abcxyz'"),
+        ["abcxyz"]
+    );
 }
 
 #[test]
@@ -64,19 +81,38 @@ fn inequalities_over_a_cut_endpoint_still_read_every_qualifying_row() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 713);
     prefix_table(&mut tk);
-    assert_eq!(sorted(&mut tk, "SELECT a FROM t WHERE a > 'abc'"), ["abcdef", "abcxyz", "zzz"]);
-    assert_eq!(sorted(&mut tk, "SELECT a FROM t WHERE a >= 'abcdef'"), ["abcdef", "abcxyz", "zzz"]);
+    assert_eq!(
+        sorted(&mut tk, "SELECT a FROM t WHERE a > 'abc'"),
+        ["abcdef", "abcxyz", "zzz"]
+    );
+    assert_eq!(
+        sorted(&mut tk, "SELECT a FROM t WHERE a >= 'abcdef'"),
+        ["abcdef", "abcxyz", "zzz"]
+    );
     assert!(sorted(&mut tk, "SELECT a FROM t WHERE a < 'abcdef'").is_empty());
-    assert_eq!(sorted(&mut tk, "SELECT a FROM t WHERE a IN ('abcdef', 'zzz')"), ["abcdef", "zzz"]);
+    assert_eq!(
+        sorted(&mut tk, "SELECT a FROM t WHERE a IN ('abcdef', 'zzz')"),
+        ["abcdef", "zzz"]
+    );
 }
 
 #[test]
 fn a_unique_prefix_index_rejects_a_row_that_only_shares_the_prefix() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 714);
-    exec_all(&mut tk, &["CREATE TABLE u (a VARCHAR(20), UNIQUE KEY uidx (a(3)))", "INSERT INTO u VALUES ('abcdef')"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE u (a VARCHAR(20), UNIQUE KEY uidx (a(3)))",
+            "INSERT INTO u VALUES ('abcdef')",
+        ],
+    );
     let refused = error(&mut tk, "INSERT INTO u VALUES ('abcxyz')");
-    assert!(refused.code == 1062 && refused.message.starts_with("Duplicate entry 'abc' "), "{}", refused.message);
+    assert!(
+        refused.code == 1062 && refused.message.starts_with("Duplicate entry 'abc' "),
+        "{}",
+        refused.message
+    );
     rows(&mut tk, "INSERT INTO u VALUES ('abdefg')");
     assert_eq!(sorted(&mut tk, "SELECT a FROM u"), ["abcdef", "abdefg"]);
 }
@@ -85,27 +121,60 @@ fn a_unique_prefix_index_rejects_a_row_that_only_shares_the_prefix() {
 fn a_unique_prefix_index_does_not_answer_a_point_get() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 715);
-    exec_all(&mut tk, &["CREATE TABLE u (a VARCHAR(20), b INT, UNIQUE KEY uidx (a(3)))", "INSERT INTO u VALUES ('abcdef', 1), ('zzz', 2)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE u (a VARCHAR(20), b INT, UNIQUE KEY uidx (a(3)))",
+            "INSERT INTO u VALUES ('abcdef', 1), ('zzz', 2)",
+        ],
+    );
     assert!(sorted(&mut tk, "SELECT a FROM u WHERE a = 'abcxyz'").is_empty());
-    assert_eq!(sorted(&mut tk, "SELECT a FROM u WHERE a = 'abcdef'"), ["abcdef"]);
-    assert_eq!(sorted(&mut tk, "SELECT a FROM u WHERE a IN ('abcxyz', 'zzz')"), ["zzz"]);
+    assert_eq!(
+        sorted(&mut tk, "SELECT a FROM u WHERE a = 'abcdef'"),
+        ["abcdef"]
+    );
+    assert_eq!(
+        sorted(&mut tk, "SELECT a FROM u WHERE a IN ('abcxyz', 'zzz')"),
+        ["zzz"]
+    );
 }
 
 #[test]
 fn an_order_by_is_not_satisfied_by_a_prefix_key_part() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 716);
-    exec_all(&mut tk, &["CREATE TABLE o (a VARCHAR(20), KEY idx (a(3)))", "INSERT INTO o VALUES ('abczz'), ('abcaa'), ('aaa')"]);
-    assert_eq!(q(&mut tk, "SELECT a FROM o WHERE a > 'a' ORDER BY a LIMIT 2"), [["aaa"], ["abcaa"]]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE o (a VARCHAR(20), KEY idx (a(3)))",
+            "INSERT INTO o VALUES ('abczz'), ('abcaa'), ('aaa')",
+        ],
+    );
+    assert_eq!(
+        q(&mut tk, "SELECT a FROM o WHERE a > 'a' ORDER BY a LIMIT 2"),
+        [["aaa"], ["abcaa"]]
+    );
 }
 
 #[test]
 fn a_leading_whole_key_part_still_orders_by_itself() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 717);
-    exec_all(&mut tk, &["CREATE TABLE c (a INT, b VARCHAR(20), KEY idx (a, b(3)))", "INSERT INTO c VALUES (3, 'zzz'), (1, 'abczz'), (2, 'abcaa')"]);
-    assert_eq!(q(&mut tk, "SELECT a FROM c WHERE a > 0 ORDER BY a LIMIT 2"), [["1"], ["2"]]);
-    assert_eq!(q(&mut tk, "SELECT b FROM c WHERE a > 0 ORDER BY a, b LIMIT 2"), [["abczz"], ["abcaa"]]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE c (a INT, b VARCHAR(20), KEY idx (a, b(3)))",
+            "INSERT INTO c VALUES (3, 'zzz'), (1, 'abczz'), (2, 'abcaa')",
+        ],
+    );
+    assert_eq!(
+        q(&mut tk, "SELECT a FROM c WHERE a > 0 ORDER BY a LIMIT 2"),
+        [["1"], ["2"]]
+    );
+    assert_eq!(
+        q(&mut tk, "SELECT b FROM c WHERE a > 0 ORDER BY a, b LIMIT 2"),
+        [["abczz"], ["abcaa"]]
+    );
 }
 
 /// Go's partial-order TopN over a prefix index keeps every row sharing the
@@ -114,7 +183,13 @@ fn a_leading_whole_key_part_still_orders_by_itself() {
 fn partial_order_topn_keeps_competing_rows_with_the_same_prefix() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 718);
-    exec_all(&mut tk, &["CREATE TABLE p (a VARCHAR(20), KEY idx(a(3)))", "INSERT INTO p VALUES ('abczz'), ('abcaa'), ('abcmm'), ('aaa'), ('zzz')"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE p (a VARCHAR(20), KEY idx(a(3)))",
+            "INSERT INTO p VALUES ('abczz'), ('abcaa'), ('abcmm'), ('aaa'), ('zzz')",
+        ],
+    );
     for (order, prefix_expected, sorted_expected) in [
         ("ASC", ["abcaa", "abczz"], ["abcaa", "abcmm"]),
         ("DESC", ["abcmm", "abcaa"], ["abczz", "abcmm"]),
@@ -124,13 +199,35 @@ fn partial_order_topn_keeps_competing_rows_with_the_same_prefix() {
             ("", "USE INDEX(idx)", true, true),
             ("", "FORCE INDEX(idx)", true, true),
             ("/*+ USE_INDEX(p, idx) */", "", true, true),
-            ("/*+ NO_ORDER_INDEX(p, idx) */", "USE INDEX(idx)", true, false),
+            (
+                "/*+ NO_ORDER_INDEX(p, idx) */",
+                "USE INDEX(idx)",
+                true,
+                false,
+            ),
             ("", "USE INDEX(idx)", false, false),
         ] {
-            rows(&mut tk, &format!("SET tidb_opt_partial_ordered_index_for_topn = '{}'", if enabled { "COST" } else { "DISABLE" }));
+            rows(
+                &mut tk,
+                &format!(
+                    "SET tidb_opt_partial_ordered_index_for_topn = '{}'",
+                    if enabled { "COST" } else { "DISABLE" }
+                ),
+            );
             let sql = format!("SELECT {hint} a FROM p {clause} ORDER BY a {order} LIMIT 1, 2");
-            let got = q(&mut tk, &sql).into_iter().map(|row| row[0].clone()).collect::<Vec<_>>();
-            assert_eq!(got, if prefix { prefix_expected } else { sorted_expected }, "{sql}");
+            let got = q(&mut tk, &sql)
+                .into_iter()
+                .map(|row| row[0].clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                got,
+                if prefix {
+                    prefix_expected
+                } else {
+                    sorted_expected
+                },
+                "{sql}"
+            );
             let text = plan_lines(&mut tk, &sql).join(" ");
             assert_eq!(text.contains("prefix_col:"), prefix, "{sql}: {text}");
         }
@@ -143,7 +240,10 @@ fn partial_order_topn_keeps_competing_rows_with_the_same_prefix() {
 fn partial_order_prefix_limit_handles_null_collation_composite_keys_and_filters() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 719);
-    rows(&mut tk, "SET tidb_opt_partial_ordered_index_for_topn = 'COST'");
+    rows(
+        &mut tk,
+        "SET tidb_opt_partial_ordered_index_for_topn = 'COST'",
+    );
     for (table, ddl, insert, sql, expected) in [
         ("pn", "a VARCHAR(20), KEY idx(a(2))", "(NULL), (NULL), ('zz')", "SELECT /*+ ORDER_INDEX(pn, idx) */ a FROM pn ORDER BY a LIMIT 1, 1", "NULL"),
         ("pc", "a VARCHAR(20) COLLATE utf8mb4_general_ci, KEY idx(a(2))", "('abz'), ('ABa'), ('zz')", "SELECT /*+ ORDER_INDEX(pc, idx) */ a FROM pc ORDER BY a LIMIT 1", "abz"),
@@ -157,8 +257,20 @@ fn partial_order_prefix_limit_handles_null_collation_composite_keys_and_filters(
         exec_all(&mut tk, &[&format!("CREATE TABLE {table} ({ddl})"), &format!("INSERT INTO {table} VALUES {insert}")]);
         assert_eq!(q(&mut tk, sql), [[expected]], "{sql}");
     }
-    assert_eq!(q(&mut tk, "SELECT a FROM pi USE INDEX(idx) WHERE id > 1 LIMIT 1"), [["abb"]]);
-    assert_eq!(q(&mut tk, "SELECT a FROM pi USE INDEX(idx) WHERE id > 1 LIMIT 1, 1"), [["aba"]]);
+    assert_eq!(
+        q(
+            &mut tk,
+            "SELECT a FROM pi USE INDEX(idx) WHERE id > 1 LIMIT 1"
+        ),
+        [["abb"]]
+    );
+    assert_eq!(
+        q(
+            &mut tk,
+            "SELECT a FROM pi USE INDEX(idx) WHERE id > 1 LIMIT 1, 1"
+        ),
+        [["aba"]]
+    );
 }
 
 /// With `tidb_opt_prefix_index_single_scan` a NULL-only condition over a
@@ -168,9 +280,21 @@ fn partial_order_prefix_limit_handles_null_collation_composite_keys_and_filters(
 fn prefix_null_conditions_use_a_covering_reader_without_exposing_prefix_values() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 720);
-    exec_all(&mut tk, &["CREATE TABLE pn (a VARCHAR(20), b INT, KEY idx(a(2), b))", "INSERT INTO pn VALUES (NULL, 1), ('abz', 2), ('aba', 3), ('zz', 4)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE pn (a VARCHAR(20), b INT, KEY idx(a(2), b))",
+            "INSERT INTO pn VALUES (NULL, 1), ('abz', 2), ('aba', 3), ('zz', 4)",
+        ],
+    );
     for enabled in [true, false] {
-        rows(&mut tk, &format!("SET tidb_opt_prefix_index_single_scan = {}", if enabled { "ON" } else { "OFF" }));
+        rows(
+            &mut tk,
+            &format!(
+                "SET tidb_opt_prefix_index_single_scan = {}",
+                if enabled { "ON" } else { "OFF" }
+            ),
+        );
         for (projection, condition, expected, null_only) in [
             ("b", "a IS NULL", &["1"][..], true),
             ("b", "a IS NOT NULL", &["2", "3", "4"][..], true),
@@ -184,7 +308,11 @@ fn prefix_null_conditions_use_a_covering_reader_without_exposing_prefix_values()
             let sql = format!("SELECT {projection} FROM pn USE INDEX(idx) WHERE {condition}");
             assert_eq!(sorted(&mut tk, &sql), expected, "{sql}, enabled={enabled}");
             let text = plan_lines(&mut tk, &sql).join(" ");
-            assert_eq!(text.contains("IndexReader"), enabled && null_only, "{sql}, enabled={enabled}: {text}");
+            assert_eq!(
+                text.contains("IndexReader"),
+                enabled && null_only,
+                "{sql}, enabled={enabled}: {text}"
+            );
         }
     }
 }
@@ -195,12 +323,15 @@ fn prefix_null_conditions_use_a_covering_reader_without_exposing_prefix_values()
 fn index_join_covering_rows_match_master_with_prefix_filters_and_outer_nulls() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 721);
-    exec_all(&mut tk, &[
-        "CREATE TABLE o (k INT)",
-        "CREATE TABLE i (k INT, a VARCHAR(20), b INT, KEY idx(k, a(2), b))",
-        "INSERT INTO o VALUES(1),(3),(NULL),(3),(9)",
-        "INSERT INTO i VALUES(1,NULL,10),(1,'abz',11),(3,NULL,30),(3,'aba',31),(3,'abb',32)",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE o (k INT)",
+            "CREATE TABLE i (k INT, a VARCHAR(20), b INT, KEY idx(k, a(2), b))",
+            "INSERT INTO o VALUES(1),(3),(NULL),(3),(9)",
+            "INSERT INTO i VALUES(1,NULL,10),(1,'abz',11),(3,NULL,30),(3,'aba',31),(3,'abb',32)",
+        ],
+    );
     let cases = [
         ("SELECT /*+ INL_JOIN(i) */ o.k,i.b FROM o LEFT JOIN i USE INDEX(idx) ON o.k=i.k WHERE i.a IS NULL", &["1 10", "3 30", "3 30", "9 NULL", "NULL NULL"][..], Some(false)),
         // Go master b7007a1a7ef refreshes IsSingleScan after the last column
@@ -218,7 +349,11 @@ fn index_join_covering_rows_match_master_with_prefix_filters_and_outer_nulls() {
         for (sql, expected, covering) in cases {
             assert_eq!(sorted(&mut tk, sql), expected, "{sql} dirty={dirty}");
             let text = plan_lines(&mut tk, sql).join(" ");
-            assert_eq!(text.contains("IndexReader"), covering.unwrap_or(!dirty), "{sql} dirty={dirty}: {text}");
+            assert_eq!(
+                text.contains("IndexReader"),
+                covering.unwrap_or(!dirty),
+                "{sql} dirty={dirty}: {text}"
+            );
         }
     }
     rows(&mut tk, "ROLLBACK");

@@ -32,13 +32,13 @@ use tidb_proto::{Chunk as ResponseChunk, EncodeType, ExecutorExecutionSummary, S
 
 use crate::chunk_decode::{decode_chunk, decode_select_response, ChunkDecodeError, RawChunk};
 use crate::distsql_runtime::{SelectResultMetadata, SelectResultRuntimeStats};
-use tidb_kv::LimiterWaitStats;
 use crate::query_runtime::QueryResponse;
-use tidb_kv::QueryResponseError;
-use tidb_kv::ResponseRuntimeStats;
 use crate::select_iter::SelectResultRow;
 use crate::Warning;
 use crate::WarningCollector;
+use tidb_kv::LimiterWaitStats;
+use tidb_kv::QueryResponseError;
+use tidb_kv::ResponseRuntimeStats;
 
 use tidb_copr::response_channel::*;
 
@@ -86,7 +86,6 @@ pub struct SelectResultClose {
 }
 
 static SELECT_RESULT_STREAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
 
 /// A response's error as its select result's.
 fn response_channel_error(error: QueryResponseError) -> ResponseChannelError {
@@ -300,7 +299,8 @@ pub struct SelectResponseIter {
     cop_response_sink: Option<Arc<dyn CopResponseSink>>,
     /// Go `selectResult.ctx.RuntimeStatsColl`, which an MPP result records
     /// streamed TiFlash execution summaries into.
-    runtime_stats_coll: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+    runtime_stats_coll:
+        Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
     /// How long the last `source.next_event` took, which Go adds to
     /// `ExecDetails.CopTime` for the response it produced.
     last_fetch: Duration,
@@ -422,7 +422,10 @@ impl DecodedChannel {
         time_zone: &SessionTimeZone,
     ) -> Result<bool, ResponseChannelError> {
         match self {
-            Self::DefaultRows { bytes, decoder: value_decoder } => {
+            Self::DefaultRows {
+                bytes,
+                decoder: value_decoder,
+            } => {
                 if field_types.is_empty() {
                     return Err(map_chunk_error(ChunkDecodeError::DefaultCodec(
                         tidb_codec::CodecError::InvalidEncoding(
@@ -465,7 +468,10 @@ impl DecodedChannel {
                 Ok(true)
             }
             Self::TypeChunk { rows } => {
-                debug_assert!(rows.is_none(), "a channel is read by rows or by chunks, not both");
+                debug_assert!(
+                    rows.is_none(),
+                    "a channel is read by rows or by chunks, not both"
+                );
                 if decoder.is_finished() {
                     return Ok(false);
                 }
@@ -1152,7 +1158,11 @@ impl SelectResponseIter {
             &self.runtime_stats_coll,
             &self.result_metadata,
         ) {
-            let plan_ids: Vec<i64> = metadata.cop_plan_ids.iter().map(|&plan_id| plan_id as i64).collect();
+            let plan_ids: Vec<i64> = metadata
+                .cop_plan_ids
+                .iter()
+                .map(|&plan_id| plan_id as i64)
+                .collect();
             coll.record_tiflash_execution_summaries(&plan_ids, &response.execution_summaries);
         }
         if let (Some(binding), Some(sample), Some(sink)) = (
@@ -1222,8 +1232,12 @@ impl SelectResponseIter {
 
 /// Go `chunk.NewDecoder(chunk.NewChunkWithCapacity(fieldTypes, 0), fieldTypes)`,
 /// or the decoder over the intermediate chunk a previous response left.
-fn response_decoder(reusable_chunk: Option<DecodedChunk>, field_types: Arc<[FieldType]>) -> ChunkDecoder {
-    let intermediate = reusable_chunk.unwrap_or_else(|| DecodedChunk::new_empty_chunk(&field_types));
+fn response_decoder(
+    reusable_chunk: Option<DecodedChunk>,
+    field_types: Arc<[FieldType]>,
+) -> ChunkDecoder {
+    let intermediate =
+        reusable_chunk.unwrap_or_else(|| DecodedChunk::new_empty_chunk(&field_types));
     ChunkDecoder::with_codec(intermediate, ChunkCodec::new_shared(field_types))
 }
 
@@ -1275,7 +1289,9 @@ mod tests {
     fn decoder_over(fields: &[FieldType], source: &DecodedChunk) -> ChunkDecoder {
         let image = prost::bytes::Bytes::from(ChunkCodec::new(fields.to_vec()).encode(source));
         let mut decoder = response_decoder(None, Arc::from(fields.to_vec()));
-        decoder.try_reset_bytes(&image).expect("decode response image");
+        decoder
+            .try_reset_bytes(&image)
+            .expect("decode response image");
         decoder
     }
 
@@ -1294,7 +1310,13 @@ mod tests {
         let mut output = DecodedChunk::new_chunk_with_capacity(&fields, 1);
 
         assert!(decoded
-            .fill_chunk(&mut decoder, &mut output, 1, &fields, &SessionTimeZone::Local)
+            .fill_chunk(
+                &mut decoder,
+                &mut output,
+                1,
+                &fields,
+                &SessionTimeZone::Local
+            )
             .expect("fill chunk"));
         assert_eq!(output.num_rows(), 2);
         assert_eq!(
@@ -1328,17 +1350,37 @@ mod tests {
         let mut decoder = decoder_over(&fields, &response(8));
         let mut decoded = DecodedChannel::TypeChunk { rows: None };
         assert!(!decoded
-            .fill_chunk(&mut decoder, &mut output, 10, &fields, &SessionTimeZone::Local)
+            .fill_chunk(
+                &mut decoder,
+                &mut output,
+                10,
+                &fields,
+                &SessionTimeZone::Local
+            )
             .expect("fill chunk"));
         assert_eq!(output.num_rows(), 8);
         assert!(!decoded
-            .fill_chunk(&mut decoder, &mut output, 10, &fields, &SessionTimeZone::Local)
+            .fill_chunk(
+                &mut decoder,
+                &mut output,
+                10,
+                &fields,
+                &SessionTimeZone::Local
+            )
             .expect("fill chunk"));
 
         let image = prost::bytes::Bytes::from(ChunkCodec::new(fields.clone()).encode(&response(5)));
-        decoder.try_reset_bytes(&image).expect("decode response image");
+        decoder
+            .try_reset_bytes(&image)
+            .expect("decode response image");
         assert!(decoded
-            .fill_chunk(&mut decoder, &mut output, 10, &fields, &SessionTimeZone::Local)
+            .fill_chunk(
+                &mut decoder,
+                &mut output,
+                10,
+                &fields,
+                &SessionTimeZone::Local
+            )
             .expect("fill chunk"));
         assert_eq!(output.num_rows(), 13);
         assert!(decoder.is_finished());
@@ -1366,7 +1408,13 @@ mod tests {
         assert_eq!(output.memory_usage(), 240);
 
         assert!(!decoded
-            .fill_chunk(&mut decoder, &mut output, 1024, &fields, &SessionTimeZone::Local)
+            .fill_chunk(
+                &mut decoder,
+                &mut output,
+                1024,
+                &fields,
+                &SessionTimeZone::Local
+            )
             .expect("fill chunk"));
         assert_eq!(output.num_rows(), 4);
         assert_eq!(output.memory_usage(), 336);

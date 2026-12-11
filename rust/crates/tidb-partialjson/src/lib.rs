@@ -181,7 +181,10 @@ fn extract_borrowed_members(
     }
 }
 
-fn read_member_name(input: &[u8], repaired: &mut bool) -> Result<(String, usize), serde_json::Error> {
+fn read_member_name(
+    input: &[u8],
+    repaired: &mut bool,
+) -> Result<(String, usize), serde_json::Error> {
     let mut keys = serde_json::Deserializer::from_slice(input).into_iter::<String>();
     match keys.next().transpose() {
         Ok(Some(name)) => Ok((name, keys.byte_offset())),
@@ -262,9 +265,8 @@ fn skip_json_space_run(mut input: &[u8]) -> &[u8] {
         let space = zero_byte_mask(word ^ u64::from_le_bytes([b' '; 8]));
         let newline = zero_byte_mask(word ^ u64::from_le_bytes([b'\n'; 8]));
         // Tab and carriage return differ by bit 2.
-        let tab_or_return = zero_byte_mask(
-            (word & !u64::from_le_bytes([4; 8])) ^ u64::from_le_bytes([b'\t'; 8]),
-        );
+        let tab_or_return =
+            zero_byte_mask((word & !u64::from_le_bytes([4; 8])) ^ u64::from_le_bytes([b'\t'; 8]));
         !(space | newline | tab_or_return) & HIGH_BITS
     }
 
@@ -387,7 +389,8 @@ fn tokenize_bytes(
                 let quoted = &self.value[start - 1..=end];
                 return serde_json::from_slice(quoted)
                     .or_else(|_| {
-                        *self.repaired |= self.utf8.is_none() && std::str::from_utf8(quoted).is_err();
+                        *self.repaired |=
+                            self.utf8.is_none() && std::str::from_utf8(quoted).is_err();
                         repair_quoted_string(quoted)
                     })
                     .map_err(|error| PartialJsonError(error.to_string()));
@@ -559,8 +562,8 @@ fn repair_quoted_string(quoted: &[u8]) -> Result<String, serde_json::Error> {
             Err(error) => append_repaired_utf8(&mut normalized, run, error),
         }
         if !reader.remaining.is_empty() {
-            let escape = std::str::from_utf8(reader.read_escape())
-                .map_err(serde::de::Error::custom)?;
+            let escape =
+                std::str::from_utf8(reader.read_escape()).map_err(serde::de::Error::custom)?;
             normalized.push_str(escape);
         }
     }

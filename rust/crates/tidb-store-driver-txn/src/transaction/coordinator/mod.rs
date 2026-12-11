@@ -14,9 +14,7 @@
 
 //! TiDB store driver over the single client-rust transaction engine.
 mod opener;
-pub use super::client::{
-    TikvTxn, SnapshotGetResult,
-};
+pub use super::client::{SnapshotGetResult, TikvTxn};
 pub use opener::{RealOptimisticTransactionOpener, StoreClient};
 
 /// Which faster-than-2PC commit protocols a transaction may attempt.

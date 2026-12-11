@@ -1,7 +1,7 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 
-use super::{ScalarFunction, vec_eval};
-use crate::{Columns, EvalError, builtin_ext::crypto};
+use super::{vec_eval, ScalarFunction};
+use crate::{builtin_ext::crypto, Columns, EvalError};
 use tidb_chunk::{chunk::Chunk, column::Column};
 use tidb_datatype::EvalType;
 use tidb_goruntime::go_hex;

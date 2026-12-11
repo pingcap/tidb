@@ -21,12 +21,14 @@ mod tests;
 
 pub use engine::{Engine, EngineConfig, MemoryIngestData};
 pub use kvgroup::{index_id_2_kv_group, kv_group_2_index_id, DATA_KV_GROUP};
-pub use merge::{merge_overlapping_files, MergeCollector, MergeOperator, MAX_MERGING_FILES_PER_THREAD};
+pub use merge::{
+    merge_overlapping_files, MergeCollector, MergeOperator, MAX_MERGING_FILES_PER_THREAD,
+};
 pub use reader::read_kv_files_async;
 pub use split::{cal_range_size, RangeSplitter, SplitGroup};
 pub use util::{
-    bytes_max, bytes_min, clean_up_files, divide_merge_sort_data_files, plan_meta_path, prepared_meta_path,
-    subtask_meta_path, SortedKVMeta,
+    bytes_max, bytes_min, clean_up_files, divide_merge_sort_data_files, plan_meta_path,
+    prepared_meta_path, subtask_meta_path, SortedKVMeta,
 };
 
 /// The package's errors: a Go `*errors.Error` keeps its identity.

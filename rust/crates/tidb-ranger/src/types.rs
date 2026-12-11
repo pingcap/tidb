@@ -527,7 +527,6 @@ impl Range {
         }
         Some((lower <= other_lower, upper >= other_upper))
     }
-
 }
 
 #[derive(Clone, Copy, Default)]
@@ -810,7 +809,9 @@ fn append_datum(output: &mut String, datum: &Datum) {
 
 /// Go `indexOrderDatum`: ENUM, SET and BIT values in their numeric index
 /// ordering (`Datum.Compare` orders ENUM/SET by name and BIT by bytes).
-fn index_order_datum(datum: &Datum) -> Result<std::borrow::Cow<'_, Datum>, tidb_datatype::DatumValueError> {
+fn index_order_datum(
+    datum: &Datum,
+) -> Result<std::borrow::Cow<'_, Datum>, tidb_datatype::DatumValueError> {
     use std::borrow::Cow;
     Ok(match datum {
         Datum::Enum(value, _) => Cow::Owned(Datum::UInt(value.value())),
@@ -822,7 +823,9 @@ fn index_order_datum(datum: &Datum) -> Result<std::borrow::Cow<'_, Datum>, tidb_
             let (value, error) =
                 literal.to_int_with_policy(tidb_datatype::TruncationPolicy::STRICT, |_| {});
             if let Some(error) = error {
-                return Err(tidb_datatype::DatumValueError::Comparison(error.to_string()));
+                return Err(tidb_datatype::DatumValueError::Comparison(
+                    error.to_string(),
+                ));
             }
             Cow::Owned(Datum::UInt(value))
         }
@@ -856,10 +859,18 @@ pub(crate) fn compare_lexicographically(
         }
     }
     if n1 < n2 {
-        return Ok(if low1 != open1 { Ordering::Less } else { Ordering::Greater });
+        return Ok(if low1 != open1 {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
     }
     if n2 < n1 {
-        return Ok(if low2 != open2 { Ordering::Greater } else { Ordering::Less });
+        return Ok(if low2 != open2 {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        });
     }
 
     Ok(match (open1, open2) {

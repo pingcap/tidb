@@ -68,7 +68,10 @@ fn find_idx_info(tk: &Shared, db: &str, table: &str, idx: &str) -> Option<IndexI
         return None;
     };
     let meta = table.meta().read().clone();
-    meta.indices.iter_deref().find(|index| index.read().name.lowercase() == idx).map(|index| index.read().clone())
+    meta.indices
+        .iter_deref()
+        .find(|index| index.read().name.lowercase() == idx)
+        .map(|index| index.read().clone())
 }
 
 /// Go `ingest.LitInitialized = false`: onCreateIndex takes the txn-merge
@@ -107,36 +110,48 @@ fn test_add_index_merge_process() {
     let errs = Errs::default();
     let run_dml = Arc::new(AtomicBool::new(false));
     let backfill_done = Arc::new(AtomicBool::new(false));
-    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-        let (tk2, errs, run_dml, backfill_done) = (tk2.clone(), errs.clone(), run_dml.clone(), backfill_done.clone());
-        move |arg| {
-            let job = job_of(arg);
-            if !run_dml.load(Ordering::SeqCst)
-                && job.type_ == ActionType::ACTION_ADD_INDEX
-                && job.schema_state == SchemaState::WRITE_REORGANIZATION
-            {
-                let Some(idx) = find_idx_info(&tk2, "test", "t", "idx") else { return };
-                if idx.backfill_state != BackfillState::RUNNING {
-                    return;
+    let _synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        {
+            let (tk2, errs, run_dml, backfill_done) = (
+                tk2.clone(),
+                errs.clone(),
+                run_dml.clone(),
+                backfill_done.clone(),
+            );
+            move |arg| {
+                let job = job_of(arg);
+                if !run_dml.load(Ordering::SeqCst)
+                    && job.type_ == ActionType::ACTION_ADD_INDEX
+                    && job.schema_state == SchemaState::WRITE_REORGANIZATION
+                {
+                    let Some(idx) = find_idx_info(&tk2, "test", "t", "idx") else {
+                        return;
+                    };
+                    if idx.backfill_state != BackfillState::RUNNING {
+                        return;
+                    }
+                    if !backfill_done.load(Ordering::SeqCst) {
+                        // Wait another round so that the backfill range is determined(1-4).
+                        backfill_done.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    run_dml.store(true, Ordering::SeqCst);
+                    // Write record 7 to the temporary index.
+                    errs.ok(&tk2, "insert into t values (7, 8, 9);");
                 }
-                if !backfill_done.load(Ordering::SeqCst) {
-                    // Wait another round so that the backfill range is determined(1-4).
-                    backfill_done.store(true, Ordering::SeqCst);
-                    return;
-                }
-                run_dml.store(true, Ordering::SeqCst);
-                // Write record 7 to the temporary index.
-                errs.ok(&tk2, "insert into t values (7, 8, 9);");
             }
-        }
-    });
+        },
+    );
     tk.must_exec("alter table t add index idx(c1);");
     assert!(backfill_done.load(Ordering::SeqCst));
     assert!(run_dml.load(Ordering::SeqCst));
     errs.check();
     tk.must_exec("admin check table t;");
-    tk.must_query("select * from t use index (idx);").check(["1 2 3", "4 5 6", "7 8 9"]);
-    tk.must_query("select * from t ignore index (idx);").check(["1 2 3", "4 5 6", "7 8 9"]);
+    tk.must_query("select * from t use index (idx);")
+        .check(["1 2 3", "4 5 6", "7 8 9"]);
+    tk.must_query("select * from t ignore index (idx);")
+        .check(["1 2 3", "4 5 6", "7 8 9"]);
 }
 
 /// Go `TestAddPrimaryKeyMergeProcess`.
@@ -156,38 +171,55 @@ fn test_add_primary_key_merge_process() {
     let run_dml = Arc::new(AtomicBool::new(false));
     let backfill_done = Arc::new(AtomicBool::new(false));
     // only trigger reload when schema version changed
-    let _reload = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/infoschema/issyncer/disableOnTickReload", "return(true)");
-    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", {
-        let (tk2, errs, run_dml, backfill_done) = (tk2.clone(), errs.clone(), run_dml.clone(), backfill_done.clone());
-        move |arg| {
-            let (job, _) = arg.downcast_mut::<(Job, i64)>().expect("a DDL job and its version");
-            if !run_dml.load(Ordering::SeqCst)
-                && job.type_ == ActionType::ACTION_ADD_PRIMARY_KEY
-                && job.schema_state == SchemaState::WRITE_REORGANIZATION
-            {
-                let Some(idx) = find_idx_info(&tk2, "test", "t", "primary") else { return };
-                if idx.backfill_state != BackfillState::RUNNING || job.snapshot_version == 0 {
-                    return;
+    let _reload = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/infoschema/issyncer/disableOnTickReload",
+        "return(true)",
+    );
+    let _synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced",
+        {
+            let (tk2, errs, run_dml, backfill_done) = (
+                tk2.clone(),
+                errs.clone(),
+                run_dml.clone(),
+                backfill_done.clone(),
+            );
+            move |arg| {
+                let (job, _) = arg
+                    .downcast_mut::<(Job, i64)>()
+                    .expect("a DDL job and its version");
+                if !run_dml.load(Ordering::SeqCst)
+                    && job.type_ == ActionType::ACTION_ADD_PRIMARY_KEY
+                    && job.schema_state == SchemaState::WRITE_REORGANIZATION
+                {
+                    let Some(idx) = find_idx_info(&tk2, "test", "t", "primary") else {
+                        return;
+                    };
+                    if idx.backfill_state != BackfillState::RUNNING || job.snapshot_version == 0 {
+                        return;
+                    }
+                    if !backfill_done.load(Ordering::SeqCst) {
+                        // Wait another round so that the backfill process is finished, but
+                        // the info schema is not updated.
+                        backfill_done.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    run_dml.store(true, Ordering::SeqCst);
+                    // Add delete record 4 to the temporary index.
+                    errs.ok(&tk2, "delete from t where c1 = 4;");
                 }
-                if !backfill_done.load(Ordering::SeqCst) {
-                    // Wait another round so that the backfill process is finished, but
-                    // the info schema is not updated.
-                    backfill_done.store(true, Ordering::SeqCst);
-                    return;
-                }
-                run_dml.store(true, Ordering::SeqCst);
-                // Add delete record 4 to the temporary index.
-                errs.ok(&tk2, "delete from t where c1 = 4;");
             }
-        }
-    });
+        },
+    );
     tk.must_exec("alter table t add primary key idx(c1);");
     assert!(backfill_done.load(Ordering::SeqCst));
     assert!(run_dml.load(Ordering::SeqCst));
     errs.check();
     tk.must_exec("admin check table t;");
-    tk.must_query("select * from t use index (primary);").check(["1 2 3"]);
-    tk.must_query("select * from t ignore index (primary);").check(["1 2 3"]);
+    tk.must_query("select * from t use index (primary);")
+        .check(["1 2 3"]);
+    tk.must_query("select * from t ignore index (primary);")
+        .check(["1 2 3"]);
 }
 
 /// Go `TestAddIndexMergeVersionIndexValue`.
@@ -206,31 +238,39 @@ fn test_add_index_merge_version_index_value() {
     let errs = Errs::default();
     let run_dml = Arc::new(AtomicBool::new(false));
     let ids = Arc::new(Mutex::new((0_i64, 0_i64)));
-    let synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-        let (tk2, errs, run_dml, ids) = (tk2.clone(), errs.clone(), run_dml.clone(), ids.clone());
-        move |arg| {
-            let job = job_of(arg);
-            if !run_dml.load(Ordering::SeqCst)
-                && job.type_ == ActionType::ACTION_ADD_INDEX
-                && job.schema_state == SchemaState::WRITE_REORGANIZATION
-            {
-                let Some(idx) = find_idx_info(&tk2, "test", "t", "idx") else { return };
-                if idx.backfill_state != BackfillState::READY_TO_MERGE {
-                    return;
+    let synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        {
+            let (tk2, errs, run_dml, ids) =
+                (tk2.clone(), errs.clone(), run_dml.clone(), ids.clone());
+            move |arg| {
+                let job = job_of(arg);
+                if !run_dml.load(Ordering::SeqCst)
+                    && job.type_ == ActionType::ACTION_ADD_INDEX
+                    && job.schema_state == SchemaState::WRITE_REORGANIZATION
+                {
+                    let Some(idx) = find_idx_info(&tk2, "test", "t", "idx") else {
+                        return;
+                    };
+                    if idx.backfill_state != BackfillState::READY_TO_MERGE {
+                        return;
+                    }
+                    run_dml.store(true, Ordering::SeqCst);
+                    *ids.lock().unwrap() = (job.table_id, idx.id);
+                    errs.ok(&tk2, "insert into t values (2);");
                 }
-                run_dml.store(true, Ordering::SeqCst);
-                *ids.lock().unwrap() = (job.table_id, idx.id);
-                errs.ok(&tk2, "insert into t values (2);");
             }
-        }
-    });
+        },
+    );
     tk.must_exec("alter table t add unique index idx(c1);");
     drop(synced);
     assert!(run_dml.load(Ordering::SeqCst));
     errs.check();
     tk.must_exec("admin check table t;");
-    tk.must_query("select * from t use index (idx);").check(["1", "2"]);
-    tk.must_query("select * from t ignore index (idx);").check(["1", "2"]);
+    tk.must_query("select * from t use index (idx);")
+        .check(["1", "2"]);
+    tk.must_query("select * from t ignore index (idx);")
+        .check(["1", "2"]);
 
     let (tbl_id, idx_id) = *ids.lock().unwrap();
     let (_, opener) = tk.session().gc_worker_parts_for_test();
@@ -274,39 +314,53 @@ fn test_add_index_merge_index_untouched_value() {
     let errs = Errs::default();
     let run_insert = Arc::new(AtomicBool::new(false));
     let run_update = Arc::new(AtomicBool::new(false));
-    let synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-        let (tk2, errs, run_insert, run_update) = (tk2.clone(), errs.clone(), run_insert.clone(), run_update.clone());
-        move |arg| {
-            let job = job_of(arg);
-            if job.type_ != ActionType::ACTION_ADD_INDEX || job.schema_state != SchemaState::WRITE_REORGANIZATION {
-                return;
-            }
-            let Some(idx) = find_idx_info(&tk2, "test", "t", "idx") else { return };
-            if !run_insert.load(Ordering::SeqCst) {
-                if idx.backfill_state != BackfillState::RUNNING || job.snapshot_version == 0 {
+    let synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        {
+            let (tk2, errs, run_insert, run_update) = (
+                tk2.clone(),
+                errs.clone(),
+                run_insert.clone(),
+                run_update.clone(),
+            );
+            move |arg| {
+                let job = job_of(arg);
+                if job.type_ != ActionType::ACTION_ADD_INDEX
+                    || job.schema_state != SchemaState::WRITE_REORGANIZATION
+                {
                     return;
                 }
-                run_insert.store(true, Ordering::SeqCst);
-                errs.ok(&tk2, "insert into t values (100, 1, 'a', 'a');");
-            }
-            if !run_update.load(Ordering::SeqCst) {
-                if idx.backfill_state != BackfillState::READY_TO_MERGE {
+                let Some(idx) = find_idx_info(&tk2, "test", "t", "idx") else {
                     return;
+                };
+                if !run_insert.load(Ordering::SeqCst) {
+                    if idx.backfill_state != BackfillState::RUNNING || job.snapshot_version == 0 {
+                        return;
+                    }
+                    run_insert.store(true, Ordering::SeqCst);
+                    errs.ok(&tk2, "insert into t values (100, 1, 'a', 'a');");
                 }
-                run_update.store(true, Ordering::SeqCst);
-                errs.ok(&tk2, "begin;");
-                errs.ok(&tk2, "update t set k=k+1 where id = 100;");
-                errs.ok(&tk2, "commit;");
+                if !run_update.load(Ordering::SeqCst) {
+                    if idx.backfill_state != BackfillState::READY_TO_MERGE {
+                        return;
+                    }
+                    run_update.store(true, Ordering::SeqCst);
+                    errs.ok(&tk2, "begin;");
+                    errs.ok(&tk2, "update t set k=k+1 where id = 100;");
+                    errs.ok(&tk2, "commit;");
+                }
             }
-        }
-    });
+        },
+    );
     tk.must_exec("alter table t add index idx(c);");
     drop(synced);
     assert!(run_update.load(Ordering::SeqCst));
     errs.check();
     tk.must_exec("admin check table t;");
-    tk.must_query("select * from t use index (idx);").check(["1 1 a a", "100 2 a a"]);
-    tk.must_query("select * from t ignore index (idx);").check(["1 1 a a", "100 2 a a"]);
+    tk.must_query("select * from t use index (idx);")
+        .check(["1 1 a a", "100 2 a a"]);
+    tk.must_query("select * from t ignore index (idx);")
+        .check(["1 1 a a", "100 2 a a"]);
 }
 
 /// Go `TestCreateUniqueIndexKeyExist`: a unique index over an expression;
@@ -335,41 +389,45 @@ fn test_create_unique_index_key_exist() {
     // If waitReorg timeout, the worker may enter writeReorg more than 2 times.
     let reorg_time = Arc::new(AtomicUsize::new(0));
     let errs = Errs::default();
-    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-        let (tk1, errs, reorg_time) = (tk1.clone(), errs.clone(), reorg_time.clone());
-        move |arg| {
-            match job_of(arg).schema_state {
-                SchemaState::DELETE_ONLY => {
-                    for sql in state_delete_only_sqls {
-                        errs.ok(&tk1, sql);
+    let _synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        {
+            let (tk1, errs, reorg_time) = (tk1.clone(), errs.clone(), reorg_time.clone());
+            move |arg| {
+                match job_of(arg).schema_state {
+                    SchemaState::DELETE_ONLY => {
+                        for sql in state_delete_only_sqls {
+                            errs.ok(&tk1, sql);
+                        }
+                        // (1, 7), (2, 2), (3, 3), (5, 5), (0, 6)
                     }
-                    // (1, 7), (2, 2), (3, 3), (5, 5), (0, 6)
-                }
-                SchemaState::WRITE_ONLY => {
-                    errs.ok(&tk1, "insert into t values (8, 8)");
-                    errs.ok(&tk1, "update t set b = 7 where a = 2");
-                    errs.ok(&tk1, "delete from t where b = 3");
-                    // (1, 7), (2, 7), (5, 5), (0, 6), (8, 8)
-                }
-                SchemaState::WRITE_REORGANIZATION => {
-                    if reorg_time.load(Ordering::SeqCst) >= 1 {
-                        return;
+                    SchemaState::WRITE_ONLY => {
+                        errs.ok(&tk1, "insert into t values (8, 8)");
+                        errs.ok(&tk1, "update t set b = 7 where a = 2");
+                        errs.ok(&tk1, "delete from t where b = 3");
+                        // (1, 7), (2, 7), (5, 5), (0, 6), (8, 8)
                     }
-                    reorg_time.fetch_add(1, Ordering::SeqCst);
-                    errs.ok(&tk1, "insert into t values (10, 10)");
-                    errs.ok(&tk1, "delete from t where b = 6");
-                    errs.ok(&tk1, "insert into t set b = 9");
-                    errs.ok(&tk1, "update t set b = 7 where a = 5");
-                    // (1, 7), (2, 7), (5, 7), (8, 8), (10, 10), (0, 9)
+                    SchemaState::WRITE_REORGANIZATION => {
+                        if reorg_time.load(Ordering::SeqCst) >= 1 {
+                            return;
+                        }
+                        reorg_time.fetch_add(1, Ordering::SeqCst);
+                        errs.ok(&tk1, "insert into t values (10, 10)");
+                        errs.ok(&tk1, "delete from t where b = 6");
+                        errs.ok(&tk1, "insert into t set b = 9");
+                        errs.ok(&tk1, "update t set b = 7 where a = 5");
+                        // (1, 7), (2, 7), (5, 7), (8, 8), (10, 10), (0, 9)
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-    });
+        },
+    );
     tk.must_exec("alter table t add unique index idx((a*b+1))");
     errs.check();
     tk.must_exec("admin check table t");
-    tk.must_query("select * from t order by a, b").check(["0 9", "1 7", "2 7", "5 7", "8 8", "10 10"]);
+    tk.must_query("select * from t order by a, b")
+        .check(["0 9", "1 7", "2 7", "5 7", "8 8", "10 10"]);
 }
 
 /// Go `TestAddIndexMergeIndexUpdateOnDeleteOnly`.
@@ -394,16 +452,19 @@ fn test_add_index_merge_index_update_on_delete_only() {
     tk.must_exec("set @@global.tidb_txn_assertion_level = 'STRICT';");
 
     let errs = Errs::default();
-    let synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-        let (tk2, errs) = (tk2.clone(), errs.clone());
-        move |arg| {
-            if job_of(arg).schema_state == SchemaState::DELETE_ONLY {
-                for sql in update_sqls {
-                    errs.ok(&tk2, sql);
+    let synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        {
+            let (tk2, errs) = (tk2.clone(), errs.clone());
+            move |arg| {
+                if job_of(arg).schema_state == SchemaState::DELETE_ONLY {
+                    for sql in update_sqls {
+                        errs.ok(&tk2, sql);
+                    }
                 }
             }
-        }
-    });
+        },
+    );
     tk.must_exec("alter table t add index idx(b);");
     drop(synced);
     errs.check();
@@ -423,17 +484,20 @@ fn test_add_index_merge_delete_unique_on_write_only() {
     let tk1 = shared(tk1);
 
     let errs = Errs::default();
-    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-        let (tk1, errs) = (tk1.clone(), errs.clone());
-        move |arg| match job_of(arg).schema_state {
-            SchemaState::DELETE_ONLY => errs.ok(&tk1, "insert into t values (5, 5);"),
-            SchemaState::WRITE_ONLY => {
-                errs.ok(&tk1, "insert into t values (5, 7);");
-                errs.ok(&tk1, "delete from t where b = 7;");
+    let _synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        {
+            let (tk1, errs) = (tk1.clone(), errs.clone());
+            move |arg| match job_of(arg).schema_state {
+                SchemaState::DELETE_ONLY => errs.ok(&tk1, "insert into t values (5, 5);"),
+                SchemaState::WRITE_ONLY => {
+                    errs.ok(&tk1, "insert into t values (5, 7);");
+                    errs.ok(&tk1, "delete from t where b = 7;");
+                }
+                _ => {}
             }
-            _ => {}
-        }
-    });
+        },
+    );
     tk.must_exec("alter table t add unique index idx(a);");
     errs.check();
     tk.must_exec("admin check table t;");
@@ -456,7 +520,10 @@ fn test_add_index_merge_delete_null_unique() {
         let (tk1, errs) = (tk1.clone(), errs.clone());
         move || errs.ok(&tk1, "delete from t where id = 2;")
     });
-    let _dml = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockDMLExecution", "1*return(true)->return(false)");
+    let _dml = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockDMLExecution",
+        "1*return(true)->return(false)",
+    );
     tk.must_exec("alter table t add unique index idx(a);");
     errs.check();
     tk.must_query("select count(1) from t;").check(["1"]);
@@ -475,14 +542,17 @@ fn test_add_index_merge_double_delete() {
     let tk1 = shared(tk1);
 
     let errs = Errs::default();
-    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-        let (tk1, errs) = (tk1.clone(), errs.clone());
-        move |arg| {
-            if job_of(arg).schema_state == SchemaState::WRITE_ONLY {
-                errs.ok(&tk1, "insert into t values (1, 1);");
+    let _synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        {
+            let (tk1, errs) = (tk1.clone(), errs.clone());
+            move |arg| {
+                if job_of(arg).schema_state == SchemaState::WRITE_ONLY {
+                    errs.ok(&tk1, "insert into t values (1, 1);");
+                }
             }
-        }
-    });
+        },
+    );
 
     set_mock_dml_execution({
         let (tk1, errs) = (tk1.clone(), errs.clone());
@@ -492,7 +562,10 @@ fn test_add_index_merge_double_delete() {
             errs.ok(&tk1, "delete from t where id = 2;");
         }
     });
-    let _dml = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockDMLExecution", "1*return(true)->return(false)");
+    let _dml = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockDMLExecution",
+        "1*return(true)->return(false)",
+    );
     tk.must_exec("alter table t add unique index idx(a);");
     errs.check();
     tk.must_query("select count(1) from t;").check(["0"]);
@@ -526,27 +599,35 @@ fn test_add_index_merge_conflict_with_pessimistic() {
     let errs = Errs::default();
     let run_pessimistic_txn = Arc::new(AtomicBool::new(false));
     let (after_pess_dml_tx, after_pess_dml) = std::sync::mpsc::sync_channel::<()>(1);
-    let step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", {
-        let (tk2, errs, run_pessimistic_txn) = (tk2.clone(), errs.clone(), run_pessimistic_txn.clone());
-        let after_pess_dml_tx = Mutex::new(after_pess_dml_tx);
-        move |arg| {
-            let job = job_of(arg);
-            if job.schema_state == SchemaState::WRITE_ONLY {
-                // Write a record to the temp index.
-                errs.ok(&tk2, "update t set a = 2 where id = 1;");
-            }
-            if !run_pessimistic_txn.load(Ordering::SeqCst) && job.schema_state == SchemaState::WRITE_REORGANIZATION {
-                let Some(idx) = find_idx_info(&tk2, "test", "t", "idx") else { return };
-                if idx.backfill_state != BackfillState::READY_TO_MERGE {
-                    return;
+    let step = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        {
+            let (tk2, errs, run_pessimistic_txn) =
+                (tk2.clone(), errs.clone(), run_pessimistic_txn.clone());
+            let after_pess_dml_tx = Mutex::new(after_pess_dml_tx);
+            move |arg| {
+                let job = job_of(arg);
+                if job.schema_state == SchemaState::WRITE_ONLY {
+                    // Write a record to the temp index.
+                    errs.ok(&tk2, "update t set a = 2 where id = 1;");
                 }
-                run_pessimistic_txn.store(true, Ordering::SeqCst);
-                errs.ok(&tk2, "begin pessimistic;");
-                errs.ok(&tk2, "update t set a = 3 where id = 1;");
-                let _ = after_pess_dml_tx.lock().unwrap().send(());
+                if !run_pessimistic_txn.load(Ordering::SeqCst)
+                    && job.schema_state == SchemaState::WRITE_REORGANIZATION
+                {
+                    let Some(idx) = find_idx_info(&tk2, "test", "t", "idx") else {
+                        return;
+                    };
+                    if idx.backfill_state != BackfillState::READY_TO_MERGE {
+                        return;
+                    }
+                    run_pessimistic_txn.store(true, Ordering::SeqCst);
+                    errs.ok(&tk2, "begin pessimistic;");
+                    errs.ok(&tk2, "update t set a = 3 where id = 1;");
+                    let _ = after_pess_dml_tx.lock().unwrap().send(());
+                }
             }
-        }
-    });
+        },
+    );
     let (after_commit_tx, after_commit) = std::sync::mpsc::sync_channel::<()>(1);
     let mut ddl = tk.new_tk();
     ddl.must_exec("use test");
@@ -555,7 +636,9 @@ fn test_add_index_merge_conflict_with_pessimistic() {
         let _ = after_commit_tx.send(());
     });
     assert!(
-        after_commit.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        after_commit
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
         "should be blocked by the pessimistic txn"
     );
     after_pess_dml.recv().unwrap();
@@ -586,35 +669,44 @@ fn test_next_gen_pessimistic_txn_not_fail_with_temp_index() {
     let started = Arc::new(AtomicBool::new(false));
     let (txn_done_tx, txn_done) = std::sync::mpsc::sync_channel::<Option<String>>(1);
     let tk2 = shared(tk.new_tk());
-    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-        let (lookup, started, tk2) = (lookup.clone(), started.clone(), tk2.clone());
-        let txn_done_tx = Mutex::new(Some(txn_done_tx));
-        move |arg| {
-            let job = job_of(arg);
-            if job.type_ != ActionType::ACTION_ADD_INDEX || job.schema_state != SchemaState::WRITE_REORGANIZATION {
-                return;
+    let _synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        {
+            let (lookup, started, tk2) = (lookup.clone(), started.clone(), tk2.clone());
+            let txn_done_tx = Mutex::new(Some(txn_done_tx));
+            move |arg| {
+                let job = job_of(arg);
+                if job.type_ != ActionType::ACTION_ADD_INDEX
+                    || job.schema_state != SchemaState::WRITE_REORGANIZATION
+                {
+                    return;
+                }
+                let Some(idx) = find_idx_info(&lookup, "test", "t_pess", "idx_b") else {
+                    return;
+                };
+                if idx.backfill_state != BackfillState::RUNNING
+                    || started.swap(true, Ordering::SeqCst)
+                {
+                    return;
+                }
+                // let the user transaction acquire pessimistic lock first
+                let (ready_tx, ready) = std::sync::mpsc::sync_channel::<()>(1);
+                let tk2 = tk2.clone();
+                let done = txn_done_tx.lock().unwrap().take().unwrap();
+                std::thread::spawn(move || {
+                    let mut tk2 = tk2.lock().unwrap();
+                    tk2.must_exec("use test");
+                    tk2.must_exec("begin pessimistic");
+                    tk2.must_exec("update t_pess set b = b + 10 where id = 1");
+                    ready_tx.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    let _ = done.send(tk2.exec_to_err("commit").map(|error| error.error_string()));
+                });
+                // Wait for the txn to hold the pessimistic lock
+                ready.recv().unwrap();
             }
-            let Some(idx) = find_idx_info(&lookup, "test", "t_pess", "idx_b") else { return };
-            if idx.backfill_state != BackfillState::RUNNING || started.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            // let the user transaction acquire pessimistic lock first
-            let (ready_tx, ready) = std::sync::mpsc::sync_channel::<()>(1);
-            let tk2 = tk2.clone();
-            let done = txn_done_tx.lock().unwrap().take().unwrap();
-            std::thread::spawn(move || {
-                let mut tk2 = tk2.lock().unwrap();
-                tk2.must_exec("use test");
-                tk2.must_exec("begin pessimistic");
-                tk2.must_exec("update t_pess set b = b + 10 where id = 1");
-                ready_tx.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                let _ = done.send(tk2.exec_to_err("commit").map(|error| error.error_string()));
-            });
-            // Wait for the txn to hold the pessimistic lock
-            ready.recv().unwrap();
-        }
-    });
+        },
+    );
 
     // Assert: both user transaction and DDL will succeed, and data are consistent
     tk.must_exec("alter table t_pess add index idx_b(b);");
@@ -625,15 +717,26 @@ fn test_next_gen_pessimistic_txn_not_fail_with_temp_index() {
 }
 
 /// The DML Go's two `*OnMerging` tests run once the merge starts.
-fn on_merging(tk1: &Shared, errs: &Errs, run: impl Fn(&Shared, &Errs) + Send + Sync + 'static) -> tidb_failpoint::Guard {
+fn on_merging(
+    tk1: &Shared,
+    errs: &Errs,
+    run: impl Fn(&Shared, &Errs) + Send + Sync + 'static,
+) -> tidb_failpoint::Guard {
     let once = AtomicBool::new(false);
     let (tk1, errs) = (tk1.clone(), errs.clone());
-    tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunReorgJobAndHandleErr", move |arg| {
-        let all_index_infos = arg.downcast_mut::<Vec<IndexInfo>>().expect("the job's index infos");
-        if all_index_infos[0].backfill_state == BackfillState::MERGING && !once.swap(true, Ordering::SeqCst) {
-            run(&tk1, &errs);
-        }
-    })
+    tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunReorgJobAndHandleErr",
+        move |arg| {
+            let all_index_infos = arg
+                .downcast_mut::<Vec<IndexInfo>>()
+                .expect("the job's index infos");
+            if all_index_infos[0].backfill_state == BackfillState::MERGING
+                && !once.swap(true, Ordering::SeqCst)
+            {
+                run(&tk1, &errs);
+            }
+        },
+    )
 }
 
 /// Go `TestAddIndexMergeInsertOnMerging`.
@@ -648,21 +751,27 @@ fn test_add_index_merge_insert_on_merging() {
     let tk1 = shared(tk1);
 
     let errs = Errs::default();
-    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-        let (tk1, errs) = (tk1.clone(), errs.clone());
-        move |arg| match job_of(arg).schema_state {
-            SchemaState::DELETE_ONLY => errs.ok(&tk1, "insert into t values (5, 5)"),
-            SchemaState::WRITE_ONLY => {
-                errs.ok(&tk1, "insert into t values (5, 7)");
-                errs.ok(&tk1, "delete from t where b = 7");
+    let _synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        {
+            let (tk1, errs) = (tk1.clone(), errs.clone());
+            move |arg| match job_of(arg).schema_state {
+                SchemaState::DELETE_ONLY => errs.ok(&tk1, "insert into t values (5, 5)"),
+                SchemaState::WRITE_ONLY => {
+                    errs.ok(&tk1, "insert into t values (5, 7)");
+                    errs.ok(&tk1, "delete from t where b = 7");
+                }
+                _ => {}
             }
-            _ => {}
-        }
-    });
+        },
+    );
 
     let _merging = on_merging(&tk1, &errs, |tk1, errs| {
         errs.err(tk1, "insert into t values (5, 8);"); // [kv:1062]Duplicate entry '5' for key 't.idx'
-        errs.ok(tk1, "insert into t values (5, 8) on duplicate key update a = 6;"); // The row should be normally updated to (6, 5).
+        errs.ok(
+            tk1,
+            "insert into t values (5, 8) on duplicate key update a = 6;",
+        ); // The row should be normally updated to (6, 5).
     });
     tk.must_exec("alter table t add unique index idx(a);");
     errs.check();
@@ -688,9 +797,14 @@ fn test_add_index_merge_replace_on_merging() {
         move || errs.ok(&tk1, "delete from t where b = 5;")
     });
 
-    let _merging = on_merging(&tk1, &errs, |tk1, errs| errs.ok(tk1, "replace into t values (5, 8);"));
+    let _merging = on_merging(&tk1, &errs, |tk1, errs| {
+        errs.ok(tk1, "replace into t values (5, 8);")
+    });
 
-    let _dml = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockDMLExecution", "1*return(true)->return(false)");
+    let _dml = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockDMLExecution",
+        "1*return(true)->return(false)",
+    );
     tk.must_exec("alter table t add unique index idx(a);");
     errs.check();
     tk.must_exec("admin check table t;");
@@ -710,19 +824,22 @@ fn test_add_index_merge_insert_to_deleted_temp_index() {
     let tk1 = shared(tk1);
 
     let errs = Errs::default();
-    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-        let (tk1, errs) = (tk1.clone(), errs.clone());
-        move |arg| {
-            if job_of(arg).schema_state == SchemaState::WRITE_ONLY {
-                errs.ok(&tk1, "delete from t where b = 5");
-                errs.ok(&tk1, "set @@tidb_constraint_check_in_place = true;");
-                errs.ok(&tk1, "insert into t values (5, 8);");
-                errs.err(&tk1, "insert into t values (5, 8);");
-                errs.ok(&tk1, "set @@tidb_constraint_check_in_place = false;");
-                errs.err(&tk1, "insert into t values (5, 8);");
+    let _synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        {
+            let (tk1, errs) = (tk1.clone(), errs.clone());
+            move |arg| {
+                if job_of(arg).schema_state == SchemaState::WRITE_ONLY {
+                    errs.ok(&tk1, "delete from t where b = 5");
+                    errs.ok(&tk1, "set @@tidb_constraint_check_in_place = true;");
+                    errs.ok(&tk1, "insert into t values (5, 8);");
+                    errs.err(&tk1, "insert into t values (5, 8);");
+                    errs.ok(&tk1, "set @@tidb_constraint_check_in_place = false;");
+                    errs.err(&tk1, "insert into t values (5, 8);");
+                }
             }
-        }
-    });
+        },
+    );
 
     tk.must_exec("alter table t add unique index idx(a);");
     errs.check();
@@ -741,17 +858,23 @@ fn test_add_index_merge_replace_delete() {
     tk1.must_exec("use test");
     let tk1 = shared(tk1);
     // Don't skip merging temp index, otherwise MockDMLExecutionMerging will not execute.
-    let _no_skip = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/skipReorgWorkForTempIndex", "return(false)");
+    let _no_skip = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/skipReorgWorkForTempIndex",
+        "return(false)",
+    );
 
     let errs = Errs::default();
-    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-        let (tk1, errs) = (tk1.clone(), errs.clone());
-        move |arg| {
-            if job_of(arg).schema_state == SchemaState::DELETE_ONLY {
-                errs.ok(&tk1, "insert into t values (1, 1);");
+    let _synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        {
+            let (tk1, errs) = (tk1.clone(), errs.clone());
+            move |arg| {
+                if job_of(arg).schema_state == SchemaState::DELETE_ONLY {
+                    errs.ok(&tk1, "insert into t values (1, 1);");
+                }
             }
-        }
-    });
+        },
+    );
 
     set_mock_dml_execution_merging({
         let (tk1, errs) = (tk1.clone(), errs.clone());
@@ -760,7 +883,10 @@ fn test_add_index_merge_replace_delete() {
             errs.ok(&tk1, "delete from t where id = 2;");
         }
     });
-    let _merging = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockDMLExecutionMerging", "1*return(true)->return(false)");
+    let _merging = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockDMLExecutionMerging",
+        "1*return(true)->return(false)",
+    );
     tk.must_exec("alter table t add unique index idx(a);");
     errs.check();
     tk.must_exec("admin check table t;");
@@ -781,28 +907,37 @@ fn test_add_index_merge_delete_different_handle() {
 
     let errs = Errs::default();
     let run_dml = Arc::new(AtomicBool::new(false));
-    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-        let (tk1, errs, run_dml) = (tk1.clone(), errs.clone(), run_dml.clone());
-        move |arg| {
-            let job = job_of(arg);
-            if run_dml.load(Ordering::SeqCst) || job.snapshot_version == 0 {
-                return;
+    let _synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        {
+            let (tk1, errs, run_dml) = (tk1.clone(), errs.clone(), run_dml.clone());
+            move |arg| {
+                let job = job_of(arg);
+                if run_dml.load(Ordering::SeqCst) || job.snapshot_version == 0 {
+                    return;
+                }
+                if job.schema_state == SchemaState::WRITE_REORGANIZATION {
+                    errs.ok(&tk1, "insert into t values (2, 'a');");
+                    errs.ok(&tk1, "replace into t values (3, 'a');");
+                    run_dml.store(true, Ordering::SeqCst);
+                }
             }
-            if job.schema_state == SchemaState::WRITE_REORGANIZATION {
-                errs.ok(&tk1, "insert into t values (2, 'a');");
-                errs.ok(&tk1, "replace into t values (3, 'a');");
-                run_dml.store(true, Ordering::SeqCst);
-            }
-        }
-    });
+        },
+    );
 
     set_mock_dml_execution({
         let (tk1, errs) = (tk1.clone(), errs.clone());
         // It is too late to remove the duplicated index value.
         move || errs.ok(&tk1, "delete from t where id = 1;")
     });
-    let _dml = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockDMLExecution", "1*return(true)->return(false)");
-    tk.must_get_err_code("alter table t add unique index idx(c);", tidb_errno::errcode::ErrDupEntry);
+    let _dml = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockDMLExecution",
+        "1*return(true)->return(false)",
+    );
+    tk.must_get_err_code(
+        "alter table t add unique index idx(c);",
+        tidb_errno::errcode::ErrDupEntry,
+    );
     errs.check();
     tk.must_exec("admin check table t;");
     tk.must_query("select * from t;").check(["3 a"]);
@@ -813,7 +948,9 @@ fn test_add_index_merge_delete_different_handle() {
 fn test_add_index_decode_temp_index_common_handle() {
     let mut tk = TestKit::new();
     tk.must_exec("use test");
-    tk.must_exec("create table t(id_a bigint, id_b char(20), c char(20), primary key (id_a, id_b));");
+    tk.must_exec(
+        "create table t(id_a bigint, id_b char(20), c char(20), primary key (id_a, id_b));",
+    );
     tk.must_exec("insert into t values (1, 'id_1', 'char_1');");
 
     let mut tk1 = tk.new_tk();
@@ -822,25 +959,29 @@ fn test_add_index_decode_temp_index_common_handle() {
 
     let errs = Errs::default();
     let run_dml = Arc::new(AtomicBool::new(false));
-    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-        let (tk1, errs, run_dml) = (tk1.clone(), errs.clone(), run_dml.clone());
-        move |arg| {
-            let job = job_of(arg);
-            if run_dml.load(Ordering::SeqCst) || job.snapshot_version == 0 {
-                return;
+    let _synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        {
+            let (tk1, errs, run_dml) = (tk1.clone(), errs.clone(), run_dml.clone());
+            move |arg| {
+                let job = job_of(arg);
+                if run_dml.load(Ordering::SeqCst) || job.snapshot_version == 0 {
+                    return;
+                }
+                if job.schema_state == SchemaState::WRITE_REORGANIZATION {
+                    errs.ok(&tk1, "insert into t values (2, 'id_2', 'char_2');");
+                    errs.ok(&tk1, "insert into t values (3, 'id_3', 'char_3');");
+                    run_dml.store(true, Ordering::SeqCst);
+                }
             }
-            if job.schema_state == SchemaState::WRITE_REORGANIZATION {
-                errs.ok(&tk1, "insert into t values (2, 'id_2', 'char_2');");
-                errs.ok(&tk1, "insert into t values (3, 'id_3', 'char_3');");
-                run_dml.store(true, Ordering::SeqCst);
-            }
-        }
-    });
+        },
+    );
 
     tk.must_exec("alter table t add unique index idx(c);");
     errs.check();
     tk.must_exec("admin check table t;");
-    tk.must_query("select * from t;").check(["1 id_1 char_1", "2 id_2 char_2", "3 id_3 char_3"]);
+    tk.must_query("select * from t;")
+        .check(["1 id_1 char_1", "2 id_2 char_2", "3 id_3 char_3"]);
 }
 
 /// Go `TestAddIndexInsertIgnoreOnBackfill`.
@@ -856,20 +997,23 @@ fn test_add_index_insert_ignore_on_backfill() {
 
     let errs = Errs::default();
     let run_dml = Arc::new(AtomicBool::new(false));
-    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-        let (tk1, errs, run_dml) = (tk1.clone(), errs.clone(), run_dml.clone());
-        move |arg| {
-            if run_dml.load(Ordering::SeqCst) {
-                return;
+    let _synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        {
+            let (tk1, errs, run_dml) = (tk1.clone(), errs.clone(), run_dml.clone());
+            move |arg| {
+                if run_dml.load(Ordering::SeqCst) {
+                    return;
+                }
+                if job_of(arg).schema_state == SchemaState::WRITE_REORGANIZATION {
+                    errs.ok(&tk1, "insert ignore into t values (1, 1);");
+                    errs.ok(&tk1, "insert ignore into t values (2, 2);");
+                    errs.ok(&tk1, "update t set b = null where id = 1;");
+                    run_dml.store(true, Ordering::SeqCst);
+                }
             }
-            if job_of(arg).schema_state == SchemaState::WRITE_REORGANIZATION {
-                errs.ok(&tk1, "insert ignore into t values (1, 1);");
-                errs.ok(&tk1, "insert ignore into t values (2, 2);");
-                errs.ok(&tk1, "update t set b = null where id = 1;");
-                run_dml.store(true, Ordering::SeqCst);
-            }
-        }
-    });
+        },
+    );
 
     tk.must_exec("alter table t add unique index idx(b);");
     errs.check();
@@ -890,20 +1034,26 @@ fn test_add_index_multiple_delete() {
     let tk1 = shared(tk1);
 
     let errs = Errs::default();
-    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
-        let (tk1, errs) = (tk1.clone(), errs.clone());
-        move |arg| match job_of(arg).schema_state {
-            SchemaState::DELETE_ONLY => errs.ok(&tk1, "delete from t where id in (4, 5, 6);"),
-            SchemaState::WRITE_ONLY => errs.ok(&tk1, "delete from t where id in (2, 3);"),
-            _ => {}
-        }
-    });
+    let _synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        {
+            let (tk1, errs) = (tk1.clone(), errs.clone());
+            move |arg| match job_of(arg).schema_state {
+                SchemaState::DELETE_ONLY => errs.ok(&tk1, "delete from t where id in (4, 5, 6);"),
+                SchemaState::WRITE_ONLY => errs.ok(&tk1, "delete from t where id in (2, 3);"),
+                _ => {}
+            }
+        },
+    );
 
     set_mock_dml_execution({
         let (tk1, errs) = (tk1.clone(), errs.clone());
         move || errs.ok(&tk1, "delete from t where id = 1;")
     });
-    let _dml = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockDMLExecution", "1*return(true)->return(false)");
+    let _dml = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockDMLExecution",
+        "1*return(true)->return(false)",
+    );
     tk.must_exec("alter table t add unique index idx(b);");
     errs.check();
     tk.must_exec("admin check table t;");
@@ -924,24 +1074,30 @@ fn test_add_index_duplicate_and_write_conflict() {
 
     let errs = Errs::default();
     let run_cancel = Arc::new(AtomicBool::new(false));
-    let _step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", {
-        let (tk1, errs, run_cancel) = (tk1.clone(), errs.clone(), run_cancel.clone());
-        move |arg| {
-            let job = job_of(arg);
-            if run_cancel.load(Ordering::SeqCst) {
-                return;
+    let _step = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep",
+        {
+            let (tk1, errs, run_cancel) = (tk1.clone(), errs.clone(), run_cancel.clone());
+            move |arg| {
+                let job = job_of(arg);
+                if run_cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                if job.schema_state == SchemaState::WRITE_ONLY {
+                    errs.ok(&tk1, "insert into t values (2, 1);");
+                }
+                if job.state == JobState::ROLLINGBACK {
+                    errs.ok(&tk1, &format!("admin cancel ddl jobs {}", job.id));
+                    run_cancel.store(true, Ordering::SeqCst);
+                }
             }
-            if job.schema_state == SchemaState::WRITE_ONLY {
-                errs.ok(&tk1, "insert into t values (2, 1);");
-            }
-            if job.state == JobState::ROLLINGBACK {
-                errs.ok(&tk1, &format!("admin cancel ddl jobs {}", job.id));
-                run_cancel.store(true, Ordering::SeqCst);
-            }
-        }
-    });
+        },
+    );
 
-    tk.must_get_err_code("alter table t add unique index idx(b);", tidb_errno::errcode::ErrCancelledDDLJob);
+    tk.must_get_err_code(
+        "alter table t add unique index idx(b);",
+        tidb_errno::errcode::ErrCancelledDDLJob,
+    );
     errs.check();
     tk.must_exec("admin check table t;");
     tk.must_query("select * from t;").check(["1 1", "2 1"]);
@@ -961,24 +1117,30 @@ fn test_add_index_update_untouched_values() {
 
     let errs = Errs::default();
     let run_dml = Arc::new(AtomicBool::new(false));
-    let _step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", {
-        let (tk1, errs, run_dml) = (tk1.clone(), errs.clone(), run_dml.clone());
-        move |arg| {
-            if run_dml.load(Ordering::SeqCst) {
-                return;
+    let _step = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep",
+        {
+            let (tk1, errs, run_dml) = (tk1.clone(), errs.clone(), run_dml.clone());
+            move |arg| {
+                if run_dml.load(Ordering::SeqCst) {
+                    return;
+                }
+                if job_of(arg).schema_state == SchemaState::WRITE_REORGANIZATION {
+                    errs.ok(&tk1, "begin;");
+                    errs.ok(&tk1, "update t set k=k+1 where id = 1;");
+                    // Should not report "invalid temp index value".
+                    errs.ok(&tk1, "insert into t values (2, 1, 2);");
+                    errs.ok(&tk1, "commit;");
+                    run_dml.store(true, Ordering::SeqCst);
+                }
             }
-            if job_of(arg).schema_state == SchemaState::WRITE_REORGANIZATION {
-                errs.ok(&tk1, "begin;");
-                errs.ok(&tk1, "update t set k=k+1 where id = 1;");
-                // Should not report "invalid temp index value".
-                errs.ok(&tk1, "insert into t values (2, 1, 2);");
-                errs.ok(&tk1, "commit;");
-                run_dml.store(true, Ordering::SeqCst);
-            }
-        }
-    });
+        },
+    );
 
-    tk.must_get_err_code("alter table t add unique index idx(b);", tidb_errno::errcode::ErrDupEntry);
+    tk.must_get_err_code(
+        "alter table t add unique index idx(b);",
+        tidb_errno::errcode::ErrDupEntry,
+    );
     errs.check();
     tk.must_exec("admin check table t;");
     tk.must_query("select * from t;").check(["1 1 2", "2 1 2"]);
@@ -1005,7 +1167,10 @@ fn test_add_unique_index_false_positive_duplicate() {
         let (tk1, errs) = (tk1.clone(), errs.clone());
         move || errs.ok(&tk1, "replace into `t` values (3, 'dup');")
     });
-    let _dml = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockDMLExecution", "1*return(true)->return(false)");
+    let _dml = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockDMLExecution",
+        "1*return(true)->return(false)",
+    );
 
     tk.must_exec("alter table t add unique index idx(b);");
     errs.check();
@@ -1021,14 +1186,20 @@ fn test_add_index_skip_reorg_check() {
 
     let skip_table_reorg = Arc::new(AtomicBool::new(false));
     let skip_temp_idx_reorg = Arc::new(AtomicBool::new(false));
-    let _table = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterCheckTableReorgCanSkip", {
-        let skip = skip_table_reorg.clone();
-        move |_| skip.store(true, Ordering::SeqCst)
-    });
-    let _temp = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterCheckTempIndexReorgCanSkip", {
-        let skip = skip_temp_idx_reorg.clone();
-        move |_| skip.store(true, Ordering::SeqCst)
-    });
+    let _table = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterCheckTableReorgCanSkip",
+        {
+            let skip = skip_table_reorg.clone();
+            move |_| skip.store(true, Ordering::SeqCst)
+        },
+    );
+    let _temp = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterCheckTempIndexReorgCanSkip",
+        {
+            let skip = skip_temp_idx_reorg.clone();
+            move |_| skip.store(true, Ordering::SeqCst)
+        },
+    );
     tk.must_exec("alter table t add index idx1(a);");
     assert!(skip_table_reorg.load(Ordering::SeqCst));
     assert!(skip_temp_idx_reorg.load(Ordering::SeqCst));
@@ -1044,20 +1215,23 @@ fn test_add_index_skip_reorg_check() {
     skip_temp_idx_reorg.store(false, Ordering::SeqCst);
     let tk2 = shared(tk.new_tk());
     let run_dml = Arc::new(AtomicBool::new(false));
-    let _step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", {
-        let (tk2, run_dml) = (tk2.clone(), run_dml.clone());
-        move |arg| {
-            if run_dml.load(Ordering::SeqCst) {
-                return;
+    let _step = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep",
+        {
+            let (tk2, run_dml) = (tk2.clone(), run_dml.clone());
+            move |arg| {
+                if run_dml.load(Ordering::SeqCst) {
+                    return;
+                }
+                if job_of(arg).schema_state == SchemaState::WRITE_REORGANIZATION {
+                    let mut tk2 = tk2.lock().unwrap();
+                    tk2.must_exec("use test");
+                    tk2.must_exec("insert into t values (2);");
+                    run_dml.store(true, Ordering::SeqCst);
+                }
             }
-            if job_of(arg).schema_state == SchemaState::WRITE_REORGANIZATION {
-                let mut tk2 = tk2.lock().unwrap();
-                tk2.must_exec("use test");
-                tk2.must_exec("insert into t values (2);");
-                run_dml.store(true, Ordering::SeqCst);
-            }
-        }
-    });
+        },
+    );
     tk.must_exec("alter table t add index idx3(a);");
     assert!(!skip_table_reorg.load(Ordering::SeqCst));
     assert!(!skip_temp_idx_reorg.load(Ordering::SeqCst));
@@ -1072,28 +1246,34 @@ fn test_add_index_insert_after_reorg_skip_check() {
     tk.must_exec("use test");
     tk.must_exec("create table t (a int);");
     let tk2 = shared(tk.new_tk());
-    let table = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterCheckTableReorgCanSkip", {
-        let tk2 = tk2.clone();
-        move |_| {
-            let mut tk2 = tk2.lock().unwrap();
-            tk2.must_exec("use test");
-            tk2.must_exec("insert into t values (1);");
-        }
-    });
+    let table = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterCheckTableReorgCanSkip",
+        {
+            let tk2 = tk2.clone();
+            move |_| {
+                let mut tk2 = tk2.lock().unwrap();
+                tk2.must_exec("use test");
+                tk2.must_exec("insert into t values (1);");
+            }
+        },
+    );
     tk.must_exec("alter table t add index idx(a);");
     tk.must_query("select * from t;").check(["1"]);
     tk.must_exec("admin check table t;");
     drop(table);
 
     tk.must_exec("truncate table t;");
-    let _temp = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterCheckTempIndexReorgCanSkip", {
-        let tk2 = tk2.clone();
-        move |_| {
-            let mut tk2 = tk2.lock().unwrap();
-            tk2.must_exec("use test");
-            tk2.must_exec("insert into t values (2);");
-        }
-    });
+    let _temp = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterCheckTempIndexReorgCanSkip",
+        {
+            let tk2 = tk2.clone();
+            move |_| {
+                let mut tk2 = tk2.lock().unwrap();
+                tk2.must_exec("use test");
+                tk2.must_exec("insert into t values (2);");
+            }
+        },
+    );
     tk.must_exec("alter table t add index idx2(a);");
     tk.must_query("select * from t;").check(["2"]);
     tk.must_exec("admin check table t;");

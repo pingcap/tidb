@@ -82,10 +82,12 @@ pub(crate) fn kv_column_metadata(column: &tidb_table::column::Column) -> ColumnD
     ColumnDefaultMeta {
         default_value: column.default_value.clone(),
         not_null: column
-            .read().field_type
+            .read()
+            .field_type
             .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL),
         no_default_value: column
-            .read().field_type
+            .read()
+            .field_type
             .has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE),
         name: column.read().name.original().to_owned(),
         field_type: column.read().field_type.clone(),
@@ -120,8 +122,10 @@ impl PreparedOnUpdateNow {
             {
                 continue;
             }
-            let value =
-                tidb_table::column_default::on_update_current_timestamp(&meta.name, &meta.field_type)?;
+            let value = tidb_table::column_default::on_update_current_timestamp(
+                &meta.name,
+                &meta.field_type,
+            )?;
             columns.push((offset, value, meta.clone()));
         }
         Ok(Self { columns })
@@ -311,8 +315,8 @@ mod source_tests {
         let enum_first = Datum::new_enum(MysqlEnum::new("abc", 1), not_null_enum.collation());
 
         let value = |datum| Some(tidb_table::column_default::ColumnDefault::Value(datum));
-        let computed_one = Some(tidb_table::column_default::ColumnDefault::Computed(Box::new(
-            tidb_table::column_default::ComputedDefault {
+        let computed_one = Some(tidb_table::column_default::ColumnDefault::Computed(
+            Box::new(tidb_table::column_default::ComputedDefault {
                 text: "1".to_owned(),
                 kind: tidb_table::column_default::ComputedDefaultKind::Expression,
                 expr: Ok(Expression::Constant(tidb_expr::constant::Constant::new(
@@ -320,8 +324,8 @@ mod source_tests {
                     not_null_bigint.clone(),
                 ))),
                 added_origin_safety: tidb_table::column_default::AddedOriginSafety::Safe,
-            },
-        )));
+            }),
+        ));
 
         let cases = vec![
             (

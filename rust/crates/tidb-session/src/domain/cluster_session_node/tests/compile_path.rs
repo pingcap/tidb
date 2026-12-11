@@ -38,7 +38,10 @@ fn unistore_with_low_account(
 ) {
     let (stack, users) = cop_backed_stack();
     let mut root = stack.factory.open_session(session_context(1)).unwrap();
-    rows(&mut root, &format!("CREATE TABLE test.{table} (a INT PRIMARY KEY)"));
+    rows(
+        &mut root,
+        &format!("CREATE TABLE test.{table} (a INT PRIMARY KEY)"),
+    );
     rows(&mut root, &format!("CREATE USER '{low}'@'%'"));
     rows(
         &mut root,

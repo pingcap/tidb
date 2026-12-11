@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/executor/aggregate/agg_util.go`: `GetGroupKey`, the group keys'
 //! Go memory (`getGroupKeyMemUsage`), and `AfFinalResult`.
 //!
@@ -46,13 +45,20 @@ pub(crate) struct AfFinalResult {
 /// Go's deferred `recover()` and `recoveryHashAgg`: a worker's panic (a
 /// tracker's kill among them) becomes an error on `output`, and the worker's
 /// remaining deferred work still runs.
-pub(crate) fn recover_hash_agg(output: &crossbeam_channel::Sender<AfFinalResult>, body: impl FnOnce()) {
+pub(crate) fn recover_hash_agg(
+    output: &crossbeam_channel::Sender<AfFinalResult>,
+    body: impl FnOnce(),
+) {
     if let Err(error) = tidb_driver_error::panic_recovery::recover_worker_panic(|| {
         body();
         Ok(())
     }) {
         tracing::warn!(?error, "parallel hash aggregation panicked");
-        let _ = output.send(AfFinalResult { chk: None, err: Some(error), give_back_ch: None });
+        let _ = output.send(AfFinalResult {
+            chk: None,
+            err: Some(error),
+            give_back_ch: None,
+        });
     }
 }
 
@@ -70,7 +76,12 @@ pub(crate) struct GroupKeys {
 impl GroupKeys {
     /// Go `getBuffer`'s `make([][]byte, 0, defaultGroupKeyCap)`.
     pub(crate) fn new() -> Self {
-        Self { keys: Vec::new(), key_caps: Vec::new(), len: 0, cap: DEFAULT_GROUP_KEY_CAP }
+        Self {
+            keys: Vec::new(),
+            key_caps: Vec::new(),
+            len: 0,
+            cap: DEFAULT_GROUP_KEY_CAP,
+        }
     }
 
     /// The `i`th key.
@@ -126,7 +137,12 @@ fn encode_varint_stack(buf: &mut [u8; 10], value: i64) -> usize {
 fn go_append(key: &mut Vec<u8>, cap: &mut usize, bytes: &[u8]) {
     let new_len = key.len() + bytes.len();
     if new_len > *cap {
-        *cap = go_64_next_slice_capacity_for_element(new_len, *cap, 1, GoSliceElementLayout::NoPointers);
+        *cap = go_64_next_slice_capacity_for_element(
+            new_len,
+            *cap,
+            1,
+            GoSliceElementLayout::NoPointers,
+        );
     }
     key.extend_from_slice(bytes);
 }
@@ -140,8 +156,15 @@ fn go_realloc(key: &[u8], cap: &mut usize, n: usize) {
 }
 
 /// Appends one item's `HashGroupKey` bytes in Go's append pieces.
-fn append_hash_group_key_pieces(key: &mut Vec<u8>, cap: &mut usize, eval_type: EvalType, encoded: &[u8]) -> Result<(), ExecError> {
-    let (flag, rest) = encoded.split_first().ok_or_else(|| ExecError::internal("an empty group key"))?;
+fn append_hash_group_key_pieces(
+    key: &mut Vec<u8>,
+    cap: &mut usize,
+    eval_type: EvalType,
+    encoded: &[u8],
+) -> Result<(), ExecError> {
+    let (flag, rest) = encoded
+        .split_first()
+        .ok_or_else(|| ExecError::internal("an empty group key"))?;
     go_append(key, cap, std::slice::from_ref(flag));
     if *flag == NIL_FLAG {
         return Ok(());
@@ -156,7 +179,8 @@ fn append_hash_group_key_pieces(key: &mut Vec<u8>, cap: &mut usize, eval_type: E
         // `EncodeCompactBytes`: `reallocBytes(b, MaxVarintLen64+len(data))`,
         // then the varint length and the data.
         EvalType::String => {
-            let (data_after, len) = tidb_codec::decode_varint(rest).map_err(|error| ExecError::internal(error.to_string()))?;
+            let (data_after, len) = tidb_codec::decode_varint(rest)
+                .map_err(|error| ExecError::internal(error.to_string()))?;
             let varint_len = rest.len() - data_after.len();
             go_realloc(key, cap, 10 + len as usize);
             go_append(key, cap, &rest[..varint_len]);
@@ -172,7 +196,12 @@ fn append_hash_group_key_pieces(key: &mut Vec<u8>, cap: &mut usize, eval_type: E
 
 /// Go `GetGroupKey`: each row's key over `group_by_items`, evaluated and
 /// encoded one item (one column) at a time.
-pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut GroupKeys, group_by_items: &[Expression]) -> Result<(), ExecError> {
+pub(crate) fn get_group_key(
+    ctx: &dyn Columns,
+    input: &Chunk,
+    group_key: &mut GroupKeys,
+    group_by_items: &[Expression],
+) -> Result<(), ExecError> {
     let num_rows = input.num_rows();
     let avl_group_key_len = group_key.len.min(num_rows);
     for i in 0..avl_group_key_len {
@@ -186,7 +215,12 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
     for i in avl_group_key_len..num_rows {
         // Go `append(groupKey, make([]byte, 0, 10*len(groupByItems)))`.
         if group_key.len + 1 > group_key.cap {
-            group_key.cap = go_64_next_slice_capacity_for_element(group_key.len + 1, group_key.cap, 24, GoSliceElementLayout::PointerBearing);
+            group_key.cap = go_64_next_slice_capacity_for_element(
+                group_key.len + 1,
+                group_key.cap,
+                24,
+                GoSliceElementLayout::PointerBearing,
+            );
         }
         let key_cap = 10 * group_by_items.len();
         if i < group_key.keys.len() {
@@ -203,7 +237,9 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
     let timezone = ctx.time_zone();
     let mut encoded = Vec::new();
     for item in group_by_items {
-        let field_type = item.static_type().ok_or_else(|| ExecError::internal("HashAgg group expression has no field type"))?;
+        let field_type = item
+            .static_type()
+            .ok_or_else(|| ExecError::internal("HashAgg group expression has no field type"))?;
         let key_type = crate::group_key::group_key_type(field_type);
         let eval_type = key_type.eval_type();
 
@@ -233,7 +269,8 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
                         let sel = input.sel();
                         for row in 0..num_rows {
                             let phys = sel.map_or(row, |s| s[row]);
-                            let (key, cap) = (&mut group_key.keys[row], &mut group_key.key_caps[row]);
+                            let (key, cap) =
+                                (&mut group_key.keys[row], &mut group_key.key_caps[row]);
                             if has_nulls && col_read.is_null(phys) {
                                 go_append(key, cap, &[NIL_FLAG]);
                                 continue;
@@ -247,7 +284,8 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
                             };
                             let sort_key = collator.immutable_key(cell_bytes);
                             let mut varint_buf = [0u8; 10];
-                            let varint_len = encode_varint_stack(&mut varint_buf, sort_key.len() as i64);
+                            let varint_len =
+                                encode_varint_stack(&mut varint_buf, sort_key.len() as i64);
                             let needed = 1 + varint_len + sort_key.len();
                             if key.capacity() - key.len() < needed {
                                 key.reserve_exact(needed);
@@ -272,11 +310,13 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
                     {
                         let col_read = input.column(col_idx);
                         let has_nulls = col_read.null_count() > 0;
-                        let is_unsigned = field_type.is_unsigned() && col_code != FieldTypeCode::Year;
+                        let is_unsigned =
+                            field_type.is_unsigned() && col_code != FieldTypeCode::Year;
                         let sel = input.sel();
                         for row in 0..num_rows {
                             let phys = sel.map_or(row, |s| s[row]);
-                            let (key, cap) = (&mut group_key.keys[row], &mut group_key.key_caps[row]);
+                            let (key, cap) =
+                                (&mut group_key.keys[row], &mut group_key.key_caps[row]);
                             if has_nulls && col_read.is_null(phys) {
                                 go_append(key, cap, &[NIL_FLAG]);
                                 continue;
@@ -302,17 +342,23 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
         }
 
         for row in 0..num_rows {
-            let value = item.eval(ctx, input.get_row(row)).map_err(ExecError::Eval)?;
+            let value = item
+                .eval(ctx, input.get_row(row))
+                .map_err(ExecError::Eval)?;
             encoded.clear();
-            tidb_codec::append_hash_group_key_in_timezone(&timezone, &value, &key_type, &mut encoded)
-                .map_err(|error| ExecError::internal(error.to_string()))?;
+            tidb_codec::append_hash_group_key_in_timezone(
+                &timezone,
+                &value,
+                &key_type,
+                &mut encoded,
+            )
+            .map_err(|error| ExecError::internal(error.to_string()))?;
             let (key, cap) = (&mut group_key.keys[row], &mut group_key.key_caps[row]);
             append_hash_group_key_pieces(key, cap, eval_type, &encoded)?;
         }
     }
     Ok(())
 }
-
 
 /// Go's `sync.WaitGroup`.
 #[derive(Default)]
@@ -323,17 +369,26 @@ pub(crate) struct WaitGroup {
 
 impl WaitGroup {
     pub(crate) fn new(count: usize) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { count: std::sync::Mutex::new(count), done: std::sync::Condvar::new() })
+        std::sync::Arc::new(Self {
+            count: std::sync::Mutex::new(count),
+            done: std::sync::Condvar::new(),
+        })
     }
 
     /// Go `Add(1)`.
     pub(crate) fn add(&self) {
-        *self.count.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        *self
+            .count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
     }
 
     /// Go `Done`.
     pub(crate) fn done(&self) {
-        let mut count = self.count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut count = self
+            .count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *count -= 1;
         if *count == 0 {
             self.done.notify_all();
@@ -342,9 +397,15 @@ impl WaitGroup {
 
     /// Go `Wait`.
     pub(crate) fn wait(&self) {
-        let mut count = self.count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut count = self
+            .count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while *count > 0 {
-            count = self.done.wait(count).unwrap_or_else(std::sync::PoisonError::into_inner);
+            count = self
+                .done
+                .wait(count)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 }
@@ -384,9 +445,15 @@ mod sel_fast_path_tests {
             let mut expected = Vec::new();
             let v0 = items[0].eval(&NoColumns, chk.get_row(logical)).unwrap();
             let v1 = items[1].eval(&NoColumns, chk.get_row(logical)).unwrap();
-            tidb_codec::append_hash_group_key_in_timezone(&tz, &v0, &int_kt, &mut expected).unwrap();
-            tidb_codec::append_hash_group_key_in_timezone(&tz, &v1, &str_kt, &mut expected).unwrap();
-            assert_eq!(fast_keys.key(logical), expected.as_slice(), "mismatch at logical row {logical}");
+            tidb_codec::append_hash_group_key_in_timezone(&tz, &v0, &int_kt, &mut expected)
+                .unwrap();
+            tidb_codec::append_hash_group_key_in_timezone(&tz, &v1, &str_kt, &mut expected)
+                .unwrap();
+            assert_eq!(
+                fast_keys.key(logical),
+                expected.as_slice(),
+                "mismatch at logical row {logical}"
+            );
         }
     }
 }

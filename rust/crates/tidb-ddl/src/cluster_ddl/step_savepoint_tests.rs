@@ -19,7 +19,9 @@ use super::*;
 use tidb_model::{ActionType, AdminCommandOperator, GoField, JobVersion, SchemaState};
 
 fn engine_attribute_args(value: &str) -> GoShared<tidb_model::ModifyTableEngineAttributeArgs> {
-    GoShared::new(tidb_model::ModifyTableEngineAttributeArgs { engine_attribute: GoField::new(value.into()) })
+    GoShared::new(tidb_model::ModifyTableEngineAttributeArgs {
+        engine_attribute: GoField::new(value.into()),
+    })
 }
 
 fn reorg_meta_with_analyze(state: i8) -> tidb_model::DDLReorgMeta {
@@ -45,11 +47,16 @@ fn test_step_savepoint_restore_job_preserves_diagnostics() {
     entry_job.reorg_meta = Some(GoShared::new(tidb_model::DDLReorgMeta::default()));
     entry_job.fill_args(Some(engine_attribute_args(r#"{"storage_class":"IA"}"#)));
     // Go `captureStepSavepoint` without durable bytes: `Encode(false)`.
-    let entry_bytes = entry_job.encode(true).and_then(|_| entry_job.encode(false)).unwrap();
+    let entry_bytes = entry_job
+        .encode(true)
+        .and_then(|_| entry_job.encode(false))
+        .unwrap();
 
     let mut job = entry_job.clone();
     job.reorg_meta = Some(GoShared::new(tidb_model::DDLReorgMeta::default()));
-    job.fill_args(Some(engine_attribute_args(r#"{"storage_class":"STANDARD"}"#)));
+    job.fill_args(Some(engine_attribute_args(
+        r#"{"storage_class":"STANDARD"}"#,
+    )));
     job.state = JobState::CANCELLED;
     job.admin_operator = AdminCommandOperator::BY_END_USER;
     job.schema_state = SchemaState::DELETE_ONLY;
@@ -76,22 +83,42 @@ fn test_step_savepoint_restore_job_preserves_diagnostics() {
     assert_eq!(restored.state, JobState::CANCELLED);
     assert_eq!(restored.admin_operator, AdminCommandOperator::BY_END_USER);
     let restored_error = restored.error.as_ref().map(|error| error.read().clone());
-    assert!(tidb_dbterror::ERR_CANCELLED_DDL_JOB.equal(restored_error.as_ref().map(|error| error as &(dyn std::error::Error + 'static))));
+    assert!(tidb_dbterror::ERR_CANCELLED_DDL_JOB.equal(
+        restored_error
+            .as_ref()
+            .map(|error| error as &(dyn std::error::Error + 'static))
+    ));
     assert_eq!(restored.error_count, 3);
     assert_eq!(restored.real_start_ts, 777);
     assert_eq!(restored.last_schema_version, 0);
-    assert!(restored.reorg_meta.as_ref().unwrap().read().use_cloud_storage);
+    assert!(
+        restored
+            .reorg_meta
+            .as_ref()
+            .unwrap()
+            .read()
+            .use_cloud_storage
+    );
     assert_eq!(restored.schema_state, SchemaState::PUBLIC);
     assert!(restored.warning.is_some());
-    let args = tidb_model::get_modify_table_engine_attribute_args(&mut restored).unwrap().unwrap();
-    assert_eq!(args.read().engine_attribute.get().to_string(), r#"{"storage_class":"IA"}"#);
+    let args = tidb_model::get_modify_table_engine_attribute_args(&mut restored)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        args.read().engine_attribute.get().to_string(),
+        r#"{"storage_class":"IA"}"#
+    );
 
     // The entry Queueing -> Running transition survives a retry (including a
     // single-step Done rollback); Queueing -> Queueing stays.
     for (name, post_state, want_state) in [
         ("queueing to running", JobState::RUNNING, JobState::RUNNING),
         ("queueing to done", JobState::DONE, JobState::RUNNING),
-        ("queueing stays queueing", JobState::QUEUEING, JobState::QUEUEING),
+        (
+            "queueing stays queueing",
+            JobState::QUEUEING,
+            JobState::QUEUEING,
+        ),
     ] {
         let mut queued = Job::default();
         queued.id = 202;
@@ -101,18 +128,54 @@ fn test_step_savepoint_restore_job_preserves_diagnostics() {
         let queued_bytes = queued.encode(true).unwrap();
         let mut post = queued.clone();
         post.state = post_state;
-        assert_eq!(restore_job(&queued_bytes, &post, None, false, None).unwrap().state, want_state, "{name}");
+        assert_eq!(
+            restore_job(&queued_bytes, &post, None, false, None)
+                .unwrap()
+                .state,
+            want_state,
+            "{name}"
+        );
     }
 
     // Terminal ReorgMeta.AnalyzeState transitions survive; non-terminal ones
     // revert, and a terminal entry state stays.
     for (name, entry_analyze, post_analyze, want) in [
-        ("running to timeout", analyze_state::RUNNING, analyze_state::TIMEOUT, analyze_state::TIMEOUT),
-        ("running to done", analyze_state::RUNNING, analyze_state::DONE, analyze_state::DONE),
-        ("running to failed", analyze_state::RUNNING, analyze_state::FAILED, analyze_state::FAILED),
-        ("none to skipped", analyze_state::NONE, analyze_state::SKIPPED, analyze_state::SKIPPED),
-        ("none to running reverts", analyze_state::NONE, analyze_state::RUNNING, analyze_state::NONE),
-        ("terminal state not overwritten", analyze_state::TIMEOUT, analyze_state::DONE, analyze_state::TIMEOUT),
+        (
+            "running to timeout",
+            analyze_state::RUNNING,
+            analyze_state::TIMEOUT,
+            analyze_state::TIMEOUT,
+        ),
+        (
+            "running to done",
+            analyze_state::RUNNING,
+            analyze_state::DONE,
+            analyze_state::DONE,
+        ),
+        (
+            "running to failed",
+            analyze_state::RUNNING,
+            analyze_state::FAILED,
+            analyze_state::FAILED,
+        ),
+        (
+            "none to skipped",
+            analyze_state::NONE,
+            analyze_state::SKIPPED,
+            analyze_state::SKIPPED,
+        ),
+        (
+            "none to running reverts",
+            analyze_state::NONE,
+            analyze_state::RUNNING,
+            analyze_state::NONE,
+        ),
+        (
+            "terminal state not overwritten",
+            analyze_state::TIMEOUT,
+            analyze_state::DONE,
+            analyze_state::TIMEOUT,
+        ),
     ] {
         let mut analyze_job = Job::default();
         analyze_job.id = 203;
@@ -129,10 +192,34 @@ fn test_step_savepoint_restore_job_preserves_diagnostics() {
 
     // modify schema read only retains StatePendingReadOnly on error and panic
     for (name, job_type, post_state, panicked, want) in [
-        ("read only retryable error", ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY, JobState::RUNNING, false, SchemaState::PENDING_READ_ONLY),
-        ("read only panic cancelling", ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY, JobState::CANCELLING, true, SchemaState::PENDING_READ_ONLY),
-        ("read only cancelled reverts", ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY, JobState::CANCELLED, false, SchemaState::NONE),
-        ("other action reverts", ActionType::ACTION_CREATE_TABLE, JobState::RUNNING, false, SchemaState::NONE),
+        (
+            "read only retryable error",
+            ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY,
+            JobState::RUNNING,
+            false,
+            SchemaState::PENDING_READ_ONLY,
+        ),
+        (
+            "read only panic cancelling",
+            ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY,
+            JobState::CANCELLING,
+            true,
+            SchemaState::PENDING_READ_ONLY,
+        ),
+        (
+            "read only cancelled reverts",
+            ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY,
+            JobState::CANCELLED,
+            false,
+            SchemaState::NONE,
+        ),
+        (
+            "other action reverts",
+            ActionType::ACTION_CREATE_TABLE,
+            JobState::RUNNING,
+            false,
+            SchemaState::NONE,
+        ),
     ] {
         let mut base = base_job(204, job_type, JobState::RUNNING);
         let raw = base.encode(true).unwrap();
@@ -144,11 +231,27 @@ fn test_step_savepoint_restore_job_preserves_diagnostics() {
     }
 
     // snapshotVer zeroing survives only non-panicked ErrDDLReorgElementNotExist
-    let reorg_element_not_exist = || DdlPlanError::Source(tidb_meta::meta_errors::ERR_DDL_REORG_ELEMENT_NOT_EXIST.clone());
+    let reorg_element_not_exist =
+        || DdlPlanError::Source(tidb_meta::meta_errors::ERR_DDL_REORG_ELEMENT_NOT_EXIST.clone());
     for (name, run_err, panicked, want_ver) in [
-        ("reorg element not exist keeps zero", reorg_element_not_exist(), false, 0),
-        ("other error reverts snapshotVer", plain("update version failed"), false, 12345),
-        ("panic reverts snapshotVer", reorg_element_not_exist(), true, 12345),
+        (
+            "reorg element not exist keeps zero",
+            reorg_element_not_exist(),
+            false,
+            0,
+        ),
+        (
+            "other error reverts snapshotVer",
+            plain("update version failed"),
+            false,
+            12345,
+        ),
+        (
+            "panic reverts snapshotVer",
+            reorg_element_not_exist(),
+            true,
+            12345,
+        ),
     ] {
         let mut base = base_job(205, ActionType::ACTION_ADD_INDEX, JobState::RUNNING);
         base.snapshot_version = 12345;
@@ -164,21 +267,44 @@ fn test_step_savepoint_restore_job_preserves_diagnostics() {
     let raw = running.encode(true).unwrap();
     let mut post_rb = running.clone();
     post_rb.state = JobState::ROLLINGBACK;
-    assert_eq!(restore_job(&raw, &post_rb, Some(&plain("fail")), false, None).unwrap().state, JobState::ROLLINGBACK);
-    assert_eq!(restore_job(&raw, &post_rb, None, true, None).unwrap().state, JobState::RUNNING);
-    let mut rollingback = base_job(207, ActionType::ACTION_ADD_CHECK_CONSTRAINT, JobState::ROLLINGBACK);
+    assert_eq!(
+        restore_job(&raw, &post_rb, Some(&plain("fail")), false, None)
+            .unwrap()
+            .state,
+        JobState::ROLLINGBACK
+    );
+    assert_eq!(
+        restore_job(&raw, &post_rb, None, true, None).unwrap().state,
+        JobState::RUNNING
+    );
+    let mut rollingback = base_job(
+        207,
+        ActionType::ACTION_ADD_CHECK_CONSTRAINT,
+        JobState::ROLLINGBACK,
+    );
     let rb_raw = rollingback.encode(true).unwrap();
     let mut post_done = rollingback.clone();
     post_done.state = JobState::ROLLBACK_DONE;
     assert_eq!(
-        restore_job(&rb_raw, &post_done, Some(&plain("update version failed")), false, None).unwrap().state,
+        restore_job(
+            &rb_raw,
+            &post_done,
+            Some(&plain("update version failed")),
+            false,
+            None
+        )
+        .unwrap()
+        .state,
         JobState::ROLLINGBACK
     );
 
     // reorg warnings and standalone rowCount survive retryable error only
     let warnings = || {
         let mut map = tidb_model::reorg::DDLWarningMap::new();
-        map.insert("w1".into(), Some(GoShared::new(tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone())));
+        map.insert(
+            "w1".into(),
+            Some(GoShared::new(tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone())),
+        );
         map
     };
     let counts = |n: i64| {
@@ -204,8 +330,16 @@ fn test_step_savepoint_restore_job_preserves_diagnostics() {
         post.reorg_meta.as_ref().unwrap().write().warnings_count = Some(GoShared::new(counts(2)));
         let got = restore_job(&raw, &post, Some(&plain("retry")), panicked, None).unwrap();
         let meta = got.reorg_meta.as_ref().unwrap().read();
-        let got_warnings = meta.warnings.as_ref().map(|w| w.read().clone()).unwrap_or_default();
-        let got_counts = meta.warnings_count.as_ref().map(|w| w.read().clone()).unwrap_or_default();
+        let got_warnings = meta
+            .warnings
+            .as_ref()
+            .map(|w| w.read().clone())
+            .unwrap_or_default();
+        let got_counts = meta
+            .warnings_count
+            .as_ref()
+            .map(|w| w.read().clone())
+            .unwrap_or_default();
         if want_kept {
             assert_eq!(got.get_row_count(), 10, "{name}");
             assert_eq!(got_warnings.len(), 1, "{name}");
@@ -222,14 +356,23 @@ fn test_step_savepoint_restore_job_preserves_diagnostics() {
     let raw = base.encode(true).unwrap();
     let mut empty_post = base.clone();
     empty_post.reorg_meta = Some(GoShared::new(tidb_model::DDLReorgMeta::default()));
-    assert!(restore_job(&raw, &empty_post, Some(&plain("retry")), false, None).unwrap().reorg_meta.is_none());
+    assert!(
+        restore_job(&raw, &empty_post, Some(&plain("retry")), false, None)
+            .unwrap()
+            .reorg_meta
+            .is_none()
+    );
     let mut warn_post = base.clone();
     let mut warn_meta = tidb_model::DDLReorgMeta::default();
     warn_meta.warnings = Some(GoShared::new(warnings()));
     warn_meta.warnings_count = Some(GoShared::new(counts(2)));
     warn_post.reorg_meta = Some(GoShared::new(warn_meta));
     let got = restore_job(&raw, &warn_post, Some(&plain("retry")), false, None).unwrap();
-    let meta = got.reorg_meta.as_ref().expect("the warnings' reorg meta").read();
+    let meta = got
+        .reorg_meta
+        .as_ref()
+        .expect("the warnings' reorg meta")
+        .read();
     assert_eq!(meta.warnings.as_ref().unwrap().read().len(), 1);
     assert_eq!(*meta.warnings_count.as_ref().unwrap().read(), counts(2));
     let mut cloud_post = base.clone();
@@ -239,7 +382,11 @@ fn test_step_savepoint_restore_job_preserves_diagnostics() {
     cloud_meta.warnings_count = Some(GoShared::new(counts(1)));
     cloud_post.reorg_meta = Some(GoShared::new(cloud_meta));
     let got = restore_job(&raw, &cloud_post, Some(&plain("retry")), false, None).unwrap();
-    let meta = got.reorg_meta.as_ref().expect("the cloud reorg meta").read();
+    let meta = got
+        .reorg_meta
+        .as_ref()
+        .expect("the cloud reorg meta")
+        .read();
     assert!(meta.use_cloud_storage);
     assert_eq!(*meta.warnings_count.as_ref().unwrap().read(), counts(1));
 }
@@ -260,8 +407,19 @@ fn job(type_: ActionType, state: JobState) -> Job {
     job
 }
 
-fn result(ver: i64, update_raw_args: bool, panicked: bool, err: Option<DdlPlanError>) -> RunStepResult {
-    RunStepResult { ver, update_raw_args, panicked, err, outcome: None }
+fn result(
+    ver: i64,
+    update_raw_args: bool,
+    panicked: bool,
+    err: Option<DdlPlanError>,
+) -> RunStepResult {
+    RunStepResult {
+        ver,
+        update_raw_args,
+        panicked,
+        err,
+        outcome: None,
+    }
 }
 
 /// Go `TestResolveStepOutcomeContracts`.
@@ -269,7 +427,10 @@ fn result(ver: i64, update_raw_args: bool, panicked: bool, err: Option<DdlPlanEr
 fn test_resolve_step_outcome_contracts() {
     // panic overrides an explicit outcome and finalizes when cancelled
     let mut create = job(ActionType::ACTION_CREATE_TABLE, JobState::CANCELLING);
-    let panicked = || RunStepResult { outcome: Some(keep_step_outcome(15, true, None)), ..result(15, true, true, None) };
+    let panicked = || RunStepResult {
+        outcome: Some(keep_step_outcome(15, true, None)),
+        ..result(15, true, true, None)
+    };
     let outcome = resolve_step_outcome(&create, panicked());
     assert!(outcome.discard_writes);
     assert!(outcome.restore_entry_job);
@@ -278,13 +439,19 @@ fn test_resolve_step_outcome_contracts() {
     assert_eq!(outcome.schema_ver, 0);
     assert!(!outcome.update_raw_args);
     create.state = JobState::CANCELLED;
-    assert_eq!(resolve_step_outcome(&create, panicked()).finish, StepFinishAction::FinalizeJob);
+    assert_eq!(
+        resolve_step_outcome(&create, panicked()).finish,
+        StepFinishAction::FinalizeJob
+    );
 
     // keepRollbackTransition keeps schemaVer and args on an errored rollback conversion
     let rollback = job(ActionType::ACTION_ADD_PRIMARY_KEY, JobState::ROLLINGBACK);
     let outcome = resolve_step_outcome(
         &rollback,
-        RunStepResult { outcome: Some(keep_step_outcome(27, true, None)), ..result(27, true, false, Some(plain("invalid use of null"))) },
+        RunStepResult {
+            outcome: Some(keep_step_outcome(27, true, None)),
+            ..result(27, true, false, Some(plain("invalid use of null")))
+        },
     );
     assert!(!outcome.discard_writes);
     assert!(!outcome.restore_entry_job);
@@ -297,7 +464,10 @@ fn test_resolve_step_outcome_contracts() {
     let cancelled = job(ActionType::ACTION_MULTI_SCHEMA_CHANGE, JobState::CANCELLED);
     let outcome = resolve_step_outcome(
         &cancelled,
-        RunStepResult { outcome: Some(discard_step_outcome(Some(plain("boom")), None)), ..result(0, false, false, None) },
+        RunStepResult {
+            outcome: Some(discard_step_outcome(Some(plain("boom")), None)),
+            ..result(0, false, false, None)
+        },
     );
     assert_eq!(outcome.finish, StepFinishAction::FinalizeJob);
 
@@ -314,12 +484,19 @@ fn test_resolve_step_outcome_contracts() {
         err: Some(paused_error()),
         apply_job_delta: None,
     };
-    let outcome =
-        resolve_step_outcome(&paused, RunStepResult { outcome: Some(explicit), ..result(0, false, false, Some(paused_error())) });
+    let outcome = resolve_step_outcome(
+        &paused,
+        RunStepResult {
+            outcome: Some(explicit),
+            ..result(0, false, false, Some(paused_error()))
+        },
+    );
     assert!(outcome.discard_writes);
     assert!(!outcome.restore_entry_job);
     assert_eq!(outcome.finish, StepFinishAction::UpdateJob);
-    assert!(matches!(&outcome.err, Some(DdlPlanError::Source(error)) if tidb_dbterror::ERR_PAUSED_DDL_JOB.equal(Some(error as &(dyn std::error::Error + 'static)))));
+    assert!(
+        matches!(&outcome.err, Some(DdlPlanError::Source(error)) if tidb_dbterror::ERR_PAUSED_DDL_JOB.equal(Some(error as &(dyn std::error::Error + 'static))))
+    );
 
     // all actions default by result
     for type_ in [

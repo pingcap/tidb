@@ -80,8 +80,8 @@ use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 // The declared-type -> `FieldType` rule set is SHARED with the runnable-path
 // `CREATE TABLE` builder; see `column_field_type`'s module doc for why.
 use crate::column_field_type::{
-    build_field_type as build_shared_field_type,
-    process_column_flags, check_too_big_field_length_and_try_auto_convert, ColumnTypeError,
+    build_field_type as build_shared_field_type, check_too_big_field_length_and_try_auto_convert,
+    process_column_flags, ColumnTypeError,
 };
 use tidb_hack::GoCaseCompare;
 use tidb_model::column::{
@@ -96,8 +96,8 @@ use tidb_model::GoShared;
 pub const UNSPECIFIED_LENGTH: i64 = -1;
 
 use tidb_context::WarnErr;
-use tidb_vardef::modes::ClusteredIndexDefMode;
 use tidb_expr::EvalErrorSql;
+use tidb_vardef::modes::ClusteredIndexDefMode;
 
 /// Go `errCheckConstraintIsOff` (`pkg/ddl/executor.go`): a plain
 /// `errors.NewNoStackError`, so it carries no error class and reaches
@@ -270,7 +270,9 @@ pub fn inherit_database_placement(
     info: &mut TableInfo,
     placement_policy_ref: Option<&tidb_model::GoShared<tidb_model::PolicyRefInfo>>,
 ) {
-    if info.temp_table_type == tidb_model::TempTableType::NONE && info.placement_policy_ref.is_none() {
+    if info.temp_table_type == tidb_model::TempTableType::NONE
+        && info.placement_policy_ref.is_none()
+    {
         info.placement_policy_ref = placement_policy_ref.cloned();
     }
 }
@@ -299,7 +301,15 @@ pub fn build_table_info_with_stmt(
     context: &tidb_metabuild::Context,
     enable_check_constraint: bool,
 ) -> Refusal<TableInfo> {
-    build_table_info_with_column_types(create, None, schema, db_charset, db_collate, context, enable_check_constraint)
+    build_table_info_with_column_types(
+        create,
+        None,
+        schema,
+        db_charset,
+        db_collate,
+        context,
+        enable_check_constraint,
+    )
 }
 
 /// Go `BuildTableInfoWithStmt` over a statement whose columns carry their
@@ -319,8 +329,20 @@ pub fn build_table_info_with_field_types(
     context: &tidb_metabuild::Context,
     enable_check_constraint: bool,
 ) -> Refusal<TableInfo> {
-    assert_eq!(field_types.len(), create.columns.len(), "one field type per column");
-    build_table_info_with_column_types(create, Some(field_types), schema, db_charset, db_collate, context, enable_check_constraint)
+    assert_eq!(
+        field_types.len(),
+        create.columns.len(),
+        "one field type per column"
+    );
+    build_table_info_with_column_types(
+        create,
+        Some(field_types),
+        schema,
+        db_charset,
+        db_collate,
+        context,
+        enable_check_constraint,
+    )
 }
 
 fn build_table_info_with_column_types(
@@ -367,10 +389,11 @@ fn build_table_info_with_column_types(
 
     // Go `handleTableOptions` validates ENGINE_ATTRIBUTE and its
     // STORAGE_CLASS sugar before it looks at any other option.
-    let engine_attribute = crate::storage_class::get_engine_attribute_from_storage_class_table_options(
-        &create.table_options,
-    )
-    .map_err(default_admission_error)?;
+    let engine_attribute =
+        crate::storage_class::get_engine_attribute_from_storage_class_table_options(
+            &create.table_options,
+        )
+        .map_err(default_admission_error)?;
     let mut comment = String::new();
     let mut auto_inc_id = 0i64;
     let mut auto_rand_id = 0i64;
@@ -448,8 +471,7 @@ fn build_table_info_with_column_types(
             // Go `handleTableOptions`: `NewTableAffinityInfoWithLevel`, the
             // last one winning.
             TableOption::Affinity(level) => {
-                affinity =
-                    crate::table_affinity(level).map_err(default_admission_error)?;
+                affinity = crate::table_affinity(level).map_err(default_admission_error)?;
             }
             // Every other option is outside Go `handleTableOptions`' switch:
             // MySQL compatibility it accepts and records nowhere (the parser
@@ -652,8 +674,7 @@ fn build_table_info_with_column_types(
         if bits > 0 && clustered {
             return Err(default_admission_error(
                 tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_UNSUPPORTED_SHARD_ROW_ID_BITS
-                        .gen_with_stack_by_args(&[]),
+                    &tidb_dbterror::ERR_UNSUPPORTED_SHARD_ROW_ID_BITS.gen_with_stack_by_args(&[]),
                 ),
             ));
         }
@@ -706,8 +727,7 @@ fn build_table_info_with_column_types(
         if temporary != tidb_model::TempTableType::NONE {
             return Err(default_admission_error(
                 tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_PARTITION_NO_TEMPORARY
-                        .gen_with_stack_by_args(&[]),
+                    &tidb_dbterror::ERR_PARTITION_NO_TEMPORARY.gen_with_stack_by_args(&[]),
                 ),
             ));
         }
@@ -763,10 +783,9 @@ fn build_table_info_with_column_types(
                 .any(|index| index.read().has_condition())
             {
                 return Err(DdlAdmissionError::from_terror(
-                    &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
-                        .gen_with_stack_by_args(&[
-                            "partial index is not supported on partitioned table".into(),
-                        ]),
+                    &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX.gen_with_stack_by_args(&[
+                        "partial index is not supported on partitioned table".into(),
+                    ]),
                 ));
             }
         }
@@ -862,8 +881,11 @@ pub fn build_table_info_with_like(
     // declaration order, pointed at the target table.
     for (offset, constraint) in info.constraints.iter_deref().enumerate() {
         let mut constraint = constraint.write();
-        constraint.name =
-            CiString::new(format!("{}_chk_{}", tidb_hack::go_to_lower(table), offset + 1));
+        constraint.name = CiString::new(format!(
+            "{}_chk_{}",
+            tidb_hack::go_to_lower(table),
+            offset + 1
+        ));
         constraint.table = CiString::from(table);
     }
     Ok(info)
@@ -880,7 +902,9 @@ pub fn set_create_table_split_policies(
 ) -> Refusal<()> {
     for split in &create.splits {
         let target = match &split.target {
-            tidb_ast::CreateTableSplitTarget::Table => crate::split_region::SplitPolicyTarget::Table,
+            tidb_ast::CreateTableSplitTarget::Table => {
+                crate::split_region::SplitPolicyTarget::Table
+            }
             tidb_ast::CreateTableSplitTarget::PrimaryKey => {
                 crate::split_region::SplitPolicyTarget::PrimaryKey
             }
@@ -1068,8 +1092,7 @@ fn validate_global_index_with_generated_columns(
 pub fn check_charset_and_collation(cs: &str, co: &str) -> Refusal<()> {
     if !tidb_charset::valid_charset_and_collation(cs, co) {
         return Err(DdlAdmissionError::from_terror(
-            &tidb_dbterror::ERR_UNKNOWN_CHARACTER_SET
-                .gen_with_stack_by_args(&[cs.into()]),
+            &tidb_dbterror::ERR_UNKNOWN_CHARACTER_SET.gen_with_stack_by_args(&[cs.into()]),
         ));
     }
     if !co.is_empty() {
@@ -1147,8 +1170,7 @@ pub fn check_ttl_info_valid(
     };
     if table.temp_table_type != tidb_model::TempTableType::NONE {
         return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_TEMP_TABLE_NOT_ALLOWED_WITH_TTL
-                .gen_with_stack_by_args(&[]),
+            &tidb_dbterror::ERR_TEMP_TABLE_NOT_ALLOWED_WITH_TTL.gen_with_stack_by_args(&[]),
         ));
     }
     tidb_ttl::eval_expire_time(
@@ -1183,8 +1205,7 @@ pub fn check_ttl_info_valid(
     }
     if referred_by_foreign_key {
         return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_UNSUPPORTED_TTL_REFERENCED_BY_FK
-                .gen_with_stack_by_args(&[]),
+            &tidb_dbterror::ERR_UNSUPPORTED_TTL_REFERENCED_BY_FK.gen_with_stack_by_args(&[]),
         ));
     }
     let named = ttl.column_name.original();
@@ -1318,9 +1339,8 @@ pub fn build_index_condition(
     )
     .map_err(default_admission_error)?;
     if index.has_condition() {
-        let columns =
-            tidb_table::tables::extract_columns_from_condition(index, table, true)
-                .map_err(|error| DdlAdmissionError::plain(error))?;
+        let columns = tidb_table::tables::extract_columns_from_condition(index, table, true)
+            .map_err(|error| DdlAdmissionError::plain(error))?;
         index.affect_column = tidb_model::GoSharedPointerSlice::from_handles(
             tidb_table::tables::dedup_index_columns(columns)
                 .into_iter()
@@ -1381,9 +1401,7 @@ pub fn append_check_constraints(
         mode,
         context,
     )
-    .map_err(|error| {
-        DdlAdmissionError::from_terror(&error.proto.gen_with_stack(error.message))
-    })?;
+    .map_err(|error| DdlAdmissionError::from_terror(&error.proto.gen_with_stack(error.message)))?;
     for info in infos {
         table.constraints.push_go(info);
     }
@@ -1420,7 +1438,10 @@ struct Constraint {
 impl Constraint {
     fn has_expression_index_columns(&self) -> bool {
         !matches!(self.kind, ConstraintKind::Columnar(_))
-            && self.keys.iter().any(|part| matches!(part, IndexPart::Expr { .. }))
+            && self
+                .keys
+                .iter()
+                .any(|part| matches!(part, IndexPart::Expr { .. }))
     }
 }
 
@@ -1457,15 +1478,13 @@ fn check_pk_on_generated_column(table: &TableInfo, constraint: &Constraint) -> R
         if column.is_virtual_generated() {
             if column.hidden {
                 return Err(DdlAdmissionError::from_terror(
-                    &tidb_dbterror::ERR_FUNCTIONAL_INDEX_PRIMARY_KEY
-                        .gen_with_stack_by_args(&[]),
+                    &tidb_dbterror::ERR_FUNCTIONAL_INDEX_PRIMARY_KEY.gen_with_stack_by_args(&[]),
                 ));
             }
             return Err(DdlAdmissionError::from_terror(
-                &tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN
-                    .gen_with_stack_by_args(&[
-                        "Defining a virtual generated column as primary key".into(),
-                    ]),
+                &tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN.gen_with_stack_by_args(&[
+                    "Defining a virtual generated column as primary key".into(),
+                ]),
             ));
         }
     }
@@ -1524,8 +1543,7 @@ fn lower_table_constraint(constraint: &TableConstraint) -> Refusal<Constraint> {
     // but the primary key is `ErrUnsupportedClusteredSecondaryKey`.
     if index.options.primary_key_storage.is_some() && kind != ConstraintKind::PrimaryKey {
         return Err(DdlAdmissionError::from_terror(
-            &tidb_dbterror::ERR_UNSUPPORTED_CLUSTERED_SECONDARY_KEY
-                .gen_with_stack_by_args(&[]),
+            &tidb_dbterror::ERR_UNSUPPORTED_CLUSTERED_SECONDARY_KEY.gen_with_stack_by_args(&[]),
         ));
     }
     let mut parts = Vec::with_capacity(index.parts.len());
@@ -1639,7 +1657,12 @@ fn check_index_options(is_columnar: bool, tp: IndexType, options: &IndexOptions)
                         .fast_gen("COLUMNAR INDEX must specify 'USING <index_type>'", &[]),
                 ));
             }
-            other => return refusal("'USING %s' is not supported for COLUMNAR INDEX", other.sql()),
+            other => {
+                return refusal(
+                    "'USING %s' is not supported for COLUMNAR INDEX",
+                    other.sql(),
+                )
+            }
         }
         if options.visibility == Some(tidb_ast::IndexVisibility::Invisible) {
             return refusal("INVISIBLE can not be used in %s INDEX", tp.sql());
@@ -1671,9 +1694,9 @@ fn check_index_specs(tp: IndexType, parts: &[IndexPart]) -> Refusal<()> {
         _ => false,
     };
     match tp {
-        IndexType::VECTOR if !one(false) => refusal(
-            "VECTOR INDEX must specify an expression like ((VEC_XX_DISTANCE(<COLUMN>)))",
-        ),
+        IndexType::VECTOR if !one(false) => {
+            refusal("VECTOR INDEX must specify an expression like ((VEC_XX_DISTANCE(<COLUMN>)))")
+        }
         IndexType::INVERTED if !one(true) => {
             refusal("COLUMNAR INDEX of INVERTED type must specify one column name")
         }
@@ -1681,7 +1704,11 @@ fn check_index_specs(tp: IndexType, parts: &[IndexPart]) -> Refusal<()> {
         IndexType::FULLTEXT if parts.is_empty() => {
             refusal("FULLTEXT index must specify at least one column name")
         }
-        IndexType::FULLTEXT if parts.iter().any(|part| !matches!(part, IndexPart::Column { .. })) => {
+        IndexType::FULLTEXT
+            if parts
+                .iter()
+                .any(|part| !matches!(part, IndexPart::Column { .. })) =>
+        {
             refusal("FULLTEXT index must specify column names")
         }
         _ => Ok(()),
@@ -1831,9 +1858,7 @@ fn build_vector_info_with_check(parts: &[IndexPart], table: &TableInfo) -> Refus
     };
     let column_name = match args.first() {
         Some(tidb_ast::Expr::Column(path)) => path.last().cloned().unwrap_or_default(),
-        Some(other) => {
-            return refusal(format!("unsupported function args: {}", other.restore()))
-        }
+        Some(other) => return refusal(format!("unsupported function args: {}", other.restore())),
         None => return refusal("unsupported function args: <nil>".to_owned()),
     };
     let Some(column) = find_column_by_name(&tidb_hack::go_to_lower(&column_name), table) else {
@@ -1893,10 +1918,7 @@ fn build_vector_info_with_check(parts: &[IndexPart], table: &TableInfo) -> Refus
 }
 
 /// Go `buildInvertedInfoWithCheck`.
-fn build_inverted_info_with_check(
-    parts: &[IndexPart],
-    table: &TableInfo,
-) -> Refusal<ColumnarInfo> {
+fn build_inverted_info_with_check(parts: &[IndexPart], table: &TableInfo) -> Refusal<ColumnarInfo> {
     let refusal = |message: &str| {
         Err(DdlAdmissionError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX.fast_gen_by_args(&[message.into()]),
@@ -2186,23 +2208,21 @@ fn synthesize_expression_index_columns(
             // go `CheckPKOnGeneratedColumn` -> `ErrUnsupportedOnGeneratedColumn`
             // (3756): the primary key cannot be an expression index.
             return Err(DdlAdmissionError::from_terror(
-                &tidb_dbterror::ERR_FUNCTIONAL_INDEX_PRIMARY_KEY
-                    .gen_with_stack_by_args(&[]),
+                &tidb_dbterror::ERR_FUNCTIONAL_INDEX_PRIMARY_KEY.gen_with_stack_by_args(&[]),
             ));
         }
-        let hidden =
-            crate::expression_index::build_hidden_columns_with_like_default_escape(
-                table,
-                &constraint.name,
-                &constraint.keys,
-                &names,
-                &types,
-                &context.get_expr_ctx().get_eval_ctx().time_zone(),
-                context.get_expr_ctx().get_eval_ctx().like_default_escape(),
-                context.get_expr_ctx().get_charset_info().0,
-                context.get_expr_ctx().get_eval_ctx().default_week_format(),
-            )
-            .map_err(default_admission_error)?;
+        let hidden = crate::expression_index::build_hidden_columns_with_like_default_escape(
+            table,
+            &constraint.name,
+            &constraint.keys,
+            &names,
+            &types,
+            &context.get_expr_ctx().get_eval_ctx().time_zone(),
+            context.get_expr_ctx().get_eval_ctx().like_default_escape(),
+            context.get_expr_ctx().get_charset_info().0,
+            context.get_expr_ctx().get_eval_ctx().default_week_format(),
+        )
+        .map_err(default_admission_error)?;
         // Go `buildHiddenColumnInfoWithCheck` -> `checkExpressionIndexAutoIncrement`
         // (3754), unless `tidb_enable_auto_increment_in_generated` allows it.
         let auto_increment = columns.iter().find_map(|column| {
@@ -2302,9 +2322,7 @@ pub fn build_added_column(
                 return Err(default_admission_error(
                     tidb_terror::MysqlError::from_terror(
                         &tidb_dbterror::ERR_ADD_COLUMN_WITH_SEQUENCE_AS_DEFAULT
-                            .gen_with_stack_by_args(&[(column.name.clone())
-                                .to_string()
-                                .into()]),
+                            .gen_with_stack_by_args(&[(column.name.clone()).to_string().into()]),
                     ),
                 ));
             }
@@ -2336,9 +2354,9 @@ pub fn build_added_column(
         .any(|option| matches!(option, ColumnOption::Generated { stored: true, .. }))
     {
         return Err(DdlAdmissionError::from_terror(
-            &tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN.gen_with_stack_by_args(
-                &["Adding generated stored column through ALTER TABLE".into()],
-            ),
+            &tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN.gen_with_stack_by_args(&[
+                "Adding generated stored column through ALTER TABLE".into(),
+            ]),
         ));
     }
     // Go `checkAutoIncrementRef` (`AddColumn`): unless
@@ -2352,9 +2370,7 @@ pub fn build_added_column(
             if info.dependences.contains(auto_increment.name.lowercase()) {
                 return Err(DdlAdmissionError::from_terror(
                     &tidb_dbterror::ERR_GENERATED_COLUMN_REF_AUTO_INC
-                        .gen_with_stack_by_args(
-                            &[tidb_hack::go_to_lower(&column.name).into()],
-                        ),
+                        .gen_with_stack_by_args(&[tidb_hack::go_to_lower(&column.name).into()]),
                 ));
             }
         }
@@ -2432,8 +2448,7 @@ pub fn process_modify_column_options_of(
     // Go `ErrUnsupportedModifyColumn.GenWithStackByArgs(reason)`.
     let unsupported = |reason: &str| {
         DdlAdmissionError::from_terror(
-            &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_COLUMN
-                .gen_with_stack_by_args(&[reason.into()]),
+            &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_COLUMN.gen_with_stack_by_args(&[reason.into()]),
         )
     };
     let mut field_type = info.field_type.clone();
@@ -2469,9 +2484,8 @@ pub fn process_modify_column_options_of(
                     InlineKeyKind::Unique => "UNIQUE KEY",
                 };
                 return Err(DdlAdmissionError::from_terror(
-                    &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_COLUMN.gen_with_stack(
-                        format!("can't change column constraint ({constraint})"),
-                    ),
+                    &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_COLUMN
+                        .gen_with_stack(format!("can't change column constraint ({constraint})")),
                 ));
             }
             ColumnOption::OnUpdate(expr) => {
@@ -2497,17 +2511,23 @@ pub fn process_modify_column_options_of(
                 expression, stored, ..
             } => {
                 let charset = context.get_expr_ctx().get_charset_info().0;
-                info.generated_expr_string =
-                    expression.restore_with_flags_and_string_charset(modify_generated_restore_flags(), charset);
+                info.generated_expr_string = expression.restore_with_flags_and_string_charset(
+                    modify_generated_restore_flags(),
+                    charset,
+                );
                 // Go `processModifyColumnOptions` (3189a0ef128): an unchanged
                 // legacy definition keeps its omitted WEEK modes; any other
                 // captures the session's.
                 if info.generated_expr_string != original_expr {
-                    info.generated_expr_string = crate::generated_column::normalize_generated_column_week_mode(
-                        context.get_expr_ctx().get_eval_ctx().default_week_format(),
-                        expression,
-                    )
-                    .restore_with_flags_and_string_charset(modify_generated_restore_flags(), charset);
+                    info.generated_expr_string =
+                        crate::generated_column::normalize_generated_column_week_mode(
+                            context.get_expr_ctx().get_eval_ctx().default_week_format(),
+                            expression,
+                        )
+                        .restore_with_flags_and_string_charset(
+                            modify_generated_restore_flags(),
+                            charset,
+                        );
                 }
                 info.generated_stored = *stored;
                 // Go `FindColumnNamesInExpr`, keyed by `Name.L`: no qualifier
@@ -2631,12 +2651,20 @@ pub fn stamp_origin_default_without_session(info: &mut ColumnInfo) -> Refusal<()
             .set_default_value(tidb_model::GoAny::nil())
             .map_err(|error| DdlAdmissionError::plain(error.to_string()))?;
         probe.default_is_expr = false;
-        stamp_origin_default(&mut probe, &tidb_metabuild::Context::new_non_strict_context(), true)?;
+        stamp_origin_default(
+            &mut probe,
+            &tidb_metabuild::Context::new_non_strict_context(),
+            true,
+        )?;
         info.origin_default_value = probe.origin_default_value.clone();
         info.origin_default_value_bit = probe.origin_default_value_bit.clone();
         return Ok(());
     }
-    stamp_origin_default(info, &tidb_metabuild::Context::new_non_strict_context(), true)
+    stamp_origin_default(
+        info,
+        &tidb_metabuild::Context::new_non_strict_context(),
+        true,
+    )
 }
 
 /// Go `generateOriginDefaultValue`'s `DefaultIsExpr` arm: with
@@ -2655,8 +2683,7 @@ fn expression_default_origin(
     {
         return Err(default_admission_error(
             tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_BINLOG_UNSAFE_SYSTEM_FUNCTION
-                    .gen_with_stack_by_args(&[]),
+                &tidb_dbterror::ERR_BINLOG_UNSAFE_SYSTEM_FUNCTION.gen_with_stack_by_args(&[]),
             ),
         ));
     }
@@ -2710,14 +2737,15 @@ fn statement_instant_text(
     decimal: i64,
 ) -> String {
     use chrono::{Datelike, Timelike};
-    let (seconds, nanos, offset) = tidb_exprctx::Columns::now(context.get_expr_ctx().get_eval_ctx()).unwrap_or_else(|| {
-        let now = chrono::Local::now();
-        (
-            now.timestamp(),
-            now.timestamp_subsec_nanos(),
-            now.offset().local_minus_utc(),
-        )
-    });
+    let (seconds, nanos, offset) =
+        tidb_exprctx::Columns::now(context.get_expr_ctx().get_eval_ctx()).unwrap_or_else(|| {
+            let now = chrono::Local::now();
+            (
+                now.timestamp(),
+                now.timestamp_subsec_nanos(),
+                now.offset().local_minus_utc(),
+            )
+        });
     let utc = chrono::DateTime::from_timestamp(seconds, nanos).unwrap_or_default();
     let wall = if time_type == tidb_datatype::TimeType::Timestamp {
         utc.naive_utc()
@@ -2905,23 +2933,39 @@ fn built_column_field_type(
         Cow::Borrowed(declared_collate)
     };
     let (charset, mut collate) = crate::column_types::resolve_charset_collation_ref(
-        &[(declared_charset, &collation), (table_charset, table_collate)],
+        &[
+            (declared_charset, &collation),
+            (table_charset, table_collate),
+        ],
         default_utf8mb4_coll,
     )
     .map_err(default_admission_error)?;
     // Go ignores the binary flag when both names are declared on the type.
     let ignore_binary_flag = !declared_charset.is_empty() && !declared_collate.is_empty();
-    if !ignore_binary_flag && field_type.code().is_string() && field_type.has_flag(FieldTypeFlags::BINARY) {
-        if let Ok(default) = crate::column_types::get_default_collation_ref(&charset, default_utf8mb4_coll) {
+    if !ignore_binary_flag
+        && field_type.code().is_string()
+        && field_type.has_flag(FieldTypeFlags::BINARY)
+    {
+        if let Ok(default) =
+            crate::column_types::get_default_collation_ref(&charset, default_utf8mb4_coll)
+        {
             collate = default;
         }
     }
-    crate::column_field_type::set_charset_collation_flen_decimal(&mut field_type, &charset, &collate)
-        .map_err(|error| DdlAdmissionError::plain(error.to_string()))?;
-    if let Some(warning) =
-        check_too_big_field_length_and_try_auto_convert(&mut field_type, name, context.get_sql_mode().has_strict_mode())?
-    {
-        context.append_warning(WarnErr::Terror(tidb_dbterror::ERR_AUTO_CONVERT.generate(warning)));
+    crate::column_field_type::set_charset_collation_flen_decimal(
+        &mut field_type,
+        &charset,
+        &collate,
+    )
+    .map_err(|error| DdlAdmissionError::plain(error.to_string()))?;
+    if let Some(warning) = check_too_big_field_length_and_try_auto_convert(
+        &mut field_type,
+        name,
+        context.get_sql_mode().has_strict_mode(),
+    )? {
+        context.append_warning(WarnErr::Terror(
+            tidb_dbterror::ERR_AUTO_CONVERT.generate(warning),
+        ));
     }
     crate::column_field_type::decode_enum_set_binary_literal_to_utf8(&mut field_type);
     Ok(field_type)
@@ -2944,23 +2988,28 @@ fn build_column_field_type(
     // `ResolveCharsetCollation` over the column's pair and the table's, then
     // `OverwriteCollationWithBinaryFlag`.
     let default_utf8mb4_coll = context.get_default_collation_for_utf8mb4();
-    let (chs, coll) =
-        crate::column_types::get_charset_and_collate_in_column_def_ref(column, default_utf8mb4_coll)
-            .map_err(default_admission_error)?;
+    let (chs, coll) = crate::column_types::get_charset_and_collate_in_column_def_ref(
+        column,
+        default_utf8mb4_coll,
+    )
+    .map_err(default_admission_error)?;
     let (charset, collate) = crate::column_types::resolve_charset_collation_ref(
         &[(&chs, &coll), (table_charset, table_collate)],
         default_utf8mb4_coll,
     )
     .map_err(default_admission_error)?;
-    let collate = crate::column_types::binary_flag_collation(column, &charset, default_utf8mb4_coll)
-        .unwrap_or(collate);
+    let collate =
+        crate::column_types::binary_flag_collation(column, &charset, default_utf8mb4_coll)
+            .unwrap_or(collate);
 
     // `build_field_type` is what actually stamps `binary`/`binary` on a type
     // that carries no charset, so the resolved pair above is only an input.
     let mut field_type = build_field_type(name, &column.ty, &charset, &collate)?;
-    if let Some(warning) =
-        check_too_big_field_length_and_try_auto_convert(&mut field_type, name, context.get_sql_mode().has_strict_mode())?
-    {
+    if let Some(warning) = check_too_big_field_length_and_try_auto_convert(
+        &mut field_type,
+        name,
+        context.get_sql_mode().has_strict_mode(),
+    )? {
         context.append_warning(WarnErr::Terror(
             tidb_dbterror::ERR_AUTO_CONVERT.generate(warning),
         ));
@@ -3023,7 +3072,13 @@ fn build_column(
     // builder then reads the bare name, as `buildColumnAndConstraint` does.
 
     let mut field_type = match built_type {
-        Some(built) => built_column_field_type(&column.name, built.clone(), table_charset, table_collate, context)?,
+        Some(built) => built_column_field_type(
+            &column.name,
+            built.clone(),
+            table_charset,
+            table_collate,
+            context,
+        )?,
         None => build_column_field_type(column, table_charset, table_collate, context)?,
     };
     // Go `checkColumnValueConstraint` (1291 for a duplicate ENUM/SET member),
@@ -3228,18 +3283,19 @@ fn build_column(
                     .iter()
                     .map(|column| column.field_type.clone())
                     .collect::<Vec<_>>();
-                let generated = crate::generated_column::build_added_generated_column_with_like_default_escape(
-                    name,
-                    expression,
-                    *stored,
-                    &names,
-                    &types,
-                    &context.get_expr_ctx().get_eval_ctx().time_zone(),
-                    context.get_expr_ctx().get_eval_ctx().like_default_escape(),
-                    context.get_expr_ctx().get_charset_info().0,
-                )
-                .map_err(generated_column_admission_error)?
-                .into_definition();
+                let generated =
+                    crate::generated_column::build_added_generated_column_with_like_default_escape(
+                        name,
+                        expression,
+                        *stored,
+                        &names,
+                        &types,
+                        &context.get_expr_ctx().get_eval_ctx().time_zone(),
+                        context.get_expr_ctx().get_eval_ctx().like_default_escape(),
+                        context.get_expr_ctx().get_charset_info().0,
+                    )
+                    .map_err(generated_column_admission_error)?
+                    .into_definition();
                 info.generated_expr_string = generated.expr_text;
                 info.generated_stored = generated.stored;
                 // Go `findDependedColumnNames` keys the set by `Name.L`.
@@ -3353,12 +3409,12 @@ pub fn generated_column_admission_error(
     match error {
         // Go `checkDependedColExist` reports a key of `findDependedColumnNames`'s
         // map, which is the name's lowercase form.
-        GeneratedDdlError::UnknownDependency(name) => DdlAdmissionError::from_terror(
-            &tidb_dbterror::ERR_BAD_FIELD.gen_with_stack(format!(
+        GeneratedDdlError::UnknownDependency(name) => {
+            DdlAdmissionError::from_terror(&tidb_dbterror::ERR_BAD_FIELD.gen_with_stack(format!(
                 "Unknown column '{}' in 'generated column function'",
                 tidb_hack::go_to_lower(&name)
-            )),
-        ),
+            )))
+        }
         GeneratedDdlError::NonPrior => DdlAdmissionError::from_terror(
             &tidb_dbterror::ERR_GENERATED_COLUMN_NON_PRIOR.gen_with_stack_by_args(&[]),
         ),
@@ -3639,10 +3695,9 @@ fn build_table(
             // Go `buildTableInfo` blocks every partial primary key.
             if constraint.condition.is_some() {
                 return Err(DdlAdmissionError::from_terror(
-                    &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX
-                        .gen_with_stack_by_args(&[
-                            "create an primary key with partial index is not supported".into(),
-                        ]),
+                    &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX.gen_with_stack_by_args(&[
+                        "create an primary key with partial index is not supported".into(),
+                    ]),
                 ));
             }
             let single_int = is_single_int_primary_key(constraint, &table);
@@ -3661,17 +3716,15 @@ fn build_table(
                 // invisible nor global.
                 if constraint.invisible {
                     return Err(DdlAdmissionError::from_terror(
-                        &tidb_dbterror::ERR_PK_INDEX_CANT_BE_INVISIBLE
-                            .gen_with_stack_by_args(&[]),
+                        &tidb_dbterror::ERR_PK_INDEX_CANT_BE_INVISIBLE.gen_with_stack_by_args(&[]),
                     ));
                 }
                 if constraint.global {
                     return Err(DdlAdmissionError::from_terror(
-                        &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
-                            .gen_with_stack_by_args(&[
-                                "create an index that is both a global index and a clustered index"
-                                    .into(),
-                            ]),
+                        &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
+                            "create an index that is both a global index and a clustered index"
+                                .into(),
+                        ]),
                     ));
                 }
             }
@@ -3724,15 +3777,19 @@ fn build_table(
                 })
                 .collect(),
         };
-        let columnar_index_type =
-            columnar.as_ref().map_or(ColumnarIndexType::NA, |(columnar_index_type, _)| *columnar_index_type);
-        let (vector_info, inverted_info, full_text_info) = columnar.as_ref().map_or((None, None, None), |(_, info)| {
-            (
-                info.vector_info.clone().map(GoShared::new),
-                info.inverted_info.clone().map(GoShared::new),
-                info.full_text_info.clone().map(GoShared::new),
-            )
-        });
+        let columnar_index_type = columnar
+            .as_ref()
+            .map_or(ColumnarIndexType::NA, |(columnar_index_type, _)| {
+                *columnar_index_type
+            });
+        let (vector_info, inverted_info, full_text_info) =
+            columnar.as_ref().map_or((None, None, None), |(_, info)| {
+                (
+                    info.vector_info.clone().map(GoShared::new),
+                    info.inverted_info.clone().map(GoShared::new),
+                    info.full_text_info.clone().map(GoShared::new),
+                )
+            });
         let (index_columns, mv_index) = crate::index::build_index_columns_with(
             Some(context),
             &parts,
@@ -3893,25 +3950,26 @@ fn stage_column_default(
             // Go `getDefaultValue` evaluates the expression with
             // `expression.EvalSimpleAst`, against no columns, so any column
             // name fails with ErrBadField (1054) 'expression'.
-            let resolver = tidb_table::generated_column::TableColumnResolver::with_like_default_escape(
-                &[],
-                &[],
-                context.get_expr_ctx().get_eval_ctx().time_zone(),
-                context.get_expr_ctx().get_eval_ctx().like_default_escape(),
-            );
-            let rewritten = tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver).map_err(
-                |error| match (resolver.missing_name(), error) {
+            let resolver =
+                tidb_table::generated_column::TableColumnResolver::with_like_default_escape(
+                    &[],
+                    &[],
+                    context.get_expr_ctx().get_eval_ctx().time_zone(),
+                    context.get_expr_ctx().get_eval_ctx().like_default_escape(),
+                );
+            let rewritten = tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver)
+                .map_err(|error| match (resolver.missing_name(), error) {
                     (Some(name), _) => MysqlError::from_terror(
-                        &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(
-                            &[tidb_hack::go_to_lower(name).into(), "expression".into()],
-                        ),
+                        &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                            tidb_hack::go_to_lower(name).into(),
+                            "expression".into(),
+                        ]),
                     ),
                     (None, tidb_exprctx::EvalError::Unsupported(message)) => {
                         MysqlError::unknown(message)
                     }
                     (None, _) => MysqlError::unknown("a DEFAULT this node cannot evaluate"),
-                },
-            )?;
+                })?;
             tidb_expr::eval_expression_once(&rewritten, context.get_expr_ctx().get_eval_ctx())
                 .map_err(|_| MysqlError::unknown("a DEFAULT this node cannot evaluate"))
         },
@@ -3935,9 +3993,10 @@ fn stage_column_default(
         }
         tidb_table::column_default::ColumnDefault::Value(value) => {
             let zone = context.get_expr_ctx().get_eval_ctx().time_zone();
-            let settled =
-                crate::column_defaults::settle_column_default(value, field_type, name, context, &zone)
-                    .map_err(default_admission_error)?;
+            let settled = crate::column_defaults::settle_column_default(
+                value, field_type, name, context, &zone,
+            )
+            .map_err(default_admission_error)?;
             Ok(StagedColumnDefault::Settled(settled))
         }
     }
@@ -3996,8 +4055,7 @@ fn persist_column_default(
             {
                 return Err(default_admission_error(
                     tidb_terror::MysqlError::from_terror(
-                        &tidb_dbterror::ERR_PRIMARY_CANT_HAVE_NULL
-                            .gen_with_stack_by_args(&[]),
+                        &tidb_dbterror::ERR_PRIMARY_CANT_HAVE_NULL.gen_with_stack_by_args(&[]),
                     ),
                 ));
             }
@@ -4111,8 +4169,8 @@ mod tests {
             panic!("expected CREATE TABLE");
         };
         let context = tidb_metabuild::Context::new_non_strict_context();
-        let t =
-            build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", &context, false).unwrap();
+        let t = build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", &context, false)
+            .unwrap();
         let flags: Vec<_> = t
             .columns
             .iter_deref()
@@ -4139,15 +4197,22 @@ mod tests {
         };
         let context = tidb_metabuild::Context::new_non_strict_context();
         let built =
-            build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", &context, false).unwrap();
+            build_table_info_with_stmt(create, "", "utf8mb4", "utf8mb4_bin", &context, false)
+                .unwrap();
         let index = built.indices.get(0).unwrap();
         let vector = index.read().vector_info.clone().expect("a vector index");
         let vector = vector.read();
         assert_eq!(vector.kind, tidb_model::index::VECTOR_INDEX_KIND_HNSW);
         assert_eq!(vector.dimension, 3);
-        assert_eq!(vector.distance_metric, tidb_model::index::distance_metric::COSINE);
+        assert_eq!(
+            vector.distance_metric,
+            tidb_model::index::distance_metric::COSINE
+        );
         let json = serde_json::to_string(&*vector).unwrap();
-        assert!(json.starts_with(r#"{"kind":"HNSW","dimension":3"#), "{json}");
+        assert!(
+            json.starts_with(r#"{"kind":"HNSW","dimension":3"#),
+            "{json}"
+        );
     }
 
     #[test]
@@ -4203,8 +4268,11 @@ mod full_text_tests {
     #[test]
     fn test_full_text_parser_column_type_compatibility() {
         let check = |field_type: FieldType, parser: &str| {
-            crate::index::check_full_text_parser_column_type(&column(1, "value", field_type), parser)
-                .map_err(|error| error.message)
+            crate::index::check_full_text_parser_column_type(
+                &column(1, "value", field_type),
+                parser,
+            )
+            .map_err(|error| error.message)
         };
         let mut enum_type = FieldType::new(FieldTypeCode::Enum);
         enum_type.set_elems(vec!["small".into(), "medium".into(), "large".into()]);
@@ -4245,12 +4313,19 @@ mod full_text_tests {
         }
         // STANDARD and MULTILINGUAL predate column-level parser definitions
         // and accept binary strings; the newer parsers do not.
-        let binary_varchar = || FieldType::new(FieldTypeCode::Varchar).with_collation_name("binary");
-        for parser in [full_text_parser_type::STANDARD_V1, full_text_parser_type::MULTILINGUAL_V1] {
+        let binary_varchar =
+            || FieldType::new(FieldTypeCode::Varchar).with_collation_name("binary");
+        for parser in [
+            full_text_parser_type::STANDARD_V1,
+            full_text_parser_type::MULTILINGUAL_V1,
+        ] {
             check(FieldType::new(FieldTypeCode::Blob), parser).unwrap();
             check(binary_varchar(), parser).unwrap();
         }
-        for parser in [full_text_parser_type::NGRAM_V1, full_text_parser_type::PATH_HIERARCHY_V1] {
+        for parser in [
+            full_text_parser_type::NGRAM_V1,
+            full_text_parser_type::PATH_HIERARCHY_V1,
+        ] {
             for field_type in [FieldType::new(FieldTypeCode::Blob), binary_varchar()] {
                 let error = check(field_type, parser).unwrap_err();
                 assert!(error.contains("non-binary string-like column"), "{error}");
@@ -4266,7 +4341,10 @@ mod full_text_tests {
             FieldType::new(FieldTypeCode::Blob),
         ] {
             let error = check(field_type, full_text_parser_type::EXACT_VALUE_V1).unwrap_err();
-            assert!(error.contains("fulltext parser EXACT does not support column value"), "{error}");
+            assert!(
+                error.contains("fulltext parser EXACT does not support column value"),
+                "{error}"
+            );
         }
     }
 
@@ -4274,18 +4352,32 @@ mod full_text_tests {
     /// and PATH_HIERARCHY store their defaults.
     #[test]
     fn test_build_full_text_index_field_option_defaults() {
-        let ngram = crate::index::build_full_text_index_field_option(full_text_parser_type::NGRAM_V1).unwrap();
+        let ngram =
+            crate::index::build_full_text_index_field_option(full_text_parser_type::NGRAM_V1)
+                .unwrap();
         assert!(ngram.enable_bm25);
         let options = ngram.ngram.unwrap();
-        assert_eq!((options.min_gram, options.max_gram, options.lower_case), (3, 3, true));
+        assert_eq!(
+            (options.min_gram, options.max_gram, options.lower_case),
+            (3, 3, true)
+        );
         assert_eq!(options.granularity, "WORD");
-        let path =
-            crate::index::build_full_text_index_field_option(full_text_parser_type::PATH_HIERARCHY_V1).unwrap();
+        let path = crate::index::build_full_text_index_field_option(
+            full_text_parser_type::PATH_HIERARCHY_V1,
+        )
+        .unwrap();
         assert_eq!(path.path_hierarchy.unwrap().delimiter, "/");
-        let standard = crate::index::build_full_text_index_field_option(full_text_parser_type::STANDARD_V1).unwrap();
+        let standard =
+            crate::index::build_full_text_index_field_option(full_text_parser_type::STANDARD_V1)
+                .unwrap();
         assert!(standard.ngram.is_none() && standard.path_hierarchy.is_none());
-        let error = crate::index::build_full_text_index_field_option(full_text_parser_type::INVALID).unwrap_err();
-        assert_eq!(error.message, "Unsupported add columnar index: fulltext index must specify a valid parser");
+        let error =
+            crate::index::build_full_text_index_field_option(full_text_parser_type::INVALID)
+                .unwrap_err();
+        assert_eq!(
+            error.message,
+            "Unsupported add columnar index: fulltext index must specify a valid parser"
+        );
     }
 
     fn key_part(name: &str) -> KeyPart {
@@ -4320,19 +4412,37 @@ mod full_text_tests {
         let info = build_full_text_info_with_check(&parts, "", &table).unwrap();
         assert_eq!(info.parser_type, full_text_parser_type::STANDARD_V1);
         let fields = info.index_fields.unwrap();
-        assert_eq!(fields.iter().map(|field| field.column_id).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(
+            fields
+                .iter()
+                .map(|field| field.column_id)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
         assert!(fields
             .iter()
-            .all(|field| field.index_field_option.analyzer_type == full_text_parser_type::STANDARD_V1));
+            .all(|field| field.index_field_option.analyzer_type
+                == full_text_parser_type::STANDARD_V1));
 
         let info = build_full_text_info_with_check(&parts[..1], "MULTILINGUAL", &table).unwrap();
         assert_eq!(info.parser_type, full_text_parser_type::MULTILINGUAL_V1);
         let fields = info.index_fields.unwrap();
-        assert_eq!(fields[0].index_field_option.analyzer_type, full_text_parser_type::MULTILINGUAL_V1);
+        assert_eq!(
+            fields[0].index_field_option.analyzer_type,
+            full_text_parser_type::MULTILINGUAL_V1
+        );
         assert!(fields[0].index_field_option.ngram.is_none());
 
         let info = build_full_text_info_with_check(&parts, "ngram", &table).unwrap();
-        assert_eq!(info.index_fields.unwrap()[1].index_field_option.ngram.as_ref().unwrap().min_gram, 3);
+        assert_eq!(
+            info.index_fields.unwrap()[1]
+                .index_field_option
+                .ngram
+                .as_ref()
+                .unwrap()
+                .min_gram,
+            3
+        );
         // Each column is checked against the shared parser.
         let mut binary_table = table.clone();
         binary_table.columns = tidb_model::go_runtime::GoSharedPointerSlice::from(vec![column(
@@ -4341,15 +4451,21 @@ mod full_text_tests {
             FieldType::new(FieldTypeCode::Blob),
         )]);
         build_full_text_info_with_check(&parts[..1], "STANDARD", &binary_table).unwrap();
-        let error = build_full_text_info_with_check(&parts[..1], "NGRAM", &binary_table).unwrap_err().reason;
+        let error = build_full_text_info_with_check(&parts[..1], "NGRAM", &binary_table)
+            .unwrap_err()
+            .reason;
         assert!(error.contains("non-binary string-like column"), "{error}");
 
         let refusal = |parts: &[KeyPart], parser: &str| {
-            build_full_text_info_with_check(parts, parser, &table).unwrap_err().reason
+            build_full_text_info_with_check(parts, parser, &table)
+                .unwrap_err()
+                .reason
         };
-        assert!(refusal(&[key_part("col1"), key_part("COL1")], "").contains("duplicate fulltext index column COL1"));
+        assert!(refusal(&[key_part("col1"), key_part("COL1")], "")
+            .contains("duplicate fulltext index column COL1"));
         assert!(refusal(&[], "").contains("fulltext index must specify at least one column"));
-        assert!(refusal(&[key_part("col1")], "bogus").contains("fulltext index must specify a valid parser"));
+        assert!(refusal(&[key_part("col1")], "bogus")
+            .contains("fulltext index must specify a valid parser"));
         let mut prefixed = key_part("col1");
         prefixed.prefix_len = 3;
         assert!(refusal(&[prefixed], "").contains("fulltext index does not support prefix length"));

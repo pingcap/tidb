@@ -56,7 +56,8 @@ impl TsoCounters {
 
     /// Go `OnStmtRetryCountInc`.
     pub fn on_stmt_retry_count_inc(&self) {
-        self.call_on_stmt_retry_count.fetch_add(1, Ordering::Relaxed);
+        self.call_on_stmt_retry_count
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Go `TsoRequestCount`'s count.

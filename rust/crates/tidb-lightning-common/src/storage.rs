@@ -38,7 +38,10 @@ pub struct StorageSize {
 pub fn get_storage_size(dir: impl AsRef<Path>) -> io::Result<StorageSize> {
     let dir = dir.as_ref();
     let stat = rustix::fs::statvfs(dir).map_err(|err| {
-        io::Error::new(io::ErrorKind::Other, format!("cannot get disk capacity at {}: {err}", dir.display()))
+        io::Error::new(
+            io::ErrorKind::Other,
+            format!("cannot get disk capacity at {}: {err}", dir.display()),
+        )
     })?;
     let block_size = stat.f_frsize;
     Ok(StorageSize {

@@ -17,12 +17,12 @@
 //! `utilfuncp.DeriveStats4DataSource` ([`CoreDataSourceStats`]), and the
 //! `cardinality.Selectivity` wrappers it estimates with.
 
-pub mod init_stats;
-pub mod stats_table;
 #[cfg(test)]
 mod access_path_context_tests;
 #[cfg(test)]
 mod derive_stats_tests;
+pub mod init_stats;
+pub mod stats_table;
 
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
@@ -247,7 +247,10 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                     };
                     let (selectivity_conds, mlog_commit_ts_selectivity) = match mlog_split {
                         Some((conds, selectivity)) => (std::borrow::Cow::Owned(conds), selectivity),
-                        None => (std::borrow::Cow::Borrowed(op.pushed_down_conds.as_slice()), 1.0),
+                        None => (
+                            std::borrow::Cow::Borrowed(op.pushed_down_conds.as_slice()),
+                            1.0,
+                        ),
                     };
                     let selectivity = analyzed_filter_selectivity_in(
                         &table_stats,
@@ -311,21 +314,24 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
             }
             // Go `derivePathStatsAndTryHeuristics`: the heuristic-pruned
             // paths become `ds.PossibleAccessPaths`.
-            let derived = derive_path_stats_and_try_heuristics(op, &derivation, env).and_then(|()| {
-                // Go `generateIndexMergePath` over the pruned paths.
-                crate::access_path::generate_index_merge_path(
-                    op,
-                    &derivation,
-                    env.index_merge_enabled,
-                    env.rule_context
-                        .is_some_and(|context| context.no_index_merge_hint),
-                    env.use_plan_cache,
-                    // Go fix control 52869, true when unset.
-                    env.rule_context
-                        .is_none_or(|context| context.index_merge_skip_range_scan_check),
-                )
-                .and_then(|merged| crate::access_path::clean_access_path_for_fts(op).map(|()| merged))
-            });
+            let derived =
+                derive_path_stats_and_try_heuristics(op, &derivation, env).and_then(|()| {
+                    // Go `generateIndexMergePath` over the pruned paths.
+                    crate::access_path::generate_index_merge_path(
+                        op,
+                        &derivation,
+                        env.index_merge_enabled,
+                        env.rule_context
+                            .is_some_and(|context| context.no_index_merge_hint),
+                        env.use_plan_cache,
+                        // Go fix control 52869, true when unset.
+                        env.rule_context
+                            .is_none_or(|context| context.index_merge_skip_range_scan_check),
+                    )
+                    .and_then(|merged| {
+                        crate::access_path::clean_access_path_for_fts(op).map(|()| merged)
+                    })
+                });
             match derived {
                 Ok((index_merge_max_count, warning)) => {
                     if let Some(warning) = warning {
@@ -354,8 +360,9 @@ impl DataSourceStatsDeriver for CoreDataSourceStats {
                     );
                     op.access_path_min_selectivity = min_selectivity;
                     if index_force {
-                        if let Some(sink) =
-                            env.rule_context.and_then(|context| context.derive_stats_sink)
+                        if let Some(sink) = env
+                            .rule_context
+                            .and_then(|context| context.derive_stats_sink)
                         {
                             sink.set_index_force();
                         }
@@ -402,9 +409,15 @@ fn get_general_attributes_from_paths(
 /// Go `AccessPath.OnlyPointRange`.
 fn only_point_range(path: &tidb_planner_util::path::AccessPath) -> bool {
     if path.is_int_handle_path {
-        return path.ranges.iter().all(tidb_ranger::Range::is_point_nullable);
+        return path
+            .ranges
+            .iter()
+            .all(tidb_ranger::Range::is_point_nullable);
     }
-    let columns = path.index.as_ref().map_or(0, |index| index.read().columns.len());
+    let columns = path
+        .index
+        .as_ref()
+        .map_or(0, |index| index.read().columns.len());
     path.ranges
         .iter()
         .all(|range| range.is_point_non_nullable() && range.high_val.len() == columns)
@@ -423,8 +436,8 @@ fn derive_path_stats_and_try_heuristics(
     context: &crate::access_path::AccessPathDerivationContext<'_>,
     env: &DeriveStatsEnv<'_>,
 ) -> Result<(), PlanError> {
-    use tidb_planner_core_operator_logicalop::data_source::{PossibleAccessPath, PREFER_TIFLASH};
     use crate::access_path::ordinary::{derive_index_path_stats, fill_table_path};
+    use tidb_planner_core_operator_logicalop::data_source::{PossibleAccessPath, PREFER_TIFLASH};
     let derive_table_path_stats = |ds: &mut DataSource, position: usize| -> Result<(), PlanError> {
         let mut path = ds.all_possible_access_paths[position].clone();
         fill_table_path(ds, &mut path, context)?;
@@ -473,7 +486,8 @@ fn derive_path_stats_and_try_heuristics(
             break;
         }
         if only_point_range(path) {
-            if path.is_table_path() || path.index.as_ref().is_some_and(|index| index.read().unique) {
+            if path.is_table_path() || path.index.as_ref().is_some_and(|index| index.read().unique)
+            {
                 if single_scan {
                     selected = Some((position, single_scan));
                     break;
@@ -492,7 +506,8 @@ fn derive_path_stats_and_try_heuristics(
         let mut unique_best: Option<(usize, bool)> = None;
         for &(position, single_scan) in &unique_idxs_with_double_scan {
             let unique_idx = &paths[position];
-            unique_idx_access_cols.push(crate::find_best_task::candidate::get_col2_len_from_access_conds(unique_idx));
+            unique_idx_access_cols
+                .push(crate::find_best_task::candidate::get_col2_len_from_access_conds(unique_idx));
             if unique_best.is_none_or(|(best, _)| {
                 unique_idx.ranges.len() < paths[best].ranges.len()
                     || (unique_idx.ranges.len() == paths[best].ranges.len()
@@ -505,12 +520,14 @@ fn derive_path_stats_and_try_heuristics(
         // path's is a refined one; the refined path with the fewest ranges.
         let mut refined_best: Option<(usize, bool)> = None;
         for &(position, single_scan) in &single_scan_idxs {
-            let col2len = crate::find_best_task::candidate::get_col2_len_from_access_conds(&paths[position]);
+            let col2len =
+                crate::find_best_task::candidate::get_col2_len_from_access_conds(&paths[position]);
             for unique_idx_col2len in &unique_idx_access_cols {
                 if tidb_planner_util::column_length::compare_col2_len(&col2len, unique_idx_col2len)
                     == (1, true)
-                    && refined_best
-                        .is_none_or(|(best, _)| paths[position].ranges.len() < paths[best].ranges.len())
+                    && refined_best.is_none_or(|(best, _)| {
+                        paths[position].ranges.len() < paths[best].ranges.len()
+                    })
                 {
                     refined_best = Some((position, single_scan));
                 }
@@ -556,7 +573,11 @@ fn derive_path_stats_and_try_heuristics(
     let note = if path.is_table_path() {
         format!("handle of {table_name} is selected since the path only has point ranges")
     } else {
-        let index = path.index.as_ref().expect("an index path reads its index").read();
+        let index = path
+            .index
+            .as_ref()
+            .expect("an index path reads its index")
+            .read();
         format!(
             "{}index {} of {table_name} is selected since the path {}{}",
             if index.unique { "unique " } else { "" },
@@ -566,10 +587,17 @@ fn derive_path_stats_and_try_heuristics(
             } else {
                 "only has point ranges"
             },
-            if single_scan { " with single scan" } else { " with double scan" },
+            if single_scan {
+                " with single scan"
+            } else {
+                " with double scan"
+            },
         )
     };
-    if let Some(sink) = env.rule_context.and_then(|context| context.derive_stats_sink) {
+    if let Some(sink) = env
+        .rule_context
+        .and_then(|context| context.derive_stats_sink)
+    {
         sink.append_planner_note(&note);
     }
     ds.possible_access_paths = Some(possible);
@@ -592,13 +620,15 @@ mod analyzed_filter_selectivity_tests {
             })),
             ..tidb_stats::column::Column::default()
         };
-        std::sync::Arc::new(tidb_planner_property::stats_info::HistColl::new_hist_coll_with_cols_and_idxs(
-            0,
-            realtime_count,
-            0,
-            [(unique_id, column)],
-            [],
-        ))
+        std::sync::Arc::new(
+            tidb_planner_property::stats_info::HistColl::new_hist_coll_with_cols_and_idxs(
+                0,
+                realtime_count,
+                0,
+                [(unique_id, column)],
+                [],
+            ),
+        )
     }
 
     use super::{analyzed_filter_selectivity, analyzed_filter_selectivity_with_options};
@@ -621,7 +651,8 @@ mod analyzed_filter_selectivity_tests {
                 ndv: 10,
                 lower_bound: Datum::Int(1),
                 upper_bound: Datum::Int(10),
-            }].into(),
+            }]
+            .into(),
             ..Histogram::default()
         };
         let column_stats = std::sync::Arc::new(tidb_stats::column::Column {
@@ -632,15 +663,28 @@ mod analyzed_filter_selectivity_tests {
             ..Default::default()
         });
         let stats = StatsInfo::new(100.0, [(7, 10.0), (8, 10.0)]).with_hist_coll(
-            tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, 100, 0, [(7, std::sync::Arc::unwrap_or_clone(column_stats.clone())), (8, std::sync::Arc::unwrap_or_clone(column_stats))], []),
+            tidb_planner_property::stats_info::loaded_hist_coll_for_test(
+                false,
+                100,
+                0,
+                [
+                    (7, std::sync::Arc::unwrap_or_clone(column_stats.clone())),
+                    (8, std::sync::Arc::unwrap_or_clone(column_stats)),
+                ],
+                [],
+            ),
         );
         let scalar = |name: &str, args| {
             tidb_expr::new_function_base(
-                &tidb_exprctx::PlanCacheParams(&[tidb_datatype::Datum::Int(0), tidb_datatype::Datum::Int(0)]),
+                &tidb_exprctx::PlanCacheParams(&[
+                    tidb_datatype::Datum::Int(0),
+                    tidb_datatype::Datum::Int(0),
+                ]),
                 name,
                 FieldType::new(FieldTypeCode::Tiny),
                 args,
-            ).unwrap()
+            )
+            .unwrap()
         };
         // Table columns carry their `ColumnInfo.ID`, which `Selectivity`
         // sorts and deduplicates on.
@@ -738,7 +782,13 @@ mod analyzed_filter_selectivity_tests {
             ..Default::default()
         });
         let stats = StatsInfo::new(6.0, [(1, 3.0)]).with_hist_coll(
-            tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, 6, 0, [(1, std::sync::Arc::unwrap_or_clone(column_stats.clone()))], []),
+            tidb_planner_property::stats_info::loaded_hist_coll_for_test(
+                false,
+                6,
+                0,
+                [(1, std::sync::Arc::unwrap_or_clone(column_stats.clone()))],
+                [],
+            ),
         );
         let varchar = FieldType::new(FieldTypeCode::Varchar);
         let escape_type = FieldType::new(FieldTypeCode::LongLong);
@@ -751,7 +801,8 @@ mod analyzed_filter_selectivity_tests {
                 Expression::Constant(Constant::new(Datum::Bytes(b"%R%".to_vec()), varchar)),
                 Expression::Constant(Constant::new(Datum::Int(i64::from(b'\\')), escape_type)),
             ],
-        ).unwrap();
+        )
+        .unwrap();
 
         let selectivity = analyzed_filter_selectivity(&stats, &[like]).unwrap();
         assert!((selectivity - 2.0 / 3.0).abs() < 1e-12);
@@ -763,9 +814,8 @@ mod analyzed_filter_selectivity_tests {
         let rows = 6_001_215;
         // The column is in `HistColl.Columns` without buckets; an EMPTY
         // collection would take `pseudoSelectivity` instead.
-        let stats = StatsInfo::new(rows as f64, [(7, 1_500_000.0)]).with_hist_coll(
-            info_only_hist_coll(rows, 7, "l_orderkey"),
-        );
+        let stats = StatsInfo::new(rows as f64, [(7, 1_500_000.0)])
+            .with_hist_coll(info_only_hist_coll(rows, 7, "l_orderkey"));
         let condition = tidb_expr::new_function_base(
             &tidb_exprctx::NoColumns,
             "lt",
@@ -777,7 +827,8 @@ mod analyzed_filter_selectivity_tests {
                     FieldType::new(FieldTypeCode::LongLong),
                 )),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let selectivity = analyzed_filter_selectivity(&stats, &[condition]).unwrap();
         let expected = (rows as f64 / 3.0 - rows as f64 / 1_000.0) / rows as f64;
         assert_eq!(
@@ -799,16 +850,26 @@ mod analyzed_filter_selectivity_tests {
                 ndv: 10,
                 lower_bound: Datum::Int(1),
                 upper_bound: Datum::Int(10),
-            }].into(),
+            }]
+            .into(),
             ..Histogram::default()
         };
-        let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, 1_000, 2_000, [(unique_id, tidb_stats::column::Column {
+        let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(
+            false,
+            1_000,
+            2_000,
+            [(
+                unique_id,
+                tidb_stats::column::Column {
                     histogram,
                     top_n: None,
                     cmsketch: None,
                     stats_version: 2,
                     ..Default::default()
-                })], []);
+                },
+            )],
+            [],
+        );
         let table_stats = StatsInfo::new(1_000.0, [(unique_id, 10.0)]).with_hist_coll(hist_coll);
         let long = || FieldType::new(FieldTypeCode::LongLong);
         let compare = |name: &str, value| {
@@ -820,7 +881,8 @@ mod analyzed_filter_selectivity_tests {
                     Expression::Column(Column::new(unique_id, long())),
                     Expression::Constant(Constant::new(Datum::Int(value), long())),
                 ],
-            ).unwrap()
+            )
+            .unwrap()
         };
         let conditions = [compare("gt", 12), compare("lt", 15)];
         let baseline = analyzed_filter_selectivity_with_options(
@@ -871,16 +933,26 @@ mod analyzed_filter_selectivity_tests {
                 ndv: 10,
                 lower_bound: Datum::Int(1),
                 upper_bound: Datum::Int(1),
-            }].into(),
+            }]
+            .into(),
             ..Histogram::default()
         };
-        let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, 300_000, 0, [(unique_id, tidb_stats::column::Column {
+        let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(
+            false,
+            300_000,
+            0,
+            [(
+                unique_id,
+                tidb_stats::column::Column {
                     histogram,
                     top_n: None,
                     cmsketch: None,
                     stats_version: 2,
                     ..Default::default()
-                })], []);
+                },
+            )],
+            [],
+        );
         let table_stats = StatsInfo::new(300_000.0, [(unique_id, 10.0)]).with_hist_coll(hist_coll);
 
         let long = || FieldType::new(FieldTypeCode::LongLong);
@@ -892,7 +964,8 @@ mod analyzed_filter_selectivity_tests {
                 Expression::Column(Column::new(unique_id, long())),
                 Expression::Constant(Constant::new(Datum::Int(1), long())),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let selectivity = analyzed_filter_selectivity(&table_stats, &[condition])
             .expect("an analyzed profile keeps the equality");
 
@@ -941,16 +1014,26 @@ mod analyzed_filter_selectivity_tests {
                     lower_bound: Datum::Int(3),
                     upper_bound: Datum::Int(10),
                 },
-            ].into(),
+            ]
+            .into(),
             ..Histogram::default()
         };
-        let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, 1_000, 0, [(unique_id, tidb_stats::column::Column {
+        let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(
+            false,
+            1_000,
+            0,
+            [(
+                unique_id,
+                tidb_stats::column::Column {
                     histogram,
                     top_n: None,
                     cmsketch: None,
                     stats_version: 2,
                     ..Default::default()
-                })], []);
+                },
+            )],
+            [],
+        );
         let table_stats = StatsInfo::new(1_000.0, [(unique_id, 10.0)]).with_hist_coll(hist_coll);
         let long = || FieldType::new(FieldTypeCode::LongLong);
         let compare = |name: &str, value: i64| {
@@ -962,7 +1045,8 @@ mod analyzed_filter_selectivity_tests {
                     Expression::Column(Column::new(unique_id, long())),
                     Expression::Constant(Constant::new(Datum::Int(value), long())),
                 ],
-            ).unwrap()
+            )
+            .unwrap()
         };
         let joint =
             analyzed_filter_selectivity(&table_stats, &[compare("ge", 2), compare("lt", 3)])
@@ -1037,7 +1121,8 @@ mod analyzed_filter_selectivity_tests {
                     lower_bound: date(1996, 4, 1),
                     upper_bound: date(1996, 4, 9),
                 },
-            ].into(),
+            ]
+            .into(),
             ..Histogram::default()
         };
         // The TopN rows Q15's window crosses (real lineitem values), so the
@@ -1050,13 +1135,22 @@ mod analyzed_filter_selectivity_tests {
         topn.append(&encode(&date(1996, 2, 16)), 3_669);
         topn.append(&encode(&date(1996, 3, 2)), 3_340);
         topn.sort();
-        let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, 6_001_215, 0, [(unique_id, tidb_stats::column::Column {
+        let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(
+            false,
+            6_001_215,
+            0,
+            [(
+                unique_id,
+                tidb_stats::column::Column {
                     histogram,
                     top_n: Some(topn),
                     cmsketch: None,
                     stats_version: 2,
                     ..Default::default()
-                })], []);
+                },
+            )],
+            [],
+        );
         let table_stats =
             StatsInfo::new(6_001_215.0, [(unique_id, 2_526.0)]).with_hist_coll(hist_coll);
         let date_type = || FieldType::new(FieldTypeCode::Date);
@@ -1069,7 +1163,8 @@ mod analyzed_filter_selectivity_tests {
                     Expression::Column(Column::new(unique_id, date_type())),
                     Expression::Constant(Constant::new(value, date_type())),
                 ],
-            ).unwrap()
+            )
+            .unwrap()
         };
         let joint = analyzed_filter_selectivity(
             &table_stats,
@@ -1152,16 +1247,26 @@ mod analyzed_filter_selectivity_tests {
                     lower_bound: Datum::Int(3),
                     upper_bound: Datum::Int(10),
                 },
-            ].into(),
+            ]
+            .into(),
             ..Histogram::default()
         };
-        let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, 1_000, 0, [(unique_id, tidb_stats::column::Column {
+        let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(
+            false,
+            1_000,
+            0,
+            [(
+                unique_id,
+                tidb_stats::column::Column {
                     histogram,
                     top_n: None,
                     cmsketch: None,
                     stats_version: 2,
                     ..Default::default()
-                })], []);
+                },
+            )],
+            [],
+        );
         let table_stats = StatsInfo::new(1_000.0, [(unique_id, 10.0)]).with_hist_coll(hist_coll);
         let long = || FieldType::new(FieldTypeCode::LongLong);
         let eq = |value: i64| {
@@ -1173,14 +1278,16 @@ mod analyzed_filter_selectivity_tests {
                     Expression::Column(Column::new(unique_id, long())),
                     Expression::Constant(Constant::new(Datum::Int(value), long())),
                 ],
-            ).unwrap()
+            )
+            .unwrap()
         };
         let dnf = tidb_expr::new_function_base(
             &tidb_exprctx::NoColumns,
             "or",
             FieldType::new(FieldTypeCode::Tiny),
             vec![eq(1), eq(2)],
-        ).unwrap();
+        )
+        .unwrap();
         let selectivity =
             analyzed_filter_selectivity(&table_stats, &[dnf]).expect("an analyzed profile");
         assert!(
@@ -1219,16 +1326,26 @@ mod analyzed_filter_selectivity_tests {
                     lower_bound: Datum::Bytes(b"red 002".to_vec()),
                     upper_bound: Datum::Bytes(b"red 101".to_vec()),
                 },
-            ].into(),
+            ]
+            .into(),
             ..Histogram::default()
         };
-        let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(false, 128, 0, [(unique_id, tidb_stats::column::Column {
+        let hist_coll = tidb_planner_property::stats_info::loaded_hist_coll_for_test(
+            false,
+            128,
+            0,
+            [(
+                unique_id,
+                tidb_stats::column::Column {
                     histogram,
                     top_n: None,
                     cmsketch: None,
                     stats_version: 2,
                     ..Default::default()
-                })], []);
+                },
+            )],
+            [],
+        );
         let table_stats = StatsInfo::new(128.0, [(unique_id, 3.0)]).with_hist_coll(hist_coll);
         // Built as the rewriter builds it: the escape argument and the
         // derived collation decide whether the ranger accepts the pattern.
@@ -1281,11 +1398,16 @@ mod analyzed_filter_selectivity_tests {
         // from its pattern: 0.8 for the first literal, x0.3 for each further
         // one, so `gr%` is 0.24 and `green%` (0.8 * 0.3^4) is floored at one
         // row of the 128.
-        let bare = StatsInfo::new(128.0, [(unique_id, 3.0)]).with_hist_coll(
-            info_only_hist_coll(128, unique_id + 1, "other"),
-        );
+        let bare = StatsInfo::new(128.0, [(unique_id, 3.0)]).with_hist_coll(info_only_hist_coll(
+            128,
+            unique_id + 1,
+            "other",
+        ));
         let selectivity = analyzed_filter_selectivity(&bare, &[like("gr%")]).expect("analyzed");
-        assert!((selectivity - 0.24).abs() < 1e-12, "the pattern guess of gr%: {selectivity}");
+        assert!(
+            (selectivity - 0.24).abs() < 1e-12,
+            "the pattern guess of gr%: {selectivity}"
+        );
         let selectivity = analyzed_filter_selectivity(&bare, &[like("green%")]).expect("analyzed");
         assert!(
             (selectivity - 1.0 / 128.0).abs() < 1e-12,

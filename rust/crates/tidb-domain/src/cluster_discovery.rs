@@ -14,11 +14,11 @@
 
 //! Live Go infoschema PD/store/microservice retrievers over the process PD client.
 
-use serde::Deserialize;
 use crate::cluster_topology::{ClusterDiscovery, ClusterServer, ClusterStore};
+use serde::Deserialize;
+use tidb_kv::driver::tikv_store::TikvStore;
 use tidb_pd_client::ClusterSecurity;
 use tidb_proto::metapb;
-use tidb_kv::driver::tikv_store::TikvStore;
 
 /// Shares the node's PD membership and internal HTTP security policy.
 pub struct PdClusterDiscovery {
@@ -204,7 +204,9 @@ impl<PdC: tikv_client::PdClient> ClusterDiscovery for EmbeddedStoreDiscovery<PdC
 
 fn project_store(mut store: metapb::Store) -> Option<ClusterStore> {
     // Go `GetStoreServerInfo`'s loop.
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/mockStoreTombstone").is_some_and(|val| val.bool()) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/mockStoreTombstone")
+        .is_some_and(|val| val.bool())
+    {
         store.state = metapb::StoreState::Tombstone as i32;
     }
     // CLUSTER_INFO excludes tombstones, while adaptive reads also exclude

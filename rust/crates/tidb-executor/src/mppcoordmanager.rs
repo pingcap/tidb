@@ -23,8 +23,8 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tidb_proto::mpp::{Error as MppError, ReportTaskStatusRequest, ReportTaskStatusResponse};
 use tidb_kv::MppQueryId;
+use tidb_proto::mpp::{Error as MppError, ReportTaskStatusRequest, ReportTaskStatusResponse};
 
 /// Go `InstanceMPPCoordinatorManager`: the global MPP coordinator manager.
 pub static INSTANCE_MPP_COORDINATOR_MANAGER: LazyLock<MppCoordinatorManager> =
@@ -104,7 +104,8 @@ impl MppCoordinatorManager {
     pub fn run(&'static self) {
         let (stop, stopped) = std::sync::mpsc::channel();
         let mut registry = self.registry();
-        registry.max_life_time = (TIFLASH_READ_TIMEOUT_ULTRA_LONG + DETECT_FREQUENCY).as_nanos() as u64;
+        registry.max_life_time =
+            (TIFLASH_READ_TIMEOUT_ULTRA_LONG + DETECT_FREQUENCY).as_nanos() as u64;
         let detector = std::thread::spawn(move || {
             while stopped.recv_timeout(DETECT_FREQUENCY) == Err(RecvTimeoutError::Timeout) {
                 self.detect_and_delete(unix_nanos());
@@ -121,7 +122,8 @@ impl MppCoordinatorManager {
             let max_life_time = registry.max_life_time;
             registry.coordinator_map.retain(|id, coord| {
                 // out of time: need to be deleted
-                let out_of_time = now_ts > id.mpp_query_id.query_ts + max_life_time && coord.is_closed();
+                let out_of_time =
+                    now_ts > id.mpp_query_id.query_ts + max_life_time && coord.is_closed();
                 if out_of_time {
                     out_of_time_ids.push(*id);
                 }
@@ -135,8 +137,14 @@ impl MppCoordinatorManager {
             tidb_logutil::bg_logger().error(
                 "Delete MppCoordinator due to OutOfTime",
                 &[
-                    tidb_log::Field::new("QueryID", tidb_log::Value::U64(delete_id.mpp_query_id.local_query_id)),
-                    tidb_log::Field::new("QueryTs", tidb_log::Value::U64(delete_id.mpp_query_id.query_ts)),
+                    tidb_log::Field::new(
+                        "QueryID",
+                        tidb_log::Value::U64(delete_id.mpp_query_id.local_query_id),
+                    ),
+                    tidb_log::Field::new(
+                        "QueryTs",
+                        tidb_log::Value::U64(delete_id.mpp_query_id.query_ts),
+                    ),
                 ],
             );
         }
@@ -174,7 +182,11 @@ impl MppCoordinatorManager {
     ///
     /// # Errors
     /// A coordinator is already registered under `coord_id`.
-    pub fn register(&self, coord_id: CoordinatorUniqueId, mpp_coord: Arc<dyn MppCoordinator>) -> Result<(), String> {
+    pub fn register(
+        &self,
+        coord_id: CoordinatorUniqueId,
+        mpp_coord: Arc<dyn MppCoordinator>,
+    ) -> Result<(), String> {
         let mut registry = self.registry();
         if registry.coordinator_map.contains_key(&coord_id) {
             return Err(format!(
@@ -217,7 +229,10 @@ impl MppCoordinatorManager {
     pub fn report_status(&self, request: &ReportTaskStatusRequest) -> ReportTaskStatusResponse {
         let Some(meta) = request.meta.clone() else {
             return ReportTaskStatusResponse {
-                error: Some(MppError { msg: "missing task metadata".to_owned(), ..Default::default() }),
+                error: Some(MppError {
+                    msg: "missing task metadata".to_owned(),
+                    ..Default::default()
+                }),
                 ..Default::default()
             };
         };
@@ -244,7 +259,10 @@ impl MppCoordinatorManager {
             tidb_logutil::bg_logger().warn(
                 &format!("Mpp coordinator handles ReportMPPTaskStatus met error: {err}"),
                 &[
-                    tidb_log::Field::new("QueryID", tidb_log::Value::U64(mpp_query_id.local_query_id)),
+                    tidb_log::Field::new(
+                        "QueryID",
+                        tidb_log::Value::U64(mpp_query_id.local_query_id),
+                    ),
                     tidb_log::Field::new("QueryTs", tidb_log::Value::U64(mpp_query_id.query_ts)),
                     tidb_log::Field::new("TaskID", tidb_log::Value::I64(meta.task_id)),
                 ],
@@ -296,10 +314,16 @@ mod tests {
         let manager = MppCoordinatorManager::new();
         insert(&manager, 0, 0);
         let resp = manager.report_status(&ReportTaskStatusRequest::default());
-        assert_eq!(resp.error.map(|error| error.msg).as_deref(), Some("missing task metadata"));
+        assert_eq!(
+            resp.error.map(|error| error.msg).as_deref(),
+            Some("missing task metadata")
+        );
 
         // Present metadata with zero ids still follows the normal lookup.
-        let resp = manager.report_status(&ReportTaskStatusRequest { meta: Some(Default::default()), ..Default::default() });
+        let resp = manager.report_status(&ReportTaskStatusRequest {
+            meta: Some(Default::default()),
+            ..Default::default()
+        });
         assert!(resp.error.is_none(), "{resp:?}");
 
         let meta = tidb_proto::mpp::TaskMeta {
@@ -310,16 +334,29 @@ mod tests {
             mpp_version: 3,
             ..Default::default()
         };
-        let request = ReportTaskStatusRequest { meta: Some(meta.clone()), ..Default::default() };
-        let error = manager.report_status(&request).error.expect("no coordinator");
+        let request = ReportTaskStatusRequest {
+            meta: Some(meta.clone()),
+            ..Default::default()
+        };
+        let error = manager
+            .report_status(&request)
+            .error
+            .expect("no coordinator");
         assert_eq!(error.msg, "MppCoordinator not exists");
         assert_eq!(error.mpp_version, meta.mpp_version);
 
         let unique_id = CoordinatorUniqueId {
-            mpp_query_id: MppQueryId { query_ts: 1, local_query_id: 2, server_id: 3 },
+            mpp_query_id: MppQueryId {
+                query_ts: 1,
+                local_query_id: 2,
+                server_id: 3,
+            },
             gather_id: 4,
         };
-        manager.registry().coordinator_map.insert(unique_id, Arc::new(IdleCoordinator));
+        manager
+            .registry()
+            .coordinator_map
+            .insert(unique_id, Arc::new(IdleCoordinator));
         assert!(manager.report_status(&request).error.is_none());
     }
 
@@ -338,11 +375,21 @@ mod tests {
         // Not OverTime One with GatherID 3
         insert(&manager, start_ts + DETECT_FREQUENCY.as_nanos() as u64, 3);
         // OverTime One with GatherID 4
-        insert(&manager, start_ts + Duration::from_secs(60).as_nanos() as u64, 4);
+        insert(
+            &manager,
+            start_ts + Duration::from_secs(60).as_nanos() as u64,
+            4,
+        );
         // OverTime One with GatherID 5
-        insert(&manager, start_ts + Duration::from_secs(20).as_nanos() as u64, 5);
+        insert(
+            &manager,
+            start_ts + Duration::from_secs(20).as_nanos() as u64,
+            5,
+        );
 
-        manager.detect_and_delete(start_ts + max_life_time + Duration::from_secs(120).as_nanos() as u64);
+        manager.detect_and_delete(
+            start_ts + max_life_time + Duration::from_secs(120).as_nanos() as u64,
+        );
 
         let mut gather_ids = manager
             .registry()
@@ -396,9 +443,14 @@ mod tests {
                 ..Default::default()
             })
         };
-        assert_eq!(manager.report_status(&request).error, error("MppCoordinator not exists"));
+        assert_eq!(
+            manager.report_status(&request).error,
+            error("MppCoordinator not exists")
+        );
 
-        manager.register(coord_id, Arc::new(IdleCoordinator)).unwrap();
+        manager
+            .register(coord_id, Arc::new(IdleCoordinator))
+            .unwrap();
         assert_eq!(
             manager.register(coord_id, Arc::new(IdleCoordinator)),
             Err("Mpp coordinator already registered: 11 12 13 14".to_owned())
@@ -423,6 +475,9 @@ mod tests {
         manager.init_server_addr(false, "10.0.0.1:10080");
         assert_eq!(manager.get_server_addr(), (false, String::new()));
         manager.init_server_addr(true, "10.0.0.1:10080");
-        assert_eq!(manager.get_server_addr(), (true, "10.0.0.1:10080".to_owned()));
+        assert_eq!(
+            manager.get_server_addr(),
+            (true, "10.0.0.1:10080".to_owned())
+        );
     }
 }

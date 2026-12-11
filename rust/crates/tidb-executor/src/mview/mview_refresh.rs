@@ -23,20 +23,24 @@
 //! ported (phase 7 of the E29 ExecPlan).
 
 use super::mlog_purge::MlogPurgeExec as _;
-use super::mview_compare::MviewCompareExec as _;
 use super::mv_refresh_observability::MvRefreshObservabilityExec as _;
-use super::mview_task::MviewTaskExec as _;
+use super::mview_compare::MviewCompareExec as _;
 use super::mview_show::MviewShowExec as _;
-use tidb_ast::{RefreshMaterializedViewMode, RefreshMaterializedViewObserveType, RefreshMaterializedViewStmt};
+use super::mview_task::MviewTaskExec as _;
+use crate::sessionctx::StmtOutput;
+use tidb_ast::{
+    RefreshMaterializedViewMode, RefreshMaterializedViewObserveType, RefreshMaterializedViewStmt,
+};
 use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
-use crate::sessionctx::StmtOutput;
 use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 
-use super::mview_task::{read_hist_cancel_request, start_mv_task_monitor, MvTaskCancelController, MvTaskMonitor, MvTaskWatch};
+use super::mview_task::{
+    read_hist_cancel_request, start_mv_task_monitor, MvTaskCancelController, MvTaskMonitor,
+    MvTaskWatch,
+};
 use super::MvSession;
-
 
 /// Go master `mvRefreshAdvisoryLockTimeoutSec`.
 const MV_REFRESH_ADVISORY_LOCK_TIMEOUT_SEC: i64 = 1;
@@ -72,7 +76,11 @@ pub fn driver_message(error: &DriverError) -> String {
 /// code and message (`errors.Cause`).
 pub fn append_cause_warning<S: MvSession>(session: &mut S, error: &DriverError) {
     let cause = error.clone().to_mysql_error();
-    session.append_warning(tidb_context::WarningLevel::Warning, cause.code, cause.message);
+    session.append_warning(
+        tidb_context::WarningLevel::Warning,
+        cause.code,
+        cause.message,
+    );
 }
 
 pub fn is_table_not_exists(error: &DriverError) -> bool {
@@ -106,7 +114,11 @@ pub fn datum_text(datum: &Datum) -> String {
 }
 
 /// One statement on a system session (Go `sqlExec.ExecuteInternal`).
-pub fn sys_sql<S: MvSession>(session: &mut S, sql: &str, arguments: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, DriverError> {
+pub fn sys_sql<S: MvSession>(
+    session: &mut S,
+    sql: &str,
+    arguments: &[SqlArg<'_>],
+) -> Result<Vec<Vec<Datum>>, DriverError> {
     sys_sql_under(session, &tidb_sqlexec::BackgroundContext, sql, arguments)
 }
 
@@ -127,13 +139,16 @@ fn sys_sql_under<S: MvSession>(
     sql: &str,
     arguments: &[SqlArg<'_>],
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
-    let sql = tidb_sqlexec::sql_with_params(sql, arguments)
-        .map_err(|error| plain(error.to_string()))?;
-    session.execute_internal_under(context, &sql)
+    let sql =
+        tidb_sqlexec::sql_with_params(sql, arguments).map_err(|error| plain(error.to_string()))?;
+    session
+        .execute_internal_under(context, &sql)
         .map(|(rows, _)| rows)
-        .map_err(|error| match error.downcast::<tidb_store_driver_error::sql_query_error::SqlQueryError>() {
-            Ok(error) => DriverError::Mysql((*error).into()),
-            Err(error) => plain(error.to_string()),
+        .map_err(|error| {
+            match error.downcast::<tidb_store_driver_error::sql_query_error::SqlQueryError>() {
+                Ok(error) => DriverError::Mysql((*error).into()),
+                Err(error) => plain(error.to_string()),
+            }
         })
 }
 
@@ -153,7 +168,9 @@ impl RefreshInfoSnapshot {
             return chrono::DateTime::from_timestamp(seconds, 0);
         }
         if !self.last_success_read_tso_null && self.last_success_read_tso > 0 {
-            return chrono::DateTime::from_timestamp_millis((self.last_success_read_tso >> 18) as i64);
+            return chrono::DateTime::from_timestamp_millis(
+                (self.last_success_read_tso >> 18) as i64,
+            );
         }
         None
     }
@@ -173,13 +190,16 @@ fn build_refresh_schedule_duration(
     // "Defined as current success time - previous success time - current
     // refresh duration, which is equivalent to current refresh start time -
     // previous success time."
-    (refresh_start.with_timezone(&chrono::Utc) - previous).to_std().ok()
+    (refresh_start.with_timezone(&chrono::Utc) - previous)
+        .to_std()
+        .ok()
 }
 
 /// Go master `observeMVRefreshScheduleDuration`.
 fn observe_mv_refresh_schedule_duration(duration: Option<std::time::Duration>) {
     if let Some(duration) = duration {
-        tidb_metrics::materialized_view::MV_SERVICE_REFRESH_SCHEDULE_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
+        tidb_metrics::materialized_view::MV_SERVICE_REFRESH_SCHEDULE_DURATION_HISTOGRAM
+            .observe(duration.as_secs_f64());
     }
 }
 
@@ -204,7 +224,10 @@ fn derive_runtime_materialized_schedule_next_unix_seconds(
 
 /// Go master `refreshHistReadTSOOnFailure`: a failed AS OF refresh records
 /// its target.
-fn refresh_hist_read_tso_on_failure(s: &RefreshMaterializedViewStmt, target_refresh_read_tso: u64) -> Option<u64> {
+fn refresh_hist_read_tso_on_failure(
+    s: &RefreshMaterializedViewStmt,
+    target_refresh_read_tso: u64,
+) -> Option<u64> {
     (s.as_of.is_some() && target_refresh_read_tso != 0).then_some(target_refresh_read_tso)
 }
 
@@ -217,7 +240,11 @@ fn decode_refresh_info_snapshot(row: &[Datum], read_tso_idx: usize) -> RefreshIn
             last_success_read_tso_null: false,
             last_success_refresh_end_unix_seconds,
         },
-        None => RefreshInfoSnapshot { last_success_read_tso: 0, last_success_read_tso_null: true, last_success_refresh_end_unix_seconds },
+        None => RefreshInfoSnapshot {
+            last_success_read_tso: 0,
+            last_success_read_tso_null: true,
+            last_success_refresh_end_unix_seconds,
+        },
     }
 }
 
@@ -226,7 +253,10 @@ fn refresh_info_missing_table() -> DriverError {
 }
 
 /// Go master `lockRefreshInfoRow`.
-fn lock_refresh_info_row<S: MvSession>(session: &mut S, mview_id: i64) -> Result<RefreshInfoSnapshot, DriverError> {
+fn lock_refresh_info_row<S: MvSession>(
+    session: &mut S,
+    mview_id: i64,
+) -> Result<RefreshInfoSnapshot, DriverError> {
     let rows = sys_sql(
         session,
         "SELECT MVIEW_ID, LAST_SUCCESS_READ_TSO, LAST_SUCCESS_REFRESH_END_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %? FOR UPDATE NOWAIT",
@@ -234,13 +264,18 @@ fn lock_refresh_info_row<S: MvSession>(session: &mut S, mview_id: i64) -> Result
     )
     .map_err(|error| if is_table_not_exists(&error) { refresh_info_missing_table() } else { error })?;
     let Some(row) = rows.first() else {
-        return Err(plain("refresh materialized view: refresh info row missing in mysql.tidb_mview_refresh_info"));
+        return Err(plain(
+            "refresh materialized view: refresh info row missing in mysql.tidb_mview_refresh_info",
+        ));
     };
     Ok(decode_refresh_info_snapshot(row, 1))
 }
 
 /// Go master `readRefreshInfoSnapshot`.
-pub fn read_refresh_info_snapshot<S: MvSession>(session: &mut S, mview_id: i64) -> Result<RefreshInfoSnapshot, DriverError> {
+pub fn read_refresh_info_snapshot<S: MvSession>(
+    session: &mut S,
+    mview_id: i64,
+) -> Result<RefreshInfoSnapshot, DriverError> {
     let rows = sys_sql(
         session,
         "SELECT LAST_SUCCESS_READ_TSO, LAST_SUCCESS_REFRESH_END_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %?",
@@ -248,7 +283,9 @@ pub fn read_refresh_info_snapshot<S: MvSession>(session: &mut S, mview_id: i64) 
     )
     .map_err(|error| if is_table_not_exists(&error) { refresh_info_missing_table() } else { error })?;
     let Some(row) = rows.first() else {
-        return Err(plain("refresh materialized view: refresh info row missing in mysql.tidb_mview_refresh_info"));
+        return Err(plain(
+            "refresh materialized view: refresh info row missing in mysql.tidb_mview_refresh_info",
+        ));
     };
     Ok(decode_refresh_info_snapshot(row, 0))
 }
@@ -268,8 +305,14 @@ fn persist_refresh_success<S: MvSession>(
     } else {
         SqlArg::Unsigned(locked.last_success_read_tso)
     };
-    let mut set_clauses = vec!["LAST_SUCCESS_READ_TSO = %?", "LAST_SUCCESS_REFRESH_END_UNIX_SECONDS = %?"];
-    let mut args = vec![SqlArg::Unsigned(refresh_read_tso), SqlArg::Signed(last_success_refresh_end_unix_seconds)];
+    let mut set_clauses = vec![
+        "LAST_SUCCESS_READ_TSO = %?",
+        "LAST_SUCCESS_REFRESH_END_UNIX_SECONDS = %?",
+    ];
+    let mut args = vec![
+        SqlArg::Unsigned(refresh_read_tso),
+        SqlArg::Signed(last_success_refresh_end_unix_seconds),
+    ];
     if should_update_next_refresh_unix_seconds {
         set_clauses.push("NEXT_REFRESH_UNIX_SECONDS = %?");
         args.push(next_refresh_unix_seconds.map_or(SqlArg::Null, SqlArg::Signed));
@@ -287,7 +330,9 @@ fn persist_refresh_success<S: MvSession>(
     .map_err(|error| if is_table_not_exists(&error) { refresh_info_missing_table() } else { error })?;
     let persisted = read_refresh_info_snapshot(session, mview_id)?;
     if persisted.last_success_read_tso_null || persisted.last_success_read_tso != refresh_read_tso {
-        return Err(plain("refresh materialized view: inconsistent LAST_SUCCESS_READ_TSO after success update"));
+        return Err(plain(
+            "refresh materialized view: inconsistent LAST_SUCCESS_READ_TSO after success update",
+        ));
     }
     Ok(())
 }
@@ -303,7 +348,10 @@ pub fn hist_time(at: chrono::DateTime<chrono::Local>) -> String {
 }
 
 /// Go master `formatDurationSecondsBetween`.
-pub fn format_duration_seconds_between(start: chrono::DateTime<chrono::Local>, end: chrono::DateTime<chrono::Local>) -> String {
+pub fn format_duration_seconds_between(
+    start: chrono::DateTime<chrono::Local>,
+    end: chrono::DateTime<chrono::Local>,
+) -> String {
     let micros = (end - start).num_microseconds().unwrap_or_default().max(0);
     format!("{}.{:06}", micros / 1_000_000, micros % 1_000_000)
 }
@@ -351,7 +399,9 @@ fn insert_refresh_hist_failed<S: MvSession>(
     read_tso: Option<u64>,
     reason: &str,
 ) -> Result<(), DriverError> {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockInsertRefreshHistFailedError").is_some_and(|value| value.as_bool() == Some(true)) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockInsertRefreshHistFailedError")
+        .is_some_and(|value| value.as_bool() == Some(true))
+    {
         return Err(plain("mock insert failed refresh history error"));
     }
     let (start_text, end_text) = (hist_time(start), hist_time(end));
@@ -393,7 +443,9 @@ fn finalize_refresh_hist<S: MvSession>(
     schedule_duration: Option<std::time::Duration>,
     failed_reason: Option<&str>,
 ) -> Result<(), DriverError> {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockFinalizeRefreshHistError").is_some_and(|value| value.as_bool() == Some(true)) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockFinalizeRefreshHistError")
+        .is_some_and(|value| value.as_bool() == Some(true))
+    {
         return Err(plain("mock finalize refresh history error"));
     }
     let end_text = hist_time(end);
@@ -454,8 +506,25 @@ fn finalize_refresh_hist_with_retry<S: MvSession>(
         Ok(()) => return Ok(()),
         Err(error) => error,
     };
-    finalize_refresh_hist(session, refresh_job_id, mview_id, status, read_tso, commit_tso, refresh_rows, start, end, schedule_duration, failed_reason)
-        .map_err(|retry| annotate(&retry, &format!("first finalize attempt failed: {}", driver_message(&first))))
+    finalize_refresh_hist(
+        session,
+        refresh_job_id,
+        mview_id,
+        status,
+        read_tso,
+        commit_tso,
+        refresh_rows,
+        start,
+        end,
+        schedule_duration,
+        failed_reason,
+    )
+    .map_err(|retry| {
+        annotate(
+            &retry,
+            &format!("first finalize attempt failed: {}", driver_message(&first)),
+        )
+    })
 }
 
 /// Go master's refresh `startMVTaskMonitor`: the cancel request read from
@@ -495,7 +564,13 @@ fn start_refresh_task_monitor<S: MvSession>(
 
 /// Go master `markRefreshFailedAlertState`, through `reportMVRefreshFailed`
 /// (which only logs its own failure).
-fn report_mv_refresh_failed<S: MvSession>(session: &mut S, report: bool, mview_id: i64, schema: &str, name: &str) {
+fn report_mv_refresh_failed<S: MvSession>(
+    session: &mut S,
+    report: bool,
+    mview_id: i64,
+    schema: &str,
+    name: &str,
+) {
     if !report {
         return;
     }
@@ -509,13 +584,21 @@ fn report_mv_refresh_failed<S: MvSession>(session: &mut S, report: bool, mview_i
 /// Go master `releaseMVRefreshAdvisoryLockFully`: how many times the lock
 /// was released.
 fn release_mv_refresh_advisory_lock_fully<S: MvSession>(refresh: &mut S, lock_name: &str) -> i64 {
-    if let Some(count) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockReleaseMVRefreshAdvisoryLockFullyCount").and_then(|value| value.as_int()) {
+    if let Some(count) = tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/executor/mockReleaseMVRefreshAdvisoryLockFullyCount",
+    )
+    .and_then(|value| value.as_int())
+    {
         return count;
     }
     let mut released = 0;
-    while sys_sql(refresh, "SELECT RELEASE_LOCK(%?)", &[SqlArg::String(lock_name.as_bytes())])
-        .ok()
-        .and_then(|rows| rows.first().and_then(|row| row.first()).and_then(datum_i64))
+    while sys_sql(
+        refresh,
+        "SELECT RELEASE_LOCK(%?)",
+        &[SqlArg::String(lock_name.as_bytes())],
+    )
+    .ok()
+    .and_then(|rows| rows.first().and_then(|row| row.first()).and_then(datum_i64))
         == Some(1)
     {
         released += 1;
@@ -524,7 +607,10 @@ fn release_mv_refresh_advisory_lock_fully<S: MvSession>(refresh: &mut S, lock_na
 }
 
 /// Go master `deleteRefreshAlertState`.
-fn delete_refresh_alert_state<S: MvSession>(session: &mut S, mview_id: i64) -> Result<(), DriverError> {
+fn delete_refresh_alert_state<S: MvSession>(
+    session: &mut S,
+    mview_id: i64,
+) -> Result<(), DriverError> {
     sys_sql(session, "DELETE FROM mysql.tidb_mview_refresh_alert\nWHERE MVIEW_ID = %?", &[SqlArg::Signed(mview_id)])
         .map(|_| ())
         .map_err(|error| {
@@ -544,13 +630,27 @@ pub fn session_sql_exec<S: MvSession>(
 }
 
 /// Go master `mviewutil.ReadRefreshSourceIDs`.
-fn read_refresh_source_ids<S: MvSession>(session: &mut S, mview_id: i64) -> Result<Vec<i64>, DriverError> {
-    tidb_mviewutil::refresh_source::read_refresh_source_ids(&mut session_sql_exec(session), mview_id)
+fn read_refresh_source_ids<S: MvSession>(
+    session: &mut S,
+    mview_id: i64,
+) -> Result<Vec<i64>, DriverError> {
+    tidb_mviewutil::refresh_source::read_refresh_source_ids(
+        &mut session_sql_exec(session),
+        mview_id,
+    )
 }
 
 /// Go master `mviewutil.ReplaceRefreshSourceIDs`.
-fn replace_refresh_source_ids<S: MvSession>(session: &mut S, mview_id: i64, mlog_ids: &[i64]) -> Result<(), DriverError> {
-    tidb_mviewutil::refresh_source::replace_refresh_source_ids(&mut session_sql_exec(session), mview_id, mlog_ids)
+fn replace_refresh_source_ids<S: MvSession>(
+    session: &mut S,
+    mview_id: i64,
+    mlog_ids: &[i64],
+) -> Result<(), DriverError> {
+    tidb_mviewutil::refresh_source::replace_refresh_source_ids(
+        &mut session_sql_exec(session),
+        mview_id,
+        mlog_ids,
+    )
 }
 
 /// Go master `getRefreshReadTSOForSuccess`: MV refresh executes in a
@@ -569,14 +669,19 @@ fn session_json_u64<S: MvSession>(session: &mut S, variable: &str, key: &str) ->
     let rows = sys_sql(session, &format!("SELECT @@{variable}"), &[]).ok()?;
     let text = rows.first().and_then(|row| row.first()).map(datum_text)?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value.get(key).and_then(serde_json::Value::as_u64).filter(|&ts| ts != 0)
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&ts| ts != 0)
 }
 
 use tidb_variable::mview_execution::{MViewExecutionSessionVars, MViewExecutionSessionVarsRestore};
 
 /// Go `recover()` with `util.GetRecoverError`: a panic in `f` becomes its
 /// error -- the panicked error itself, else the value as text.
-pub fn recover_refresh_panic<T>(f: impl FnOnce() -> Result<T, DriverError>) -> Result<T, DriverError> {
+pub fn recover_refresh_panic<T>(
+    f: impl FnOnce() -> Result<T, DriverError>,
+) -> Result<T, DriverError> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(result) => result,
         Err(panic) => {
@@ -621,8 +726,14 @@ pub fn apply_refresh_execution_session_vars<S: MvSession>(
     best_effort: bool,
 ) -> Result<Option<MViewExecutionSessionVarsRestore>, DriverError> {
     use tidb_ddl::cluster_ddl::materialized_view as ddl;
-    let applied = if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockRefreshExecutionSessionVarsApplyError").is_some() {
-        Err(MysqlError::unknown("mock refresh execution session vars apply error"))
+    let applied = if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/executor/mockRefreshExecutionSessionVarsApplyError",
+    )
+    .is_some()
+    {
+        Err(MysqlError::unknown(
+            "mock refresh execution session vars apply error",
+        ))
     } else if best_effort {
         ddl::apply_m_view_execution_session_vars_best_effort(session.vars_mut(), target)
     } else {
@@ -673,10 +784,18 @@ impl RefreshSessionRestore {
 
 /// Go's paired `...TiFlashSessionVarsApplied` / `...TiFlashSpillSessionVarsApplied`
 /// InjectCalls with the session's applied settings.
-pub fn inject_tiflash_session_vars_applied(vars_failpoint: &str, spill_failpoint: &str, applied: &MViewExecutionSessionVars) {
+pub fn inject_tiflash_session_vars_applied(
+    vars_failpoint: &str,
+    spill_failpoint: &str,
+    applied: &MViewExecutionSessionVars,
+) {
     tidb_failpoint::inject_call(
         vars_failpoint,
-        &mut (applied.tiflash_max_threads, applied.fine_grained_stream_count, applied.fine_grained_batch_size),
+        &mut (
+            applied.tiflash_max_threads,
+            applied.fine_grained_stream_count,
+            applied.fine_grained_batch_size,
+        ),
     );
     tidb_failpoint::inject_call(
         spill_failpoint,
@@ -719,10 +838,16 @@ fn init_refresh_session<S: MvSession>(
             "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewIsolationReadEnginesApplied",
         )
     };
-    tidb_failpoint::inject_call(mem_quota, &mut (applied.maintain_mem_quota, target.maintain_mem_quota));
+    tidb_failpoint::inject_call(
+        mem_quota,
+        &mut (applied.maintain_mem_quota, target.maintain_mem_quota),
+    );
     tidb_failpoint::inject_call(
         engines,
-        &mut (applied.isolation_read_engines.clone(), target.isolation_read_engines.clone()),
+        &mut (
+            applied.isolation_read_engines.clone(),
+            target.isolation_read_engines.clone(),
+        ),
     );
     if out_of_place_build {
         inject_tiflash_session_vars_applied(
@@ -736,18 +861,33 @@ fn init_refresh_session<S: MvSession>(
         );
     }
     // Go `ddl.InitMViewSession(sessVars, mview, schema, resourceGroup)`.
-    let init = tidb_ddl::cluster_ddl::materialized_view::init_m_view_session(session.vars_mut(), mview, schema, resource_group);
+    let init = tidb_ddl::cluster_ddl::materialized_view::init_m_view_session(
+        session.vars_mut(),
+        mview,
+        schema,
+        resource_group,
+    );
     session.take_var_warnings();
     restore.mview = Some(init.map_err(DriverError::Mysql)?);
     let group = session.vars().resource_group.clone();
     session.set_active_resource_group(group);
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterInitSession", session);
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterInitSession",
+        session,
+    );
     Ok(())
 }
 
-pub fn set_session_vars<S: MvSession>(session: &mut S, vars: &[(String, String)]) -> Result<(), DriverError> {
+pub fn set_session_vars<S: MvSession>(
+    session: &mut S,
+    vars: &[(String, String)],
+) -> Result<(), DriverError> {
     for (name, value) in vars {
-        sys_sql(session, &format!("SET @@SESSION.{name} = %?"), &[SqlArg::String(value.as_bytes())])?;
+        sys_sql(
+            session,
+            &format!("SET @@SESSION.{name} = %?"),
+            &[SqlArg::String(value.as_bytes())],
+        )?;
     }
     Ok(())
 }
@@ -766,15 +906,18 @@ pub fn validate_refresh_materialized_view_stmt(
         RefreshMaterializedViewMode::CompleteOutOfPlace => "complete out of place",
     };
     if s.with_async_mode {
-        return Err(plain("refresh materialized view: WITH ASYNC MODE is not supported yet"));
+        return Err(plain(
+            "refresh materialized view: WITH ASYNC MODE is not supported yet",
+        ));
     }
     if s.as_of.is_some() && s.mode != RefreshMaterializedViewMode::Fast {
-        return Err(plain("refresh materialized view: AS OF TIMESTAMP is only supported for FAST refresh"));
+        return Err(plain(
+            "refresh materialized view: AS OF TIMESTAMP is only supported for FAST refresh",
+        ));
     }
     let origin = if is_internal_sql { "auto" } else { "manual" };
     Ok(format!("{method} {origin}"))
 }
-
 
 /// Go master `mviewutil.ResolveRefreshSources`: the view's sources and their
 /// logs in `catalog`, sorted by table ID.
@@ -824,13 +967,18 @@ pub fn resolve_refresh_sources(
         .ok_or_else(|| plain(format!("refresh materialized view: target {mview_id} is missing from the computation schema")))?;
     let mut sources = Vec::new();
     for &id in mview.read().base_table_ids.iter() {
-        let source = catalog
-            .table_info_by_id(id)
-            .ok_or_else(|| plain(format!("refresh materialized view: source {id} is missing from the computation schema")))?;
+        let source = catalog.table_info_by_id(id).ok_or_else(|| {
+            plain(format!(
+                "refresh materialized view: source {id} is missing from the computation schema"
+            ))
+        })?;
         let source = source.read();
         sources.push(tidb_model::MViewRefreshSource {
             table_id: source.id,
-            mlog_id: source.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id),
+            mlog_id: source
+                .materialized_view_base
+                .as_ref()
+                .map_or(0, |base| base.read().mlog_id),
         });
     }
     sources.sort_by_key(|source| source.table_id);
@@ -850,7 +998,6 @@ pub fn session_current_tso<S: MvSession>(session: &mut S) -> Result<u64, DriverE
     Ok(version)
 }
 
-
 /// Go master `buildMVRefreshOutOfPlaceBuildSQL`: IMPORT INTO the shadow on a
 /// TiKV store (`shouldUseImportIntoForMVRefreshOutOfPlace`), INSERT INTO
 /// otherwise.
@@ -865,15 +1012,25 @@ fn build_mv_refresh_out_of_place_build_sql(
     if select_sql.is_empty() {
         return Err(plain("refresh materialized view: invalid select sql"));
     }
-    let target = [SqlArg::String(schema_name.as_bytes()), SqlArg::String(shadow_table_name.as_bytes())];
+    let target = [
+        SqlArg::String(schema_name.as_bytes()),
+        SqlArg::String(shadow_table_name.as_bytes()),
+    ];
     if store_name == MV_REFRESH_IMPORT_INTO_STORE_NAME {
-        let prefix =
-            tidb_sqlescape::escape_sql_text("IMPORT INTO %n.%n FROM ", &target).map_err(|error| plain(error.to_string()))?;
-        let options = tidb_ddl_build::materialized_view::build_mview_import_into_options(import_threads, import_disk_quota)
-            .map_err(DriverError::Mysql)?;
-        return Ok(format!("{prefix}({select_sql}) WITH {}", options.join(", ")));
+        let prefix = tidb_sqlescape::escape_sql_text("IMPORT INTO %n.%n FROM ", &target)
+            .map_err(|error| plain(error.to_string()))?;
+        let options = tidb_ddl_build::materialized_view::build_mview_import_into_options(
+            import_threads,
+            import_disk_quota,
+        )
+        .map_err(DriverError::Mysql)?;
+        return Ok(format!(
+            "{prefix}({select_sql}) WITH {}",
+            options.join(", ")
+        ));
     }
-    let prefix = tidb_sqlescape::escape_sql_text("INSERT INTO %n.%n ", &target).map_err(|error| plain(error.to_string()))?;
+    let prefix = tidb_sqlescape::escape_sql_text("INSERT INTO %n.%n ", &target)
+        .map_err(|error| plain(error.to_string()))?;
     Ok(format!("{prefix}{select_sql}"))
 }
 
@@ -884,12 +1041,39 @@ mod out_of_place_build_sql_tests {
     #[test]
     fn test_build_mv_refresh_out_of_place_build_sql() {
         let select = "select a, count(1) from t group by a";
-        let sql = super::build_mv_refresh_out_of_place_build_sql("test", "__mv_shadow_1", select, "TiKV", 12, "64gib").unwrap();
-        assert!(sql.contains("IMPORT INTO `test`.`__mv_shadow_1` FROM ("), "{sql}");
-        let options = tidb_ddl_build::materialized_view::build_mview_import_into_options(12, "64gib").unwrap();
-        assert!(sql.contains(&format!("WITH {}", options.join(", "))), "{sql}");
-        let sql = super::build_mv_refresh_out_of_place_build_sql("test", "__mv_shadow_1", select, "TiDB", 12, "64gib").unwrap();
-        assert_eq!(sql, "INSERT INTO `test`.`__mv_shadow_1` select a, count(1) from t group by a");
+        let sql = super::build_mv_refresh_out_of_place_build_sql(
+            "test",
+            "__mv_shadow_1",
+            select,
+            "TiKV",
+            12,
+            "64gib",
+        )
+        .unwrap();
+        assert!(
+            sql.contains("IMPORT INTO `test`.`__mv_shadow_1` FROM ("),
+            "{sql}"
+        );
+        let options =
+            tidb_ddl_build::materialized_view::build_mview_import_into_options(12, "64gib")
+                .unwrap();
+        assert!(
+            sql.contains(&format!("WITH {}", options.join(", "))),
+            "{sql}"
+        );
+        let sql = super::build_mv_refresh_out_of_place_build_sql(
+            "test",
+            "__mv_shadow_1",
+            select,
+            "TiDB",
+            12,
+            "64gib",
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            "INSERT INTO `test`.`__mv_shadow_1` select a, count(1) from t group by a"
+        );
     }
 }
 
@@ -900,7 +1084,10 @@ fn check_mv_refresh_out_of_place_mlog_schema(
     schema: &str,
     mview: &tidb_model::TableInfo,
 ) -> Result<(), DriverError> {
-    let mlog_id = mview.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+    let mlog_id = mview
+        .materialized_view_base
+        .as_ref()
+        .map_or(0, |base| base.read().mlog_id);
     if mlog_id == 0 {
         return Ok(());
     }
@@ -908,11 +1095,19 @@ fn check_mv_refresh_out_of_place_mlog_schema(
         return Err(DriverError::Mysql(MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
                 schema.to_owned().into(),
-                tidb_model::table::materialized_view_log_table_name(&mview.name).original().to_owned().into(),
+                tidb_model::table::materialized_view_log_table_name(&mview.name)
+                    .original()
+                    .to_owned()
+                    .into(),
             ]),
         )));
     };
-    if mlog.read().columns.iter_deref().any(|column| column.read().state != tidb_model::SchemaState::PUBLIC) {
+    if mlog
+        .read()
+        .columns
+        .iter_deref()
+        .any(|column| column.read().state != tidb_model::SchemaState::PUBLIC)
+    {
         return Err(DriverError::Mysql(MysqlError::from_terror(
             &tidb_exeerrors::ERR_MV_ADVISORY_LOCK_CONFLICT.fast_gen_by_args(&[format!(
                 "cannot refresh materialized view {schema}.{} complete OUT OF PLACE: materialized view log schema change is in progress, please retry later",
@@ -935,7 +1130,10 @@ fn check_mv_refresh_log_baseline(
     // Go `is.TableItemByID(mviewID)`, whose names are empty when missing.
     let names = || -> [tidb_mysql::errors::FormatArg; 2] {
         let db = is.schema_name_by_table_id(mview_id).unwrap_or_default();
-        let table = is.table_info_by_id(mview_id).map(|table| table.read().name.original().to_owned()).unwrap_or_default();
+        let table = is
+            .table_info_by_id(mview_id)
+            .map(|table| table.read().name.original().to_owned())
+            .unwrap_or_default();
         [db.into(), table.into()]
     };
     if sources.iter().any(|source| source.mlog_id == 0) {
@@ -953,7 +1151,10 @@ fn check_mv_refresh_log_baseline(
 }
 
 /// Go master `readMLogPurgeInfoLastPurgedTSO`.
-fn read_mlog_purge_info_last_purged_tso<S: MvSession>(session: &mut S, mlog_id: i64) -> Result<Option<u64>, DriverError> {
+fn read_mlog_purge_info_last_purged_tso<S: MvSession>(
+    session: &mut S,
+    mlog_id: i64,
+) -> Result<Option<u64>, DriverError> {
     let rows = sys_sql(session, "SELECT LAST_PURGED_TSO FROM mysql.tidb_mlog_purge_info WHERE MLOG_ID = %?", &[SqlArg::Signed(mlog_id)])
         .map_err(|error| {
             if is_table_not_exists(&error) {
@@ -963,13 +1164,18 @@ fn read_mlog_purge_info_last_purged_tso<S: MvSession>(session: &mut S, mlog_id: 
             }
         })?;
     let Some(row) = rows.first() else {
-        return Err(plain(format!("refresh materialized view: mlog purge info row missing for mlog id {mlog_id}")));
+        return Err(plain(format!(
+            "refresh materialized view: mlog purge info row missing for mlog id {mlog_id}"
+        )));
     };
     Ok(row.first().and_then(datum_u64))
 }
 
 /// Go master `readLatestHazardousMLogPurgeCutoffTSO`.
-fn read_latest_hazardous_mlog_purge_cutoff_tso<S: MvSession>(session: &mut S, mlog_id: i64) -> Result<Option<u64>, DriverError> {
+fn read_latest_hazardous_mlog_purge_cutoff_tso<S: MvSession>(
+    session: &mut S,
+    mlog_id: i64,
+) -> Result<Option<u64>, DriverError> {
     let rows = sys_sql(
         session,
         "SELECT PURGE_CUTOFF_TSO\nFROM mysql.tidb_mlog_purge_hist\nWHERE MLOG_ID = %?\n  AND (\n    PURGE_STATUS = %?\n    OR PURGE_STATUS = %?\n    OR PURGE_ROWS > 0\n  )\nORDER BY PURGE_JOB_ID DESC\nLIMIT 1",
@@ -1017,14 +1223,20 @@ pub fn check_fast_refresh_mlog_integrity<S: MvSession>(
     Ok(hazard_fence)
 }
 
-
 /// Go master `collectMLogScanPlanIDs`: the plan ids of the scans of a
 /// materialized view log, pushed-down plans included.
-fn collect_mlog_scan_plan_ids(plan: &tidb_planner_core_operator_physicalop::PhysicalPlan, out: &mut Vec<i64>) {
+fn collect_mlog_scan_plan_ids(
+    plan: &tidb_planner_core_operator_physicalop::PhysicalPlan,
+    out: &mut Vec<i64>,
+) {
     use tidb_planner_core_operator_physicalop::PhysicalPlan;
     match plan {
         PhysicalPlan::TableScan(scan) => {
-            if scan.table.as_ref().is_some_and(|table| table.read().materialized_view_log.is_some()) {
+            if scan
+                .table
+                .as_ref()
+                .is_some_and(|table| table.read().materialized_view_log.is_some())
+            {
                 out.push(i64::from(plan.id()));
             }
         }
@@ -1053,7 +1265,8 @@ fn ensure_mv_refresh_schema_version<S: MvSession>(
     latest_info_schema: &dyn Fn() -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>,
     mview_id: i64,
 ) -> Result<(), DriverError> {
-    let required_version = mv_refresh_required_schema_version(session, &latest_info_schema(), mview_id)?;
+    let required_version =
+        mv_refresh_required_schema_version(session, &latest_info_schema(), mview_id)?;
     if latest_info_schema().schema_meta_version() >= required_version {
         return Ok(());
     }
@@ -1073,9 +1286,11 @@ fn ensure_mv_refresh_schema_version<S: MvSession>(
         "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewBeforeSchemaReload",
         &mut required_version.clone(),
     );
-    session
-        .reload_schema()
-        .map_err(|error| plain(format!("refresh materialized view: failed to reload schema: {error}")))?;
+    session.reload_schema().map_err(|error| {
+        plain(format!(
+            "refresh materialized view: failed to reload schema: {error}"
+        ))
+    })?;
     let current_version = latest_info_schema().schema_meta_version();
     if current_version < required_version {
         return Err(plain(format!(
@@ -1092,14 +1307,24 @@ fn mv_refresh_required_schema_version<S: MvSession>(
     current_is: &tidb_infoschema::SessionExtendedInfoSchema,
     mview_id: i64,
 ) -> Result<i64, DriverError> {
-    let ver = session
-        .fresh_timestamp()
-        .map_err(|error| plain(format!("refresh materialized view: failed to get schema-check timestamp: {error}")))?;
-    let mut m = session
-        .snapshot_meta(ver)
-        .map_err(|error| plain(format!("refresh materialized view: failed to get schema version: {error}")))?;
-    let latest_version = tidb_infoschema::cluster_catalog::with_meta_reader(&mut m, |reader| reader.schema_version())
-        .map_err(|error| plain(format!("refresh materialized view: failed to get schema version: {error}")))?;
+    let ver = session.fresh_timestamp().map_err(|error| {
+        plain(format!(
+            "refresh materialized view: failed to get schema-check timestamp: {error}"
+        ))
+    })?;
+    let mut m = session.snapshot_meta(ver).map_err(|error| {
+        plain(format!(
+            "refresh materialized view: failed to get schema version: {error}"
+        ))
+    })?;
+    let latest_version = tidb_infoschema::cluster_catalog::with_meta_reader(&mut m, |reader| {
+        reader.schema_version()
+    })
+    .map_err(|error| {
+        plain(format!(
+            "refresh materialized view: failed to get schema version: {error}"
+        ))
+    })?;
     let current_version = current_is.schema_meta_version();
     if current_version >= latest_version {
         return Ok(0);
@@ -1143,25 +1368,34 @@ fn mv_refresh_related_table_ids(
     is: &tidb_infoschema::SessionExtendedInfoSchema,
     mview_id: i64,
 ) -> Result<std::collections::HashSet<i64>, DriverError> {
-    let get_table_info = |id: i64| -> Result<tidb_model::GoShared<tidb_model::TableInfo>, DriverError> {
-        let not_found = || plain(format!("refresh materialized view: related table ID {id} not found in infoschema"));
-        let Some(v2) = is.v2() else {
-            return is.table_info_by_id(id).ok_or_else(not_found);
+    let get_table_info =
+        |id: i64| -> Result<tidb_model::GoShared<tidb_model::TableInfo>, DriverError> {
+            let not_found = || {
+                plain(format!(
+                    "refresh materialized view: related table ID {id} not found in infoschema"
+                ))
+            };
+            let Some(v2) = is.v2() else {
+                return is.table_info_by_id(id).ok_or_else(not_found);
+            };
+            let item = v2.table_item_by_id(id).ok_or_else(not_found)?;
+            // "TableByName loads and caches missing table metadata in V2, while
+            // preserving storage errors that TableByID hides behind a false
+            // result."
+            match is.try_get_in(item.db_name.original(), item.table_name.original()) {
+                Ok(Some(tidb_infoschema::TableEntry::Kv(table))) => Ok(table.meta().clone()),
+                Ok(_) => Err(not_found()),
+                Err(error) => Err(plain(format!(
+                    "refresh materialized view: failed to load related table: {error}"
+                ))),
+            }
         };
-        let item = v2.table_item_by_id(id).ok_or_else(not_found)?;
-        // "TableByName loads and caches missing table metadata in V2, while
-        // preserving storage errors that TableByID hides behind a false
-        // result."
-        match is.try_get_in(item.db_name.original(), item.table_name.original()) {
-            Ok(Some(tidb_infoschema::TableEntry::Kv(table))) => Ok(table.meta().clone()),
-            Ok(_) => Err(not_found()),
-            Err(error) => Err(plain(format!("refresh materialized view: failed to load related table: {error}"))),
-        }
-    };
     let mview = get_table_info(mview_id)?;
     let mview = mview.read();
     let base_table_ids: Vec<i64> = match &mview.materialized_view {
-        Some(info) if !info.read().base_table_ids.is_empty() => info.read().base_table_ids.iter().copied().collect(),
+        Some(info) if !info.read().base_table_ids.is_empty() => {
+            info.read().base_table_ids.iter().copied().collect()
+        }
         _ => {
             return Err(plain(format!(
                 "refresh materialized view: invalid metadata for materialized view ID {mview_id}"
@@ -1178,7 +1412,11 @@ fn mv_refresh_related_table_ids(
     for base_id in base_table_ids {
         table_ids.insert(base_id);
         let base = get_table_info(base_id)?;
-        let mlog_id = base.read().materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+        let mlog_id = base
+            .read()
+            .materialized_view_base
+            .as_ref()
+            .map_or(0, |base| base.read().mlog_id);
         if mlog_id == 0 {
             return Err(plain(format!(
                 "refresh materialized view: source table ID {base_id} has no materialized view log"
@@ -1237,10 +1475,21 @@ pub trait MviewRefreshExec: MvSession {
         };
         let refresh_start = chrono::Local::now();
         let (schema, info) = self.resolve_refresh_materialized_view_target(s)?;
-        let mview = info.materialized_view.as_ref().expect("resolved as a view").read().clone();
-        self.check_refresh_materialized_view_base_table_select(&self.refresh_latest_info_schema(), &mview)?;
+        let mview = info
+            .materialized_view
+            .as_ref()
+            .expect("resolved as a view")
+            .read()
+            .clone();
+        self.check_refresh_materialized_view_base_table_select(
+            &self.refresh_latest_info_schema(),
+            &mview,
+        )?;
         if s.mode == RefreshMaterializedViewMode::CompleteInPlace
-            && info.materialized_view_base.as_ref().is_some_and(|base| base.read().mlog_id != 0)
+            && info
+                .materialized_view_base
+                .as_ref()
+                .is_some_and(|base| base.read().mlog_id != 0)
         {
             return Err(plain(format!(
                 "refresh materialized view complete IN PLACE is not supported for materialized view {schema}.{} with a materialized view log",
@@ -1281,7 +1530,13 @@ pub trait MviewRefreshExec: MvSession {
         }
         let (failed_reason, error) = controller.normalize_task_failure(error);
         let reason = failed_reason.unwrap_or_else(|| driver_message(&error));
-        report_mv_refresh_failed(&mut hist, mview.alert_refresh_failed, info.id, &schema, &name);
+        report_mv_refresh_failed(
+            &mut hist,
+            mview.alert_refresh_failed,
+            info.id,
+            &schema,
+            &name,
+        );
         insert_refresh_hist_failed(
             &mut hist,
             refresh_job_id,
@@ -1308,7 +1563,11 @@ pub trait MviewRefreshExec: MvSession {
         &self,
         s: &RefreshMaterializedViewStmt,
     ) -> Result<(String, tidb_model::TableInfo), DriverError> {
-        self.resolve_mview_statement_target(&self.refresh_latest_info_schema(), &s.view_name, "refresh materialized view")
+        self.resolve_mview_statement_target(
+            &self.refresh_latest_info_schema(),
+            &s.view_name,
+            "refresh materialized view",
+        )
     }
 
     /// Go master `resolveRefreshMaterializedViewTarget` and
@@ -1334,7 +1593,8 @@ pub trait MviewRefreshExec: MvSession {
         };
         if catalog.schema_by_name(&schema).is_none() {
             return Err(DriverError::Mysql(MysqlError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[schema.into()]),
+                &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
+                    .gen_with_stack_by_args(&[schema.into()]),
             )));
         }
         let Some((_, table)) = catalog.table_info_by_name(&schema, &view) else {
@@ -1344,10 +1604,18 @@ pub trait MviewRefreshExec: MvSession {
             )));
         };
         let table = table.read().clone_like_go();
-        let Some(info) = table.materialized_view.as_ref().map(|info| info.read().clone()) else {
-            return Err(DriverError::Mysql(MysqlError::from_terror(&tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(
-                &[schema.clone().into(), view.clone().into(), "MATERIALIZED VIEW".into()],
-            ))));
+        let Some(info) = table
+            .materialized_view
+            .as_ref()
+            .map(|info| info.read().clone())
+        else {
+            return Err(DriverError::Mysql(MysqlError::from_terror(
+                &tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
+                    schema.clone().into(),
+                    view.clone().into(),
+                    "MATERIALIZED VIEW".into(),
+                ]),
+            )));
         };
         if info.sql_content.is_empty() {
             return Err(plain(format!("{op}: invalid select sql")));
@@ -1355,7 +1623,10 @@ pub trait MviewRefreshExec: MvSession {
         // Go master `checkRefreshMaterializedViewReady`.
         let state = tidb_model::table::MaterializedViewInfo::get_init_build_state(Some(&info));
         if !state.is_ready() {
-            return Err(plain(state.access_error_message(&format!("{schema}.{}", table.name.original()))));
+            return Err(plain(state.access_error_message(&format!(
+                "{schema}.{}",
+                table.name.original()
+            ))));
         }
         Ok((schema, table))
     }
@@ -1370,8 +1641,9 @@ pub trait MviewRefreshExec: MvSession {
         if self.vars().in_mview_maintenance {
             if !self.vars().restricted_sql {
                 return Err(DriverError::Mysql(MysqlError::from_terror(
-                    &tidb_plannererrors::ERR_INTERNAL
-                        .gen_with_stack("materialized view maintenance should only run in restricted SQL mode"),
+                    &tidb_plannererrors::ERR_INTERNAL.gen_with_stack(
+                        "materialized view maintenance should only run in restricted SQL mode",
+                    ),
                 )));
             }
             return Ok(());
@@ -1387,7 +1659,11 @@ pub trait MviewRefreshExec: MvSession {
                 continue;
             };
             let base_name = base.read().name.lowercase().to_owned();
-            if !self.has_table_privilege(&tidb_hack::go_to_lower(&schema), &base_name, tidb_mysql::SelectPriv) {
+            if !self.has_table_privilege(
+                &tidb_hack::go_to_lower(&schema),
+                &base_name,
+                tidb_mysql::SelectPriv,
+            ) {
                 let (user, host) = self
                     .current_identity()
                     .map(|(user, host)| (user.to_owned(), host.to_owned()))
@@ -1429,7 +1705,9 @@ pub trait MviewRefreshExec: MvSession {
         if self.mv_refresh_observer().is_some() {
             // Go master `setMVRefreshObserveRedaction`: plans follow the
             // caller's redaction.
-            refresh.vars_mut().set_enable_redact_log(self.vars().enable_redact_log().to_owned());
+            refresh
+                .vars_mut()
+                .set_enable_redact_log(self.vars().enable_redact_log().to_owned());
         }
         // Go: the refresh session runs under the task's cancelable context.
         let refresh_watch = controller.watch_guard(&refresh);
@@ -1438,13 +1716,25 @@ pub trait MviewRefreshExec: MvSession {
         let resource_group = self.active_resource_group().to_owned();
         let mut restore = RefreshSessionRestore::default();
         let outcome = (|| {
-            init_refresh_session(&mut refresh, &target, is_internal_sql, mview, schema, &resource_group, false, &mut restore)?;
+            init_refresh_session(
+                &mut refresh,
+                &target,
+                is_internal_sql,
+                mview,
+                schema,
+                &resource_group,
+                false,
+                &mut restore,
+            )?;
             // Go master `acquireMVRefreshAdvisoryLock`.
             let lock_name = tidb_mviewutil::refresh_advisory_lock_name(info.db_id, mview_id);
             let got = sys_sql(
                 &mut refresh,
                 "SELECT GET_LOCK(%?, %?)",
-                &[SqlArg::String(lock_name.as_bytes()), SqlArg::Signed(MV_REFRESH_ADVISORY_LOCK_TIMEOUT_SEC)],
+                &[
+                    SqlArg::String(lock_name.as_bytes()),
+                    SqlArg::Signed(MV_REFRESH_ADVISORY_LOCK_TIMEOUT_SEC),
+                ],
             )?;
             if got.first().and_then(|row| row.first()).and_then(datum_i64) != Some(1) {
                 return Err(DriverError::Mysql(MysqlError::from_terror(
@@ -1531,7 +1821,11 @@ pub trait MviewRefreshExec: MvSession {
         // committed by a previous DDL owner, even before normal schema
         // synchronization."
         if self.has_domain() {
-            ensure_mv_refresh_schema_version(self, &|| self.refresh_latest_info_schema(), mview_id)?;
+            ensure_mv_refresh_schema_version(
+                self,
+                &|| self.refresh_latest_info_schema(),
+                mview_id,
+            )?;
         }
         let catalog = self.refresh_latest_info_schema();
         let Some(current) = catalog.table_info_by_id(mview_id) else {
@@ -1548,7 +1842,11 @@ pub trait MviewRefreshExec: MvSession {
             check_mv_refresh_out_of_place_mlog_schema(&catalog, schema, &current.read())?;
         }
         if mode == RefreshMaterializedViewMode::CompleteInPlace
-            && current.read().materialized_view_base.as_ref().is_some_and(|base| base.read().mlog_id != 0)
+            && current
+                .read()
+                .materialized_view_base
+                .as_ref()
+                .is_some_and(|base| base.read().mlog_id != 0)
         {
             return Err(plain(format!(
                 "refresh materialized view complete IN PLACE is not supported for materialized view {schema}.{name} with a materialized view log"
@@ -1575,15 +1873,26 @@ pub trait MviewRefreshExec: MvSession {
     ) -> Result<StmtOutput, DriverError> {
         self.observe_mv_refresh_step("TXN_BEGIN", || sys_sql(refresh, "BEGIN PESSIMISTIC", &[]))?;
         let mut txn_finished = false;
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterBegin", &mut ());
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pauseRefreshMaterializedViewAfterBegin", |_| {});
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterBegin",
+            &mut (),
+        );
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/pauseRefreshMaterializedViewAfterBegin",
+            |_| {},
+        );
         let (name, mview_id) = (info.name.original(), info.id);
         let fast = mode == RefreshMaterializedViewMode::Fast;
         let result = (|| {
-            let locked = self.observe_mv_refresh_step("LOCK_REFRESH_INFO", || lock_refresh_info_row(refresh, mview_id))?;
-            let schedule_duration = build_refresh_schedule_duration(self.vars().restricted_sql, refresh_start, &locked);
+            let locked = self.observe_mv_refresh_step("LOCK_REFRESH_INFO", || {
+                lock_refresh_info_row(refresh, mview_id)
+            })?;
+            let schedule_duration =
+                build_refresh_schedule_duration(self.vars().restricted_sql, refresh_start, &locked);
             if fast && locked.last_success_read_tso_null {
-                return Err(plain("refresh materialized view fast: LAST_SUCCESS_READ_TSO is NULL"));
+                return Err(plain(
+                    "refresh materialized view fast: LAST_SUCCESS_READ_TSO is NULL",
+                ));
             }
             if fast && target_tso > 0 && target_tso == locked.last_success_read_tso {
                 // Go `newMVRefreshStmtResultFromWriteCounts(0, 0, 0)`: the
@@ -1595,31 +1904,55 @@ pub trait MviewRefreshExec: MvSession {
             // Re-read the registration under the refresh-info row lock.
             let registered_logs = read_refresh_source_ids(refresh, mview_id)?;
             if registered_logs.is_empty() {
-                return Err(plain("refresh materialized view: input log records are missing"));
+                return Err(plain(
+                    "refresh materialized view: input log records are missing",
+                ));
             }
             let latest = self.refresh_latest_info_schema();
             if fast {
-                check_mv_refresh_log_baseline(latest.as_ref(), mview_id, &resolve_refresh_sources(latest.as_ref(), mview_id)?, &registered_logs)?;
+                check_mv_refresh_log_baseline(
+                    latest.as_ref(),
+                    mview_id,
+                    &resolve_refresh_sources(latest.as_ref(), mview_id)?,
+                    &registered_logs,
+                )?;
             }
             let bounded_fast = fast && target_tso > 0 && target_tso > locked.last_success_read_tso;
             // Go `checkFastRefreshMLogIntegrity`, on the history session so it
             // sees the latest committed purge state.
             let mlog_retained_lower_tso = if fast {
-                check_fast_refresh_mlog_integrity(&mut hist, &latest, info, locked.last_success_read_tso)?
+                check_fast_refresh_mlog_integrity(
+                    &mut hist,
+                    &latest,
+                    info,
+                    locked.last_success_read_tso,
+                )?
             } else {
                 0
             };
             // Go `refreshSctx.Txn(true).StartTS()`: the lock above activated
             // the transaction.
-            let start_ts = refresh.explicit_start_ts()
+            let start_ts = refresh
+                .explicit_start_ts()
                 .filter(|&ts| ts != 0)
                 .ok_or_else(|| plain("refresh materialized view: invalid transaction start tso"))?;
             *refresh_job_id = start_ts;
             self.observe_mv_refresh_step("INSERT_HIST_RUNNING", || {
-                insert_refresh_hist_running(&mut hist, start_ts, mview_id, schema, name, method, &hist_time(refresh_start))
+                insert_refresh_hist_running(
+                    &mut hist,
+                    start_ts,
+                    mview_id,
+                    schema,
+                    name,
+                    method,
+                    &hist_time(refresh_start),
+                )
             })?;
             *hist_inserted = true;
-            let finalize_failure = |hist: &mut Self, refresh: &mut Self, txn_finished: &mut bool, error: DriverError| {
+            let finalize_failure = |hist: &mut Self,
+                                    refresh: &mut Self,
+                                    txn_finished: &mut bool,
+                                    error: DriverError| {
                 let (failed_reason, error) = controller.normalize_task_failure(error);
                 let mut reason = failed_reason.unwrap_or_else(|| driver_message(&error));
                 let mut rollback_error = None;
@@ -1667,23 +2000,35 @@ pub trait MviewRefreshExec: MvSession {
                 if let Some(rollback) = rollback_error {
                     return annotate(
                         &rollback,
-                        &format!("refresh materialized view: rollback failed after error {}", driver_message(&error)),
+                        &format!(
+                            "refresh materialized view: rollback failed after error {}",
+                            driver_message(&error)
+                        ),
                     );
                 }
                 error
             };
-            let monitor =
-                self.open_refresh_system_session().and_then(|watch| start_refresh_task_monitor(watch, controller, start_ts, mview_id));
+            let monitor = self.open_refresh_system_session().and_then(|watch| {
+                start_refresh_task_monitor(watch, controller, start_ts, mview_id)
+            });
             // Go `defer stopTaskMonitor()`: dropped when the refresh returns.
             let _monitor = match monitor {
                 Ok(monitor) => monitor,
-                Err(error) => return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, error)),
+                Err(error) => {
+                    return Err(finalize_failure(
+                        &mut hist,
+                        refresh,
+                        &mut txn_finished,
+                        error,
+                    ))
+                }
             };
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterInsertRefreshHistRunning", &mut ());
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/pauseRefreshMaterializedViewAfterInsertRefreshHistRunning", |_| {});
             // Go master `executeRefreshMaterializedViewDataChanges`: the data
             // changes run in materialized view maintenance.
-            let original_maintenance = std::mem::replace(&mut refresh.vars_mut().in_mview_maintenance, true);
+            let original_maintenance =
+                std::mem::replace(&mut refresh.vars_mut().in_mview_maintenance, true);
             // Go master `executeRefreshMaterializedViewCompleteDeltaApply`:
             // the internal `RefreshMaterializedViewImplementStmt` on the refresh
             // session; its OK packet is the statement's.
@@ -1693,38 +2038,61 @@ pub trait MviewRefreshExec: MvSession {
                     locked.last_success_read_tso
                 ));
                 refresh.vars_mut().in_mview_maintenance = original_maintenance;
-                return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, error));
+                return Err(finalize_failure(
+                    &mut hist,
+                    refresh,
+                    &mut txn_finished,
+                    error,
+                ));
             }
-            let implemented = matches!(mode, RefreshMaterializedViewMode::Fast | RefreshMaterializedViewMode::CompleteDeltaApply);
+            let implemented = matches!(
+                mode,
+                RefreshMaterializedViewMode::Fast | RefreshMaterializedViewMode::CompleteDeltaApply
+            );
             let delta_apply = implemented.then(|| {
                 let (step, window) = if fast {
-                    ("DATA_CHANGE_FAST_MERGE", (locked.last_success_read_tso, target_tso, mlog_retained_lower_tso, registered_logs.clone()))
+                    (
+                        "DATA_CHANGE_FAST_MERGE",
+                        (
+                            locked.last_success_read_tso,
+                            target_tso,
+                            mlog_retained_lower_tso,
+                            registered_logs.clone(),
+                        ),
+                    )
                 } else {
                     ("DATA_CHANGE_COMPLETE_DELTA_APPLY", (0, 0, 0, Vec::new()))
                 };
-                let implement = tidb_ast::Stmt::Admin(tidb_ast::NodeBox::new(tidb_ast::AdminStmt::RefreshMaterializedViewImplement(
-                    Box::new(tidb_ast::RefreshMaterializedViewImplementStmt {
-                        refresh_stmt: tidb_ast::RefreshMaterializedViewStmt {
-                            view_name: vec![schema.to_owned(), name.to_owned()],
-                            with_async_mode: false,
-                            mode,
-                            observe_type: RefreshMaterializedViewObserveType::None,
-                            as_of: None,
+                let implement = tidb_ast::Stmt::Admin(tidb_ast::NodeBox::new(
+                    tidb_ast::AdminStmt::RefreshMaterializedViewImplement(Box::new(
+                        tidb_ast::RefreshMaterializedViewImplementStmt {
+                            refresh_stmt: tidb_ast::RefreshMaterializedViewStmt {
+                                view_name: vec![schema.to_owned(), name.to_owned()],
+                                with_async_mode: false,
+                                mode,
+                                observe_type: RefreshMaterializedViewObserveType::None,
+                                as_of: None,
+                            },
+                            last_successful_refresh_read_tso: window.0,
+                            target_refresh_read_tso: window.1,
+                            mlog_retained_lower_tso: window.2,
+                            registered_mlog_ids: window.3,
                         },
-                        last_successful_refresh_read_tso: window.0,
-                        target_refresh_read_tso: window.1,
-                        mlog_retained_lower_tso: window.2,
-                        registered_mlog_ids: window.3,
-                    }),
-                )));
+                    )),
+                ));
                 let sql = implement.restore();
                 let (affected_rows, _) = self.observe_mv_refresh_step(step, || {
-                    refresh.run_ordinary_write(&sql, &implement)
+                    refresh
+                        .run_ordinary_write(&sql, &implement)
                         .map_err(|error| DriverError::Mysql(error.into()))
                 })?;
                 self.emit_mv_refresh_step_plan_rows(step, refresh);
                 // Go `collectFastRefreshMLogScanRows`, from the statement's plan.
-                let refresh_rows = if fast { refresh.fast_refresh_mlog_scan_rows() } else { None };
+                let refresh_rows = if fast {
+                    refresh.fast_refresh_mlog_scan_rows()
+                } else {
+                    None
+                };
                 // Go `captureMVRefreshStmtResult`, before the next statement
                 // resets the statement context.
                 let message = refresh.statement_message().to_owned();
@@ -1740,8 +2108,13 @@ pub trait MviewRefreshExec: MvSession {
             });
             // Go master `executeRefreshMaterializedViewCompleteInPlace`.
             let mut in_place = || {
-                let view_args = [SqlArg::String(schema.as_bytes()), SqlArg::String(name.as_bytes())];
-                self.observe_mv_refresh_step("DATA_CHANGE_COMPLETE_DELETE", || sys_sql(refresh, "DELETE FROM %n.%n", &view_args))?;
+                let view_args = [
+                    SqlArg::String(schema.as_bytes()),
+                    SqlArg::String(name.as_bytes()),
+                ];
+                self.observe_mv_refresh_step("DATA_CHANGE_COMPLETE_DELETE", || {
+                    sys_sql(refresh, "DELETE FROM %n.%n", &view_args)
+                })?;
                 // Go `StatementContext.AffectedRows()` of each statement.
                 let delete_rows = i64::try_from(refresh.affected_rows()).unwrap_or(i64::MAX);
                 self.emit_mv_refresh_step_plan_rows("DATA_CHANGE_COMPLETE_DELETE", refresh);
@@ -1767,17 +2140,36 @@ pub trait MviewRefreshExec: MvSession {
                 None => in_place(),
             };
             refresh.vars_mut().in_mview_maintenance = original_maintenance;
-            let (affected_rows, statement_message, actual_read_tso, refresh_rows, mut confirmed_sources) = match data {
+            let (
+                affected_rows,
+                statement_message,
+                actual_read_tso,
+                refresh_rows,
+                mut confirmed_sources,
+            ) = match data {
                 Ok(data) => data,
-                Err(error) => return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, error)),
+                Err(error) => {
+                    return Err(finalize_failure(
+                        &mut hist,
+                        refresh,
+                        &mut txn_finished,
+                        error,
+                    ))
+                }
             };
             // Go `failpoint.InjectCall("mvRefreshInputCaptured", refreshSctx,
             // actualRefreshReadTSO)`: the refresh session, whose for-update
             // timestamp the read TSO is.
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/mvRefreshInputCaptured", &mut *refresh);
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/executor/mvRefreshInputCaptured",
+                &mut *refresh,
+            );
             // Go's test closures reach the refresh session they captured;
             // the call hands it to them.
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterDataChanges", &mut *refresh);
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterDataChanges",
+                &mut *refresh,
+            );
             if let Some(value) =
                 tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewErrorAfterDataChanges")
             {
@@ -1789,10 +2181,18 @@ pub trait MviewRefreshExec: MvSession {
             // Go master `resolveMVCompleteRefreshSources` for COMPLETE IN
             // PLACE: the sources its read confirmed.
             if mode == RefreshMaterializedViewMode::CompleteInPlace {
-                confirmed_sources = match self.resolve_mv_complete_refresh_sources(mview_id, actual_read_tso) {
-                    Ok(sources) => sources,
-                    Err(error) => return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, error)),
-                };
+                confirmed_sources =
+                    match self.resolve_mv_complete_refresh_sources(mview_id, actual_read_tso) {
+                        Ok(sources) => sources,
+                        Err(error) => {
+                            return Err(finalize_failure(
+                                &mut hist,
+                                refresh,
+                                &mut txn_finished,
+                                error,
+                            ))
+                        }
+                    };
             }
             let mut read_tso = actual_read_tso;
             if bounded_fast {
@@ -1800,14 +2200,29 @@ pub trait MviewRefreshExec: MvSession {
                     let error = plain(format!(
                         "refresh materialized view fast as of timestamp: target tso {target_tso} is newer than actual refresh read tso {actual_read_tso}"
                     ));
-                    return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, error));
+                    return Err(finalize_failure(
+                        &mut hist,
+                        refresh,
+                        &mut txn_finished,
+                        error,
+                    ));
                 }
                 read_tso = target_tso;
             }
             // Go master `deriveRuntimeMaterializedScheduleNextUnixSeconds`.
-            let next_refresh = match derive_runtime_materialized_schedule_next_unix_seconds(mview, self.vars().restricted_sql) {
+            let next_refresh = match derive_runtime_materialized_schedule_next_unix_seconds(
+                mview,
+                self.vars().restricted_sql,
+            ) {
                 Ok(next) => next,
-                Err(error) => return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, error)),
+                Err(error) => {
+                    return Err(finalize_failure(
+                        &mut hist,
+                        refresh,
+                        &mut txn_finished,
+                        error,
+                    ))
+                }
             };
             // The source baseline replaced when the logs changed.
             let persisted = (|| {
@@ -1829,10 +2244,17 @@ pub trait MviewRefreshExec: MvSession {
                     }
                     persist_refresh_success(refresh, mview_id, locked, read_tso, chrono::Utc::now().timestamp(), next_refresh)
                 })?;
-                self.observe_mv_refresh_step("TXN_COMMIT", || sys_sql(refresh, "COMMIT", &[]).map(|_| ()))
+                self.observe_mv_refresh_step("TXN_COMMIT", || {
+                    sys_sql(refresh, "COMMIT", &[]).map(|_| ())
+                })
             })();
             if let Err(error) = persisted {
-                return Err(finalize_failure(&mut hist, refresh, &mut txn_finished, error));
+                return Err(finalize_failure(
+                    &mut hist,
+                    refresh,
+                    &mut txn_finished,
+                    error,
+                ));
             }
             txn_finished = true;
             let commit_tso = session_json_u64(refresh, "tidb_last_txn_info", "commit_ts");
@@ -1904,13 +2326,26 @@ pub trait MviewRefreshExec: MvSession {
     ) -> Result<StmtOutput, DriverError> {
         let (mview_id, name) = (info.id, info.name.original().to_owned());
         let expected = read_refresh_info_snapshot(refresh, mview_id)?;
-        let schedule_duration = build_refresh_schedule_duration(self.vars().restricted_sql, refresh_start, &expected);
-        *refresh_job_id = session_current_tso(refresh)
-            .map_err(|error| annotate(&error, "refresh materialized view: failed to allocate refresh job id"))?;
+        let schedule_duration =
+            build_refresh_schedule_duration(self.vars().restricted_sql, refresh_start, &expected);
+        *refresh_job_id = session_current_tso(refresh).map_err(|error| {
+            annotate(
+                &error,
+                "refresh materialized view: failed to allocate refresh job id",
+            )
+        })?;
         let job_id = *refresh_job_id;
         let mut hist = self.open_refresh_system_session()?;
         self.observe_mv_refresh_step("INSERT_HIST_RUNNING", || {
-            insert_refresh_hist_running(&mut hist, job_id, mview_id, schema, &name, method, &hist_time(refresh_start))
+            insert_refresh_hist_running(
+                &mut hist,
+                job_id,
+                mview_id,
+                schema,
+                &name,
+                method,
+                &hist_time(refresh_start),
+            )
         })?;
         *hist_inserted = true;
         let monitor = self
@@ -1931,7 +2366,13 @@ pub trait MviewRefreshExec: MvSession {
                 // Go `finalizeFailure`.
                 let (failed_reason, error) = controller.normalize_task_failure(error);
                 let reason = failed_reason.unwrap_or_else(|| driver_message(&error));
-                report_mv_refresh_failed(&mut hist, mview.alert_refresh_failed, mview_id, schema, &name);
+                report_mv_refresh_failed(
+                    &mut hist,
+                    mview.alert_refresh_failed,
+                    mview_id,
+                    schema,
+                    &name,
+                );
                 if let Err(hist_error) = self.observe_mv_refresh_step("FINALIZE_HIST", || {
                     finalize_refresh_hist_with_retry(
                         &mut hist,
@@ -1986,7 +2427,9 @@ pub trait MviewRefreshExec: MvSession {
         self.set_statement_message(format!("Rows inserted: {inserted}  Updated: 0  Deleted: 0"));
         // Go `observeMVRefreshScheduleDuration`.
         observe_mv_refresh_schedule_duration(schedule_duration);
-        Ok(StmtOutput::Affected(u64::try_from(inserted).unwrap_or_default()))
+        Ok(StmtOutput::Affected(
+            u64::try_from(inserted).unwrap_or_default(),
+        ))
     }
 
     /// Go master `executeRefreshMaterializedViewCompleteOutOfPlace`: the
@@ -2012,13 +2455,15 @@ pub trait MviewRefreshExec: MvSession {
         // Go `domain.GetDomain(e.Ctx()).InfoSchema()`: the domain's latest.
         let mut build = self.open_refresh_system_session()?;
         if self.mv_refresh_observer().is_some() {
-            build.vars_mut().set_enable_redact_log(self.vars().enable_redact_log().to_owned());
+            build
+                .vars_mut()
+                .set_enable_redact_log(self.vars().enable_redact_log().to_owned());
         }
         // Go: the build session runs under the task's cancelable context.
         let _build_watch = controller.watch_guard(&build);
-        let ddl = self
-            .ddl_service()
-            .ok_or_else(|| DriverError::unsupported("the session has no DDL to refresh out of place with"))?;
+        let ddl = self.ddl_service().ok_or_else(|| {
+            DriverError::unsupported("the session has no DDL to refresh out of place with")
+        })?;
         let target = capture_refresh_execution_session_vars(self);
         let is_internal_sql = self.vars().restricted_sql;
         let resource_group = self.active_resource_group().to_owned();
@@ -2030,11 +2475,21 @@ pub trait MviewRefreshExec: MvSession {
         );
         let mut shadow_needs_cleanup = false;
         // Go master: the build session runs in materialized view maintenance.
-        let original_maintenance = std::mem::replace(&mut build.vars_mut().in_mview_maintenance, true);
+        let original_maintenance =
+            std::mem::replace(&mut build.vars_mut().in_mview_maintenance, true);
         // Go: a panic unwinding the build still drops the shadow (the deferred
         // cleanup), and the refresh reports it (`util.GetRecoverError`).
         let outcome = recover_refresh_panic(|| {
-            init_refresh_session(&mut build, &target, is_internal_sql, mview, schema, &resource_group, true, &mut restore)?;
+            init_refresh_session(
+                &mut build,
+                &target,
+                is_internal_sql,
+                mview,
+                schema,
+                &resource_group,
+                true,
+                &mut restore,
+            )?;
             // Go `buildMVRefreshOutOfPlaceShadowTableInfo`.
             let mut shadow = tidb_ddl_build::table_info_build::build_table_info_with_like(
                 schema,
@@ -2044,13 +2499,20 @@ pub trait MviewRefreshExec: MvSession {
                 false,
             )
             .map_err(|error| DriverError::Mysql(error.to_mysql_error()))?;
-            shadow.materialized_view_shadow = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewShadowInfo {
-                source_mview_id: info.id,
-                ..Default::default()
-            }));
+            shadow.materialized_view_shadow = Some(tidb_model::GoShared::new(
+                tidb_model::table::MaterializedViewShadowInfo {
+                    source_mview_id: info.id,
+                    ..Default::default()
+                },
+            ));
             self.observe_mv_refresh_step("OUT_OF_PLACE_CREATE_SHADOW", || {
                 controller.err()?;
-                ddl.create_materialized_view_shadow_table(info.db_id, schema, shadow, &refresh.ddl_statement_context())
+                ddl.create_materialized_view_shadow_table(
+                    info.db_id,
+                    schema,
+                    shadow,
+                    &refresh.ddl_statement_context(),
+                )
             })?;
             shadow_needs_cleanup = true;
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterCreateShadow", &mut ());
@@ -2076,11 +2538,20 @@ pub trait MviewRefreshExec: MvSession {
                     tidb_log::Field::new("caseSensitiveEqual", tidb_log::Value::Bool(import_into)),
                     tidb_log::Field::new(
                         "caseInsensitiveEqual",
-                        tidb_log::Value::Bool(store_name.eq_ignore_ascii_case(MV_REFRESH_IMPORT_INTO_STORE_NAME)),
+                        tidb_log::Value::Bool(
+                            store_name.eq_ignore_ascii_case(MV_REFRESH_IMPORT_INTO_STORE_NAME),
+                        ),
                     ),
                     tidb_log::Field::new(
                         "method",
-                        tidb_log::Value::Str(if import_into { "import-into" } else { "insert-into" }.to_owned()),
+                        tidb_log::Value::Str(
+                            if import_into {
+                                "import-into"
+                            } else {
+                                "insert-into"
+                            }
+                            .to_owned(),
+                        ),
                     ),
                 ],
             );
@@ -2091,8 +2562,10 @@ pub trait MviewRefreshExec: MvSession {
                     .ok()
                     .and_then(|value| value.parse::<i64>().ok())
                     .unwrap_or(tidb_vardef::defaults::DEF_TIDB_MVIEW_MAINTAIN_IMPORT_THREADS);
-                let disk_quota =
-                    self.vars().get_system(tidb_vardef::tidb_vars::TIDB_MVIEW_MAINTAIN_IMPORT_DISK_QUOTA).unwrap_or_default();
+                let disk_quota = self
+                    .vars()
+                    .get_system(tidb_vardef::tidb_vars::TIDB_MVIEW_MAINTAIN_IMPORT_DISK_QUOTA)
+                    .unwrap_or_default();
                 (threads, disk_quota)
             } else {
                 (0, String::new())
@@ -2105,7 +2578,9 @@ pub trait MviewRefreshExec: MvSession {
                 threads,
                 &disk_quota,
             )?;
-            self.observe_mv_refresh_step("OUT_OF_PLACE_LOAD_SHADOW", || sys_sql(&mut build, &build_sql, &[]))?;
+            self.observe_mv_refresh_step("OUT_OF_PLACE_LOAD_SHADOW", || {
+                sys_sql(&mut build, &build_sql, &[])
+            })?;
             // Go `buildSessVars.StmtCtx.AffectedRows()` of the load.
             let inserted = i64::try_from(build.affected_rows()).unwrap_or(i64::MAX);
             self.emit_mv_refresh_step_plan_rows("OUT_OF_PLACE_LOAD_SHADOW", &mut build);
@@ -2120,7 +2595,9 @@ pub trait MviewRefreshExec: MvSession {
             .and_then(datum_u64)
             .ok_or_else(|| plain("refresh materialized view complete OUT OF PLACE: cannot fetch build read tso"))?;
             if build_read_tso == 0 {
-                return Err(plain("refresh materialized view complete OUT OF PLACE: invalid build read tso"));
+                return Err(plain(
+                    "refresh materialized view complete OUT OF PLACE: invalid build read tso",
+                ));
             }
             if let Some(value) = tidb_failpoint::eval(
                 "github.com/pingcap/tidb/pkg/executor/mockRefreshMaterializedViewOutOfPlaceBuildErrorAfterLoadShadow",
@@ -2142,13 +2619,18 @@ pub trait MviewRefreshExec: MvSession {
                 .map(|(_, table)| table.read().id)
                 .ok_or_else(|| plain("refresh materialized view complete OUT OF PLACE: cannot resolve shadow table id"))?;
             if shadow_table_id == 0 {
-                return Err(plain("refresh materialized view complete OUT OF PLACE: invalid shadow table id"));
+                return Err(plain(
+                    "refresh materialized view complete OUT OF PLACE: invalid shadow table id",
+                ));
             }
             // Go: an internal refresh re-derives the schedule
             // (`deriveRuntimeMaterializedScheduleNextUnixSeconds`); a manual
             // one keeps it.
             let (next_refresh_unix_seconds, should_update_next_refresh_unix_seconds) =
-                derive_runtime_materialized_schedule_next_unix_seconds(mview, self.vars().restricted_sql)?;
+                derive_runtime_materialized_schedule_next_unix_seconds(
+                    mview,
+                    self.vars().restricted_sql,
+                )?;
             // The DDL executor fills the output log's IDs (Go
             // `RefreshMaterializedViewCompleteOutOfPlaceCutover`, submit).
             let args = tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
@@ -2183,7 +2665,10 @@ pub trait MviewRefreshExec: MvSession {
             Err(error) if shadow_needs_cleanup => {
                 let query = tidb_sqlescape::escape_sql_text(
                     "DROP TABLE IF EXISTS %n.%n",
-                    &[SqlArg::String(schema.as_bytes()), SqlArg::String(shadow_name.as_bytes())],
+                    &[
+                        SqlArg::String(schema.as_bytes()),
+                        SqlArg::String(shadow_name.as_bytes()),
+                    ],
                 )
                 .unwrap_or_default();
                 let context = build.ddl_statement_context().with_ddl_query(query);
@@ -2201,7 +2686,10 @@ pub trait MviewRefreshExec: MvSession {
                         );
                         Err(annotate(
                             &error,
-                            &format!("cleanup shadow table {schema}.{shadow_name} failed: {}", driver_message(&drop_error)),
+                            &format!(
+                                "cleanup shadow table {schema}.{shadow_name} failed: {}",
+                                driver_message(&drop_error)
+                            ),
                         ))
                     }
                 }
@@ -2226,7 +2714,10 @@ pub trait MviewRefreshExec: MvSession {
             mview_id,
             snapshot: Box::new(self.computation_snapshot_info_schema(read_tso)?),
         };
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/mvRefreshResolveInputSnapshot", &mut input);
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/executor/mvRefreshResolveInputSnapshot",
+            &mut input,
+        );
         resolve_refresh_sources(input.snapshot.as_ref(), mview_id)
     }
 
@@ -2239,8 +2730,12 @@ pub trait MviewRefreshExec: MvSession {
         to_ts: u64,
     ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, DriverError> {
         self.validate_snapshot_gc(to_ts)?;
-        self.snapshot_info_schema(to_ts)
-            .map_err(|error| annotate(&error, "refresh materialized view: cannot load computation snapshot schema"))
+        self.snapshot_info_schema(to_ts).map_err(|error| {
+            annotate(
+                &error,
+                "refresh materialized view: cannot load computation snapshot schema",
+            )
+        })
     }
 
     /// The schema at a refresh computation's read TSO (Go `snapshotIS`).
@@ -2248,8 +2743,12 @@ pub trait MviewRefreshExec: MvSession {
         &self,
         read_tso: u64,
     ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, DriverError> {
-        self.snapshot_info_schema(read_tso)
-            .map_err(|error| annotate(&error, "refresh materialized view: cannot load computation snapshot schema"))
+        self.snapshot_info_schema(read_tso).map_err(|error| {
+            annotate(
+                &error,
+                "refresh materialized view: cannot load computation snapshot schema",
+            )
+        })
     }
 
     /// The statement context of the refresh session's internal
@@ -2259,7 +2758,8 @@ pub trait MviewRefreshExec: MvSession {
     /// predicates (`varchar_col != 0`) neither errors nor warns.
     fn refresh_implement_statement_context(&self) -> tidb_sessionctx::StmtContext {
         use crate::stmt_ctx_build::ResetContextOfStmt as _;
-        self.statement_context_ignoring(true, false).with_truncate_level(tidb_exprctx::ErrorLevel::Ignore)
+        self.statement_context_ignoring(true, false)
+            .with_truncate_level(tidb_exprctx::ErrorLevel::Ignore)
     }
 
     /// Go master `MViewCompleteDeltaApplyExec` for the refresh session's
@@ -2274,7 +2774,9 @@ pub trait MviewRefreshExec: MvSession {
         // statement's for-update TS before its source is read, kept on the
         // plan (`RefreshReadTSO`, `RefreshSources`) for the refresh.
         let read_tso = match ctx.txn_store() {
-            Some(store) => store.stmt_for_update_ts().map_err(|error| plain(error.to_string()))?,
+            Some(store) => store
+                .stmt_for_update_ts()
+                .map_err(|error| plain(error.to_string()))?,
             None => u64::try_from(self.current_for_update_ts().value()).unwrap_or_default(),
         };
         let sources = self.resolve_mv_complete_refresh_sources(apply.diff.mv_table_id, read_tso)?;
@@ -2301,7 +2803,9 @@ pub trait MviewRefreshExec: MvSession {
         // -- the one its reads then use. `validateMVFastRefreshInput` reads at
         // it and the retained log window ends at it.
         let read_tso = match ctx.txn_store() {
-            Some(store) => store.stmt_for_update_ts().map_err(|error| plain(error.to_string()))?,
+            Some(store) => store
+                .stmt_for_update_ts()
+                .map_err(|error| plain(error.to_string()))?,
             None => u64::try_from(self.current_for_update_ts().value()).unwrap_or_default(),
         };
         // Go `validateMVFastRefreshInput`.
@@ -2310,17 +2814,32 @@ pub trait MviewRefreshExec: MvSession {
             plan_mlog_table_id: build.mlog_table_id,
             snapshot: Box::new(self.computation_snapshot_info_schema(read_tso)?),
         };
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/mvRefreshValidateInputSnapshot", &mut input);
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/executor/mvRefreshValidateInputSnapshot",
+            &mut input,
+        );
         let sources = resolve_refresh_sources(input.snapshot.as_ref(), build.mv_table_id)?;
-        check_mv_refresh_log_baseline(input.snapshot.as_ref(), build.mv_table_id, &sources, &merge.registered_mlog_ids)?;
-        if !sources.iter().any(|source| source.table_id == build.base_table_id && source.mlog_id == input.plan_mlog_table_id) {
+        check_mv_refresh_log_baseline(
+            input.snapshot.as_ref(),
+            build.mv_table_id,
+            &sources,
+            &merge.registered_mlog_ids,
+        )?;
+        if !sources.iter().any(|source| {
+            source.table_id == build.base_table_id && source.mlog_id == input.plan_mlog_table_id
+        }) {
             return Err(plain(
                 "refresh materialized view: planned source/log binding differs from the computation snapshot; retry refresh",
             ));
         }
         let snapshot_reader = self.mview_snapshot_reader_context(&ctx);
         let stats = self.with_staged_catalog(|catalog| {
-            crate::driver::mview_delta_merge::run_mview_delta_merge(merge, catalog, &ctx, &snapshot_reader)
+            crate::driver::mview_delta_merge::run_mview_delta_merge(
+                merge,
+                catalog,
+                &ctx,
+                &snapshot_reader,
+            )
         })?;
         self.set_statement_message(stats.stmt_message());
         Ok(StmtOutput::Affected(stats.affected_rows()))
@@ -2345,7 +2864,9 @@ pub trait MviewRefreshExec: MvSession {
     fn fast_refresh_mlog_scan_rows(&self) -> Option<i64> {
         let (plan, runtime) = {
             let info = self.process_plan_info();
-            let cell = info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cell = info
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             (cell.plan.clone()?, cell.runtime_stats_coll.clone()?)
         };
         let physical = plan.get::<tidb_planner_core_operator_physicalop::PhysicalPlan>()?;
@@ -2360,8 +2881,12 @@ pub trait MviewRefreshExec: MvSession {
         if scan_ids.len() != 1 {
             return None;
         }
-        let source = runtime.get::<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>()?;
-        source.cop_runtime_info(scan_ids[0]).map(|info| info.act_rows)
+        let source = runtime
+            .get::<std::sync::Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>(
+            )?;
+        source
+            .cop_runtime_info(scan_ids[0])
+            .map(|info| info.act_rows)
     }
 }
 

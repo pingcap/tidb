@@ -31,12 +31,20 @@ pub struct Error {
 impl Error {
     /// A non-retryable error.
     pub fn other(message: impl Into<String>) -> Self {
-        Self { message: message.into(), retryable: false, cause: None }
+        Self {
+            message: message.into(),
+            retryable: false,
+            cause: None,
+        }
     }
 
     /// A non-retryable error raised from `cause`, with its text.
     pub fn from_cause(cause: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self { message: cause.to_string(), retryable: false, cause: Some(std::sync::Arc::new(cause)) }
+        Self {
+            message: cause.to_string(),
+            retryable: false,
+            cause: Some(std::sync::Arc::new(cause)),
+        }
     }
 }
 
@@ -54,7 +62,9 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.cause.as_deref().map(|cause| cause as &(dyn std::error::Error + 'static))
+        self.cause
+            .as_deref()
+            .map(|cause| cause as &(dyn std::error::Error + 'static))
     }
 }
 
@@ -199,7 +209,13 @@ pub trait Backend: Send + Sync {
     /// Go `CloseEngine`.
     fn close_engine(&self, ctx: &Context, config: &EngineConfig, engine_uuid: Uuid) -> Result<()>;
     /// Go `ImportEngine`.
-    fn import_engine(&self, ctx: &Context, engine_uuid: Uuid, region_split_size: i64, region_split_keys: i64) -> Result<()>;
+    fn import_engine(
+        &self,
+        ctx: &Context,
+        engine_uuid: Uuid,
+        region_split_size: i64,
+        region_split_keys: i64,
+    ) -> Result<()>;
     /// Go `CleanupEngine`.
     fn cleanup_engine(&self, ctx: &Context, engine_uuid: Uuid) -> Result<()>;
     /// Go `FlushEngine`.
@@ -207,7 +223,12 @@ pub trait Backend: Send + Sync {
     /// Go `FlushAllEngines`.
     fn flush_all_engines(&self, ctx: &Context) -> Result<()>;
     /// Go `LocalWriter`.
-    fn local_writer(&self, ctx: &Context, cfg: &LocalWriterConfig, engine_uuid: Uuid) -> Result<Box<dyn EngineWriter>>;
+    fn local_writer(
+        &self,
+        ctx: &Context,
+        cfg: &LocalWriterConfig,
+        engine_uuid: Uuid,
+    ) -> Result<Box<dyn EngineWriter>>;
 }
 
 /// Go `EngineManager`.
@@ -244,26 +265,54 @@ impl<'a> EngineManager<'a> {
     }
 
     /// Go `EngineManager.OpenEngine`.
-    pub fn open_engine(&self, ctx: &Context, config: &EngineConfig, table_name: &str, engine_id: i32) -> Result<OpenedEngine<'a>> {
+    pub fn open_engine(
+        &self,
+        ctx: &Context,
+        config: &EngineConfig,
+        table_name: &str,
+        engine_id: i32,
+    ) -> Result<OpenedEngine<'a>> {
         let (_, engine_uuid) = make_uuid(table_name, i64::from(engine_id));
         self.backend.open_engine(ctx, config, engine_uuid)?;
         Ok(OpenedEngine {
-            engine: EngineBase { backend: self.backend, uuid: engine_uuid, id: engine_id },
+            engine: EngineBase {
+                backend: self.backend,
+                uuid: engine_uuid,
+                id: engine_id,
+            },
             table_name: table_name.to_owned(),
             config: config.clone(),
         })
     }
 
     /// Go `UnsafeCloseEngine`.
-    pub fn unsafe_close_engine(&self, ctx: &Context, cfg: &EngineConfig, table_name: &str, engine_id: i32) -> Result<ClosedEngine<'a>> {
+    pub fn unsafe_close_engine(
+        &self,
+        ctx: &Context,
+        cfg: &EngineConfig,
+        table_name: &str,
+        engine_id: i32,
+    ) -> Result<ClosedEngine<'a>> {
         let (_, engine_uuid) = make_uuid(table_name, i64::from(engine_id));
         self.unsafe_close_engine_with_uuid(ctx, cfg, engine_uuid, engine_id)
     }
 
     /// Go `UnsafeCloseEngineWithUUID`.
-    pub fn unsafe_close_engine_with_uuid(&self, ctx: &Context, cfg: &EngineConfig, engine_uuid: Uuid, id: i32) -> Result<ClosedEngine<'a>> {
+    pub fn unsafe_close_engine_with_uuid(
+        &self,
+        ctx: &Context,
+        cfg: &EngineConfig,
+        engine_uuid: Uuid,
+        id: i32,
+    ) -> Result<ClosedEngine<'a>> {
         self.backend.close_engine(ctx, cfg, engine_uuid)?;
-        Ok(ClosedEngine { engine: EngineBase { backend: self.backend, uuid: engine_uuid, id } })
+        Ok(ClosedEngine {
+            engine: EngineBase {
+                backend: self.backend,
+                uuid: engine_uuid,
+                id,
+            },
+        })
     }
 }
 
@@ -282,7 +331,11 @@ impl<'a> OpenedEngine<'a> {
     }
 
     /// Go `OpenedEngine.LocalWriter`.
-    pub fn local_writer(&self, ctx: &Context, cfg: &LocalWriterConfig) -> Result<Box<dyn EngineWriter>> {
+    pub fn local_writer(
+        &self,
+        ctx: &Context,
+        cfg: &LocalWriterConfig,
+    ) -> Result<Box<dyn EngineWriter>> {
         self.engine.backend.local_writer(ctx, cfg, self.engine.uuid)
     }
 
@@ -308,10 +361,20 @@ impl<'a> OpenedEngine<'a> {
 impl ClosedEngine<'_> {
     /// Go `ClosedEngine.Import`: retries a retryable failure up to three
     /// times.
-    pub fn import(&self, ctx: &Context, region_split_size: i64, region_split_keys: i64) -> Result<()> {
+    pub fn import(
+        &self,
+        ctx: &Context,
+        region_split_size: i64,
+        region_split_keys: i64,
+    ) -> Result<()> {
         let mut last = None;
         for _ in 0..IMPORT_MAX_RETRY_TIMES {
-            match self.engine.backend.import_engine(ctx, self.engine.uuid, region_split_size, region_split_keys) {
+            match self.engine.backend.import_engine(
+                ctx,
+                self.engine.uuid,
+                region_split_size,
+                region_split_keys,
+            ) {
                 Ok(()) => return Ok(()),
                 Err(e) if !e.retryable => return Err(e),
                 Err(e) => {
@@ -356,6 +419,9 @@ mod tests {
         let (tag, id) = make_uuid("`db`.`table`", -1);
         assert_eq!(tag, "`db`.`table`:-1");
         assert_eq!(id.to_string(), "7e3f3a3c-67ce-506d-af34-417ec138fbcb");
-        assert_eq!(make_uuid("`test`.`t`", 0).1.to_string(), "c32475d3-88af-5442-b950-a0e82e40d337");
+        assert_eq!(
+            make_uuid("`test`.`t`", 0).1.to_string(),
+            "c32475d3-88af-5442-b950-a0e82e40d337"
+        );
     }
 }

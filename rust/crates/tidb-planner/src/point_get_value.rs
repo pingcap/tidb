@@ -202,11 +202,7 @@ pub fn name_value_pair_value(
 /// every `IN` list element. Any conversion error declines, and so does a
 /// value that does not survive the round trip; diagnostics are reported as
 /// in [`name_value_pair_value`].
-pub fn get_point_get_value(
-    ctx: &dyn Columns,
-    column: &FieldType,
-    value: &Datum,
-) -> Option<Datum> {
+pub fn get_point_get_value(ctx: &dyn Columns, column: &FieldType, value: &Datum) -> Option<Datum> {
     if value.is_null() || !check_can_convert_in_point_get(column, value) {
         return None;
     }

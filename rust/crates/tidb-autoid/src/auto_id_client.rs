@@ -17,9 +17,9 @@
 use crate::cluster_auto_id::{
     AutoIdServiceAllocRequest, AutoIdServiceRebaseRequest, AutoIdServiceRpc, AutoIdServiceRpcError,
 };
+use crate::AutoIdCall;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
-use crate::AutoIdCall;
 use tidb_pd_client::{secure_endpoint, ClusterSecurity, EtcdClient};
 use tikv_client::proto::autoid::{self, auto_id_alloc_client::AutoIdAllocClient};
 use tonic::transport::Channel;
@@ -289,11 +289,7 @@ impl AutoIdServiceRpc for AutoIdClient {
             .recv()
             .map_err(|_| Error::Other("AutoID client closed".into()))?
     }
-    fn rebase(
-        &self,
-        call: &AutoIdCall,
-        request: AutoIdServiceRebaseRequest,
-    ) -> Result<(), Error> {
+    fn rebase(&self, call: &AutoIdCall, request: AutoIdServiceRebaseRequest) -> Result<(), Error> {
         let (reply, receive) = mpsc::channel();
         self.sender
             .as_ref()

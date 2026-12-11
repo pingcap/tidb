@@ -17,14 +17,14 @@
 //! `EncodeSessionStates` / `DecodeSessionStates` hold, and the session token
 //! `SHOW SESSION_STATES` signs (`tidb_sessionstates::create_session_token`).
 
-use tidb_executor::compiler::PrepareExec;
 use crate::Session;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_driver_error::DriverError;
-use tidb_terror::MysqlError;
+use tidb_executor::compiler::PrepareExec;
 use tidb_sessionstates::{PreparedStmtInfo, SessionStates};
+use tidb_terror::MysqlError;
 
 /// A snapshot supplied by the connection owner before exporting session state.
 #[derive(Default)]
@@ -252,16 +252,21 @@ impl Session {
         // A session with no user has no token. A failure to sign is only
         // logged: a deployment may want session states (traffic replay)
         // without the signing certificate a migration needs.
-        let token = self.authenticated_identity().and_then(|(auth_username, auth_hostname)| {
-            tidb_sessionstates::create_session_token(auth_username, auth_hostname)
-                .map_err(|error| {
-                    tidb_log::warn(
-                        "create session token failed",
-                        &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
-                    );
-                })
-                .ok()
-        });
+        let token = self
+            .authenticated_identity()
+            .and_then(|(auth_username, auth_hostname)| {
+                tidb_sessionstates::create_session_token(auth_username, auth_hostname)
+                    .map_err(|error| {
+                        tidb_log::warn(
+                            "create session token failed",
+                            &[tidb_log::Field::new(
+                                "error",
+                                tidb_log::Value::Str(error.to_string()),
+                            )],
+                        );
+                    })
+                    .ok()
+            });
         let token = match token {
             Some(token) => Datum::Json(
                 tidb_datatype::BinaryJSON::parse(&tidb_stringutil::go_json_marshal(&token))
@@ -381,7 +386,10 @@ impl Session {
         }
         // SetSystemVar restores SnapshotTS without loading the corresponding
         // schema.
-        if states.system_vars.contains_key(tidb_vardef::tidb_vars::TIDB_SNAPSHOT) {
+        if states
+            .system_vars
+            .contains_key(tidb_vardef::tidb_vars::TIDB_SNAPSHOT)
+        {
             let ts = self.vars.snapshot_ts();
             self.load_snapshot_schema_after_set(ts, false)?;
         }

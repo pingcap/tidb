@@ -86,7 +86,9 @@ static GLOBAL_SYNCER: std::sync::RwLock<Option<Arc<Syncer>>> = std::sync::RwLock
 /// Installs (or, with `None`, clears) the process's global server-info
 /// syncer (Go `GlobalInfoSyncerInit` / `setGlobalInfoSyncer`).
 pub fn set_global_syncer(syncer: Option<Arc<Syncer>>) {
-    *GLOBAL_SYNCER.write().unwrap_or_else(std::sync::PoisonError::into_inner) = syncer;
+    *GLOBAL_SYNCER
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = syncer;
 }
 
 /// Every server's info through the process's global syncer, the seam Go's
@@ -196,7 +198,12 @@ pub trait EtcdOps: Send + Sync {
     /// `clientv3.WithRange(to), clientv3.WithLimit(limit)`: the pairs in key
     /// order and the response's `More`. A client without range reads (test
     /// doubles) refuses.
-    fn scan(&self, from: &[u8], to: &[u8], limit: usize) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool), String> {
+    fn scan(
+        &self,
+        from: &[u8],
+        to: &[u8],
+        limit: usize,
+    ) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool), String> {
         let _ = (from, to, limit);
         Err("this etcd client has no range reads".to_owned())
     }
@@ -293,7 +300,11 @@ impl Syncer {
     }
 
     /// Go `NewCrossKSSyncer`: a virtual server participating in target schema changes.
-    pub fn new_cross_ks_syncer(mut info: ServerInfo, etcd: Option<Arc<dyn EtcdOps>>, target_ks: &str) -> Self {
+    pub fn new_cross_ks_syncer(
+        mut info: ServerInfo,
+        etcd: Option<Arc<dyn EtcdOps>>,
+        target_ks: &str,
+    ) -> Self {
         info.static_info.assumed_keyspace = target_ks.to_owned();
         Self::new(info, etcd)
     }
@@ -487,13 +498,16 @@ impl Syncer {
     /// Without a client the map is this node alone, which is Go's
     /// single-node answer.
     pub fn get_all_server_info(&self) -> Result<HashMap<String, ServerInfo>, String> {
-        if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo") {
+        if let Some(value) = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+        ) {
             let res: HashMap<String, serde_json::Value> =
                 serde_json::from_str(&value.string()).map_err(|error| error.to_string())?;
             let mut all = HashMap::with_capacity(res.len());
             for (key, value) in res {
                 let mut info = ServerInfo::default();
-                info.unmarshal(value.to_string().as_bytes()).map_err(|error| error.to_string())?;
+                info.unmarshal(value.to_string().as_bytes())
+                    .map_err(|error| error.to_string())?;
                 all.insert(key, info);
             }
             return Ok(all);
@@ -557,7 +571,9 @@ impl Syncer {
     /// Go `Syncer.RevokeSession`: stop renewal and revoke the server-info lease.
     /// Call after stopping the server-info loop, which can otherwise restart it.
     pub fn revoke_session(&self) {
-        let Some(etcd) = self.etcd.as_ref() else { return; };
+        let Some(etcd) = self.etcd.as_ref() else {
+            return;
+        };
         if let Some(lease) = self.session_lease() {
             let _ = etcd.lease_revoke(lease);
         }
@@ -713,7 +729,8 @@ impl Syncer {
 #[must_use]
 pub fn new_node_id() -> String {
     #[cfg(target_os = "macos")]
-    let fill = |bytes: &mut [u8]| security_framework::random::SecRandom::default().copy_bytes(bytes);
+    let fill =
+        |bytes: &mut [u8]| security_framework::random::SecRandom::default().copy_bytes(bytes);
     #[cfg(not(target_os = "macos"))]
     let fill = getrandom::fill;
 
@@ -725,7 +742,9 @@ fn node_id_with_random<E: std::fmt::Debug>(
 ) -> String {
     let mut bytes = [0; 16];
     fill(&mut bytes).expect("unable to generate a random server ID");
-    uuid::Builder::from_random_bytes(bytes).into_uuid().to_string()
+    uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .to_string()
 }
 
 pub use tidb_stringutil::build_string_from_labels;
@@ -773,7 +792,9 @@ pub fn server_info_from_config(
             labels: config.labels.clone(),
         },
     };
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/serverinfo/mockServerInfo").is_some_and(|value| value.bool()) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/domain/serverinfo/mockServerInfo")
+        .is_some_and(|value| value.bool())
+    {
         info.static_info.start_timestamp = 1_282_967_700;
         info.dynamic_info.labels = [("foo".to_owned(), "bar".to_owned())].into_iter().collect();
     }
@@ -892,8 +913,13 @@ impl SyncerRunner {
                         let _ = keepalive_syncer.restart();
                     }
                 }
-            }).map_err(|error|error.to_string())?;
-        Ok(Self { syncer, stop, threads: vec![thread] })
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            syncer,
+            stop,
+            threads: vec![thread],
+        })
     }
 
     /// Installs Go's thirty-second ReportMinStartTS leg after session owners exist.
@@ -1174,7 +1200,11 @@ mod tests {
         assert_eq!(all["uuid-1"].static_info.ip, "10.0.0.1");
 
         assert_eq!(
-            syncer.get_server_info_by_id("uuid-1").unwrap().static_info.port,
+            syncer
+                .get_server_info_by_id("uuid-1")
+                .unwrap()
+                .static_info
+                .port,
             4000
         );
         assert_eq!(
@@ -1528,23 +1558,28 @@ mod tests {
     /// `crossks.TestManager`'s "close removes virtual server info" assertion.
     #[test]
     fn test_cross_ks_remove_and_revoke() {
-        let etcd=Arc::new(FakeEtcd::default());
-        let syncer=Arc::new(Syncer::new_cross_ks_syncer(info_at("virtual", "10.0.0.1",4000),Some(etcd.clone()),"target"));
+        let etcd = Arc::new(FakeEtcd::default());
+        let syncer = Arc::new(Syncer::new_cross_ks_syncer(
+            info_at("virtual", "10.0.0.1", 4000),
+            Some(etcd.clone()),
+            "target",
+        ));
         syncer.new_session_and_store_server_info().unwrap();
-        let lease=syncer.session_lease().unwrap();
+        let lease = syncer.session_lease().unwrap();
         assert!(etcd.value("/tidb/server/info/virtual").is_some());
         syncer.remove_server_info();
         assert!(etcd.value("/tidb/server/info/virtual").is_none());
         assert!(etcd.revoked.lock().unwrap().is_empty());
         syncer.revoke_session();
-        assert_eq!(*etcd.revoked.lock().unwrap(),vec![lease]);
+        assert_eq!(*etcd.revoked.lock().unwrap(), vec![lease]);
         syncer.restart().unwrap();
-        let current=syncer.session_lease().unwrap();
-        let runner=SyncerRunner::start_cross_ks(syncer.clone(),SyncIntervals::default()).unwrap();
+        let current = syncer.session_lease().unwrap();
+        let runner =
+            SyncerRunner::start_cross_ks(syncer.clone(), SyncIntervals::default()).unwrap();
         assert!(syncer.topology_session_lease().is_none());
         drop(runner);
         assert!(etcd.value("/tidb/server/info/virtual").is_none());
-        assert_eq!(*etcd.revoked.lock().unwrap(),vec![lease,current]);
+        assert_eq!(*etcd.revoked.lock().unwrap(), vec![lease, current]);
     }
 
     /// Go's `etcdCli == nil` deployment: nothing is published, and the
@@ -1565,7 +1600,11 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert!(all.contains_key("uuid-1"));
         assert_eq!(
-            syncer.get_server_info_by_id("anything").unwrap().static_info.id,
+            syncer
+                .get_server_info_by_id("anything")
+                .unwrap()
+                .static_info
+                .id,
             "uuid-1",
             "with no client every id answers the local info"
         );
@@ -1574,11 +1613,17 @@ mod tests {
     /// start time and `foo=bar` labels.
     #[test]
     fn mock_server_info_fixes_the_start_time_and_labels() {
-        let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/domain/serverinfo/mockServerInfo", "return(true)");
+        let _guard = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/domain/serverinfo/mockServerInfo",
+            "return(true)",
+        );
         let config = tidb_config::config_tree::config::Config::default();
         let info = server_info_from_config("1", &config, "", None, 0);
         assert_eq!(info.static_info.start_timestamp, 1_282_967_700);
-        assert_eq!(info.dynamic_info.labels, HashMap::from([("foo".to_owned(), "bar".to_owned())]));
+        assert_eq!(
+            info.dynamic_info.labels,
+            HashMap::from([("foo".to_owned(), "bar".to_owned())])
+        );
         assert!(info.static_info.schema_read_only);
         // Go master 6cc48a0c639: the GC worker deletes retired affinity groups.
         assert!(info.static_info.gc_affinity_groups);
@@ -1603,7 +1648,10 @@ mod tests {
         decoded.unmarshal(&target.marshal().unwrap()).unwrap();
         assert_eq!(decoded.static_info.id, target.static_info.id);
         assert_eq!(decoded.static_info.keyspace, target.static_info.keyspace);
-        assert_eq!(decoded.static_info.assumed_keyspace, target.static_info.assumed_keyspace);
+        assert_eq!(
+            decoded.static_info.assumed_keyspace,
+            target.static_info.assumed_keyspace
+        );
         assert_eq!(decoded.static_info.json_server_id, 1);
     }
 
@@ -1616,7 +1664,11 @@ mod tests {
             let unprefixed = Arc::new(FakeEtcd::default());
             let mut info = ServerInfo::default();
             info.static_info.id = "minimum".into();
-            let client: Arc<dyn EtcdOps> = if keyspace_level { scoped.clone() } else { unprefixed.clone() };
+            let client: Arc<dyn EtcdOps> = if keyspace_level {
+                scoped.clone()
+            } else {
+                unprefixed.clone()
+            };
             let syncer = Syncer::new_with_status_endpoint_claim(info, Some(scoped.clone()), false)
                 .with_min_start_ts_etcd(Some(client));
             syncer.new_session_and_store_server_info().unwrap();
@@ -1631,5 +1683,4 @@ mod tests {
             assert!(unprefixed.value(key).is_none());
         }
     }
-
 }

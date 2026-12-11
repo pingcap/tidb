@@ -99,16 +99,26 @@ fn consumers_run_once_and_registration_wraps_the_same_collectors() {
     let (calls_copy, bound_copy) = (calls.clone(), bound.clone());
     owner.register_consumer(Box::new(move |metrics| {
         calls_copy.fetch_add(1, Ordering::SeqCst);
-        *bound_copy.lock().unwrap() =
-            Some(metrics.circuit_breaker_counters.with_label_values(&["same", "success"]));
+        *bound_copy.lock().unwrap() = Some(
+            metrics
+                .circuit_breaker_counters
+                .with_label_values(&["same", "success"]),
+        );
     }));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     bound.lock().unwrap().as_ref().unwrap().inc();
     let before = owner.snapshot();
     owner.init_and_register(labels("first"), &registry);
     owner.init_and_register(labels("ignored"), &registry);
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "registration rebinds nothing");
-    assert!(Arc::ptr_eq(&before, &owner.snapshot()), "collectors are never replaced");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "registration rebinds nothing"
+    );
+    assert!(
+        Arc::ptr_eq(&before, &owner.snapshot()),
+        "collectors are never replaced"
+    );
     let families = registry.gather();
     assert!(!families.is_empty());
     assert!(families.iter().all(|f| f.get_metric().iter().all(|m| m
@@ -121,7 +131,9 @@ fn consumers_run_once_and_registration_wraps_the_same_collectors() {
         .expect("circuit breaker counters registered");
     assert_eq!(breaker.get_metric()[0].get_counter().get_value(), 1.0);
     // The resource-group package registered under the same labels.
-    assert!(families.iter().any(|f| f.get_name().starts_with("resource_manager_client_")));
+    assert!(families
+        .iter()
+        .any(|f| f.get_name().starts_with("resource_manager_client_")));
 }
 
 /// Concurrent initialization registers once.
@@ -140,7 +152,19 @@ fn concurrent_initialization_registers_once() {
     let values: std::collections::HashSet<String> = registry
         .gather()
         .iter()
-        .flat_map(|f| f.get_metric().iter().map(|m| m.get_label().iter().find(|l| l.get_name() == "cluster").unwrap().get_value().to_owned()).collect::<Vec<_>>())
+        .flat_map(|f| {
+            f.get_metric()
+                .iter()
+                .map(|m| {
+                    m.get_label()
+                        .iter()
+                        .find(|l| l.get_name() == "cluster")
+                        .unwrap()
+                        .get_value()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        })
         .collect();
     assert_eq!(values.len(), 1);
 }
@@ -154,12 +178,27 @@ fn registration_without_labels_includes_the_ongoing_request_gauge() {
     let registry = Registry::new();
     owner.init_and_register(HashMap::new(), &registry);
     let metrics = owner.snapshot();
-    metrics.ongoing_request_count_gauge.with_label_values(&["stream"]).set(1.0);
-    metrics.estimate_tso_latency_gauge.with_label_values(&["stream"]).set(2.0);
+    metrics
+        .ongoing_request_count_gauge
+        .with_label_values(&["stream"])
+        .set(1.0);
+    metrics
+        .estimate_tso_latency_gauge
+        .with_label_values(&["stream"])
+        .set(2.0);
     let families = registry.gather();
-    for name in ["pd_client_request_ongoing_requests_count", "pd_client_request_estimate_tso_latency"] {
-        let family = families.iter().find(|f| f.get_name() == name).unwrap_or_else(|| panic!("{name}"));
-        assert!(family.get_metric()[0].get_label().iter().all(|l| l.get_name() != "cluster"));
+    for name in [
+        "pd_client_request_ongoing_requests_count",
+        "pd_client_request_estimate_tso_latency",
+    ] {
+        let family = families
+            .iter()
+            .find(|f| f.get_name() == name)
+            .unwrap_or_else(|| panic!("{name}"));
+        assert!(family.get_metric()[0]
+            .get_label()
+            .iter()
+            .all(|l| l.get_name() != "cluster"));
     }
     // The resource-group package has its own once guard now.
     resource.init_and_register(HashMap::new(), &registry);

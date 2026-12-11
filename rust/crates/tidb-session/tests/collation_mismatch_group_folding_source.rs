@@ -11,7 +11,9 @@ fn setup(session: &mut Session) {
     session
         .run("create table t (s varchar(8)) charset utf8mb4 collate utf8mb4_general_ci")
         .unwrap();
-    session.run("insert into t values ('Apple'), ('apple'), ('b')").unwrap();
+    session
+        .run("insert into t values ('Apple'), ('apple'), ('b')")
+        .unwrap();
 }
 
 #[test]
@@ -21,7 +23,10 @@ fn ci_grouping_and_collation_mix_refusal() {
 
     // GROUP BY on a CI column folds 'Apple' and 'apple' into one group.
     assert_eq!(
-        rows(&mut session, "select s, count(*) from t group by s order by s"),
+        rows(
+            &mut session,
+            "select s, count(*) from t group by s order by s"
+        ),
         "'Apple'|2;'b'|1"
     );
 

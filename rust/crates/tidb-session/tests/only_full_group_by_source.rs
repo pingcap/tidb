@@ -27,7 +27,9 @@ fn try_sql(session: &mut Session, sql: &str) -> String {
 
 fn setup(session: &mut Session) {
     session.run("create table t (a int, v int)").unwrap();
-    session.run("insert into t values (1, 10), (1, 20)").unwrap();
+    session
+        .run("insert into t values (1, 10), (1, 20)")
+        .unwrap();
 }
 
 #[test]
@@ -36,10 +38,7 @@ fn non_grouped_column_refused() {
     setup(&mut session);
 
     let error = try_sql(&mut session, "select a, v from t group by a");
-    assert!(
-        error.contains("not in GROUP BY clause"),
-        "{error}"
-    );
+    assert!(error.contains("not in GROUP BY clause"), "{error}");
 
     // The proper grouped form answers.
     assert_eq!(

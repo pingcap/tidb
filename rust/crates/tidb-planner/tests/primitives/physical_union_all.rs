@@ -17,10 +17,12 @@
 //! The Go anchor is `TestMppUnionAll` at
 //! `pkg/planner/core/casetest/mpp/mpp_test.go:446`.
 
-use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalUnionAll};
-use tidb_planner_core_operator_physicalop::{exhaust_physical_plans_4_logical_union_all, PhysicalPlan};
-use tidb_planner_property::{PhysicalProperty, SortItem, TaskType};
 use tidb_planner_core_base::PlanIdAllocator;
+use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalUnionAll};
+use tidb_planner_core_operator_physicalop::{
+    exhaust_physical_plans_4_logical_union_all, PhysicalPlan,
+};
+use tidb_planner_property::{PhysicalProperty, SortItem, TaskType};
 
 /// Go `ExhaustPhysicalPlans4LogicalUnionAll` under an MPP requirement: no
 /// candidate under a partition requirement, else one candidate, the MPP
@@ -43,23 +45,35 @@ fn mpp_requirement_is_the_mpp_union_over_mpp_children() {
         ..PhysicalProperty::default()
     };
     for (mpp_allowed, child_task_tp) in [(true, TaskType::Mpp), (false, TaskType::Root)] {
-        let plans = exhaust_physical_plans_4_logical_union_all(&union, &mpp, &allocator, 1.0, mpp_allowed);
+        let plans =
+            exhaust_physical_plans_4_logical_union_all(&union, &mpp, &allocator, 1.0, mpp_allowed);
         assert_eq!(plans.len(), 1);
         let PhysicalPlan::UnionAll(plan) = &plans[0] else {
             panic!("a wired PhysicalUnionAll, got {:?}", plans[0]);
         };
         assert_eq!(plan.mpp, mpp_allowed);
-        assert_eq!(plan.base.child_req_prop(0).expect("prop").task_tp, child_task_tp);
+        assert_eq!(
+            plan.base.child_req_prop(0).expect("prop").task_tp,
+            child_task_tp
+        );
     }
     for mpp_partition_tp in [
         tidb_planner_property::MppPartitionType::Hash,
         tidb_planner_property::MppPartitionType::Broadcast,
         tidb_planner_property::MppPartitionType::SinglePartition,
     ] {
-        let partitioned = PhysicalProperty { mpp_partition_tp, ..mpp.clone() };
-        assert!(
-            exhaust_physical_plans_4_logical_union_all(&union, &partitioned, &allocator, 1.0, true).is_empty()
-        );
+        let partitioned = PhysicalProperty {
+            mpp_partition_tp,
+            ..mpp.clone()
+        };
+        assert!(exhaust_physical_plans_4_logical_union_all(
+            &union,
+            &partitioned,
+            &allocator,
+            1.0,
+            true
+        )
+        .is_empty());
     }
 }
 

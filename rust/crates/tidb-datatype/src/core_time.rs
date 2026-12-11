@@ -712,7 +712,11 @@ pub const fn get_date_from_daynr(daynr: u64) -> (u64, u64, u64) {
         }
     }
     let month_day = MONTH_DAY_BY_ORDINAL[day_of_year as usize];
-    (year, (month_day >> 8) as u64, (month_day & 255) as u64 + leap_day)
+    (
+        year,
+        (month_day >> 8) as u64,
+        (month_day & 255) as u64 + leap_day,
+    )
 }
 
 fn normalize_day(year: &mut i64, month: &mut i64, day: &mut i64) {
@@ -836,8 +840,11 @@ fn time_diff_internal(
     microsecond: i32,
     sign: i32,
 ) -> TimeDifference {
-    let days = calc_daynr(i64::from(left.year()), i64::from(left.month()), i64::from(left.day()))
-        - i64::from(sign) * calc_daynr(i64::from(year), i64::from(month), i64::from(day));
+    let days = calc_daynr(
+        i64::from(left.year()),
+        i64::from(left.month()),
+        i64::from(left.day()),
+    ) - i64::from(sign) * calc_daynr(i64::from(year), i64::from(month), i64::from(day));
     let mut micros = (days * SECONDS_IN_24_HOURS
         + i64::from(left.hour()) * 3_600
         + i64::from(left.minute()) * 60
@@ -867,7 +874,8 @@ fn timestamp_diff(interval: TimestampInterval, start: CoreTime, end: CoreTime) -
     let end_clock = clock(end);
     let seconds =
         i64::from(end.date_diff(start)) * SECONDS_IN_24_HOURS + i64::from(end_clock - start_clock);
-    let micros = seconds * 1_000_000 + i64::from(end.microsecond()) - i64::from(start.microsecond());
+    let micros =
+        seconds * 1_000_000 + i64::from(end.microsecond()) - i64::from(start.microsecond());
     match interval {
         Year | Quarter | Month => {
             let months = |begin: CoreTime, finish: CoreTime, begin_clock, finish_clock| {

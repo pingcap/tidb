@@ -29,8 +29,8 @@ use tidb_ast::Visitable as _;
 use crate::plan_replayer::{
     build_config_toml, build_meta_txt, build_tiflash_replica_file, build_variables_records,
     dump_file, dump_global_bindings, dump_schemas, dump_stats, flat_toml, DumpArchiveWriter,
-    ExtractSchemaSource, ExtractViewParser, PlanReplayerError, PlanReplayerSessionVars,
-    PlanReplayerSessionContext, StatsDumpSource, TableNameExtractor, TableNamePair,
+    ExtractSchemaSource, ExtractViewParser, PlanReplayerError, PlanReplayerSessionContext,
+    PlanReplayerSessionVars, StatsDumpSource, TableNameExtractor, TableNamePair,
     TiFlashReplicaSource, VariablesDumpSource,
 };
 

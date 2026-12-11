@@ -40,14 +40,18 @@ pub(super) fn delete_affinity_groups_of_cancelled_job(txn: &mut JobTxn<'_>, job:
                     .map(|args| args.read().tables.get().handles())
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|table_args| table_args.and_then(|table_args| table_args.read().table_info.get()))
+                    .map(|table_args| {
+                        table_args.and_then(|table_args| table_args.read().table_info.get())
+                    })
                     .collect::<Vec<_>>();
                 delete_affinity_groups_of_tables_not_created(txn, job, &tables)
             }
             Err(error) => Err(error.to_string()),
         },
         ActionType::ACTION_ALTER_TABLE_AFFINITY => delete_alter_table_affinity_new_groups(txn, job),
-        ActionType::ACTION_TRUNCATE_TABLE => delete_truncate_table_replacement_affinity_groups(txn, job),
+        ActionType::ACTION_TRUNCATE_TABLE => {
+            delete_truncate_table_replacement_affinity_groups(txn, job)
+        }
         ActionType::ACTION_TRUNCATE_TABLE_PARTITION => {
             delete_truncate_partition_replacement_affinity_groups(txn, job)
         }
@@ -67,7 +71,10 @@ pub(super) fn delete_affinity_groups_of_cancelled_job(txn: &mut JobTxn<'_>, job:
 
 /// Go `getTableOfCancelledJob`: the job's table as the cancellation persists
 /// it, or `None` when it does not exist.
-fn get_table_of_cancelled_job(txn: &mut JobTxn<'_>, job: &Job) -> Result<Option<TableInfo>, String> {
+fn get_table_of_cancelled_job(
+    txn: &mut JobTxn<'_>,
+    job: &Job,
+) -> Result<Option<TableInfo>, String> {
     let meta = txn.meta();
     match meta.table(job.schema_id, job.table_id) {
         Ok(table) => Ok(table),
@@ -100,7 +107,9 @@ fn delete_affinity_groups_of_tables_not_created(
         if exists {
             continue;
         }
-        ids.extend(crate::ddl_affinity::build_affinity_group_definitions(&table, None)?.into_keys());
+        ids.extend(
+            crate::ddl_affinity::build_affinity_group_definitions(&table, None)?.into_keys(),
+        );
     }
     if ids.is_empty() {
         return Ok(());
@@ -118,7 +127,10 @@ fn delete_affinity_groups_of_tables_not_created(
 /// Go `deleteAlterTableAffinityNewGroups`: the groups of the new level of a
 /// cancelled ALTER TABLE ... AFFINITY job. The groups of an unchanged level
 /// are the table's current groups and stay.
-fn delete_alter_table_affinity_new_groups(txn: &mut JobTxn<'_>, job: &mut Job) -> Result<(), String> {
+fn delete_alter_table_affinity_new_groups(
+    txn: &mut JobTxn<'_>,
+    job: &mut Job,
+) -> Result<(), String> {
     let Some(new_affinity) = tidb_model::get_alter_table_affinity_args(job)
         .map_err(|error| error.to_string())?
         .and_then(|args| args.read().affinity.clone())
@@ -160,12 +172,16 @@ fn delete_truncate_table_replacement_affinity_groups(
     if table.affinity.is_none() {
         return Ok(());
     }
-    let Some(args) = tidb_model::get_truncate_table_args(job).map_err(|error| error.to_string())? else {
+    let Some(args) = tidb_model::get_truncate_table_args(job).map_err(|error| error.to_string())?
+    else {
         return Ok(());
     };
     let (new_table_id, new_partition_ids) = {
         let args = args.read();
-        (args.new_table_id.get(), args.new_partition_ids.get().snapshot())
+        (
+            args.new_table_id.get(),
+            args.new_partition_ids.get().snapshot(),
+        )
     };
     let replacement = TableInfo {
         id: new_table_id,
@@ -175,7 +191,9 @@ fn delete_truncate_table_replacement_affinity_groups(
     };
     crate::ddl_affinity::delete_table_affinity_groups_with_timeout(
         &replacement,
-        Some(&crate::ddl_affinity::partition_definitions_from_ids(&new_partition_ids)),
+        Some(&crate::ddl_affinity::partition_definitions_from_ids(
+            &new_partition_ids,
+        )),
     )
 }
 
@@ -196,7 +214,8 @@ fn delete_truncate_partition_replacement_affinity_groups(
     {
         return Ok(());
     }
-    let Some(args) = tidb_model::get_truncate_table_args(job).map_err(|error| error.to_string())? else {
+    let Some(args) = tidb_model::get_truncate_table_args(job).map_err(|error| error.to_string())?
+    else {
         return Ok(());
     };
     let new_partition_ids = args.read().new_partition_ids.get().snapshot();
@@ -225,7 +244,9 @@ fn delete_truncate_partition_replacement_affinity_groups(
     }
     crate::ddl_affinity::delete_table_affinity_groups_with_timeout(
         &table,
-        Some(&crate::ddl_affinity::partition_definitions_from_ids(&unused)),
+        Some(&crate::ddl_affinity::partition_definitions_from_ids(
+            &unused,
+        )),
     )
 }
 
@@ -237,10 +258,17 @@ pub(crate) fn needs_schema_read_only_rollback(job: &tidb_model::Job) -> bool {
 }
 
 /// Go `UpdateColsNull2NotNull`: the null option of an index's columns.
-pub(crate) fn update_cols_null_2_not_null(info: &tidb_model::TableInfo, index: &tidb_model::IndexInfo) {
+pub(crate) fn update_cols_null_2_not_null(
+    info: &tidb_model::TableInfo,
+    index: &tidb_model::IndexInfo,
+) {
     for column in super::add_index::get_null_col_infos(info, index) {
         let mut column = column.write();
-        column.field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
-        column.field_type.del_flag(tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT);
+        column
+            .field_type
+            .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+        column
+            .field_type
+            .del_flag(tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT);
     }
 }

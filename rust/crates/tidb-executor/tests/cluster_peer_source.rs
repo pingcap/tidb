@@ -18,12 +18,12 @@ use std::sync::{mpsc, Arc, Mutex};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, SessionTimeZone};
 use tidb_domain_serverinfo::serverinfo::ServerInfo;
 use tidb_executor::cluster_peer::{peer_addresses, ClusterPeerClient};
-use tidb_sessionctx::StmtContext;
 use tidb_proto::{
     coprocessor,
     tikvpb::tikv_server::{Tikv, TikvServer},
     tipb,
 };
+use tidb_sessionctx::StmtContext;
 
 #[derive(Clone, Default)]
 struct Service(Arc<Mutex<Vec<(coprocessor::Request, tipb::DagRequest)>>>);

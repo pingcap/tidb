@@ -62,7 +62,6 @@ impl StatisticsView {
         physical_id: i64,
         schema: &PseudoStatsTable,
     ) -> Option<Arc<tidb_stats::Table>> {
-        self.source
-            .get_physical_table_stats(physical_id, schema)
+        self.source.get_physical_table_stats(physical_id, schema)
     }
 }

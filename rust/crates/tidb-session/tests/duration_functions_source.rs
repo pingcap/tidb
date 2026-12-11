@@ -20,7 +20,10 @@ fn duration_width_and_parts() {
 
     // TIME() of a datetime extracts the clock part.
     assert_eq!(
-        try_sql(&mut session, "select time_to_sec(time('2024-01-01 10:20:30'))"),
+        try_sql(
+            &mut session,
+            "select time_to_sec(time('2024-01-01 10:20:30'))"
+        ),
         "i:37230"
     );
 

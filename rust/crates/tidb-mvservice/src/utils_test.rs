@@ -21,9 +21,14 @@ use crate::server_maintainer::ServerInfo;
 use crate::utils::{Lessable, PriorityQueue};
 
 fn must_hash(mapping: &[(&str, u32)]) -> impl Fn(&[u8]) -> u32 + Send + Sync + 'static {
-    let mapping: HashMap<Vec<u8>, u32> = mapping.iter().map(|(k, v)| (k.as_bytes().to_vec(), *v)).collect();
+    let mapping: HashMap<Vec<u8>, u32> = mapping
+        .iter()
+        .map(|(k, v)| (k.as_bytes().to_vec(), *v))
+        .collect();
     move |data: &[u8]| {
-        *mapping.get(data).unwrap_or_else(|| panic!("missing hash mapping for {}", String::from_utf8_lossy(data)))
+        *mapping
+            .get(data)
+            .unwrap_or_else(|| panic!("missing hash mapping for {}", String::from_utf8_lossy(data)))
     }
 }
 
@@ -34,7 +39,13 @@ fn ring_sorted(c: &ConsistentHash) -> bool {
 #[test]
 fn test_consistent_hash_get_node_wraps() {
     let mut c = ConsistentHash::new(1);
-    c.set_hash_func(must_hash(&[("nodeA#0", 10), ("nodeB#0", 20), ("key-low", 5), ("key-mid", 15), ("key-high", 25)]));
+    c.set_hash_func(must_hash(&[
+        ("nodeA#0", 10),
+        ("nodeB#0", 20),
+        ("key-low", 5),
+        ("key-mid", 15),
+        ("key-high", 25),
+    ]));
     c.add_node("nodeA");
     c.add_node("nodeB");
     assert_eq!(c.get_node(b"key-low"), "nodeA");
@@ -46,7 +57,12 @@ fn test_consistent_hash_get_node_wraps() {
 #[test]
 fn test_consistent_hash_remove_node_updates_state() {
     let mut c = ConsistentHash::new(2);
-    c.set_hash_func(must_hash(&[("nodeA#0", 10), ("nodeA#1", 30), ("nodeB#0", 20), ("nodeB#1", 40)]));
+    c.set_hash_func(must_hash(&[
+        ("nodeA#0", 10),
+        ("nodeA#1", 30),
+        ("nodeB#0", 20),
+        ("nodeB#1", 40),
+    ]));
     c.add_node("nodeA");
     c.add_node("nodeB");
     assert_eq!(c.node_count(), 2);
@@ -86,7 +102,13 @@ fn test_consistent_hash_rebuild_resets_ring() {
     assert_eq!(c.node_count(), 2);
     assert_ne!(c.get_node(b"key"), "");
 
-    c.rebuild(&HashMap::from([("nodeC".to_owned(), ServerInfo { id: "nodeC".to_owned(), ..ServerInfo::default() })]));
+    c.rebuild(&HashMap::from([(
+        "nodeC".to_owned(),
+        ServerInfo {
+            id: "nodeC".to_owned(),
+            ..ServerInfo::default()
+        },
+    )]));
     assert_eq!(c.node_count(), 1);
     assert_eq!(c.ring.len(), 2);
     assert_eq!(c.get_node(b"key"), "nodeC");
@@ -96,10 +118,28 @@ fn test_consistent_hash_rebuild_resets_ring() {
 #[test]
 fn test_consistent_hash_rebuild() {
     let mut c = ConsistentHash::new(2);
-    c.set_hash_func(must_hash(&[("nodeA#0", 10), ("nodeA#1", 30), ("nodeB#0", 20), ("nodeB#1", 40), ("key", 35)]));
+    c.set_hash_func(must_hash(&[
+        ("nodeA#0", 10),
+        ("nodeA#1", 30),
+        ("nodeB#0", 20),
+        ("nodeB#1", 40),
+        ("key", 35),
+    ]));
     c.rebuild(&HashMap::from([
-        ("nodeA".to_owned(), ServerInfo { id: "nodeA".to_owned(), ..ServerInfo::default() }),
-        ("nodeB".to_owned(), ServerInfo { id: "nodeB".to_owned(), ..ServerInfo::default() }),
+        (
+            "nodeA".to_owned(),
+            ServerInfo {
+                id: "nodeA".to_owned(),
+                ..ServerInfo::default()
+            },
+        ),
+        (
+            "nodeB".to_owned(),
+            ServerInfo {
+                id: "nodeB".to_owned(),
+                ..ServerInfo::default()
+            },
+        ),
     ]));
     assert_eq!(c.node_count(), 2);
     assert_eq!(c.ring.len(), 4);
@@ -120,7 +160,10 @@ impl Lessable for Node {
 }
 
 fn node(v: &str, ts: i64) -> Node {
-    Node { v: v.to_owned(), ts }
+    Node {
+        v: v.to_owned(),
+        ts,
+    }
 }
 
 fn drain(pq: &mut PriorityQueue<Node>) -> Vec<String> {

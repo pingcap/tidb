@@ -92,7 +92,7 @@ pub use common::{
 };
 pub use file_backend::{create_file_backend, FileBackend, AES_GCM_KEY_LEN};
 pub use gcm::{Aes256Gcm, GcmError};
-pub use kms::{CryptographyType, EncryptedKey, Provider, PlainKey};
+pub use kms::{CryptographyType, EncryptedKey, PlainKey, Provider};
 pub use kms_backend::KmsBackend;
 pub use mem_backend::{MemAesGcmBackend, GCM_TAG_NOT_FOUND, WRONG_MASTER_KEY};
 pub use multi_master_key_backend::MultiMasterKeyBackend;

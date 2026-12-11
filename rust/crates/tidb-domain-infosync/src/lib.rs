@@ -19,15 +19,14 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 pub mod infosync_errors;
-pub mod pd_http;
-pub mod prometheus_addr;
-pub mod schedule_manager;
-pub mod label_manager;
-pub mod placement_manager;
-pub mod region;
-pub mod min_start_ts;
-pub mod resource_manager_client;
 pub mod label_delivery;
+pub mod label_manager;
+pub mod min_start_ts;
 pub mod pd_affinity_client;
+pub mod pd_http;
+pub mod placement_manager;
+pub mod prometheus_addr;
+pub mod region;
+pub mod resource_manager_client;
+pub mod schedule_manager;
 pub mod tiflash_manager;
-

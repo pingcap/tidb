@@ -21,8 +21,8 @@
 use std::cell::{Cell, RefCell};
 
 use tidb_datatype::{Datum, FieldType};
-use tidb_expr::expression::Expression;
 use tidb_expr::column_resolver::ColumnResolver;
+use tidb_expr::expression::Expression;
 use tidb_hack::GoCaseCompare;
 
 /// What makes a column generated: Go `ColumnInfo.GeneratedExprString` /
@@ -128,14 +128,8 @@ impl GeneratedColumn {
         {
             return Ok(std::borrow::Cow::Borrowed(&self.expr));
         }
-        let names: Vec<String> = columns
-            .iter()
-            .map(|column| column.column_name())
-            .collect();
-        let types: Vec<FieldType> = columns
-            .iter()
-            .map(|column| column.column_type())
-            .collect();
+        let names: Vec<String> = columns.iter().map(|column| column.column_name()).collect();
+        let types: Vec<FieldType> = columns.iter().map(|column| column.column_type()).collect();
         let resolver = TableColumnResolver::with_like_default_escape(
             &names,
             &types,
@@ -355,10 +349,7 @@ pub fn materialize_planned<S: GeneratedColumnSlot, E: From<GenerationError>>(
     ctx: &dyn tidb_exprctx::Columns,
     mut convert: impl FnMut(&S, Datum) -> Result<Datum, E>,
 ) -> Result<(), E> {
-    let types: Vec<FieldType> = columns
-        .iter()
-        .map(|column| column.column_type())
-        .collect();
+    let types: Vec<FieldType> = columns.iter().map(|column| column.column_type()).collect();
     for (offset, column) in columns.iter().enumerate() {
         if column.generation().is_none() {
             continue;
@@ -481,7 +472,10 @@ pub enum GeneratedDdlError {
 /// The generated-column error for a failed rewrite: an unresolved NAME is
 /// Go's 1054, an error carrying its own identity propagates, and only a form
 /// this tier does not build is [`GeneratedDdlError::Unbuildable`].
-pub fn rewrite_error(error: tidb_exprctx::EvalError, missing_name: Option<String>) -> GeneratedDdlError {
+pub fn rewrite_error(
+    error: tidb_exprctx::EvalError,
+    missing_name: Option<String>,
+) -> GeneratedDdlError {
     match (missing_name, error) {
         (Some(name), _) => GeneratedDdlError::UnknownDependency(name),
         (None, tidb_exprctx::EvalError::Unsupported(_)) => {
@@ -490,7 +484,6 @@ pub fn rewrite_error(error: tidb_exprctx::EvalError, missing_name: Option<String
         (None, error) => GeneratedDdlError::Eval(error),
     }
 }
-
 
 /// Go `buildGeneratedExpr` (`pkg/table/tables/tables.go`), which
 /// `TableFromMeta` runs over a stored column's `GeneratedExprString`. The
@@ -537,7 +530,8 @@ pub fn resolve_generated_expr(
         build_like_default_escape: like_default_escape,
         zone_sensitive: resolver.zone_was_read(),
         like_default_escape_sensitive: resolver.like_default_escape_was_read(),
-    }.into())
+    }
+    .into())
 }
 
 /// The flag set Go restores `GeneratedExprString` with
@@ -759,7 +753,6 @@ impl ColumnResolver for TableColumnResolver<'_> {
         }
     }
 }
-
 
 impl From<GenerationError> for crate::column::ColumnError {
     fn from(error: GenerationError) -> Self {

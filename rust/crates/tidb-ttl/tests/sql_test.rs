@@ -223,7 +223,8 @@ fn test_sql_builder() {
     let sh_loc = tidb_timeutil::load_location("Asia/Shanghai").unwrap();
     let mut b = SqlBuilder::new(&t1);
     b.write_select().unwrap();
-    b.write_expire_condition(&GoTime::from_unix_milli(0).in_location(&sh_loc)).unwrap();
+    b.write_expire_condition(&GoTime::from_unix_milli(0).in_location(&sh_loc))
+        .unwrap();
     assert_eq!(
         b.build().unwrap(),
         "SELECT LOW_PRIORITY SQL_NO_CACHE `id` FROM `test`.`t1` WHERE `time` < CAST('1970-01-01 08:00:00' AS DATETIME)"
@@ -416,9 +417,21 @@ fn test_expire_condition_preserves_temporal_semantics_in_utc_session() {
     // This instant is the second 01:15 during the New York DST fold.
     let expire = GoTime::date(2024, 11, 3, 6, 15, 0, 0, &utc).in_location(&ny);
     for (name, code, expect) in [
-        ("timestamp", FieldTypeCode::Timestamp, format!("FROM_UNIXTIME({})", expire.unix())),
-        ("datetime", FieldTypeCode::Datetime, "CAST('2024-11-03 01:15:00' AS DATETIME)".to_owned()),
-        ("date", FieldTypeCode::Date, "CAST('2024-11-03 01:15:00' AS DATETIME)".to_owned()),
+        (
+            "timestamp",
+            FieldTypeCode::Timestamp,
+            format!("FROM_UNIXTIME({})", expire.unix()),
+        ),
+        (
+            "datetime",
+            FieldTypeCode::Datetime,
+            "CAST('2024-11-03 01:15:00' AS DATETIME)".to_owned(),
+        ),
+        (
+            "date",
+            FieldTypeCode::Date,
+            "CAST('2024-11-03 01:15:00' AS DATETIME)".to_owned(),
+        ),
     ] {
         let tbl = PhysicalTable {
             schema: CiString::new("test"),
@@ -431,7 +444,10 @@ fn test_expire_condition_preserves_temporal_semantics_in_utc_session() {
         b.write_select().unwrap();
         b.write_expire_condition(&expire).unwrap();
         let sql = b.build().unwrap();
-        assert!(sql.contains(&format!("`expired_at` < {expect}")), "{name}: {sql}");
+        assert!(
+            sql.contains(&format!("`expired_at` < {expect}")),
+            "{name}: {sql}"
+        );
         tidb_parser::parse(&sql).unwrap_or_else(|err| panic!("{name}: {sql}: {err:?}"));
     }
 }
@@ -597,7 +613,8 @@ fn test_scan_query_generator() {
 
     for (i, case) in cases.iter().enumerate() {
         let mut generator =
-            ScanQueryGenerator::new(&case.tbl, &epoch_utc(), &case.range_start, &case.range_end).unwrap();
+            ScanQueryGenerator::new(&case.tbl, &epoch_utc(), &case.range_start, &case.range_end)
+                .unwrap();
         for (j, step) in case.path.iter().enumerate() {
             let message = format!("{i}-{j}");
             let rows = step.result.clone().unwrap_or_default();
@@ -679,7 +696,10 @@ fn test_build_delete_sql() {
     ];
 
     for (tbl, rows, expected) in cases {
-        assert_eq!(build_delete_sql(tbl, &rows, &epoch_utc()).unwrap(), expected);
+        assert_eq!(
+            build_delete_sql(tbl, &rows, &epoch_utc()).unwrap(),
+            expected
+        );
     }
 }
 
@@ -724,12 +744,19 @@ fn test_format_sql_datum() {
         .with_code(FieldTypeCode::String)
         .flags_set(FieldTypeFlags::BINARY)
         .build();
-    let formatted =
-        format_sql_datum(&Datum::new_bytes_datum(vec![0xf1, 0xf2, 0xf3, 0xf4]), &binary).unwrap();
+    let formatted = format_sql_datum(
+        &Datum::new_bytes_datum(vec![0xf1, 0xf2, 0xf3, 0xf4]),
+        &binary,
+    )
+    .unwrap();
     assert!(formatted.starts_with("x'"));
     assert_eq!(formatted, "x'f1f2f3f4'");
     assert_eq!(
-        format_sql_datum(&Datum::new_bytes_datum("你好👋".as_bytes().to_vec()), &binary).unwrap(),
+        format_sql_datum(
+            &Datum::new_bytes_datum("你好👋".as_bytes().to_vec()),
+            &binary
+        )
+        .unwrap(),
         "x'e4bda0e5a5bdf09f918b'"
     );
     assert_eq!(
@@ -784,7 +811,9 @@ fn test_format_sql_datum() {
 
 fn time_datum(unix: i64) -> Datum {
     use chrono::{Datelike, Timelike};
-    let value = chrono::DateTime::from_timestamp(unix, 0).unwrap().naive_utc();
+    let value = chrono::DateTime::from_timestamp(unix, 0)
+        .unwrap()
+        .naive_utc();
     Datum::Time(
         tidb_datatype::Time::new(
             tidb_datatype::CoreTime::from_date(
@@ -803,7 +832,11 @@ fn time_datum(unix: i64) -> Datum {
     )
 }
 
-fn index_info(name: &str, unique: bool, columns: &[(&str, i64)]) -> GoShared<tidb_model::IndexInfo> {
+fn index_info(
+    name: &str,
+    unique: bool,
+    columns: &[(&str, i64)],
+) -> GoShared<tidb_model::IndexInfo> {
     GoShared::new(tidb_model::IndexInfo {
         name: CiString::new(name),
         state: tidb_model::SchemaState::PUBLIC,
@@ -839,7 +872,10 @@ fn test_index_scan_query_generator() {
         table_info: GoShared::new(TableInfo {
             name: CiString::new("t1"),
             columns: tidb_model::GoSharedPointerSlice::from_handles(
-                columns.into_iter().map(|column| Some(GoShared::new(column))).collect(),
+                columns
+                    .into_iter()
+                    .map(|column| Some(GoShared::new(column)))
+                    .collect(),
             ),
             ..Default::default()
         }),
@@ -854,11 +890,17 @@ fn test_index_scan_query_generator() {
 
     let invalid_range = d![1, 2];
     assert_eq!(
-        ScanQueryGenerator::new_index_scan(&t1, expire, &invalid_range, &[], Some(&index)).err().unwrap().0,
+        ScanQueryGenerator::new_index_scan(&t1, expire, &invalid_range, &[], Some(&index))
+            .err()
+            .unwrap()
+            .0,
         "invalid index scan range start length: 2, expected at most 1"
     );
     assert_eq!(
-        ScanQueryGenerator::new_index_scan(&t1, expire, &[], &invalid_range, Some(&index)).err().unwrap().0,
+        ScanQueryGenerator::new_index_scan(&t1, expire, &[], &invalid_range, Some(&index))
+            .err()
+            .unwrap()
+            .0,
         "invalid index scan range end length: 2, expected at most 1"
     );
 
@@ -885,15 +927,22 @@ fn test_index_scan_query_generator() {
     assert_eq!(g.next_sql(&continue_result[0..1], 5).unwrap(), "");
     assert!(g.is_exhausted());
 
-    let mut g =
-        ScanQueryGenerator::new_index_scan(&t1, expire, &[time_datum(0)], &[time_datum(100)], Some(&index)).unwrap();
+    let mut g = ScanQueryGenerator::new_index_scan(
+        &t1,
+        expire,
+        &[time_datum(0)],
+        &[time_datum(100)],
+        Some(&index),
+    )
+    .unwrap();
     assert_eq!(
         g.next_sql(&[], 5).unwrap(),
         "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `id` FROM `test`.`t1` FORCE INDEX(`idx_created`) WHERE `created_time` >= '1970-01-01 00:00:00' AND `created_time` < '1970-01-01 00:01:40' AND `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time`, `id` ASC LIMIT 5"
     );
 
     let unique_index = index_info("uidx_created", true, &[("created_time", 1)]);
-    let mut g = ScanQueryGenerator::new_index_scan(&t1, expire, &[], &[], Some(&unique_index)).unwrap();
+    let mut g =
+        ScanQueryGenerator::new_index_scan(&t1, expire, &[], &[], Some(&unique_index)).unwrap();
     assert_eq!(
         g.next_sql(&[], 1).unwrap(),
         "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `id` FROM `test`.`t1` FORCE INDEX(`uidx_created`) WHERE `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time` ASC LIMIT 1"
@@ -903,19 +952,33 @@ fn test_index_scan_query_generator() {
         "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `id` FROM `test`.`t1` FORCE INDEX(`uidx_created`) WHERE `created_time` > '1970-01-01 00:00:00' AND `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time` ASC LIMIT 1"
     );
 
-    let unique_composite = index_info("uidx_created_status", true, &[("created_time", 1), ("status", 2)]);
+    let unique_composite = index_info(
+        "uidx_created_status",
+        true,
+        &[("created_time", 1), ("status", 2)],
+    );
     let t1 = table_with(vec![id_col.clone(), time_col.clone(), status_col.clone()]);
-    assert!(ScanQueryGenerator::new_index_scan(&t1, expire, &[], &[], Some(&unique_composite)).is_err());
+    assert!(
+        ScanQueryGenerator::new_index_scan(&t1, expire, &[], &[], Some(&unique_composite)).is_err()
+    );
 
     let mut not_null_status = status_col.clone();
-    not_null_status.field_type.add_flags(FieldTypeFlags::NOT_NULL);
+    not_null_status
+        .field_type
+        .add_flags(FieldTypeFlags::NOT_NULL);
     let t1_not_null = table_with(vec![id_col.clone(), time_col.clone(), not_null_status]);
-    let mut g = ScanQueryGenerator::new_index_scan(&t1_not_null, expire, &[], &[], Some(&unique_composite)).unwrap();
+    let mut g =
+        ScanQueryGenerator::new_index_scan(&t1_not_null, expire, &[], &[], Some(&unique_composite))
+            .unwrap();
     assert_eq!(
         g.next_sql(&[], 1).unwrap(),
         "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `status`, `id` FROM `test`.`t1` FORCE INDEX(`uidx_created_status`) WHERE `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time`, `status` ASC LIMIT 1"
     );
-    let unique_boundary_rows = vec![vec![time_datum(0), Datum::new_string_datum(b"ready".to_vec()), Datum::new_int(1)]];
+    let unique_boundary_rows = vec![vec![
+        time_datum(0),
+        Datum::new_string_datum(b"ready".to_vec()),
+        Datum::new_int(1),
+    ]];
     assert_eq!(
         g.next_sql(&unique_boundary_rows, 3).unwrap(),
         "SELECT LOW_PRIORITY SQL_NO_CACHE `created_time`, `status`, `id` FROM `test`.`t1` FORCE INDEX(`uidx_created_status`) WHERE `created_time` = '1970-01-01 00:00:00' AND `status` > 'ready' AND `created_time` < CAST('1970-01-01 00:00:00' AS DATETIME) ORDER BY `created_time`, `status` ASC LIMIT 3"
@@ -926,8 +989,14 @@ fn test_index_scan_query_generator() {
         vec![time_datum(0), Datum::Null, Datum::new_int(2)],
         vec![time_datum(0), Datum::Null, Datum::new_int(3)],
     ];
-    let non_unique_composite = index_info("idx_created_status", false, &[("created_time", 1), ("status", 2)]);
-    let mut g = ScanQueryGenerator::new_index_scan(&t1, expire, &[], &[], Some(&non_unique_composite)).unwrap();
+    let non_unique_composite = index_info(
+        "idx_created_status",
+        false,
+        &[("created_time", 1), ("status", 2)],
+    );
+    let mut g =
+        ScanQueryGenerator::new_index_scan(&t1, expire, &[], &[], Some(&non_unique_composite))
+            .unwrap();
     g.next_sql(&[], 1).unwrap();
     assert_eq!(
         g.next_sql(&boundary_rows[..1], 1).unwrap(),
@@ -951,7 +1020,15 @@ fn test_index_scan_query_generator() {
 /// written as the NULL keyword for every field type.
 #[test]
 fn test_format_sql_datum_null() {
-    for code in [FieldTypeCode::Long, FieldTypeCode::Varchar, FieldTypeCode::Blob, FieldTypeCode::Datetime] {
-        assert_eq!(format_sql_datum(&Datum::Null, &FieldType::new(code)).unwrap(), "NULL");
+    for code in [
+        FieldTypeCode::Long,
+        FieldTypeCode::Varchar,
+        FieldTypeCode::Blob,
+        FieldTypeCode::Datetime,
+    ] {
+        assert_eq!(
+            format_sql_datum(&Datum::Null, &FieldType::new(code)).unwrap(),
+            "NULL"
+        );
     }
 }

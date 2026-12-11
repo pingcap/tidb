@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ingestor/ingestctrl/localhelper.go`.
-use crate::{Error, Result, rate_limiter::IngestLimiter};
+use crate::{rate_limiter::IngestLimiter, Error, Result};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

@@ -28,10 +28,10 @@ use super::extract::set_expr_column_in_operand;
 use super::traits::check_collation_strictness;
 use crate::collation_derive::{check_and_derive_collation_from_exprs, coercibility_of};
 use crate::constant::Constant;
-use tidb_exprctx::context::{Columns, EvalError};
 use crate::expression::Expression;
 use crate::schema::Schema;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_exprctx::context::{Columns, EvalError};
 
 /// The construction-context flags `ColumnSubstituteImpl` reads off Go's
 /// `BuildContext`, plus the builder it needs.
@@ -859,7 +859,7 @@ mod native_cast_tests {
         target.set_charset_name("ascii");
         target.set_collation_name("ascii_bin");
         let mut original = crate::builtin_cast::build_cast_function_with_check(
-                    &crate::builtin::UnfoldedBuildContext,
+            &crate::builtin::UnfoldedBuildContext,
             Expression::Column(column.clone()),
             target,
             false,

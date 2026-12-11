@@ -26,7 +26,6 @@
 use prometheus::{Counter, CounterVec, HistogramOpts, HistogramVec, Opts};
 use std::sync::LazyLock;
 
-
 fn register<C: prometheus::core::Collector + Clone + 'static>(
     collector: prometheus::Result<C>,
 ) -> C {

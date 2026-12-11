@@ -27,7 +27,7 @@ use tidb_model::serde_helpers::go_json_field_matches;
 use tidb_model::StorageClassTransitRule;
 
 use tidb_model::partition::PartitionDefinition;
-use tidb_table::partition_routing::{PartitionKind, PartitionExpr};
+use tidb_table::partition_routing::{PartitionExpr, PartitionKind};
 use tidb_terror::MysqlError;
 
 use tidb_table::partition_routing::StorageClass;
@@ -82,8 +82,11 @@ pub struct StorageClassPartitionKey<'a> {
 fn parse_engine_attribute(input: &str) -> Result<tidb_model::EngineAttribute, MysqlError> {
     tidb_model::parse_engine_attribute_from_string(input).map_err(|error| {
         MysqlError::from_terror(
-            &tidb_dbterror::ERR_ENGINE_ATTRIBUTE_INVALID_FORMAT
-                .gen_with_stack_by_args(&[format!("'{}'", (&error)).into()]),
+            &tidb_dbterror::ERR_ENGINE_ATTRIBUTE_INVALID_FORMAT.gen_with_stack_by_args(&[format!(
+                "'{}'",
+                (&error)
+            )
+            .into()]),
         )
     })
 }
@@ -105,7 +108,9 @@ pub fn check_storage_class_admission(
     }
     let mut has_storage_class = false;
     if !engine_attribute.is_empty() {
-        has_storage_class = parse_engine_attribute(engine_attribute)?.storage_class.is_some();
+        has_storage_class = parse_engine_attribute(engine_attribute)?
+            .storage_class
+            .is_some();
     }
     if let Some(tb_info) = tb_info {
         has_storage_class = has_storage_class
@@ -149,11 +154,11 @@ pub fn build_storage_class_settings_from_json(
             .take(192)
             .collect::<String>();
         MysqlError::from_terror(
-            &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(&[
-                (format!("invalid storage class def: '{text}'"))
-                    .to_string()
-                    .into(),
-            ]),
+            &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(&[(format!(
+                "invalid storage class def: '{text}'"
+            ))
+            .to_string()
+            .into()]),
         )
     };
     let Ok(value) = serde_json::from_slice::<Value>(input) else {
@@ -194,10 +199,9 @@ pub fn build_storage_class_settings_from_json(
                 .map(|def| {
                     let mut def = def.ok_or_else(|| {
                         MysqlError::from_terror(
-                            &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC
-                                .gen_with_stack_by_args(&[
-                                    "storage class def must not be null".into(),
-                                ]),
+                            &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(
+                                &["storage class def must not be null".into()],
+                            ),
                         )
                     })?;
                     normalize_storage_class_def(&mut def);
@@ -320,11 +324,11 @@ fn check_tier(tier: &str) -> Result<(), MysqlError> {
         return Ok(());
     }
     Err(MysqlError::from_terror(
-        &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(&[
-            (format!("invalid storage class tier: {tier}"))
-                .to_string()
-                .into(),
-        ]),
+        &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(&[(format!(
+            "invalid storage class tier: {tier}"
+        ))
+        .to_string()
+        .into()]),
     ))
 }
 
@@ -479,12 +483,13 @@ pub fn get_simple_table_storage_class_for_show_create(
     }
     // Go `getOnlyStorageClassEngineAttribute`: a map of raw members, so the
     // attribute qualifies only when `storage_class` is its single key.
-    let fields = serde_json::from_str::<Map<String, Value>>(engine_attribute).map_err(|error| {
-        MysqlError::from_terror(
-            &tidb_dbterror::ERR_ENGINE_ATTRIBUTE_INVALID_FORMAT
-                .gen_with_stack_by_args(&[format!("'{}'", (&error.to_string())).into()]),
-        )
-    })?;
+    let fields =
+        serde_json::from_str::<Map<String, Value>>(engine_attribute).map_err(|error| {
+            MysqlError::from_terror(
+                &tidb_dbterror::ERR_ENGINE_ATTRIBUTE_INVALID_FORMAT
+                    .gen_with_stack_by_args(&[format!("'{}'", (&error.to_string())).into()]),
+            )
+        })?;
     let Some(storage_class) = fields.get("storage_class").filter(|_| fields.len() == 1) else {
         return Ok(None);
     };
@@ -517,7 +522,9 @@ pub fn rebuild_storage_class_for_partitions(
     definitions: &mut [PartitionDefinition],
     ctx: &tidb_metabuild::Context,
 ) -> Result<(), MysqlError> {
-    if let Some(classes) = partition_storage_classes(engine_attribute, spec, expr, definitions, ctx)? {
+    if let Some(classes) =
+        partition_storage_classes(engine_attribute, spec, expr, definitions, ctx)?
+    {
         for (definition, (tier, transitions)) in definitions.iter_mut().zip(classes) {
             definition.storage_class_tier = tier;
             definition.storage_class_transitions = transitions.into();
@@ -542,7 +549,10 @@ pub fn partition_storage_classes(
     let definitions = definitions.iter().collect::<Vec<_>>();
     build_storage_class_for_partitions(
         &settings,
-        StorageClassPartitionKey { kind: &spec.kind, expr },
+        StorageClassPartitionKey {
+            kind: &spec.kind,
+            expr,
+        },
         &definitions,
         ctx,
     )
@@ -658,7 +668,9 @@ impl<'a> StorageClassPartitionEvaluator<'a> {
                 Ok(None) => continue,
                 Ok(Some(interval)) => interval,
             };
-            match crate::storage_class_interval::convert_storage_class_interval_to_less_than(key, interval, now) {
+            match crate::storage_class_interval::convert_storage_class_interval_to_less_than(
+                key, interval, now,
+            ) {
                 Ok(literal) => {
                     evaluator.less_than_literals[i] = literal;
                     evaluator.has_interval = true;
@@ -682,7 +694,10 @@ impl<'a> StorageClassPartitionEvaluator<'a> {
     ///
     /// # Errors
     /// The reached rule's unconvertible interval or unparsable literal.
-    pub fn matching_def(&self, partition: &PartitionDefinition) -> Result<Option<&'a StorageClassDef>, MysqlError> {
+    pub fn matching_def(
+        &self,
+        partition: &PartitionDefinition,
+    ) -> Result<Option<&'a StorageClassDef>, MysqlError> {
         let name = tidb_hack::go_to_lower(partition.name.original());
         // Naming a partition explicitly wins over a range match regardless of
         // rule order.
@@ -697,11 +712,17 @@ impl<'a> StorageClassPartitionEvaluator<'a> {
                 if let Some(error) = &self.less_than_errs[i] {
                     return Err(error.clone());
                 }
-                if is_partition_match_less_than(self.kind, partition, &self.less_than_literals[i], self.ctx)? {
+                if is_partition_match_less_than(
+                    self.kind,
+                    partition,
+                    &self.less_than_literals[i],
+                    self.ctx,
+                )? {
                     return Ok(Some(def));
                 }
             }
-            if !def.values_in.is_empty() && is_partition_match_values_in(partition, &def.values_in) {
+            if !def.values_in.is_empty() && is_partition_match_values_in(partition, &def.values_in)
+            {
                 return Ok(Some(def));
             }
         }
@@ -726,9 +747,8 @@ fn check_storage_class_partition_scope(
     if def.less_than.is_some() {
         if method != PartitionMethod::Range {
             return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(
-                    &["'less_than' only supports RANGE partitions".into()],
-                ),
+                &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC
+                    .gen_with_stack_by_args(&["'less_than' only supports RANGE partitions".into()]),
             ));
         }
         if partitions
@@ -736,34 +756,30 @@ fn check_storage_class_partition_scope(
             .any(|partition| partition.less_than.len() != 1)
         {
             return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(
-                    &["'less_than' only supports single-column RANGE partitions".into()],
-                ),
+                &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(&[
+                    "'less_than' only supports single-column RANGE partitions".into(),
+                ]),
             ));
         }
     }
     if !def.values_in.is_empty() {
         if method != PartitionMethod::List {
             return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(
-                    &["'values_in' only supports LIST partitions".into()],
-                ),
+                &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC
+                    .gen_with_stack_by_args(&["'values_in' only supports LIST partitions".into()]),
             ));
         }
-        if partitions
-            .iter()
-            .any(|partition| {
-                partition
-                    .in_values
-                    .snapshot()
-                    .iter()
-                    .any(|values| values.len() != 1)
-            })
-        {
+        if partitions.iter().any(|partition| {
+            partition
+                .in_values
+                .snapshot()
+                .iter()
+                .any(|values| values.len() != 1)
+        }) {
             return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(
-                    &["'values_in' only supports single-column LIST partitions".into()],
-                ),
+                &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(&[
+                    "'values_in' only supports single-column LIST partitions".into(),
+                ]),
             ));
         }
     }
@@ -880,10 +896,9 @@ fn compare_range_partition_values(
         PartitionKind::RangeColumns { field_types, .. } => {
             let Some(column) = field_types.first() else {
                 return Err(MysqlError::from_terror(
-                    &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC
-                        .gen_with_stack_by_args(&[
-                            "'less_than' can not find RANGE COLUMNS partition column".into(),
-                        ]),
+                    &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(&[
+                        "'less_than' can not find RANGE COLUMNS partition column".into(),
+                    ]),
                 ));
             };
             compare_range_columns_partition_values(column, left, right, ctx)
@@ -911,11 +926,11 @@ fn compare_range_columns_partition_values(
     };
     let invalid = || {
         MysqlError::from_terror(
-            &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(&[
-                (format!("invalid 'less_than' value: {right}"))
-                    .to_string()
-                    .into(),
-            ]),
+            &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(&[(format!(
+                "invalid 'less_than' value: {right}"
+            ))
+            .to_string()
+            .into()]),
         )
     };
     let cast = |text: &str| -> Option<Datum> {
@@ -959,20 +974,20 @@ fn compare_numeric_range_partition_values(
 ) -> Result<i32, MysqlError> {
     let left_value = get_range_value(left, unsigned, ctx).ok_or_else(|| {
         MysqlError::from_terror(
-            &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(&[
-                (format!("invalid RANGE partition value: {left}"))
-                    .to_string()
-                    .into(),
-            ]),
+            &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(&[(format!(
+                "invalid RANGE partition value: {left}"
+            ))
+            .to_string()
+            .into()]),
         )
     })?;
     let right_value = get_range_value(right, unsigned, ctx).ok_or_else(|| {
         MysqlError::from_terror(
-            &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(&[
-                (format!("invalid 'less_than' value: {right}"))
-                    .to_string()
-                    .into(),
-            ]),
+            &tidb_dbterror::ERR_STORAGE_CLASS_INVALID_SPEC.gen_with_stack_by_args(&[(format!(
+                "invalid 'less_than' value: {right}"
+            ))
+            .to_string()
+            .into()]),
         )
     })?;
     let order = if unsigned {

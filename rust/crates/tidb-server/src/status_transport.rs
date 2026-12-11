@@ -100,7 +100,12 @@ fn client_cert_common_name(certificates: Option<&[CertificateDer<'_>]>) -> Strin
     certificates
         .and_then(|certificates| certificates.first())
         .and_then(|leaf| x509_parser::parse_x509_certificate(leaf.as_ref()).ok())
-        .and_then(|(_, cert)| cert.subject().iter_common_name().next().and_then(|cn| cn.as_str().ok().map(str::to_owned)))
+        .and_then(|(_, cert)| {
+            cert.subject()
+                .iter_common_name()
+                .next()
+                .and_then(|cn| cn.as_str().ok().map(str::to_owned))
+        })
         .unwrap_or_default()
 }
 
@@ -290,7 +295,10 @@ mod tests {
                 Arc::new(crate::sql_node::ConnectionTracker::default()),
                 "test".into(),
                 "test".into(),
-                crate::http_status::StatusRoutes { security, ..Default::default() },
+                crate::http_status::StatusRoutes {
+                    security,
+                    ..Default::default()
+                },
             )
             .unwrap();
             let mut conn = TcpStream::connect(server.local_addr()).unwrap();
@@ -310,7 +318,10 @@ mod tests {
                 Ok(0) => {}
                 Ok(n) => panic!("{name}: read {n} bytes from a closed status server"),
                 Err(error) => assert!(
-                    !matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+                    !matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ),
                     "{name}: shutdown left the status connection open"
                 ),
             }

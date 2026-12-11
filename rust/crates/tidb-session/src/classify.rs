@@ -31,12 +31,12 @@
 //! and rewrites stored accounts, `INSERT` is `Write`-shaped and changes nothing
 //! stored outside this process.
 
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
-use tidb_executor::compiler::PrepareExec;
 use tidb_ast::Stmt;
 use tidb_datatype::Datum;
-use tidb_executor::access_path::StatementReadShape;
 use tidb_driver_error::DriverError;
+use tidb_executor::access_path::StatementReadShape;
+use tidb_executor::compiler::PrepareExec;
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 
 use crate::Session;
 
@@ -89,8 +89,10 @@ fn admin_plan_has_result_schema(admin: &tidb_ast::AdminStmt) -> bool {
         // Go `buildBRIESchema`: only backup/restore, query and metadata have columns.
         AdminStmt::Brie(stmt) => matches!(
             stmt.kind,
-            tidb_ast::BrieKind::Backup | tidb_ast::BrieKind::Restore
-                | tidb_ast::BrieKind::ShowQuery | tidb_ast::BrieKind::ShowBackupMetadata
+            tidb_ast::BrieKind::Backup
+                | tidb_ast::BrieKind::Restore
+                | tidb_ast::BrieKind::ShowQuery
+                | tidb_ast::BrieKind::ShowBackupMetadata
         ),
         AdminStmt::CalibrateResource(_) | AdminStmt::AddQueryWatch(_) => true,
         // `ShutdownStmt` is `Simple`; `HELP` reports the topics it finds.
@@ -313,9 +315,7 @@ impl Session {
             Stmt::Admin(admin) if !admin_plan_has_result_schema(admin) => StmtKind::Write,
             // Go `buildSelectInto`'s `SelectInto` plan has an empty schema:
             // `SELECT ... INTO OUTFILE` answers an OK packet.
-            Stmt::Query(query)
-                if matches!(query.as_ref(), tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_some()) =>
-            {
+            Stmt::Query(query) if matches!(query.as_ref(), tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_some()) => {
                 StmtKind::Write
             }
             // `SHOW`/`DESCRIBE`/`EXPLAIN` all answer with a result set.
@@ -400,9 +400,9 @@ impl Session {
         match local_temporary {
             Some(name) if catalog.table_in(partitioned.0, partitioned.1).is_some() => {
                 Err(DriverError::from(
-                    (&tidb_dbterror::ERR_PARTITION_EXCHANGE_TEMP_TABLE).gen_with_stack(
-                        format!("Table to exchange with partition is temporary: '{name}'"),
-                    ),
+                    (&tidb_dbterror::ERR_PARTITION_EXCHANGE_TEMP_TABLE).gen_with_stack(format!(
+                        "Table to exchange with partition is temporary: '{name}'"
+                    )),
                 ))
             }
             _ => Ok(()),

@@ -30,8 +30,8 @@ use tidb_executor::ddl_exec::map_error;
 use super::{ClusterServerSession, Domain};
 use crate::domain::resultset_source::ResultSetSource;
 use crate::txn::driver_error_of;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use crate::{Session, StmtOutput};
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 /// The domain's test-session hooks (Go `CreateSession4Test` and its siblings).
 pub trait DomainTestSessions {
@@ -117,7 +117,9 @@ impl<'s> ClusterServerSession<'s> {
     /// (a prepared execution, a held record set) reads through it until it
     /// closes, as a Go statement keeps the snapshot it started on. The next
     /// statement's own binding replaces it.
-    pub(crate) fn bind_open_statement_snapshot(&mut self) -> Result<(), tidb_driver_error::DriverError> {
+    pub(crate) fn bind_open_statement_snapshot(
+        &mut self,
+    ) -> Result<(), tidb_driver_error::DriverError> {
         self.rebuild_catalog_if_stale();
         let snapshot = self
             .node
@@ -146,7 +148,11 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
     ) -> Result<StmtOutput, tidb_driver_error::DriverError> {
-        let stmt = match self.session.parse_at_statement_boundary(sql).map_err(map_error) {
+        let stmt = match self
+            .session
+            .parse_at_statement_boundary(sql)
+            .map_err(map_error)
+        {
             Ok(stmt) => stmt,
             Err(error) => {
                 self.session.record_parse_failure_coded(
@@ -164,8 +170,15 @@ impl<'s> ClusterServerSession<'s> {
     pub(crate) fn run_statement_fields(
         &mut self,
         sql: &str,
-    ) -> Result<(Vec<tidb_executor::adapter::ResultFieldMetadata>, StmtOutput), tidb_driver_error::DriverError> {
-        let stmt = match self.session.parse_at_statement_boundary(sql).map_err(map_error) {
+    ) -> Result<
+        (Vec<tidb_executor::adapter::ResultFieldMetadata>, StmtOutput),
+        tidb_driver_error::DriverError,
+    > {
+        let stmt = match self
+            .session
+            .parse_at_statement_boundary(sql)
+            .map_err(map_error)
+        {
             Ok(stmt) => stmt,
             Err(error) => {
                 self.session.record_parse_failure_coded(
@@ -212,7 +225,10 @@ impl<'s> ClusterServerSession<'s> {
         statement: &crate::domain::session_api::PreparedGeneral,
         values: &[tidb_param::PreparedValue],
     ) -> Result<StmtOutput, tidb_driver_error::DriverError> {
-        match self.execute_general(statement, values).map_err(driver_error_of)? {
+        match self
+            .execute_general(statement, values)
+            .map_err(driver_error_of)?
+        {
             crate::domain::session_api::GeneralExecuteOutcome::Rows(mut result) => {
                 drain_result(result.source()).map_err(tidb_driver_error::DriverError::Mysql)
             }
@@ -230,7 +246,8 @@ impl<'s> ClusterServerSession<'s> {
         sql: &str,
         stmt: Stmt,
     ) -> Result<StmtOutput, tidb_driver_error::DriverError> {
-        self.run_parsed_statement_fields(sql, stmt).map(|(_, output)| output)
+        self.run_parsed_statement_fields(sql, stmt)
+            .map(|(_, output)| output)
     }
 
     /// [`Self::run_parsed_statement_output`], also answering the result
@@ -240,13 +257,17 @@ impl<'s> ClusterServerSession<'s> {
         &mut self,
         sql: &str,
         stmt: Stmt,
-    ) -> Result<(Vec<tidb_executor::adapter::ResultFieldMetadata>, StmtOutput), tidb_driver_error::DriverError> {
+    ) -> Result<
+        (Vec<tidb_executor::adapter::ResultFieldMetadata>, StmtOutput),
+        tidb_driver_error::DriverError,
+    > {
         let executed = self
             .reborrow()
             .execute_stmt(sql, &stmt)
             .map_err(driver_error_of)?
             .map(|mut result| {
-                drain_result_with_fields(result.source()).map_err(tidb_driver_error::DriverError::Mysql)
+                drain_result_with_fields(result.source())
+                    .map_err(tidb_driver_error::DriverError::Mysql)
             });
         if let Some(output) = executed {
             // Go `writeChunks` takes the result's chunk from the statement's
@@ -272,22 +293,25 @@ impl<'s> ClusterServerSession<'s> {
         // whether it created the table (an IF NOT EXISTS that found it leaves
         // the 1050 note), placement-policy DDL reports nothing created, and
         // the rest report the affected rows.
-        Ok((Vec::new(), match &stmt {
-            Stmt::Ddl(ddl) => match &**ddl {
-                tidb_ast::DdlStmt::CreateTable(_) => StmtOutput::Done(
-                    !self
-                        .session
-                        .warnings()
-                        .iter()
-                        .any(|warning| warning.code() == 1050),
-                ),
-                tidb_ast::DdlStmt::CreatePlacementPolicy(_)
-                | tidb_ast::DdlStmt::AlterPlacementPolicy(_)
-                | tidb_ast::DdlStmt::DropPlacementPolicy(_) => StmtOutput::Done(false),
+        Ok((
+            Vec::new(),
+            match &stmt {
+                Stmt::Ddl(ddl) => match &**ddl {
+                    tidb_ast::DdlStmt::CreateTable(_) => StmtOutput::Done(
+                        !self
+                            .session
+                            .warnings()
+                            .iter()
+                            .any(|warning| warning.code() == 1050),
+                    ),
+                    tidb_ast::DdlStmt::CreatePlacementPolicy(_)
+                    | tidb_ast::DdlStmt::AlterPlacementPolicy(_)
+                    | tidb_ast::DdlStmt::DropPlacementPolicy(_) => StmtOutput::Done(false),
+                    _ => StmtOutput::Affected(self.node.ok_packet.affected_rows),
+                },
                 _ => StmtOutput::Affected(self.node.ok_packet.affected_rows),
             },
-            _ => StmtOutput::Affected(self.node.ok_packet.affected_rows),
-        }))
+        ))
     }
 }
 
@@ -333,7 +357,6 @@ impl super::NodeConn {
     pub(crate) fn fresh_timestamp_for_test(&self) -> Result<u64, String> {
         self.domain().transactions.fresh_timestamp()
     }
-
 }
 
 /// The rows and column types of an opened result, closed afterwards as the
@@ -345,7 +368,8 @@ fn drain_result(source: &mut dyn ResultSetSource) -> Result<StmtOutput, tidb_ter
 /// [`drain_result`], also answering the result's fields (Go `rs.Fields()`).
 fn drain_result_with_fields(
     source: &mut dyn ResultSetSource,
-) -> Result<(Vec<tidb_executor::adapter::ResultFieldMetadata>, StmtOutput), tidb_terror::MysqlError> {
+) -> Result<(Vec<tidb_executor::adapter::ResultFieldMetadata>, StmtOutput), tidb_terror::MysqlError>
+{
     let fields = source.fields()?;
     let native = source.field_types().to_vec();
     let columns = fields
@@ -356,7 +380,9 @@ fn drain_result_with_fields(
                 .get(index)
                 .filter(|_| native.len() == fields.len())
                 .cloned()
-                .unwrap_or_else(|| crate::domain::pipeline_session::field_type_of(&field.field_type));
+                .unwrap_or_else(|| {
+                    crate::domain::pipeline_session::field_type_of(&field.field_type)
+                });
             (field.name.clone(), field_type)
         })
         .collect();
@@ -372,4 +398,3 @@ fn drain_result_with_fields(
     source.close()?;
     Ok((fields, StmtOutput::Rows { columns, rows }))
 }
-

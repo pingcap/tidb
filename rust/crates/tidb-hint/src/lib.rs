@@ -26,10 +26,9 @@ mod query_block;
 mod statement;
 
 pub use plan::{
-    join_hint_flags,
-    collect_unmatched_hint_warnings, extract_unmatched_tables, parse_plan_hints,
-    remove_duplicated_hints, restore_index_hint, restore_2_join_hint, restore_2_storage_hint,
-    HintedIndex, IndexHintType, HintedTable, IndexJoinHints, PlanHints, HINT_FLAG_NO_DECORRELATE,
+    collect_unmatched_hint_warnings, extract_unmatched_tables, join_hint_flags, parse_plan_hints,
+    remove_duplicated_hints, restore_2_join_hint, restore_2_storage_hint, restore_index_hint,
+    HintedIndex, HintedTable, IndexHintType, IndexJoinHints, PlanHints, HINT_FLAG_NO_DECORRELATE,
     HINT_FLAG_SEMI_JOIN_REWRITE, PREFER_HASH_AGG, PREFER_MPP_1_PHASE_AGG, PREFER_MPP_2_PHASE_AGG,
     PREFER_STREAM_AGG,
 };

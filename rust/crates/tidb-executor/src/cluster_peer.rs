@@ -14,13 +14,13 @@
 
 //! Shared outgoing TiDB memory-table/KILL requests (Go store/copr and executor).
 
+use crate::{DriverError, MysqlError, StmtContext};
 use prost::{bytes::Bytes, Message};
 use std::{sync::Arc, time::Duration};
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_domain_serverinfo::serverinfo::ServerInfo;
-use crate::{DriverError, MysqlError, StmtContext};
-use tidb_proto::{coprocessor, tipb};
 use tidb_kv::driver::tikv_store::TikvStore;
+use tidb_proto::{coprocessor, tipb};
 
 /// Go copr's `SendReqCtx` to a TiDB address (`buildTiDBMemCopTasks`' tasks):
 /// the store's TiKV client, outside region routing.
@@ -261,11 +261,13 @@ impl ClusterPeerClient {
             values.sort();
             let mut args = vec![tidb_expr::expression::Expression::Column(column)];
             args.extend(values.into_iter().map(|value| {
-                tidb_expr::expression::Expression::Constant(tidb_expr::expr_util::param::datum_to_constant(
-                    tidb_datatype::Datum::new_string_datum(value),
-                    tidb_datatype::FieldTypeCode::VarString,
-                    0,
-                ))
+                tidb_expr::expression::Expression::Constant(
+                    tidb_expr::expr_util::param::datum_to_constant(
+                        tidb_datatype::Datum::new_string_datum(value),
+                        tidb_datatype::FieldTypeCode::VarString,
+                        0,
+                    ),
+                )
             }));
             let condition = tidb_expr::new_function::new_function(
                 &tidb_exprctx::NoColumns,
@@ -434,7 +436,8 @@ impl ClusterPeerClient {
         ctx: &StmtContext,
         run: impl FnOnce(&tidb_gocontext::Context) -> Result<T, E>,
     ) -> Result<T, E> {
-        let (call, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let (call, cancel) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         let killer = Arc::clone(ctx.statement_memory().sql_killer());
         let killed = killer.get_kill_event_chan();
         let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(0);
@@ -477,7 +480,9 @@ impl TiDbMemCopClient {
 
 impl std::fmt::Debug for TiDbMemCopClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("TiDbMemCopClient").finish_non_exhaustive()
+        formatter
+            .debug_struct("TiDbMemCopClient")
+            .finish_non_exhaustive()
     }
 }
 
@@ -485,77 +490,84 @@ impl tidb_kv::Client for TiDbMemCopClient {
     fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         // Go `Send` answers every failure as a response (`copErrorResponse`).
         (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> {
-        let servers = (self.servers)()?;
-        let metadata = request.metadata();
-        // Go `buildTiDBMemCopTasks`.
-        let server_id = (metadata.tidb_server_id > 0).then_some(metadata.tidb_server_id);
-        let tasks = peer_addresses(&servers, server_id);
-        // Go `copIterator.concurrency`: the request's, at most one worker
-        // per task and at least one.
-        let concurrency = usize::try_from(metadata.concurrency)
-            .unwrap_or(0)
-            .min(tasks.len())
-            .max(1);
-        let tagger_key = metadata
-            .key_ranges
-            .as_ref()
-            .and_then(|ranges| ranges.first_partition_ranges().first().map(|range| range.start_key.as_bytes().to_vec()))
-            .unwrap_or_default();
-        let context = tidb_proto::kvrpcpb::Context {
-            priority: metadata.priority.raw() as i32,
-            isolation_level: metadata.isolation_level.raw() as i32,
-            not_fill_cache: metadata.not_fill_cache,
-            record_time_stat: true,
-            record_scan_stat: true,
-            task_id: metadata.task_id,
-            resource_group_tag: metadata
-                .resource_group_tagger
-                .as_ref()
-                .map(|tagger| tagger.encode_tag_with_key(&tagger_key))
-                .unwrap_or_default(),
-            request_source: tidb_copr::cop_paging::request_source(&metadata.request_source),
-            resource_control_context: Some(tidb_proto::kvrpcpb::ResourceControlContext {
-                resource_group_name: metadata.resource_group_name.clone(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let cop_request = coprocessor::Request {
-            context: Some(context),
-            tp: metadata.request_type.raw(),
-            start_ts: metadata.start_ts,
-            data: metadata.data.clone().unwrap_or_default(),
-            ranges: metadata
+            let servers = (self.servers)()?;
+            let metadata = request.metadata();
+            // Go `buildTiDBMemCopTasks`.
+            let server_id = (metadata.tidb_server_id > 0).then_some(metadata.tidb_server_id);
+            let tasks = peer_addresses(&servers, server_id);
+            // Go `copIterator.concurrency`: the request's, at most one worker
+            // per task and at least one.
+            let concurrency = usize::try_from(metadata.concurrency)
+                .unwrap_or(0)
+                .min(tasks.len())
+                .max(1);
+            let tagger_key = metadata
                 .key_ranges
                 .as_ref()
-                .map(|ranges| {
+                .and_then(|ranges| {
                     ranges
                         .first_partition_ranges()
-                        .iter()
-                        .map(|range| coprocessor::KeyRange {
-                            start: range.start_key.as_bytes().to_vec().into(),
-                            end: range.end_key.as_bytes().to_vec().into(),
-                        })
-                        .collect()
+                        .first()
+                        .map(|range| range.start_key.as_bytes().to_vec())
                 })
-                .unwrap_or_default(),
-            ..Default::default()
-        };
-        Ok(Box::new(TiDbMemCopResponse {
-            sender: Arc::clone(&self.peer.sender),
-            tasks,
-            request: cop_request,
-            kv_context: request.kv_context(),
-            cancellation: request
-                .request_cancellation()
-                .map(|handle| handle.context())
-                .unwrap_or_default(),
-            concurrency,
-            mem_tracker: metadata.mem_tracker.clone(),
-            results: None,
-        }))
-    })()
-        .unwrap_or_else(|error| tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error)))
+                .unwrap_or_default();
+            let context = tidb_proto::kvrpcpb::Context {
+                priority: metadata.priority.raw() as i32,
+                isolation_level: metadata.isolation_level.raw() as i32,
+                not_fill_cache: metadata.not_fill_cache,
+                record_time_stat: true,
+                record_scan_stat: true,
+                task_id: metadata.task_id,
+                resource_group_tag: metadata
+                    .resource_group_tagger
+                    .as_ref()
+                    .map(|tagger| tagger.encode_tag_with_key(&tagger_key))
+                    .unwrap_or_default(),
+                request_source: tidb_copr::cop_paging::request_source(&metadata.request_source),
+                resource_control_context: Some(tidb_proto::kvrpcpb::ResourceControlContext {
+                    resource_group_name: metadata.resource_group_name.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let cop_request = coprocessor::Request {
+                context: Some(context),
+                tp: metadata.request_type.raw(),
+                start_ts: metadata.start_ts,
+                data: metadata.data.clone().unwrap_or_default(),
+                ranges: metadata
+                    .key_ranges
+                    .as_ref()
+                    .map(|ranges| {
+                        ranges
+                            .first_partition_ranges()
+                            .iter()
+                            .map(|range| coprocessor::KeyRange {
+                                start: range.start_key.as_bytes().to_vec().into(),
+                                end: range.end_key.as_bytes().to_vec().into(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                ..Default::default()
+            };
+            Ok(Box::new(TiDbMemCopResponse {
+                sender: Arc::clone(&self.peer.sender),
+                tasks,
+                request: cop_request,
+                kv_context: request.kv_context(),
+                cancellation: request
+                    .request_cancellation()
+                    .map(|handle| handle.context())
+                    .unwrap_or_default(),
+                concurrency,
+                mem_tracker: metadata.mem_tracker.clone(),
+                results: None,
+            }))
+        })()
+        .unwrap_or_else(|error| {
+            tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error))
+        })
     }
 
     fn is_request_type_supported(&self, request_type: i64, sub_type: i64) -> bool {
@@ -590,7 +602,10 @@ impl TiDbMemCopResponse {
         address: &str,
     ) -> Result<(tidb_kv::QueryResultSubset, i64), tidb_kv::QueryResponseError> {
         // Go's `errors.Errorf`, an unknown (1105) error on the requester.
-        let failed = |message: String| tidb_kv::QueryResponseError::Sql { code: 1105, message };
+        let failed = |message: String| tidb_kv::QueryResponseError::Sql {
+            code: 1105,
+            message,
+        };
         let timeout = tidb_config::config_tree::config::get_global_config()
             .tikv_client
             .copr_req_timeout;
@@ -613,7 +628,11 @@ impl TiDbMemCopResponse {
         };
         // Go `handleCopResponse` gives every TiDB response a detail and the
         // task's first start key.
-        let start_key_len = self.request.ranges.first().map_or(0, |range| range.start.len());
+        let start_key_len = self
+            .request
+            .ranges
+            .first()
+            .map_or(0, |range| range.start.len());
         let mem_size = tidb_copr::cop_paging::cop_response_mem_size(&response, start_key_len, true);
         let cost_time = started.elapsed();
         // Go `handleCopResponse`: a TiDB's region error is the response's
@@ -622,7 +641,9 @@ impl TiDbMemCopResponse {
             return Err(failed(format!("error: {error:?}")));
         }
         if response.locked.is_some() {
-            return Err(failed("unexpected lock in TiDB memory-table response".into()));
+            return Err(failed(
+                "unexpected lock in TiDB memory-table response".into(),
+            ));
         }
         if !response.other_error.is_empty() {
             return Err(failed(format!("other error: {}", response.other_error)));
@@ -646,7 +667,10 @@ impl TiDbMemCopResponse {
 /// Go `copIteratorWorker.handleTiDBSendReqErr`: a TiDB that cannot be
 /// reached answers a warning, with empty runtime statistics, and its
 /// `copResponse.MemSize`.
-fn handle_tidb_send_req_err(error: &tikv_client::Error, address: &str) -> (tidb_kv::QueryResultSubset, i64) {
+fn handle_tidb_send_req_err(
+    error: &tikv_client::Error,
+    address: &str,
+) -> (tidb_kv::QueryResultSubset, i64) {
     // `errors.Cause`: the connection annotation is not the kind.
     let (code, message) = if matches!(
         error.cause(),
@@ -718,7 +742,11 @@ impl tidb_kv::Response for TiDbMemCopResponse {
         if self.cancellation.err().is_some() {
             return Err(tidb_kv::QueryResponseError::Cancelled);
         }
-        match self.results.as_mut().and_then(std::collections::VecDeque::pop_front) {
+        match self
+            .results
+            .as_mut()
+            .and_then(std::collections::VecDeque::pop_front)
+        {
             None => Ok(None),
             // Go `copIterator.Next`'s `memTrackerConsumeResp`.
             Some(Ok((subset, mem_size))) => {

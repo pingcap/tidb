@@ -40,9 +40,9 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
 
 use super::calendar::date_format;
 use crate::coerce::coerce_str;
-use tidb_datatype::SessionTimeZone;
 use crate::scalar_function::ScalarFunction;
 use crate::{Columns, Datum, Decimal, EvalError};
+use tidb_datatype::SessionTimeZone;
 use tidb_datatype::{CoreTime, Time, TimeType};
 
 /// MySQL 8.0.28's maximum unix timestamp: '3001-01-18 23:59:59' UTC.
@@ -143,10 +143,13 @@ fn unix_arg_nanos(value: &Datum, cols: &dyn Columns) -> Result<Option<(i128, usi
                 // `HandleTruncate`: a wholly non-numeric string warns
                 // "Truncated incorrect DECIMAL value: 'a'" on its way to the
                 // epoch answer (captured on the oracle).
-                crate::expression_errors::handle_truncate(cols, &format!(
-                    "Truncated incorrect DECIMAL value: '{}'",
-                    tidb_datatype::warning_subject_byte_cap(trimmed)
-                ))?;
+                crate::expression_errors::handle_truncate(
+                    cols,
+                    &format!(
+                        "Truncated incorrect DECIMAL value: '{}'",
+                        tidb_datatype::warning_subject_byte_cap(trimmed)
+                    ),
+                )?;
                 return Ok(Some((0_i128, 0)));
             }
             (text, 6)
@@ -534,9 +537,9 @@ pub(crate) fn fixed_unix_micros(core: tidb_datatype::CoreTime, offset_secs: i32)
     const UNIX_DAY_NUMBER: i64 = tidb_datatype::calc_daynr(1970, 1, 1);
     let days = tidb_datatype::calc_daynr(i64::from(year), i64::from(month), i64::from(day))
         - UNIX_DAY_NUMBER;
-    let seconds = days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60
-        + i64::from(second)
-        - i64::from(offset_secs);
+    let seconds =
+        days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second)
+            - i64::from(offset_secs);
     let micros = seconds * 1_000_000 + i64::from(micros);
     if (1_000_000..=MAX_UNIX_MICROS).contains(&micros) {
         micros
@@ -641,7 +644,9 @@ mod tests {
         ];
         for (arg, want) in cases {
             assert_eq!(
-                from_unixtime(std::slice::from_ref(arg)).sql_string().unwrap(),
+                from_unixtime(std::slice::from_ref(arg))
+                    .sql_string()
+                    .unwrap(),
                 *want,
                 "FROM_UNIXTIME({arg:?})"
             );
@@ -649,15 +654,14 @@ mod tests {
         assert_eq!(from_unixtime(&[Datum::Int(-1)]), Datum::Null);
         assert_eq!(from_unixtime(&[dec("-0.5")]), Datum::Null);
         assert_eq!(from_unixtime(&[dec("-0.0000000001")]), Datum::Null);
-        assert_eq!(
-            from_unixtime(&[Datum::Int(MAX_UNIX_SECS + 1)]),
-            Datum::Null
-        );
+        assert_eq!(from_unixtime(&[Datum::Int(MAX_UNIX_SECS + 1)]), Datum::Null);
         assert_eq!(from_unixtime(&[Datum::Null]), Datum::Null);
 
         // A decimal literal carries its own scale.
         assert_eq!(
-            crate::tests::v("from_unixtime(1447430881.12)").sql_string().unwrap(),
+            crate::tests::v("from_unixtime(1447430881.12)")
+                .sql_string()
+                .unwrap(),
             "2015-11-14 03:08:01.12"
         );
 
@@ -689,8 +693,14 @@ mod tests {
             crate::tests::builtin("unix_timestamp", &[s("0000-00-00 00:00:00")]).unwrap(),
             Datum::Null
         );
-        assert_eq!(crate::tests::builtin("unix_timestamp", &[s("not-a-date")]).unwrap(), Datum::Null);
-        assert_eq!(crate::tests::builtin("unix_timestamp", &[Datum::Null]).unwrap(), Datum::Null);
+        assert_eq!(
+            crate::tests::builtin("unix_timestamp", &[s("not-a-date")]).unwrap(),
+            Datum::Null
+        );
+        assert_eq!(
+            crate::tests::builtin("unix_timestamp", &[Datum::Null]).unwrap(),
+            Datum::Null
+        );
         // The zero-argument form needs the statement clock.
         assert!(crate::tests::builtin("unix_timestamp", &[]).is_err());
     }

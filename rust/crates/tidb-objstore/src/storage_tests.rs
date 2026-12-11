@@ -45,12 +45,21 @@ fn test_walk_dir_skip_sub_dir() {
     std::fs::create_dir_all(dir.path().join("sub")).unwrap();
     std::fs::write(dir.path().join("sub/test2.txt"), "test2").unwrap();
     let store = local(dir.path());
-    let names: Vec<String> = walk(store.as_ref(), &WalkOption::default()).into_iter().map(|f| f.0).collect();
-    assert_eq!(names, ["sub/test2.txt", "test1.txt"]);
-    let names: Vec<String> = walk(store.as_ref(), &WalkOption { skip_sub_dir: true, ..WalkOption::default() })
+    let names: Vec<String> = walk(store.as_ref(), &WalkOption::default())
         .into_iter()
         .map(|f| f.0)
         .collect();
+    assert_eq!(names, ["sub/test2.txt", "test1.txt"]);
+    let names: Vec<String> = walk(
+        store.as_ref(),
+        &WalkOption {
+            skip_sub_dir: true,
+            ..WalkOption::default()
+        },
+    )
+    .into_iter()
+    .map(|f| f.0)
+    .collect();
     assert_eq!(names, ["test1.txt"]);
 }
 
@@ -62,8 +71,15 @@ fn test_walk_dir_start_after() {
         std::fs::write(dir.path().join("meta").join(name), data).unwrap();
     }
     let store = local(dir.path());
-    let opt = WalkOption { sub_dir: "meta".into(), start_after: "meta/0001.meta".into(), ..WalkOption::default() };
-    let names: Vec<String> = walk(store.as_ref(), &opt).into_iter().map(|f| f.0).collect();
+    let opt = WalkOption {
+        sub_dir: "meta".into(),
+        start_after: "meta/0001.meta".into(),
+        ..WalkOption::default()
+    };
+    let names: Vec<String> = walk(store.as_ref(), &opt)
+        .into_iter()
+        .map(|f| f.0)
+        .collect();
     assert_eq!(names, ["meta/0002.meta", "meta/0003.meta"]);
 }
 
@@ -85,7 +101,15 @@ fn test_local_file_read_range() {
     w.close(&ctx).unwrap();
     let read = |start: Option<i64>, end: Option<i64>| {
         let mut r = store
-            .open(&ctx, "test_read_range", Some(&ReaderOption { start_offset: start, end_offset: end, prefetch_size: 0 }))
+            .open(
+                &ctx,
+                "test_read_range",
+                Some(&ReaderOption {
+                    start_offset: start,
+                    end_offset: end,
+                    prefetch_size: 0,
+                }),
+            )
             .unwrap();
         let mut buf = [0u8; 10];
         let n = r.read(&mut buf).unwrap();
@@ -97,7 +121,15 @@ fn test_local_file_read_range() {
     assert_eq!(read(Some(5), None), "56789");
     assert_eq!(read(None, Some(5)), "01234");
     let mut r = store
-        .open(&ctx, "test_read_range", Some(&ReaderOption { start_offset: Some(2), end_offset: Some(6), prefetch_size: 0 }))
+        .open(
+            &ctx,
+            "test_read_range",
+            Some(&ReaderOption {
+                start_offset: Some(2),
+                end_offset: Some(6),
+                prefetch_size: 0,
+            }),
+        )
         .unwrap();
     let mut small = [0u8; 2];
     let n = r.read(&mut small).unwrap();
@@ -107,9 +139,16 @@ fn test_local_file_read_range() {
 #[test]
 fn test_walk_broken_sym_link() {
     let dir = tempfile::tempdir().unwrap();
-    std::os::unix::fs::symlink(dir.path().join("non-existing-file"), dir.path().join("file-that-should-be-ignored")).unwrap();
+    std::os::unix::fs::symlink(
+        dir.path().join("non-existing-file"),
+        dir.path().join("file-that-should-be-ignored"),
+    )
+    .unwrap();
     let store = local(dir.path());
-    assert_eq!(walk(store.as_ref(), &WalkOption::default()), [("file-that-should-be-ignored".to_owned(), 0)]);
+    assert_eq!(
+        walk(store.as_ref(), &WalkOption::default()),
+        [("file-that-should-be-ignored".to_owned(), 0)]
+    );
 }
 
 #[test]
@@ -117,8 +156,13 @@ fn test_mem_store_basic() {
     let store = crate::MemStorage::new();
     let ctx = Context::background();
     assert!(!store.file_exists(&ctx, "/hello.txt").unwrap());
-    assert_eq!(store.read_file(&ctx, "/hello.txt").unwrap_err().to_string(), "cannot find the file: /hello.txt");
-    store.write_file(&ctx, "/hello.txt", b"hello world").unwrap();
+    assert_eq!(
+        store.read_file(&ctx, "/hello.txt").unwrap_err().to_string(),
+        "cannot find the file: /hello.txt"
+    );
+    store
+        .write_file(&ctx, "/hello.txt", b"hello world")
+        .unwrap();
     assert_eq!(store.read_file(&ctx, "/hello.txt").unwrap(), b"hello world");
     store.rename(&ctx, "/hello.txt", "/hello2.txt").unwrap();
     assert!(!store.file_exists(&ctx, "/hello.txt").unwrap());
@@ -140,7 +184,17 @@ fn test_mem_store_open_range_seek() {
     let store = crate::MemStorage::new();
     let ctx = Context::background();
     store.write_file(&ctx, "/a", b"0123456789").unwrap();
-    let mut r = store.open(&ctx, "/a", Some(&ReaderOption { start_offset: Some(3), end_offset: Some(6), prefetch_size: 0 })).unwrap();
+    let mut r = store
+        .open(
+            &ctx,
+            "/a",
+            Some(&ReaderOption {
+                start_offset: Some(3),
+                end_offset: Some(6),
+                prefetch_size: 0,
+            }),
+        )
+        .unwrap();
     let mut out = String::new();
     r.read_to_string(&mut out).unwrap();
     assert_eq!(out, "345");
@@ -167,11 +221,21 @@ fn test_mem_store_walk_dir() {
     for (name, content) in &files {
         store.write_file(&ctx, name, content.as_bytes()).unwrap();
     }
-    let names = |opt: WalkOption| -> Vec<String> { walk(&store, &opt).into_iter().map(|f| f.0).collect() };
+    let names =
+        |opt: WalkOption| -> Vec<String> { walk(&store, &opt).into_iter().map(|f| f.0).collect() };
     assert_eq!(names(WalkOption::default()).len(), files.len());
-    assert_eq!(names(WalkOption { sub_dir: "/aaa".into(), ..WalkOption::default() }), ["/aaa/hello.txt", "/aaa/world.txt"]);
     assert_eq!(
-        names(WalkOption { obj_prefix: "hello".into(), ..WalkOption::default() }),
+        names(WalkOption {
+            sub_dir: "/aaa".into(),
+            ..WalkOption::default()
+        }),
+        ["/aaa/hello.txt", "/aaa/world.txt"]
+    );
+    assert_eq!(
+        names(WalkOption {
+            obj_prefix: "hello".into(),
+            ..WalkOption::default()
+        }),
         ["/aaa/hello.txt", "/hello.txt", "/hello2.txt"]
     );
 }
@@ -187,7 +251,9 @@ fn test_with_compress_read_write_file() {
         DecompressConfig::default(),
     );
     let file_name = "with-compress-test.txt.gz";
-    storage.write_file(&ctx, file_name, b"hello,world!").unwrap();
+    storage
+        .write_file(&ctx, file_name, b"hello,world!")
+        .unwrap();
     let file = std::fs::File::open(dir.path().join(file_name)).unwrap();
     let mut content = String::new();
     compressedio::new_reader(CompressType::Gzip, DecompressConfig::default(), file)
@@ -207,7 +273,11 @@ fn test_with_compress_read_write_file() {
     content.clear();
     r.read_to_string(&mut content).unwrap();
     assert_eq!(content, "abcdef");
-    assert!(r.get_file_size().unwrap_err().to_string().contains("compressReader doesn't support GetFileSize now"));
+    assert!(r
+        .get_file_size()
+        .unwrap_err()
+        .to_string()
+        .contains("compressReader doesn't support GetFileSize now"));
 }
 
 #[test]
@@ -232,25 +302,58 @@ fn s3_storage_round_trip() {
     w.write(&ctx, b"7,8\n").unwrap();
     w.close(&ctx).unwrap();
     assert_eq!(
-        walk(store.as_ref(), &WalkOption { sub_dir: "dir".into(), ..WalkOption::default() }),
-        [("dir/a.csv".to_owned(), 4), ("dir/b.csv".to_owned(), 8), ("dir/c.csv".to_owned(), 4)]
+        walk(
+            store.as_ref(),
+            &WalkOption {
+                sub_dir: "dir".into(),
+                ..WalkOption::default()
+            }
+        ),
+        [
+            ("dir/a.csv".to_owned(), 4),
+            ("dir/b.csv".to_owned(), 8),
+            ("dir/c.csv".to_owned(), 4)
+        ]
     );
     assert_eq!(
-        walk(store.as_ref(), &WalkOption { sub_dir: "dir".into(), obj_prefix: "b".into(), ..WalkOption::default() }),
+        walk(
+            store.as_ref(),
+            &WalkOption {
+                sub_dir: "dir".into(),
+                obj_prefix: "b".into(),
+                ..WalkOption::default()
+            }
+        ),
         [("dir/b.csv".to_owned(), 8)]
     );
     assert_eq!(
-        walk(store.as_ref(), &WalkOption { start_after: "dir/a.csv".into(), ..WalkOption::default() })
-            .into_iter()
-            .map(|f| f.0)
-            .collect::<Vec<_>>(),
+        walk(
+            store.as_ref(),
+            &WalkOption {
+                start_after: "dir/a.csv".into(),
+                ..WalkOption::default()
+            }
+        )
+        .into_iter()
+        .map(|f| f.0)
+        .collect::<Vec<_>>(),
         ["dir/b.csv", "dir/c.csv", "other.csv"]
     );
     let mut buf = [0u8; 4];
     crate::read_data_in_range(&ctx, store.as_ref(), "dir/b.csv", 4, &mut buf).unwrap();
     assert_eq!(&buf, b"5,6\n");
     assert!(store.file_exists(&ctx, "dir/a.csv").unwrap());
-    store.delete_files(&ctx, &["dir/a.csv".into(), "dir/b.csv".into(), "dir/c.csv".into(), "other.csv".into()]).unwrap();
+    store
+        .delete_files(
+            &ctx,
+            &[
+                "dir/a.csv".into(),
+                "dir/b.csv".into(),
+                "dir/c.csv".into(),
+                "other.csv".into(),
+            ],
+        )
+        .unwrap();
     assert!(!store.file_exists(&ctx, "dir/a.csv").unwrap());
     assert!(store.open(&ctx, "missing", None).is_err());
 }
