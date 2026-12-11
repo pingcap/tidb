@@ -1060,9 +1060,18 @@ impl ProcessRegistry {
                 .process_plan_info
                 .as_ref()
                 .map_or(ProcessPlan::None, |plan| {
-                    let cell = plan
+                    let mut cell = plan
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cell.resolve_brief_binary_plan();
+                    if cell.plan.is_none() {
+                        // The marker hides the previous plan: answer before
+                        // rendering it.
+                        if cell.explain_marker {
+                            return ProcessPlan::Explain;
+                        }
+                        cell.resolve_previous_brief_binary_plan();
+                    }
                     let current = cell.plan.clone().map(|plan| PublishedPlan {
                         plan,
                         runtime_stats_coll: cell.runtime_stats_coll.clone(),
@@ -1082,9 +1091,6 @@ impl ProcessRegistry {
                             in_execute: cell.previous_in_execute,
                         })
                     };
-                    if current.is_none() && cell.explain_marker {
-                        return ProcessPlan::Explain;
-                    }
                     match current.or_else(previous) {
                         Some(published) => ProcessPlan::Plan(published),
                         None if cell.previous_explain => ProcessPlan::Explain,
@@ -1134,9 +1140,11 @@ impl ProcessRegistry {
                 .process_plan_info
                 .as_ref()
                 .map(|plan| {
-                    plan.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone()
+                    let mut cell = plan
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cell.resolve_brief_binary_plan();
+                    cell.clone()
                 })
                 .unwrap_or_default();
             // A running statement's `Time` is its execution start, which Go's

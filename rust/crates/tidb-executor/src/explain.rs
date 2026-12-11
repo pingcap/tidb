@@ -248,9 +248,12 @@ pub fn process_plan_info_with_brief(
 ) -> crate::ProcessPlanInfo {
     let stored = std::sync::Arc::new(physical.deep_clone());
     // The summary and the slow log render the encodings when they sample or
-    // write the plan (Go `LazyInfo`), after the statement ran.
+    // write the plan (Go `LazyInfo`), after the statement ran. The sources
+    // share the statement's context, as Go's closures share its `StmtCtx`;
+    // its process-info sink is weak, so the cell keeping them does not own
+    // itself through them.
     let plan_source = {
-        let ctx = statement_context.clone().without_process_plan_info();
+        let ctx = statement_context.clone();
         let catalog = catalog.clone();
         let plan = std::sync::Arc::clone(&stored);
         crate::PlanSource(std::sync::Arc::new(move || {
@@ -278,7 +281,7 @@ pub fn process_plan_info_with_brief(
             String::new()
         },
         brief_plan_source: with_brief.then(|| {
-            let ctx = statement_context.clone().without_process_plan_info();
+            let ctx = statement_context.clone();
             let catalog = catalog.clone();
             let plan = std::sync::Arc::clone(&stored);
             tidb_stmtctx::BriefPlanSource(std::sync::Arc::new(move || {

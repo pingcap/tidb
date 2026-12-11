@@ -2374,10 +2374,12 @@ impl Session {
                 previous.previous_runtime_stats_coll = previous.runtime_stats_coll.take();
                 previous.previous_explain = previous.explain_marker;
                 previous.previous_brief_binary_plan = std::mem::take(&mut previous.brief_binary_plan);
+                previous.previous_brief_plan_source = previous.finished_brief_plan_source.take();
                 previous.previous_in_execute = previous.in_execute;
             }
             cell.previous_plan = previous.previous_plan;
             cell.previous_brief_binary_plan = previous.previous_brief_binary_plan;
+            cell.previous_brief_plan_source = previous.previous_brief_plan_source;
             cell.previous_in_execute = previous.previous_in_execute;
             cell.previous_runtime_stats_coll = previous.previous_runtime_stats_coll;
             cell.previous_explain = previous.previous_explain;
@@ -2399,6 +2401,11 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cell.plan.is_none() {
             cell.explain_marker = true;
+            // The marker hides the previous plan from every reader, and the
+            // next statement replaces it, so its pending render (which holds
+            // that statement's context and catalog snapshot) is dropped now
+            // rather than kept by an idle connection.
+            cell.previous_brief_plan_source = None;
         }
     }
 
@@ -2408,8 +2415,10 @@ impl Session {
                 .process_plan_info
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Go `SetProcessInfo(..., mysql.ComSleep, ...)` re-encodes the
+            // plan now; it is rendered when the process info is first read.
             if let Some(source) = cell.brief_plan_source.take() {
-                cell.brief_binary_plan = (source.0)();
+                cell.finished_brief_plan_source = Some(source);
             }
         }
         if let Some(guard) = &self.process {

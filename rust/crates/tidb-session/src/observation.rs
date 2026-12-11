@@ -332,7 +332,9 @@ impl Session {
         let manager = self.domain_services()?.domain.upgrade()?.runaway_manager()?;
         let original_sql = original_sql.to_owned();
         let sql_digest = digest.as_str().to_owned();
-        let start_time = chrono::Local::now();
+        // Go `time.Now()`; the checker converts it to local time only if it
+        // is derived (see `derive_checker`).
+        let start_time = chrono::Utc::now();
         Some(Arc::new(move |resource_group_name: &str, plan_digest: &str| {
             manager
                 .derive_checker(resource_group_name, &original_sql, &sql_digest, plan_digest, start_time)
