@@ -1380,7 +1380,10 @@ fn new_cluster_domain(
             .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?,
     ))
     .with_cluster_diagnostics_client(Arc::new(
-        tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(&config.cluster_security)
+        tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(
+            &config.cluster_security,
+            authority.tikv_store().io_runtime().clone(),
+        )
             .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?,
     ))
     .bind(&factory);

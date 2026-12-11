@@ -941,7 +941,11 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             .map_err(|error| engine(SqlQueryError::unknown(error)))?,
     ))
     .with_cluster_diagnostics_client(Arc::new(
-        tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(&config.cluster_security)
+        tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(
+            &config.cluster_security,
+            tidb_kv::driver::tikv_store::process_io_runtime()
+                .map_err(|error| engine(SqlQueryError::unknown(error)))?,
+        )
             .map_err(|error| engine(SqlQueryError::unknown(error)))?,
     ))
     .bind(&factory);

@@ -1455,7 +1455,10 @@ mod tests {
         let mut session = tidb_session::Session::new();
         session.set_server_info_syncer(syncer);
         session.set_cluster_diagnostics_client(Arc::new(
-            tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(&Default::default())
+            tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(
+                &Default::default(),
+                tidb_kv::driver::tikv_store::process_io_runtime().unwrap(),
+            )
                 .unwrap(),
         ));
         let rows = |session: &mut tidb_session::Session, sql: &str| -> Vec<Vec<String>> {
