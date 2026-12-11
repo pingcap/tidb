@@ -2038,6 +2038,7 @@ func testChecksumCopRebuildKeepsReadTimeout(t *testing.T) {
 		req := &kv.Request{
 			Tp:                    tp,
 			StoreType:             kv.TiKV,
+			Concurrency:           1,
 			KeyRanges:             kv.NewNonPartitionedKeyRanges(BuildKeyRanges("a", "z")),
 			TiKVClientReadTimeout: readTimeoutMs,
 		}

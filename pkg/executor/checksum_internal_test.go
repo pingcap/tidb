@@ -48,8 +48,9 @@ func TestAffinityChecksumReadTimeoutMs(t *testing.T) {
 	require.Equal(t, uint64(1034000), affinityChecksumReadTimeoutMsFromPDSchedule(
 		ctx, map[string]any{"max-affinity-merge-region-size": float64(1024)}, nil))
 
-	// A zero PD value is normalized to the default instead of collapsing the
-	// budget to the floor.
+	// A zero PD value disables new affinity merge/split suppression in PD, but
+	// existing enlarged regions can remain until split, so keep the 256 MiB
+	// fallback defensively.
 	require.Equal(t, uint64(266000), affinityChecksumReadTimeoutMsFromPDSchedule(
 		ctx, map[string]any{"max-affinity-merge-region-size": float64(0)}, nil))
 
@@ -117,11 +118,21 @@ func TestChecksumTiKVClientReadTimeout(t *testing.T) {
 	}
 	plainTable := &model.TableInfo{ID: 20}
 
-	// An explicit @@tikv_client_read_timeout wins over everything, including
-	// the affinity-derived deadline and non-affinity tables.
+	// An extended @@tikv_client_read_timeout (> copr-req-timeout) wins over
+	// everything, including the affinity-derived deadline and plain tables.
 	sessVars.TiKVClientReadTimeout = 300000
 	require.Equal(t, uint64(300000), checksumTiKVClientReadTimeout(sessVars, affinityTable, 999))
 	require.Equal(t, uint64(300000), checksumTiKVClientReadTimeout(sessVars, plainTable, 999))
+
+	// Short OLTP hedging timeouts (<= copr-req-timeout, often configured at
+	// GLOBAL scope) are ignored: affinity tables keep the derived deadline
+	// instead of falling back to 60s on rebuild, and plain tables keep 0.
+	coprReqTimeoutMs := uint64(config.GetGlobalConfig().TiKVClient.CoprReqTimeout / time.Millisecond)
+	for _, shortTimeout := range []uint64{500, coprReqTimeoutMs} {
+		sessVars.TiKVClientReadTimeout = shortTimeout
+		require.Equal(t, uint64(0), checksumTiKVClientReadTimeout(sessVars, plainTable, 266000))
+		require.Equal(t, uint64(266000), checksumTiKVClientReadTimeout(sessVars, affinityTable, 266000))
+	}
 
 	// With the variable unset, non-affinity tables keep the global default (0),
 	// and affinity tables use the derived deadline.
@@ -131,7 +142,8 @@ func TestChecksumTiKVClientReadTimeout(t *testing.T) {
 
 	// Verify ChecksumTableExec.buildTasks wires the deadline onto both table
 	// and public index requests for affinity tables while leaving plain tables
-	// at 0, and honors an explicit session timeout across all tasks.
+	// at 0, ignores short hedging timeouts (<= copr-req-timeout), and honors an
+	// extended session timeout (> copr-req-timeout) across all tasks.
 	ctx := context.Background()
 	_ = infosync.SetPDScheduleConfig(ctx, map[string]any{
 		"max-affinity-merge-region-size": nil,
@@ -144,23 +156,35 @@ func TestChecksumTiKVClientReadTimeout(t *testing.T) {
 			plainTable.ID:    newChecksumContext(&model.DBInfo{}, plainTable, 1),
 		},
 	}
-	tasks, err := e.buildTasks(ctx)
-	require.NoError(t, err)
-	require.Len(t, tasks, 3) // affinity (table + 1 public idx) + plain (table)
-	for _, task := range tasks {
-		if task.tableID == affinityTable.ID {
-			require.Equal(t, uint64(266000), task.request.TiKVClientReadTimeout)
-		} else {
-			require.Equal(t, uint64(0), task.request.TiKVClientReadTimeout)
+	for _, unsetOrShort := range []uint64{0, 500, coprReqTimeoutMs} {
+		mctx.GetSessionVars().TiKVClientReadTimeout = unsetOrShort
+		tasks, err := e.buildTasks(ctx)
+		require.NoError(t, err)
+		require.Len(t, tasks, 3) // affinity (table + 1 public idx) + plain (table)
+		for _, task := range tasks {
+			if task.tableID == affinityTable.ID {
+				require.Equal(t, uint64(266000), task.request.TiKVClientReadTimeout)
+			} else {
+				require.Equal(t, uint64(0), task.request.TiKVClientReadTimeout)
+			}
 		}
 	}
 
 	mctx.GetSessionVars().TiKVClientReadTimeout = 180000
-	tasks, err = e.buildTasks(ctx)
+	tasks, err := e.buildTasks(ctx)
 	require.NoError(t, err)
 	for _, task := range tasks {
 		require.Equal(t, uint64(180000), task.request.TiKVClientReadTimeout)
 	}
+
+	// Non-positive global copr-req-timeout lets any positive session value win.
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.TiKVClient.CoprReqTimeout = 0
+	})
+	sessVars.TiKVClientReadTimeout = 500
+	require.Equal(t, uint64(500), checksumTiKVClientReadTimeout(sessVars, affinityTable, 266000))
+	require.Equal(t, uint64(500), checksumTiKVClientReadTimeout(sessVars, plainTable, 266000))
 }
 
 // blockingChecksumResponse blocks in Next until its context is cancelled,

@@ -118,12 +118,14 @@ func (e *ChecksumTableExec) Next(_ context.Context, req *chunk.Chunk) error {
 
 func (e *ChecksumTableExec) buildTasks(ctx context.Context) ([]*checksumTask, error) {
 	var affinityDeadlineMs uint64
-	for _, t := range e.tables {
-		// Only an affinity table without an explicit @@tikv_client_read_timeout
-		// needs the derived deadline, so the PD lookup is skipped otherwise.
-		if t.tableInfo.Affinity != nil && e.Ctx().GetSessionVars().GetTiKVClientReadTimeout() == 0 {
-			affinityDeadlineMs = AffinityChecksumReadTimeoutMs(ctx)
-			break
+	if explicitChecksumReadTimeout(e.Ctx().GetSessionVars()) == 0 {
+		for _, t := range e.tables {
+			// Only an affinity table without an extended @@tikv_client_read_timeout
+			// needs the derived deadline, so the PD lookup is skipped otherwise.
+			if t.tableInfo.Affinity != nil {
+				affinityDeadlineMs = AffinityChecksumReadTimeoutMs(ctx)
+				break
+			}
 		}
 	}
 	allTasks := make([][]*checksumTask, 0, len(e.tables))
@@ -352,13 +354,31 @@ func updateChecksumResponse(resp, update *tipb.ChecksumResponse) {
 	resp.TotalBytes += update.TotalBytes
 }
 
+// explicitChecksumReadTimeout returns @@tikv_client_read_timeout only when it
+// extends the per-request budget beyond the global copr-req-timeout. Short OLTP
+// hedging timeouts (<= copr-req-timeout, often configured at GLOBAL scope) are
+// ignored: checksum cannot page, and copr drops timeouts <= copr-req-timeout
+// back to copr-req-timeout on rebuild, which would re-arm the 60s livelock on
+// large affinity regions and add wasted failing attempts on plain tables.
+func explicitChecksumReadTimeout(sessVars *variable.SessionVars) uint64 {
+	t := sessVars.GetTiKVClientReadTimeout()
+	if t == 0 {
+		return 0
+	}
+	d := config.GetGlobalConfig().TiKVClient.CoprReqTimeout
+	if d <= 0 || t > uint64(math.MaxInt64/time.Millisecond) || time.Duration(t)*time.Millisecond > d {
+		return t
+	}
+	return 0
+}
+
 // checksumTiKVClientReadTimeout returns the value for
-// kv.Request.TiKVClientReadTimeout (ms) of a checksum request. An explicit
-// @@tikv_client_read_timeout wins. Otherwise, only tables with affinity
-// enabled need a derived longer deadline; everything else keeps 0, i.e. the
-// global copr-req-timeout default.
+// kv.Request.TiKVClientReadTimeout (ms) of a checksum request. An extended
+// @@tikv_client_read_timeout (> copr-req-timeout) wins. Otherwise, only tables
+// with affinity enabled need a derived longer deadline; everything else keeps
+// 0, i.e. the global copr-req-timeout default.
 func checksumTiKVClientReadTimeout(sessVars *variable.SessionVars, tableInfo *model.TableInfo, affinityDeadlineMs uint64) uint64 {
-	if t := sessVars.GetTiKVClientReadTimeout(); t > 0 {
+	if t := explicitChecksumReadTimeout(sessVars); t > 0 {
 		return t
 	}
 	if tableInfo.Affinity == nil {
@@ -436,19 +456,32 @@ func AffinityChecksumReadTimeoutMs(ctx context.Context) uint64 {
 
 func affinityChecksumReadTimeoutMsFromPDSchedule(ctx context.Context, cfg map[string]any, err error) uint64 {
 	var (
+		rawVal  any
 		sizeMiB uint64
 		ok      bool
 	)
 	if err == nil {
-		sizeMiB, ok = maxAffinityMergeRegionSizeFromAny(cfg["max-affinity-merge-region-size"])
+		rawVal = cfg["max-affinity-merge-region-size"]
+		sizeMiB, ok = maxAffinityMergeRegionSizeFromAny(rawVal)
 	}
 	switch {
 	case !ok:
+		fields := []zap.Field{
+			zap.Uint64("maxAffinityMergeRegionSizeMiB", defaultMaxAffinityMergeRegionSizeMiB),
+		}
+		if err != nil {
+			fields = append(fields, zap.Error(err))
+		} else {
+			fields = append(fields, zap.Any("rawValue", rawVal))
+		}
 		logutil.Logger(ctx).Warn(
 			"cannot read PD schedule.max-affinity-merge-region-size, use the default for the checksum read deadline",
-			zap.Uint64("maxAffinityMergeRegionSizeMiB", defaultMaxAffinityMergeRegionSizeMiB))
+			fields...)
 		sizeMiB = defaultMaxAffinityMergeRegionSizeMiB
 	case sizeMiB == 0:
+		// PD disables affinity merge and split suppression at 0, but existing
+		// enlarged affinity regions can remain on disk until split; keep the
+		// 256 MiB fallback defensively.
 		logutil.Logger(ctx).Info(
 			"PD schedule.max-affinity-merge-region-size is 0, use the default for the checksum read deadline",
 			zap.Uint64("maxAffinityMergeRegionSizeMiB", defaultMaxAffinityMergeRegionSizeMiB))
