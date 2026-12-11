@@ -69,6 +69,14 @@ impl<S: tikv_client::PdClient> RealOptimisticTransactionOpener<S> {
     pub fn store(&self) -> &TikvStore<S> {
         &self.store
     }
+
+    /// Go `GetCodec().GetKeyspaceID()` of the store (`u32::MAX` for an
+    /// API-V1 store): the keyspace whose min-start-ts report holds GC back
+    /// for this opener's transactions.
+    #[must_use]
+    pub fn keyspace_id(&self) -> u32 {
+        tidb_keyspace::KeyspaceCodec::keyspace_id(&self.store)
+    }
 }
 
 impl RealOptimisticTransactionOpener {
@@ -267,20 +275,25 @@ where
     /// Reads one point key at `u64::MAX` without activating a transaction.
     ///
     /// Go's optimistic provider returns `math.MaxUint64` directly for this
-    /// plan shape; it does not call `Txn()`. The store's snapshot still owns
-    /// region recovery, lock resolution, GC visibility and the call deadline.
+    /// plan shape; it does not call `Txn()`, and the point getter reads the
+    /// store's snapshot at that timestamp (`GetSnapshotWithTS`). So does
+    /// this: no transaction is opened and rolled back around the read. The
+    /// store's snapshot still owns region recovery, lock resolution, GC
+    /// visibility and the call deadline.
     pub fn snapshot_get_at_max_ts(
         &self,
         key: &[u8],
         call: &tidb_gocontext::Context,
         options: &tidb_kv::SnapshotReadOptions,
     ) -> Result<(Option<Vec<u8>>, u64), tidb_kv::Error> {
-        let snapshot = self.max_ts_snapshot(options)?;
-        let result = snapshot
-            .snapshot_get(key, call)
-            .map(|result| (result.value, result.rpc_count));
-        snapshot.rollback()?;
-        result
+        crate::transaction::snapshot::StoreSnapshot::open(
+            &self.store,
+            u64::MAX,
+            options,
+            self.resource_group_name.as_deref(),
+        )
+        .get(key, call)
+        .map(|result| (result.value, result.rpc_count))
     }
 
     /// Reads a bounded range at `u64::MAX` without activating a transaction.

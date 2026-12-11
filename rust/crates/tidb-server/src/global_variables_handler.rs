@@ -60,7 +60,7 @@ pub(crate) fn serve(
         }
     };
     let globals = session.vars().global_sysvars();
-    let noop_enabled = tidb_vardef::ENABLE_NOOP_VARIABLES.load(std::sync::atomic::Ordering::Acquire);
+    let noop_enabled = session.vars().vardef().enable_noop_variables().load(std::sync::atomic::Ordering::Acquire);
     let mut values = BTreeMap::new();
     for sys_var in tidb_variable::sysvar::sys_vars() {
         if sys_var.scope == tidb_variable::sysvar::SCOPE_SESSION || (sys_var.is_noop() && !noop_enabled) {

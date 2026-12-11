@@ -11,6 +11,7 @@ description = "Go `pkg/domain/infosync`: the PD-facing label, resource-manager a
 workspace = true
 
 [dependencies]
+tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
 tidb-go-net = { path = "../tidb-go-net" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
@@ -32,6 +33,7 @@ tidb-ddl-label = { path = "../tidb-ddl-label" }
 tidb-placement = { path = "../tidb-placement" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-codec = { path = "../tidb-codec" }
+hex = "0.4"
 tidb-config = { path = "../tidb-config" }
 tidb-pd-client = { path = "../tidb-pd-client" }
 

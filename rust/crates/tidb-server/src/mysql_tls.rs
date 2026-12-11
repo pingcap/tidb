@@ -736,7 +736,28 @@ impl ClientStream {
     /// of the stream. The stream is held only while it processes what the
     /// socket already holds, so writes never queue behind a waiting reader.
     pub(crate) fn read_nonblocking(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        match &mut *self.inner.lock().expect("client stream lock") {
+        self.inner.lock().expect("client stream lock").read_nonblocking(buffer)
+    }
+
+    /// [`Self::read_nonblocking`] for the liveness probe, which must never
+    /// wait: `None` when another handle holds the stream -- a writer blocked
+    /// on a client that stopped reading holds it until the client reads or
+    /// the write times out. Go's `IsAlive` reads the socket beside a writer
+    /// (`net.Conn` reads and writes do not share a lock); here the stream
+    /// is shared for TLS, so a busy stream is "alive, not checked", as a
+    /// busy decoder already is.
+    pub(crate) fn try_read_nonblocking(&self, buffer: &mut [u8]) -> Option<io::Result<usize>> {
+        match self.inner.try_lock() {
+            Ok(mut inner) => Some(inner.read_nonblocking(buffer)),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner().read_nonblocking(buffer)),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+}
+
+impl ClientStreamInner {
+    fn read_nonblocking(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
             ClientStreamInner::Plain(socket) => socket.recv_nonblocking(buffer),
             ClientStreamInner::Tls(stream, _) => {
                 let stream = stream.as_mut();
@@ -931,7 +952,7 @@ mod tiflash_cluster_http_tests {
             )
             .unwrap();
         // Go `initTiFlashReplicaManager` over the store's PD HTTP client.
-        tidb_domain_infosync::tiflash_manager::init_tiflash_replica_manager(Some(Arc::new(
+        tidb_domain_infosync::info_syncer::init_tiflash_replica_manager(Some(Arc::new(
             tidb_domain_infosync::tiflash_manager::TiFlashReplicaManagerCtx::new(&pd_http_client, &security),
         )));
         let manager = TiFlashReplicaManager::new(catalog, Arc::new(Owner));
@@ -957,11 +978,17 @@ mod tiflash_cluster_http_tests {
 
     #[test]
     fn tiflash_batch_cluster_http_uses_configured_ca_and_https() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         exercise_tls_discovery(true);
     }
 
     #[test]
     fn tiflash_batch_cluster_http_rejects_an_untrusted_peer() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         exercise_tls_discovery(false);
     }
 }

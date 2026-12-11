@@ -23,10 +23,27 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         self
     }
 
+    fn store_keyspace_id(&self) -> u32 {
+        self.store_keyspace_id
+    }
+
 
 
     fn stats_handle(&self) -> std::sync::Arc<tidb_stats_handle::StatsHandle> {
         std::sync::Arc::clone(&self.stats_handle)
+    }
+
+    /// The session's own domain's controller (its keyspace's).
+    fn resource_group_runtime_state(&self) -> Option<tidb_sessionctx::ResourceGroupRuntimeState> {
+        self.domain_services()?
+            .domain
+            .upgrade()?
+            .resource_group_runtime_state()
+    }
+
+    /// The session's own domain's RU version (its keyspace's).
+    fn ru_version_provider(&self) -> Option<tidb_sessionctx::RuVersionProvider> {
+        self.domain_services()?.domain.upgrade()?.ru_version_provider()
     }
 
     fn chunk_allocator(&self) -> Option<tidb_chunk::alloc::ChunkAllocator> {

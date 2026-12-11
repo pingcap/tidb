@@ -330,6 +330,9 @@ pub struct StatementKvContext {
     /// Go `txn.SetOption(kv.ResourceGroupName, ...)` for the statement that
     /// runs (the DDL worker's `prepareTxn`).
     pub resource_group_name: Option<String>,
+    /// The session's keyspace, which the deadlocks its locks detect are
+    /// recorded under (multi-keyspace design §6.8); empty for none.
+    pub keyspace_name: String,
     /// Go master `SessionVars.EnableSharedLockUpgrade` (94eb995357f), which
     /// `newLockCtx` copies to `LockCtx.AllowSharedLockUpgrade`.
     pub allow_shared_lock_upgrade: bool,

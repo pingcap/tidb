@@ -393,8 +393,13 @@ pub fn pending_tiflash_table_count(catalog: &SessionExtendedInfoSchema) -> u32 {
 
 /// Go `checkSchemaReadOnlyCompatibility` (bf712cf67f6): every TiDB in the
 /// cluster advertises `SchemaReadOnly`, so none of them drops the flag.
+///
+/// The members are the statement's keyspace's (multi-keyspace design
+/// §6.2): the info syncer a session enters for its statement, or a DDL job
+/// step for its DDL, reads that keyspace's server-info entries. A member
+/// serving only another keyspace never enforces this one's flag.
 pub(crate) fn check_schema_read_only_compatibility() -> Result<(), DdlPlanError> {
-    let servers = tidb_domain_serverinfo::serverinfo_syncer::get_all_server_info_global()
+    let servers = tidb_domain_infosync::info_syncer::get_all_server_info()
         .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)))?;
     if servers.is_empty() {
         return Err(DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(
@@ -767,4 +772,60 @@ pub(super) fn check_schema_read_only_before_job(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod keyspace_member_tests {
+    use std::sync::Arc;
+
+    use tidb_domain_infosync::info_syncer::{enter, InfoSyncer};
+    use tidb_domain_serverinfo::serverinfo::ServerInfo;
+    use tidb_domain_serverinfo::serverinfo_syncer::{set_global_syncer, StaticMembers, Syncer};
+
+    use super::check_schema_read_only_compatibility;
+
+    fn member(id: &str, schema_read_only: bool) -> ServerInfo {
+        let mut info = ServerInfo::default();
+        id.clone_into(&mut info.static_info.id);
+        info.static_info.schema_read_only = schema_read_only;
+        info
+    }
+
+    /// One keyspace's info syncer, over a server-info syncer whose members
+    /// are `members` (this node first).
+    fn keyspace(members: Vec<ServerInfo>) -> Arc<InfoSyncer> {
+        let syncer = Syncer::new(
+            members[0].clone(),
+            Some(Arc::new(StaticMembers::new(members))),
+        );
+        let info_syncer = Arc::new(InfoSyncer::default());
+        info_syncer.init_server_info_syncer(Some(Arc::new(syncer)));
+        info_syncer
+    }
+
+    /// A mixed fleet: this node serves keyspaces A (the process's) and B,
+    /// and an older TiDB without read-only support serves only B. B's
+    /// ALTER DATABASE READ ONLY (its submission and its job step both enter
+    /// B's info syncer) must see that member; A's must not.
+    #[test]
+    fn schema_read_only_checks_the_statement_keyspaces_members() {
+        let a = keyspace(vec![member("node", true)]);
+        let b = keyspace(vec![member("node", true), member("b-only-old", false)]);
+        set_global_syncer(a.server_info_syncer());
+        let in_a = {
+            let _entered = enter(Arc::clone(&a));
+            check_schema_read_only_compatibility()
+        };
+        let in_b = {
+            let _entered = enter(Arc::clone(&b));
+            check_schema_read_only_compatibility()
+        };
+        set_global_syncer(None);
+        in_a.expect("every member of A supports read-only mode");
+        let error = in_b.expect_err("B's older member does not support read-only mode");
+        assert!(
+            format!("{error:?}").contains("do not support database read-only"),
+            "{error:?}"
+        );
+    }
 }

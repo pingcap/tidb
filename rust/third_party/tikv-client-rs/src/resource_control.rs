@@ -368,6 +368,12 @@ struct GlobalResourceControl {
 static GLOBAL_RESOURCE_CONTROL_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// client-go `client.ResourceControlSwitch`, read without the slot's lock:
+/// a store's own controller ([`StoreResourceControl`]) charges only while it
+/// is on, as the global one does.
+static RESOURCE_CONTROL_SWITCH: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn global_resource_control() -> &'static RwLock<GlobalResourceControl> {
     static RESOURCE_CONTROL: OnceLock<RwLock<GlobalResourceControl>> = OnceLock::new();
     RESOURCE_CONTROL.get_or_init(|| RwLock::new(GlobalResourceControl::default()))
@@ -377,6 +383,7 @@ fn global_resource_control() -> &'static RwLock<GlobalResourceControl> {
 pub fn enable_resource_control() {
     let mut guard = global_resource_control().write().unwrap();
     guard.enabled = true;
+    RESOURCE_CONTROL_SWITCH.store(true, std::sync::atomic::Ordering::Release);
     GLOBAL_RESOURCE_CONTROL_ACTIVE.store(
         guard.controller.is_some(),
         std::sync::atomic::Ordering::Release,
@@ -387,7 +394,13 @@ pub fn enable_resource_control() {
 pub fn disable_resource_control() {
     let mut guard = global_resource_control().write().unwrap();
     guard.enabled = false;
+    RESOURCE_CONTROL_SWITCH.store(false, std::sync::atomic::Ordering::Release);
     GLOBAL_RESOURCE_CONTROL_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether the process-wide resource-control dispatch path is enabled.
+pub fn resource_control_enabled() -> bool {
+    global_resource_control().read().unwrap().enabled
 }
 
 /// Installs the controller used by enabled process-wide resource control.
@@ -402,6 +415,56 @@ pub fn unset_resource_control_interceptor() {
     let mut guard = global_resource_control().write().unwrap();
     guard.controller = None;
     GLOBAL_RESOURCE_CONTROL_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// One store's resource-control interceptor: client-go's
+/// `client.ResourceControlInterceptor` scoped to the store whose RPC client
+/// (`interceptedClient`, here the store's PD client, which owns its TiKV
+/// clients) sends the request, instead of the package-wide value.
+///
+/// client-go keeps one interceptor per process because Go TiDB serves one
+/// keyspace per process. A multi-keyspace process has one controller per
+/// keyspace, each reporting its keyspace's RU to PD and applying its
+/// keyspace's limits, so the controller has to come from the store the
+/// request is sent through. Every plan built over the store's PD client
+/// carries this slot ([`crate::request::PlanBuilder::new`]) and reads it at
+/// each dispatch attempt, as client-go reads its interceptor per RPC, so a
+/// controller installed, replaced or removed later, or a switch flipped
+/// later, applies to plans already built. The global slot stays the
+/// fallback for stores without a controller. The process switch
+/// ([`enable_resource_control`]) governs both.
+#[derive(Clone, Default)]
+pub struct StoreResourceControl(Arc<RwLock<Option<ResourceGroupControllerHandle>>>);
+
+impl StoreResourceControl {
+    /// Installs (or with `None` removes) the store's controller.
+    pub fn set(&self, controller: Option<ResourceGroupControllerHandle>) {
+        *self.0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = controller;
+    }
+
+    /// The store's controller while the process switch is on.
+    pub fn controller(&self) -> Option<ResourceGroupControllerHandle> {
+        if !RESOURCE_CONTROL_SWITCH.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl std::fmt::Debug for StoreResourceControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let installed = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        f.debug_struct("StoreResourceControl")
+            .field("installed", &installed)
+            .finish()
+    }
 }
 
 pub(crate) fn global_controller() -> Option<ResourceGroupControllerHandle> {

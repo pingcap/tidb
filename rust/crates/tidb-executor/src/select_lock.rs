@@ -70,7 +70,10 @@ pub fn new_lock_ctx(
             },
         ));
     }
-    lock_ctx.on_deadlock = Some(Arc::new(tidb_deadlockhistory::recording::record_deadlock));
+    let keyspace = kv.keyspace_name;
+    lock_ctx.on_deadlock = Some(Arc::new(move |detail: &tikv_client::DeadlockError| {
+        tidb_deadlockhistory::recording::record_deadlock(&keyspace, detail);
+    }));
     lock_ctx
 }
 

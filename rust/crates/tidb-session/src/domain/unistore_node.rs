@@ -300,6 +300,14 @@ pub struct EmbeddedResourceGroups {
     controller: Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
 }
 
+impl EmbeddedResourceGroups {
+    /// Go `dom.ResourceGroupsController()`: the store's controller.
+    #[must_use]
+    pub fn controller(&self) -> &Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController> {
+        &self.controller
+    }
+}
+
 impl Drop for EmbeddedResourceGroups {
     fn drop(&mut self) {
         crate::domain::resource_groups_controller::stop_resource_groups_controller(
@@ -372,7 +380,7 @@ impl BootstrapImage {
         ).map_err(|error| error.message)?;
         // The bootstrap's resource group write lands in the mock resource
         // manager, as the stack's own boot initializes it.
-        tidb_domain_infosync::resource_manager_client::init_resource_manager_client(None);
+        tidb_domain_infosync::info_syncer::init_resource_manager_client(None);
         // The image is a fresh bootstrap's store: Go `bootstrap(s)` commits
         // the legacy ECDSA session-token gate first, as a stack's own
         // bootstrap does.
@@ -594,17 +602,18 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     // Go `affinity.InitManager(nil)`: unistore has no PD HTTP client, so the
     // affinity groups live in the mock manager.
     tidb_domain_affinity::init_manager(None);
-    // Go `initLabelRuleManager` without PD: a fresh `mockLabelManager`.
-    tidb_domain_infosync::label_manager::init_label_rule_manager(None);
-    // Go `initPlacementManager` without PD: a fresh `mockPlacementManager`.
-    tidb_domain_infosync::placement_manager::init_placement_manager(None);
-    // Go `GlobalInfoSyncerInit` without PD: no `pdHTTPCli`.
-    tidb_domain_infosync::region::init_pd_http_cli(None);
-    // Go `initScheduleManager` without PD: a fresh `mockScheduleManager`.
-    tidb_domain_infosync::schedule_manager::init_schedule_manager(None);
-    tidb_domain_infosync::tiflash_manager::init_tiflash_replica_manager(None);
+    // Go `GlobalInfoSyncerInit` without PD: the store's own info syncer,
+    // whose managers are the mocks (`mockLabelManager`,
+    // `mockPlacementManager`, `mockScheduleManager`, the mock resource
+    // manager) and which has no `pdHTTPCli`. The newest store's is also the
+    // process's; its domain keeps it (design §6.2).
+    let info_syncer = Arc::new(tidb_domain_infosync::info_syncer::InfoSyncer::new(
+        tidb_keyspace::KeyspaceCodec::keyspace_id(tikv_store.as_ref()),
+    ));
     // Go `initResourceManagerClient(nil)`: the mock resource manager.
-    tidb_domain_infosync::resource_manager_client::init_resource_manager_client(None);
+    info_syncer.init_resource_manager_client(None);
+    tidb_domain_infosync::info_syncer::set_global_info_syncer(Arc::clone(&info_syncer));
+    let _info_syncer = tidb_domain_infosync::info_syncer::enter(Arc::clone(&info_syncer));
     // Go `initDomainSysVars` and `LoadSysVarCacheLoop`: the domain owns the
     // sysvar cache from here, and the SetGlobal hooks run.
     users.global_vars().arm_domain_hooks();
@@ -615,9 +624,9 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         controller: crate::domain::resource_groups_controller::start_resource_groups_controller_over(
             &tikv_store,
             0,
-            Arc::new(
-                tidb_unistore::embedded_resource_groups::EmbeddedResourceGroupProvider::default(),
-            ),
+            Arc::new(tidb_unistore::embedded_resource_groups::EmbeddedResourceGroupProvider::new(
+                Arc::clone(&info_syncer),
+            )),
         )?,
         store: Arc::clone(&tikv_store),
     };
@@ -755,6 +764,9 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     );
     // Go `GlobalInfoSyncerInit`: the process's global info syncer.
     tidb_domain_serverinfo::serverinfo_syncer::set_global_syncer(Some(Arc::clone(&server_info)));
+    // Go `InfoSyncer.serverInfoSyncer`: the domain's statements read their
+    // keyspace's members through it (design §6.2).
+    info_syncer.init_server_info_syncer(Some(Arc::clone(&server_info)));
     let stats_owner: Arc<dyn tidb_owner::Manager> = Arc::new(tidb_owner::MockManager::new(
         tidb_owner::Context::background(),
         server_info.get_local_server_info().static_info.id.clone(),
@@ -905,6 +917,13 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     };
     factory.set_stats_lease(config.stats_lease.slow_save_interval());
     factory.install_store_keyspace(opener.store().get_keyspace().to_owned());
+    factory.install_info_syncer(info_syncer);
+    // Go `dom.ResourceGroupsController()`: the domain's statements read its
+    // controller.
+    crate::domain::resource_groups_controller::bind_resource_groups_controller(
+        &factory,
+        &resource_groups.controller,
+    );
     let factory = factory.shared();
     // Go `initResourceGroupsController`'s runaway manager over unistore's
     // mock PD client; `Domain.Start` runs its loops.
@@ -922,7 +941,11 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             .map_err(|error| engine(SqlQueryError::unknown(error)))?,
     ))
     .with_cluster_diagnostics_client(Arc::new(
-        tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(&config.cluster_security)
+        tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(
+            &config.cluster_security,
+            tidb_kv::driver::tikv_store::process_io_runtime()
+                .map_err(|error| engine(SqlQueryError::unknown(error)))?,
+        )
             .map_err(|error| engine(SqlQueryError::unknown(error)))?,
     ))
     .bind(&factory);
@@ -961,6 +984,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         Arc::clone(&factory.catalog),
         config.stats_lease,
         factory.advanced_sys_session_pool(),
+        factory.load_workers(),
     )
     .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
     // Go `UpdateTableStatsLoop`: the statistics owner, whose listener is the

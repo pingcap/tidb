@@ -1344,13 +1344,21 @@ pub struct CatalogTablesRetriever {
     /// Whether SEM hides the cluster metadata from the viewer
     /// (`sem_hides_cluster_metadata`).
     hides_cluster_metadata: bool,
+    /// The session's domain's PD managers (design §6.2), which `ATTRIBUTES`
+    /// reads on whichever thread pulls it.
+    info_syncer: std::sync::Arc<tidb_domain_infosync::info_syncer::InfoSyncer>,
 }
 
 impl CatalogTablesRetriever {
-    pub fn new(visibility: SchemaVisibility, hides_cluster_metadata: bool) -> Self {
+    pub fn new(
+        visibility: SchemaVisibility,
+        hides_cluster_metadata: bool,
+        info_syncer: std::sync::Arc<tidb_domain_infosync::info_syncer::InfoSyncer>,
+    ) -> Self {
         Self {
             visibility,
             hides_cluster_metadata,
+            info_syncer,
         }
     }
 }
@@ -1388,7 +1396,7 @@ impl crate::mem_table_retrieval::MemTableRetriever for CatalogTablesRetriever {
             return data_for_tikv_store_status(store.as_ref(), self.hides_cluster_metadata);
         }
         if table.go_lower_eq("ATTRIBUTES") {
-            return crate::infoschema_reader::set_data_for_attributes(catalog, &self.visibility);
+            return crate::infoschema_reader::set_data_for_attributes(catalog, &self.visibility, &self.info_syncer);
         }
         if table.go_lower_eq("PLACEMENT_POLICIES") {
             return Ok(set_data_from_placement_policies(catalog));
@@ -1397,6 +1405,9 @@ impl crate::mem_table_retrieval::MemTableRetriever for CatalogTablesRetriever {
             return Ok(set_data_for_keyspace_meta());
         }
         if table.go_lower_eq("TIDB_HOT_REGIONS") {
+            // PD's hot regions are every keyspace's, matched to this
+            // catalog by table ID, which collides across keyspaces (3b).
+            crate::multi_keyspace::refuse_on_multi_keyspace_node("TIDB_HOT_REGIONS")?;
             return set_data_for_tidb_hot_regions(catalog, store.as_ref());
         }
         if table.go_lower_eq("TABLE_STORAGE_STATS") {

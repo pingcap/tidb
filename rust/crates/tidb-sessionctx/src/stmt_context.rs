@@ -1740,6 +1740,15 @@ impl tidb_expropt::AdvisoryLockContext for StmtAdvisoryLocks {
 /// Go `kv.Storage.GetMinSafeTS(txnScope)`.
 pub type MinSafeTsProvider = Arc<dyn Fn(&str) -> u64 + Send + Sync>;
 
+/// Go `dom.ResourceGroupsController().GetResourceGroupRuntimeState(name)`'s
+/// `HasLimitedBurst`, `None` when the controller has no usable state for the
+/// group.
+pub type ResourceGroupRuntimeState = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
+
+/// Go `domain.GetDomain(sctx).GetRUVersion()`: the RU version of the
+/// statement's own domain's resource-group controller (its keyspace's).
+pub type RuVersionProvider = Arc<dyn tidb_topsql_stmtstats::RuVersionProvider>;
+
 /// Go `sctx.GetLatestInfoSchema()`: the latest domain infoschema as
 /// statement code reads it (`infoschema/context.MetaOnlyInfoSchema`), with
 /// the schema behind it for the readers that type-assert it, as Go's
@@ -2461,8 +2470,10 @@ pub struct StmtContextData {
     /// knows.
     planned_apply: Arc<AtomicBool>,
     /// The session-owned publication cell for the plan-derived fields Go
-    /// stores on `ProcessInfo` while building the ordinary executor.
-    process_plan_info: Option<Arc<Mutex<ProcessPlanInfo>>>,
+    /// stores on `ProcessInfo` while building the ordinary executor. Weak:
+    /// the cell keeps lazy plan sources that hold this statement's context,
+    /// and the session owns the cell for as long as it publishes.
+    process_plan_info: Option<Weak<Mutex<ProcessPlanInfo>>>,
     /// Whether the published process info renders `BriefBinaryPlan`. Go
     /// drops the plan detail for a binary-protocol EXECUTE (`executeStmtImpl`,
     /// `pkg/session/session.go`: "for exec-stmt on bin-protocol, ignore the
@@ -2521,6 +2532,13 @@ pub struct StmtContextData {
     /// handle this statement plans from, held as Go holds the domain on the
     /// session (an `any` value); the executor's `StatsStmtCtx` reads it.
     stats_handle: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Go `domain.GetDomain(sctx).ResourceGroupsController()`'s runtime state
+    /// as `GetDistSQLCtx` reads it: the statement's own domain's (its
+    /// keyspace's), never another keyspace's.
+    resource_group_runtime_state: Option<ResourceGroupRuntimeState>,
+    /// Go `domain.GetDomain(sctx).GetRUVersion()`'s provider: the
+    /// statement's own domain's, never another keyspace's.
+    ru_version_provider: Option<RuVersionProvider>,
     /// Go `plannercore.DefaultDisabledLogicalRulesList`, published by `ADMIN
     /// RELOAD OPT_RULE_BLACKLIST` and read by `isLogicalRuleDisabled`.
     disabled_logical_rules: std::sync::Arc<std::collections::HashSet<String>>,
@@ -3816,7 +3834,7 @@ context_configuration! {
     /// Installs the current session's process-plan publication cell.
     #[must_use]
     pub fn with_process_plan_info_sink(mut self, sink: Arc<Mutex<ProcessPlanInfo>>) -> Self {
-        self.process_plan_info = Some(sink);
+        self.process_plan_info = Some(Arc::downgrade(&sink));
         self
     }
 
@@ -3955,6 +3973,23 @@ context_configuration! {
     #[must_use]
     pub fn with_stats_handle_any(mut self, handle: Arc<dyn std::any::Any + Send + Sync>) -> Self {
         self.stats_handle = Some(handle);
+        self
+    }
+
+    /// Installs the statement's domain's resource-group controller lookup
+    /// (Go `dom.ResourceGroupsController()`); `None` where the domain has
+    /// no controller.
+    #[must_use]
+    pub fn with_resource_group_runtime_state(mut self, state: Option<ResourceGroupRuntimeState>) -> Self {
+        self.resource_group_runtime_state = state;
+        self
+    }
+
+    /// Installs the statement's domain's RU-version provider (Go
+    /// `Domain.GetRUVersion`); `None` where the domain has no controller.
+    #[must_use]
+    pub fn with_ru_version_provider(mut self, provider: Option<RuVersionProvider>) -> Self {
+        self.ru_version_provider = provider;
         self
     }
 
@@ -4838,6 +4873,8 @@ impl StmtContext {
             allow_write_row_id: false,
             expr_pushdown_blacklist: empty_pushdown_blacklist(),
             stats_handle: None,
+            resource_group_runtime_state: None,
+            ru_version_provider: None,
             disabled_logical_rules: empty_string_set(),
             // Go's shipped `tidb_partition_prune_mode` is `dynamic`.
             static_partition_prune: false,
@@ -6808,7 +6845,7 @@ impl StmtContext {
     /// Go `StmtCtx.IsDDLJobInQueue.Store(in_queue)`, which the process list
     /// shows the min-start-TS reporter.
     pub fn set_ddl_job_in_queue(&self, in_queue: bool) {
-        if let Some(sink) = &self.process_plan_info {
+        if let Some(sink) = self.process_plan_sink() {
             sink.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_ddl_job_in_queue = in_queue;
@@ -6821,7 +6858,7 @@ impl StmtContext {
     /// `a.Plan` and `StmtCtx.RuntimeStatsColl`) of a statement that publishes
     /// no physical plan, such as ANALYZE.
     pub fn record_statement_ru_plan(&self, plan: tidb_stmtctx::StoredPlan, runtime_stats_coll: Option<tidb_stmtctx::StoredPlan>) {
-        if let Some(sink) = &self.process_plan_info {
+        if let Some(sink) = self.process_plan_sink() {
             let mut cell = sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             cell.stmt_plan = Some(plan);
             cell.stmt_runtime_stats_coll = runtime_stats_coll;
@@ -6829,7 +6866,7 @@ impl StmtContext {
     }
 
     pub fn publish_process_plan_info(&self, mut plan: ProcessPlanInfo) {
-        if let Some(sink) = &self.process_plan_info {
+        if let Some(sink) = self.process_plan_sink() {
             let mut cell = sink
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6837,6 +6874,9 @@ impl StmtContext {
             // protocol EXECUTE's `currentPlan` is nil) keeps the last valid
             // plan, its brief binary plan and its `RuntimeStatsColl`, so
             // `EXPLAIN FOR CONNECTION` can still query it.
+            if plan.plan.is_none() && cell.previous_plan.is_some() {
+                cell.resolve_previous_brief_binary_plan();
+            }
             if plan.plan.is_none()
                 && cell.previous_plan.is_some()
                 && !cell.previous_brief_binary_plan.is_empty()
@@ -6861,7 +6901,11 @@ impl StmtContext {
     ) -> Option<(std::time::Instant, chrono::DateTime<chrono::Utc>)> {
         // Go `optimize` returns its plan here: `DurationOptimizer.Total`.
         self.phase_durations.finish_optimize();
-        if self.process_plan_info.is_none() {
+        if self
+            .process_plan_info
+            .as_ref()
+            .is_none_or(|sink| sink.strong_count() == 0)
+        {
             return None;
         }
         if let Some(observer) = &self.statement_phase_observer {
@@ -6883,13 +6927,10 @@ impl StmtContext {
         self
     }
 
-    /// This context without its process-info sink: what a value the
-    /// process info itself keeps (its lazy plan source) plans under, so the
-    /// two do not own each other.
-    #[must_use]
-    pub fn without_process_plan_info(mut self) -> Self {
-        self.process_plan_info = None;
-        self
+    /// The session's process-plan publication cell, while the session that
+    /// installed it lives.
+    fn process_plan_sink(&self) -> Option<Arc<Mutex<ProcessPlanInfo>>> {
+        self.process_plan_info.as_ref()?.upgrade()
     }
 
     /// The cached plan's normalized form and digest, when this statement
@@ -6928,8 +6969,7 @@ impl StmtContext {
     /// statement published it.
     #[must_use]
     pub fn stmt_plan(&self) -> Option<tidb_stmtctx::StoredPlan> {
-        self.process_plan_info
-            .as_ref()?
+        self.process_plan_sink()?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .stmt_plan
@@ -6966,6 +7006,23 @@ impl StmtContext {
     #[must_use]
     pub fn stats_handle_any(&self) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
         self.stats_handle.as_ref()
+    }
+
+    /// The statement's domain's resource-group controller lookup, if its
+    /// domain has a controller.
+    #[must_use]
+    pub fn resource_group_runtime_state(&self) -> Option<&ResourceGroupRuntimeState> {
+        self.resource_group_runtime_state.as_ref()
+    }
+
+    /// Go `domain.GetDomain(sctx).GetRUVersion()`: the statement's domain's
+    /// RU version, or the process-bound one (a single-keyspace node's
+    /// domain, or the default) where the statement has no domain provider.
+    #[must_use]
+    pub fn ru_version(&self) -> tidb_pd_client::rm_client::RuVersion {
+        self.ru_version_provider
+            .as_ref()
+            .map_or_else(tidb_topsql_stmtstats::bound_ru_version, |provider| provider.get_ru_version())
     }
 
     /// The published `mysql.expr_pushdown_blacklist`.

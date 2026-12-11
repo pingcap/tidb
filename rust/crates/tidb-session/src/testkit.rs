@@ -82,7 +82,7 @@ impl TestKit {
         for (store_id, address) in tk.session.mock_tiflash_stores_for_test() {
             tiflash.add_store(store_id, &address);
         }
-        tidb_domain_infosync::tiflash_manager::set_mock_tiflash(std::sync::Arc::clone(&tiflash));
+        tidb_domain_infosync::info_syncer::set_mock_tiflash(std::sync::Arc::clone(&tiflash));
         (tk, tiflash)
     }
 

@@ -43,6 +43,7 @@ tidb-metrics = { path = "../tidb-metrics" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tikv-client.workspace = true
 tidb-proto = { path = "../tidb-proto" }
+tidb-keyspace = { path = "../tidb-keyspace" }
 tidb-unistore-tikv = { path = "../tidb-unistore-tikv" }
 tidb-unistore-cophandler = { path = "../tidb-unistore-cophandler" }
 tidb-unistore-dbreader = { path = "../tidb-unistore-dbreader" }

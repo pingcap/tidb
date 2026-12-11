@@ -83,6 +83,10 @@ fn delete_affinity_groups_of_tables_not_created(
     job: &Job,
     tables: &[Option<GoShared<TableInfo>>],
 ) -> Result<(), String> {
+    // As `delete_table_affinity_groups`, none on a multi-keyspace node.
+    if tidb_keyspace::is_multi_keyspace_mode() {
+        return Ok(());
+    }
     let mut ids = Vec::new();
     for table in tables.iter().flatten() {
         let table = table.read().clone_like_go();

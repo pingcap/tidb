@@ -893,7 +893,9 @@ pub(crate) fn alter_table_attributes<S: MetaSnapshot>(
         };
         let (_, stored) = locate_table(catalog, schema, table)?;
         let stored = stored.read();
+        // Go `e.store.GetCodec()`: the session's keyspace.
         let rule = label_rules::table_attributes_rule(
+            tidb_domain_infosync::info_syncer::get().label_codec(),
             attributes,
             database.read().name.lowercase(),
             &LabelRuleTable::from_table_info(&stored),
@@ -948,6 +950,7 @@ pub(crate) fn alter_table_partition_attributes<S: MetaSnapshot>(
         let stored = stored.read();
         let partition_id = find_partition_id(&stored, partition)?;
         let rule = label_rules::partition_attributes_rule(
+            tidb_domain_infosync::info_syncer::get().label_codec(),
             attributes,
             database.read().name.lowercase(),
             stored.name.lowercase(),
@@ -2179,7 +2182,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
             // A cancelled job's `deleteAffinityGroupsOfCancelledJob` deletes
             // the groups of a new level, including groups PD created before
             // it failed.
-            if info.affinity.is_some() {
+            if (info.affinity.is_some() || old_affinity.is_some()) && super::step_pd_write("AFFINITY")? {
                 crate::ddl_affinity::create_table_affinity_groups_in_pd(&info, &[])
                     .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;
                 if old_affinity.is_none() {
@@ -2230,12 +2233,15 @@ pub(super) fn plan_persisted_alter_table_job_step(
             // may have changed.
             let group_ids = crate::ddl_affinity::affinity_policy_group_ids(&info, &partition_names)
                 .map_err(|error| cancel_ddl_job(active, error))?;
-            if let Err(error) = crate::ddl_affinity::set_affinity_policy_in_pd(&info, &group_ids, &policy) {
-                return Err(if error.is_retryable() {
-                    error.into_step_error()
-                } else {
-                    cancel_ddl_job(active, error.into_step_error())
-                });
+            // PD keeps the groups by bare table IDs (design §10 phase 2).
+            if super::step_pd_write("AFFINITY")? {
+                if let Err(error) = crate::ddl_affinity::set_affinity_policy_in_pd(&info, &group_ids, &policy) {
+                    return Err(if error.is_retryable() {
+                        error.into_step_error()
+                    } else {
+                        cancel_ddl_job(active, error.into_step_error())
+                    });
+                }
             }
         }
         // Go `onAlterTableSetRegionSplitPolicy`.
@@ -2344,9 +2350,11 @@ pub(super) fn plan_persisted_alter_table_job_step(
                 replica.available = available;
                 info.tiflash_replica = Some(GoShared::new(replica));
             } else {
-                if info.tiflash_replica.is_some() {
+                // A multi-keyspace node leaves the process-wide progress
+                // cache, named by bare table IDs, alone.
+                if info.tiflash_replica.is_some() && super::step_pd_write("TIFLASH REPLICA")? {
                     // Go `infosync.DeleteTiFlashTableSyncProgress`.
-                    tidb_domain_infosync::tiflash_manager::delete_tiflash_table_sync_progress(
+                    tidb_domain_infosync::info_syncer::delete_tiflash_table_sync_progress(
                         &info,
                     );
                 }

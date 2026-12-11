@@ -97,6 +97,10 @@ pub struct Client<PdC: PdClient = PdRpcClient> {
     enable_async_batch_get: bool,
     enable_async_commit: bool,
     enable_one_pc: bool,
+    /// The runtime the client was built on, the process's I/O runtime: a
+    /// pipelined transaction's flushes, heartbeat and buffered reads run
+    /// there.
+    io: Option<tokio::runtime::Handle>,
 }
 
 impl<PdC: PdClient> Clone for Client<PdC> {
@@ -111,6 +115,7 @@ impl<PdC: PdClient> Clone for Client<PdC> {
             enable_async_batch_get: self.enable_async_batch_get,
             enable_async_commit: self.enable_async_commit,
             enable_one_pc: self.enable_one_pc,
+            io: self.io.clone(),
         }
     }
 }
@@ -272,6 +277,7 @@ impl Client {
             enable_async_batch_get: config.enable_async_batch_get,
             enable_async_commit: config.enable_async_commit,
             enable_one_pc: config.enable_1pc,
+            io: tokio::runtime::Handle::try_current().ok(),
         })
     }
 
@@ -303,6 +309,7 @@ impl Client {
             enable_async_batch_get: config.enable_async_batch_get,
             enable_async_commit: config.enable_async_commit,
             enable_one_pc: config.enable_1pc,
+            io: tokio::runtime::Handle::try_current().ok(),
         })
     }
 }
@@ -333,6 +340,7 @@ impl<PdC: PdClient> Client<PdC> {
             enable_async_batch_get: config.enable_async_batch_get,
             enable_async_commit: config.enable_async_commit,
             enable_one_pc: config.enable_1pc,
+            io: tokio::runtime::Handle::try_current().ok(),
         })
     }
 
@@ -427,6 +435,24 @@ impl<PdC: PdClient> Client<PdC> {
             Some(timestamp) => timestamp,
             None => self.current_timestamp().await?,
         };
+        Ok(self.new_transaction(timestamp, options))
+    }
+
+    /// [`Self::begin_with_options`] for options that carry their start
+    /// timestamp ([`TransactionOptions::start_timestamp`]): nothing is
+    /// awaited, so a synchronous caller needs no runtime to begin one.
+    /// Options without a start timestamp are refused, since taking one from
+    /// the oracle has to wait.
+    pub fn begin_at_configured_timestamp(
+        &self,
+        options: TransactionOptions,
+    ) -> Result<Transaction<PdC>> {
+        options.validate()?;
+        let timestamp = options.configured_start_timestamp().ok_or_else(|| {
+            crate::Error::StringError(
+                "begin_at_configured_timestamp needs options with a start timestamp".to_owned(),
+            )
+        })?;
         Ok(self.new_transaction(timestamp, options))
     }
 
@@ -816,6 +842,9 @@ impl<PdC: PdClient> Client<PdC> {
             transaction.set_snapshot_visibility_validator(visibility);
         }
         transaction.set_enable_async_batch_get(self.enable_async_batch_get);
+        if let Some(io) = &self.io {
+            transaction.set_io_runtime(io.clone());
+        }
         transaction
     }
 
@@ -832,6 +861,40 @@ impl<PdC: PdClient> Client<PdC> {
             Some(self.read_timestamp_validator.clone()),
             self.store_visibility(),
         )
+    }
+
+    /// The [`KvSnapshot`] an optimistic read-only transaction begun at
+    /// `timestamp` reads through (`begin_with_options(
+    /// TransactionOptions::new_optimistic().read_only())`'s `get_snapshot()`),
+    /// without the transaction: that transaction's backoffs and priority,
+    /// the store's lock resolver, read-timestamp validation, txn safe point
+    /// and async BatchGet setting. client-go's `KVStore.GetSnapshot(ts)` for
+    /// a reader that never writes, such as an autocommit point get at
+    /// `u64::MAX`.
+    ///
+    /// It takes no transaction options: a pipelined transaction's snapshot
+    /// also reads through the locks its own transaction flushed, which a
+    /// snapshot without the transaction has no lock hint for.
+    pub fn read_only_kv_snapshot(&self, timestamp: Timestamp) -> KvSnapshot<PdC> {
+        // `new_transaction`'s snapshot with the store settings it then
+        // installs, taken here directly rather than replacing a default lock
+        // resolver context.
+        let snapshot = KvSnapshot::new(
+            timestamp,
+            self.pd.clone(),
+            self.keyspace,
+            self.keyspace_name.clone(),
+            self.lock_resolver_context.clone(),
+            Some(self.read_timestamp_validator.clone()),
+            self.store_visibility(),
+        );
+        crate::transaction::transaction::apply_transaction_snapshot_options(
+            &snapshot,
+            &TransactionOptions::new_optimistic().read_only(),
+            Default::default(),
+        );
+        snapshot.set_enable_async_batch_get(self.enable_async_batch_get);
+        snapshot
     }
 
     /// client-go `KVStore.CheckVisibility` as a snapshot's post-read check:
@@ -1021,6 +1084,43 @@ mod latch_config_tests {
         drop(snapshot);
     }
 
+    /// A begin whose options carry the start timestamp is synchronous and
+    /// opens the transaction `begin_with_options` opens; without one it is
+    /// refused rather than waiting on the oracle.
+    #[tokio::test]
+    async fn a_begin_at_a_configured_timestamp_matches_begin_with_options() {
+        let (_client, cluster, pd) =
+            crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
+        crate::mock::mocktikv::bootstrap_with_single_store(&cluster);
+        let client = Client::new_with_pd_client(Arc::new(pd), Config::default())
+            .await
+            .unwrap();
+        let mut writer = client.begin_optimistic().await.unwrap();
+        writer.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
+        writer.commit().await.unwrap();
+
+        let start = client.current_timestamp().await.unwrap();
+        let options = || {
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .start_timestamp(start)
+        };
+        let sync_begun = client.begin_at_configured_timestamp(options()).unwrap();
+        let async_begun = client.begin_with_options(options()).await.unwrap();
+        assert_eq!(sync_begun.start_timestamp(), async_begun.start_timestamp());
+        assert_eq!(
+            sync_begun.get(b"k".to_vec()).await.unwrap(),
+            async_begun.get(b"k".to_vec()).await.unwrap()
+        );
+        assert_eq!(sync_begun.get(b"k".to_vec()).await.unwrap(), Some(b"v".to_vec()));
+        drop(sync_begun);
+        drop(async_begun);
+
+        assert!(client
+            .begin_at_configured_timestamp(TransactionOptions::new_optimistic())
+            .is_err());
+    }
+
     /// client-go `KVStore.GetSnapshot`: the snapshot reads through the store's
     /// lock resolver (an abandoned transaction's expired lock is rolled back
     /// and the committed value read) and checks the store's txn safe point
@@ -1061,6 +1161,196 @@ mod latch_config_tests {
             snapshot.get(b"k".to_vec()).await.unwrap_err(),
             crate::Error::TransactionAbortedByGc(_)
         ));
+    }
+
+    /// A snapshot read without a transaction is configured as the snapshot an
+    /// optimistic read-only transaction reads through (TiDB's with its drop
+    /// check, or the client default), and reads as it does, at `u64::MAX` as
+    /// at a timestamp, then checking the store's txn safe point. Lock
+    /// resolution: `a_read_only_snapshot_resolves_a_secondary_lock_as_a_begun_transaction_does`.
+    #[tokio::test]
+    async fn a_read_only_snapshot_is_the_snapshot_a_begun_read_only_transaction_reads() {
+        let (_client, cluster, pd) =
+            crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
+        crate::mock::mocktikv::bootstrap_with_single_store(&cluster);
+        let client = Client::new_with_pd_client(Arc::new(pd), Config::default())
+            .await
+            .unwrap();
+        let mut writer = client.begin_optimistic().await.unwrap();
+        writer.put(b"k".to_vec(), b"v1".to_vec()).await.unwrap();
+        writer.commit().await.unwrap();
+
+        for options in [
+            TransactionOptions::new_optimistic()
+                .drop_check(crate::CheckLevel::Warn)
+                .read_only(),
+            TransactionOptions::new_optimistic().read_only(),
+        ] {
+            for version in [
+                u64::MAX,
+                client.current_timestamp().await.unwrap().version(),
+            ] {
+                let timestamp = Timestamp::from_version(version);
+                let begun = client
+                    .begin_at_configured_timestamp(options.clone().start_timestamp(timestamp))
+                    .unwrap();
+                let snapshot = client.read_only_kv_snapshot(timestamp);
+                assert_eq!(
+                    snapshot.settings_fingerprint(),
+                    begun.get_snapshot().settings_fingerprint()
+                );
+            }
+        }
+
+        let snapshot = client.read_only_kv_snapshot(Timestamp::from_version(u64::MAX));
+        assert_eq!(
+            snapshot.get(b"k".to_vec()).await.unwrap(),
+            Some(b"v1".to_vec())
+        );
+        assert_eq!(snapshot.get(b"missing".to_vec()).await.unwrap(), None);
+
+        let read_timestamp = client.current_timestamp().await.unwrap();
+        client.attach_safe_point_cache(Arc::new(crate::tikv::TxnSafePointCache::new(
+            read_timestamp.version() + 1,
+            std::time::Instant::now(),
+        )));
+        let snapshot = client.read_only_kv_snapshot(read_timestamp);
+        assert!(matches!(
+            snapshot.get(b"k".to_vec()).await.unwrap_err(),
+            crate::Error::TransactionAbortedByGc(_)
+        ));
+    }
+
+    /// A store holding `k` = `v1`, on which an abandoned transaction (TTL 0)
+    /// has prewritten `mutations` with primary `primary`.
+    async fn store_with_an_abandoned_prewrite(
+        mutations: &[(&[u8], &[u8])],
+        primary: &str,
+    ) -> Client<crate::mock::mocktikv::MockPdClient> {
+        let (_client, cluster, pd) =
+            crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
+        crate::mock::mocktikv::bootstrap_with_single_store(&cluster);
+        let client = Client::new_with_pd_client(Arc::new(pd), Config::default())
+            .await
+            .unwrap();
+        let mut writer = client.begin_optimistic().await.unwrap();
+        writer.put(b"k".to_vec(), b"v1".to_vec()).await.unwrap();
+        writer.commit().await.unwrap();
+        let abandoned = client.current_timestamp().await.unwrap().version();
+        assert!(crate::mock::mocktikv::must_prewrite(
+            &cluster.engine(),
+            &crate::mock::mocktikv::put_mutations(mutations),
+            primary,
+            abandoned,
+            0,
+        ));
+        client
+    }
+
+    /// An interceptor recording every request it sees, lock resolution's
+    /// included: its label, and for a Get the number of locks it tells TiKV
+    /// are resolved (`Context.resolved_locks`).
+    fn request_recorder(
+        requests: &Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> crate::RpcInterceptorHandle {
+        let requests = requests.clone();
+        crate::new_rpc_interceptor("record-requests", move |_, request, next| {
+            let resolved = request
+                .as_any()
+                .downcast_ref::<crate::proto::kvrpcpb::GetRequest>()
+                .map(|get| get.context.clone().unwrap_or_default().resolved_locks.len());
+            requests.lock().unwrap().push(match resolved {
+                Some(resolved) => format!("{} resolved={resolved}", request.label()),
+                None => request.label().to_owned(),
+            });
+            Box::pin(next()) as futures::future::BoxFuture<'_, crate::RpcDispatchResult>
+        })
+    }
+
+    /// Reads `k` at `u64::MAX` through a fresh store's snapshot (or a begun
+    /// read-only transaction's), and the requests it sent. The read runs on
+    /// its own thread: one that cannot get past a lock (a broken resolver)
+    /// retries until its backoff runs out, so it fails the test after ten
+    /// seconds instead.
+    fn max_ts_read_of_k(
+        mutations: &'static [(&'static [u8], &'static [u8])],
+        primary: &'static str,
+        through_a_transaction: bool,
+    ) -> (Option<Vec<u8>>, Vec<String>) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let read =
+                runtime.block_on(read_k_at_max_ts(mutations, primary, through_a_transaction));
+            let _ = sender.send(read);
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the read did not get past the lock within ten seconds")
+    }
+
+    async fn read_k_at_max_ts(
+        mutations: &[(&[u8], &[u8])],
+        primary: &str,
+        through_a_transaction: bool,
+    ) -> (Option<Vec<u8>>, Vec<String>) {
+        let client = store_with_an_abandoned_prewrite(mutations, primary).await;
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let max = Timestamp::from_version(u64::MAX);
+        let value = if through_a_transaction {
+            let mut begun = client
+                .begin_at_configured_timestamp(
+                    TransactionOptions::new_optimistic()
+                        .read_only()
+                        .start_timestamp(max),
+                )
+                .unwrap();
+            begun.add_rpc_interceptor(request_recorder(&requests));
+            begun.get(b"k".to_vec()).await.unwrap()
+        } else {
+            let snapshot = client.read_only_kv_snapshot(max);
+            snapshot.add_rpc_interceptor(request_recorder(&requests));
+            snapshot.get(b"k".to_vec()).await.unwrap()
+        };
+        let requests = requests.lock().unwrap().clone();
+        (value, requests)
+    }
+
+    /// A max-TS snapshot read of `k` that meets a secondary lock of an
+    /// abandoned transaction (primary `p`, TTL 0) checks the primary's
+    /// status, which rolls the transaction back, and retries the Get with
+    /// that lock marked resolved (client-go `ResolveLocksForRead`), reading
+    /// the committed value -- the requests and answer of a begun read-only
+    /// transaction's read, each on its own store.
+    #[test]
+    fn a_read_only_snapshot_resolves_a_secondary_lock_as_a_begun_transaction_does() {
+        let mutations: &'static [(&[u8], &[u8])] = &[(b"p", b"vp"), (b"k", b"v2")];
+        let (value, requests) = max_ts_read_of_k(mutations, "p", false);
+        assert_eq!(value, Some(b"v1".to_vec()));
+        assert_eq!(
+            requests,
+            [
+                "kv_get resolved=0",
+                "kv_check_txn_status",
+                "kv_get resolved=1"
+            ]
+        );
+        assert_eq!(max_ts_read_of_k(mutations, "p", true), (value, requests));
+    }
+
+    /// UniStore at max TS: a key locked as its own primary answers its
+    /// preceding committed value without reporting the lock, so the read
+    /// resolves nothing. (The secondary-lock test covers lock resolution.)
+    #[test]
+    fn unistore_reads_past_a_keys_own_primary_lock_at_max_ts() {
+        let mutations: &'static [(&[u8], &[u8])] = &[(b"k", b"v2")];
+        let (value, requests) = max_ts_read_of_k(mutations, "k", false);
+        assert_eq!(value, Some(b"v1".to_vec()));
+        assert_eq!(requests, ["kv_get resolved=0"]);
+        assert_eq!(max_ts_read_of_k(mutations, "k", true), (value, requests));
     }
 
     /// client-go `KVStore.SetOracle`: the store's timestamps come from the

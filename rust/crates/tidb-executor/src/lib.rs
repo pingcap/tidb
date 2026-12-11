@@ -48,6 +48,7 @@
 use tidb_jemalloc as _;
 
 pub mod executor_errors;
+pub mod multi_keyspace;
 mod expression_codec_fn;
 pub mod inspection_profile;
 pub mod admin_errors;

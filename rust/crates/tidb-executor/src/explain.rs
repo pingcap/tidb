@@ -248,9 +248,12 @@ pub fn process_plan_info_with_brief(
 ) -> crate::ProcessPlanInfo {
     let stored = std::sync::Arc::new(physical.deep_clone());
     // The summary and the slow log render the encodings when they sample or
-    // write the plan (Go `LazyInfo`), after the statement ran.
+    // write the plan (Go `LazyInfo`), after the statement ran. The sources
+    // share the statement's context, as Go's closures share its `StmtCtx`;
+    // its process-info sink is weak, so the cell keeping them does not own
+    // itself through them.
     let plan_source = {
-        let ctx = statement_context.clone().without_process_plan_info();
+        let ctx = statement_context.clone();
         let catalog = catalog.clone();
         let plan = std::sync::Arc::clone(&stored);
         crate::PlanSource(std::sync::Arc::new(move || {
@@ -278,7 +281,7 @@ pub fn process_plan_info_with_brief(
             String::new()
         },
         brief_plan_source: with_brief.then(|| {
-            let ctx = statement_context.clone().without_process_plan_info();
+            let ctx = statement_context.clone();
             let catalog = catalog.clone();
             let plan = std::sync::Arc::clone(&stored);
             tidb_stmtctx::BriefPlanSource(std::sync::Arc::new(move || {
@@ -342,7 +345,7 @@ pub(crate) fn register_ru_runtime_stats(statement_context: &crate::StmtContext, 
     }
     // Go `do.GetRUVersion()`: RU v2 statements show no RU v1 details.
     if let Some(ru_details) = ru_details {
-        if tidb_topsql_stmtstats::bound_ru_version() != tidb_pd_client::rm_client::RuVersion::V2 {
+        if statement_context.ru_version() != tidb_pd_client::rm_client::RuVersion::V2 {
             source.register_stats(
                 plan_id,
                 Box::new(tidb_execdetails::runtime_stats::RuRuntimeStats { ru_details: Some(ru_details.cloned()) }),

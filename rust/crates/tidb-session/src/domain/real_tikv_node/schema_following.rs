@@ -13,18 +13,23 @@ use tidb_infoschema_issyncer::real_tikv_catalog::note_reload;
 use tidb_infoschema_isvalidator::{SchemaValidator, Validator as _};
 
 /// Connects the node's one etcd client (Go `domain.NewDomain`'s
-/// `etcdClient`, from `store.EtcdAddrs()`).
+/// `etcdClient`, from `store.EtcdAddrs()`), on the store's I/O runtime `io`.
 ///
 /// A failure here is a warning, never a startup error: Go's domain runs with
 /// `etcdCli == nil` too, its announcements only make peers reload *sooner*,
 /// and it carries on when a PUT fails (`pkg/ddl/job_worker.go` logs "update
 /// latest schema version failed" and continues outside MDL). The consumers
 /// that cannot run without etcd refuse on their own.
-pub fn connect_etcd_client(config: &NodeConfig, etcd_addrs: &[String]) -> Option<Arc<EtcdClient>> {
+pub fn connect_etcd_client(
+    config: &NodeConfig,
+    etcd_addrs: &[String],
+    io: &tidb_pd_client::IoRuntime,
+) -> Option<Arc<EtcdClient>> {
     match EtcdClient::connect_with_security(
         etcd_addrs.iter().map(String::as_str),
         PRODUCTION_CONTROL_PLANE_TIMEOUT,
         Arc::new(config.cluster_security.clone()),
+        io.clone(),
     ) {
         Ok(client) => Some(Arc::new(client)),
         Err(error) => {
@@ -166,6 +171,7 @@ pub fn spawn_node_stats(
     catalog: Arc<InfoCache>,
     stats_lease: tidb_domain_core::node_config::StatsLease,
     session_pool: Arc<tidb_domain_core::sys_session::DomainSysSessionPool>,
+    load_workers: Arc<tidb_stats_handle_syncload::sync_load::StatisticsLoadWorkers>,
 ) -> Result<(StatsReloader, AsyncStatsLoader), StatsReloadError> {
     let Some(reload_interval) = stats_lease.reload_interval() else {
         return Ok((StatsReloader::disabled(), AsyncStatsLoader::disabled()));
@@ -208,6 +214,7 @@ pub fn spawn_node_stats(
                     },
                     &targets,
                     &async_shared,
+                    &load_workers,
                 ) {
                     // Go `Domain.asyncLoadHistogram`.
                     tidb_stats_handle_logutil::stats_err_verbose_sample_logger()

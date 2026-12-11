@@ -110,6 +110,10 @@ macro_rules! impl_inner_shardable {
             self.inner.mark_retry_request();
         }
 
+        fn region_error_codec(&self) -> Option<$crate::request::ApiV2Codec> {
+            self.inner.region_error_codec()
+        }
+
         fn reset_replica_selector_state(&mut self) {
             self.inner.reset_replica_selector_state();
         }
@@ -278,6 +282,13 @@ pub trait Shardable {
     /// Source `RegionRequestSender` marks every resend in the wire context.
     /// Plans without a TiKV request retain a no-op implementation.
     fn mark_retry_request(&mut self) {}
+
+    /// The API V2 codec that decoded this plan's region errors, which the
+    /// region-error handler needs to install their regions into the region
+    /// cache with physical keys ([`crate::request::ApiV2Codec::physical_region_range`]).
+    fn region_error_codec(&self) -> Option<crate::request::ApiV2Codec> {
+        None
+    }
 
     /// Source `doActionOnMutations` builds a new `RegionRequestSender`, and
     /// with it a new replica selector, for every re-split batch. Plans that
@@ -601,6 +612,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             exec_details: self.exec_details.clone(),
             network_stale_read: self.network_stale_read,
             resource_control: self.resource_control.clone(),
+            store_resource_control: self.store_resource_control.clone(),
             response_codec: self.response_codec,
             v1_response_codec: self.v1_response_codec,
             last_dispatched_target: None,
@@ -740,6 +752,10 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
 
     fn retries_undetermined_result(&self) -> bool {
         self.request.retries_undetermined_result()
+    }
+
+    fn region_error_codec(&self) -> Option<crate::request::ApiV2Codec> {
+        self.response_codec
     }
 
     fn mark_retry_request(&mut self) {
@@ -927,6 +943,10 @@ impl<P: Plan + Shardable> Shardable for PreserveShard<P> {
         self.inner.mark_retry_request();
     }
 
+    fn region_error_codec(&self) -> Option<crate::request::ApiV2Codec> {
+        self.inner.region_error_codec()
+    }
+
     fn reset_replica_selector_state(&mut self) {
         self.inner.reset_replica_selector_state();
     }
@@ -1064,6 +1084,10 @@ impl<P: Plan + Shardable, PdC: PdClient> Shardable for CleanupLocks<P, PdC> {
 
     fn mark_retry_request(&mut self) {
         self.inner.mark_retry_request();
+    }
+
+    fn region_error_codec(&self) -> Option<crate::request::ApiV2Codec> {
+        self.inner.region_error_codec()
     }
 
     fn reset_replica_selector_state(&mut self) {
@@ -1389,6 +1413,7 @@ mod test {
             exec_details: None,
             network_stale_read: false,
             resource_control: None,
+            store_resource_control: None,
             response_codec: None,
             v1_response_codec: None,
             last_dispatched_target: None,
@@ -1451,6 +1476,7 @@ mod test {
             exec_details: None,
             network_stale_read: false,
             resource_control: None,
+            store_resource_control: None,
             response_codec: None,
             v1_response_codec: None,
             last_dispatched_target: None,
@@ -1526,6 +1552,7 @@ mod test {
             exec_details: None,
             network_stale_read: false,
             resource_control: None,
+            store_resource_control: None,
             response_codec: None,
             v1_response_codec: None,
             last_dispatched_target: None,
@@ -1598,6 +1625,7 @@ mod test {
             exec_details: None,
             network_stale_read: false,
             resource_control: None,
+            store_resource_control: None,
             response_codec: None,
             v1_response_codec: None,
             last_dispatched_target: None,

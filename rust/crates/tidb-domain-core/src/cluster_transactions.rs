@@ -166,6 +166,9 @@ pub trait ClusterTransactions: Send + Sync {
 
     /// Go `kv.Storage.GetCodec().GetKeyspaceID`; API V1 uses NullspaceID.
     fn keyspace_id(&self) -> u32 { u32::MAX }
+    /// Go `kv.Storage.GetKeyspace`: the keyspace the store serves; empty
+    /// for an API-V1 store.
+    fn store_keyspace(&self) -> String { String::new() }
     /// Go `session.store`: the same transaction authority used by this owner.
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage>;
     /// A fresh TSO from the store's oracle (Go `GetOracle().GetTimestamp`):
@@ -945,6 +948,10 @@ where
     fn keyspace_id(&self) -> u32 {
         self.opener.store().store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
     }
+    /// Go `kv.Storage.GetKeyspace` from the opened store.
+    fn store_keyspace(&self) -> String {
+        self.opener.store().get_keyspace().to_owned()
+    }
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {self.opener.clone()}
     fn fresh_timestamp(&self) -> Result<u64, String> {
         self.opener.store().get_timestamp_async().wait()
@@ -1647,6 +1654,10 @@ struct ClusterWriteTxnStorage(Arc<dyn ClusterTransactions>);
 
 impl tidb_kv::NewTxnStorage for ClusterWriteTxnStorage {
     type Transaction = ClusterWriteTxn;
+
+    fn keyspace_id(&self) -> u32 {
+        self.0.keyspace_id()
+    }
     type Error = ClusterWriteTxnError;
 
     fn begin(&mut self) -> Result<ClusterWriteTxn, ClusterWriteTxnError> {
@@ -1782,6 +1793,10 @@ impl tidb_kv::NewTxnTransaction for ClusterNewTxn {
 
 impl tidb_kv::NewTxnStorage for ClusterNewTxnStorage {
     type Transaction = ClusterNewTxn;
+
+    fn keyspace_id(&self) -> u32 {
+        self.0.keyspace_id()
+    }
     type Error = ClusterNewTxnError;
 
     fn begin(&mut self) -> Result<ClusterNewTxn, ClusterNewTxnError> {

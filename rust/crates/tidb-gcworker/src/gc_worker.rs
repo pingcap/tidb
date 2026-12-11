@@ -308,10 +308,16 @@ impl GcWorker {
             std::process::id(),
             go_time_now_string()
         );
+        let keyspace_name = deps.store.keyspace_meta().map(|meta| meta.name).unwrap_or_default();
         let worker = Self::with_identity(deps, uuid, desc, keyspace_id);
-        tidb_variable::statusvar::register_statistics(Arc::new(GcStatistics(Arc::clone(
-            &worker.job,
-        ))));
+        let statistics = Arc::new(GcStatistics(Arc::clone(&worker.job)));
+        // Each keyspace runtime of a multi-keyspace node runs its own GC
+        // worker, whose `tidb_gc_*` statuses are its keyspace's (§6.8).
+        if !keyspace_name.is_empty() {
+            tidb_variable::statusvar::register_keyspace_statistics(&keyspace_name, statistics);
+        } else {
+            tidb_variable::statusvar::register_statistics(statistics);
+        }
         Ok(worker)
     }
 
@@ -1935,8 +1941,8 @@ impl GcJobContext {
         // TODO in Go too: the rules are read from PD and filtered.
         let rules = self.deps.rules.get_label_rules(&rule_ids)?;
         physical_table_ids.push(history_job.table_id);
-        let rule_ids = get_gc_rules(&physical_table_ids, &rules);
-        self.deps.rules.delete_label_rules(rule_ids)
+        let ids = get_gc_rules(&physical_table_ids, &rules, self.deps.rules.label_codec().as_ref());
+        self.deps.rules.delete_label_rules(ids.iter().filter_map(|id| rules.get(id).cloned()).collect())
     }
 }
 
@@ -2130,6 +2136,13 @@ pub(crate) fn do_gc_affinity_groups(
     range: &DelRangeTask,
     gc_affinity_job_cache: &Mutex<HashMap<i64, Result<(), String>>>,
 ) -> GcResult<()> {
+    // A multi-keyspace node leaves PD's affinity groups alone, as it does
+    // the TiFlash rules (`node.rs`'s `skip_pd_rule_cleanup`): the groups are
+    // named by bare table IDs, so a tenant's cleanup could delete another
+    // keyspace's (design §10 phase 2).
+    if tidb_keyspace::is_multi_keyspace_mode() {
+        return Ok(());
+    }
     let mut cache = gc_affinity_job_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(outcome) = cache.get(&range.job_id) {
         return outcome.clone().map_err(GcError::new);
@@ -2287,26 +2300,24 @@ pub(crate) fn do_gc_placement_rules(
 }
 
 /// Go `getGCRules`: the ids of the rules whose key ranges are exactly the
-/// tables `ids`.
+/// tables `ids`, as the store's `codec` ranges them. Go compares
+/// keyspace-less ranges only, so on a next-generation kernel, whose rules
+/// range over keyspace-encoded keys (`UseKeyspaceAwareRules`), it never
+/// finds a dropped table's rule; here the ranges are the ones the rules were
+/// built with ([`tidb_ddl_label::table_range_hex`]), which a classic store's
+/// codec leaves keyspace-less (multi-keyspace design §6.2).
 pub fn get_gc_rules(
     ids: &[i64],
     rules: &HashMap<String, tidb_ddl_label::Rule>,
+    codec: &dyn tidb_ddl_label::LabelCodec,
 ) -> Vec<String> {
-    let mut old_ranges = HashSet::new();
-    for &id in ids {
-        let mut start_key = Vec::new();
-        tidb_codec::encode_bytes(&mut start_key, &tidb_tablecodec::table_key::gen_table_prefix(id));
-        let mut end_key = Vec::new();
-        tidb_codec::encode_bytes(
-            &mut end_key,
-            &tidb_tablecodec::table_key::gen_table_prefix(id + 1),
-        );
-        old_ranges.insert(format!(
-            "{}{}",
-            hex_encode(&start_key),
-            hex_encode(&end_key)
-        ));
-    }
+    let old_ranges = ids
+        .iter()
+        .map(|&id| {
+            let (start_key, end_key) = tidb_ddl_label::table_range_hex(codec, id);
+            format!("{start_key}{end_key}")
+        })
+        .collect::<HashSet<_>>();
 
     let mut gc_rules = Vec::new();
     for rule in rules.values() {

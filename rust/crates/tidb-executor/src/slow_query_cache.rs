@@ -50,6 +50,9 @@ pub(crate) struct SlowQueryKey {
     txn_start_ts: u64,
     query_time: f64,
     digest: String,
+    /// The statement's keyspace: a multi-keyspace node's cache holds every
+    /// keyspace's plaintext, which only its own may read (design §6.8).
+    keyspace: String,
 }
 
 // Go compares the key's float with `==`; query times are finite and
@@ -59,6 +62,7 @@ impl PartialEq for SlowQueryKey {
         self.txn_start_ts == other.txn_start_ts
             && self.query_time.to_bits() == other.query_time.to_bits()
             && self.digest == other.digest
+            && self.keyspace == other.keyspace
     }
 }
 
@@ -69,6 +73,7 @@ impl std::hash::Hash for SlowQueryKey {
         self.txn_start_ts.hash(state);
         self.query_time.to_bits().hash(state);
         self.digest.hash(state);
+        self.keyspace.hash(state);
     }
 }
 
@@ -400,9 +405,9 @@ impl SlowQueryCacheState {
 const SLOW_QUERY_STRUCT_SIZE: i64 = 48;
 
 /// Go `getSlowQueryValueMemUsage`: one retained slow query -- the struct,
-/// the SQL bytes and the key's digest bytes.
+/// the SQL bytes and the key's digest and keyspace bytes.
 fn get_slow_query_value_mem_usage(key: &SlowQueryKey, sql: &str) -> i64 {
-    SLOW_QUERY_STRUCT_SIZE + sql.len() as i64 + key.digest.len() as i64
+    SLOW_QUERY_STRUCT_SIZE + sql.len() as i64 + key.digest.len() as i64 + key.keyspace.len() as i64
 }
 
 /// Go `slowQueryKeyOf`.
@@ -411,6 +416,15 @@ pub(crate) fn slow_query_key_of(txn_start_ts: u64, query_time: f64, digest: &str
         txn_start_ts,
         query_time,
         digest: digest.get(..10).unwrap_or(digest).to_owned(),
+        keyspace: String::new(),
+    }
+}
+
+impl SlowQueryKey {
+    /// The key of a statement `keyspace` ran, as the slow log names it.
+    pub(crate) fn in_keyspace(mut self, keyspace: &str) -> Self {
+        keyspace.clone_into(&mut self.keyspace);
+        self
     }
 }
 
@@ -438,6 +452,7 @@ pub(crate) fn update_slow_query_key(key: &mut SlowQueryKey, field: &str, value: 
         tidb_variable::slow_log::SLOW_LOG_DIGEST_STR => {
             key.digest = value.get(..10).unwrap_or(value).to_owned();
         }
+        tidb_variable::slow_log::SLOW_LOG_KEYSPACE_NAME => value.clone_into(&mut key.keyspace),
         _ => {}
     }
 }
@@ -501,6 +516,18 @@ mod tests {
         let values = lookup_slow_query_cache(&cache, &[&key, &slow_query_key_of(456, 2.5, "another")]);
         assert_eq!(values, ["select 123;", ""]);
         assert_eq!(key.digest, "0123456789");
+    }
+
+    /// Design §6.8: the same key fields in another keyspace do not read a
+    /// keyspace's plaintext.
+    #[test]
+    fn a_keyspace_reads_only_its_own_plaintext() {
+        let cache = new_slow_query_cache();
+        let key = |keyspace: &str| slow_query_key_of(0, 1.25, "0123456789abcdef").in_keyspace(keyspace);
+        handle_write(&cache, &key("keyspace_a"), "select 'a';");
+        let mut parsed = slow_query_key_of(0, 1.25, "0123456789");
+        update_slow_query_key(&mut parsed, tidb_variable::slow_log::SLOW_LOG_KEYSPACE_NAME, "keyspace_a");
+        assert_eq!(lookup_slow_query_cache(&cache, &[&parsed, &key("keyspace_b")]), ["select 'a';", ""]);
     }
 
     #[test]

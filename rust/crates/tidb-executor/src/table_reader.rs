@@ -68,7 +68,8 @@ pub(crate) fn dist_sql_context(ctx: &crate::StmtContext) -> DistSqlContext {
 pub(crate) fn paging_size_bytes(ctx: &crate::StmtContext) -> u64 {
     use std::sync::atomic::Ordering::SeqCst;
     ctx.paging_size_bytes_or_init(|| {
-        let bytes = tidb_vardef::PAGING_SIZE_BYTES.load(SeqCst);
+        // The statement's keyspace's budget (multi-keyspace design §6.3).
+        let bytes = tidb_vardef::snapshot::current().paging_size_bytes().load(SeqCst);
         if bytes > 0
             && (!tidb_vardef::ENABLE_RESOURCE_CONTROL.load(SeqCst)
                 || !resource_group_allows_paging_size_bytes(ctx, ctx.resource_group_name()))
@@ -79,34 +80,22 @@ pub(crate) fn paging_size_bytes(ctx: &crate::StmtContext) -> u64 {
     })
 }
 
-/// Go `dom.ResourceGroupsController().GetResourceGroupRuntimeState(name)`'s
-/// `HasLimitedBurst`, `None` when the controller has no usable state for the
-/// group.
-pub type ResourceGroupRuntimeState = std::sync::Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
-
-static RESOURCE_GROUP_RUNTIME_STATE: std::sync::RwLock<Option<ResourceGroupRuntimeState>> =
-    std::sync::RwLock::new(None);
-
-/// Installs (or, with `None`, removes) the running domain's resource-group
-/// controller lookup, Go `dom.ResourceGroupsController()`.
-pub fn bind_resource_group_runtime_state(state: Option<ResourceGroupRuntimeState>) {
-    *RESOURCE_GROUP_RUNTIME_STATE
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
-}
+pub use tidb_sessionctx::ResourceGroupRuntimeState;
 
 /// Go `resourceGroupAllowsPagingSizeBytes(dom, resourceGroupName)`: the
 /// domain controller's runtime state when it has the group, otherwise the
-/// latest infoschema group's `GetBurstLimitAdjusted() >= 0`.
+/// latest infoschema group's `GetBurstLimitAdjusted() >= 0`. The domain is
+/// the statement's (its keyspace's, multi-keyspace design §6.2): two
+/// keyspaces may each have a group of the same name with different burst
+/// settings, and each statement takes its own keyspace's.
 fn resource_group_allows_paging_size_bytes(ctx: &crate::StmtContext, resource_group_name: &str) -> bool {
     if resource_group_name.is_empty() {
         return false;
     }
-    let runtime_state = RESOURCE_GROUP_RUNTIME_STATE
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    if let Some(has_limited_burst) = runtime_state.and_then(|state| state(resource_group_name)) {
+    if let Some(has_limited_burst) = ctx
+        .resource_group_runtime_state()
+        .and_then(|state| state(resource_group_name))
+    {
         return has_limited_burst;
     }
     ctx.latest_info_schema()
@@ -134,6 +123,11 @@ mod paging_size_bytes_tests {
     fn a_dist_sql_context_captures_the_gated_paging_byte_budget() {
         let previous = tidb_vardef::PAGING_SIZE_BYTES.swap(4_194_304, SeqCst);
         let previous_rc = tidb_vardef::ENABLE_RESOURCE_CONTROL.swap(true, SeqCst);
+        let controller: super::ResourceGroupRuntimeState = Arc::new(|name: &str| match name {
+            "rg1" => Some(true),
+            "rg2" => Some(false),
+            _ => None,
+        });
         let ctx = |allows: bool| {
             crate::StmtContext::for_query_with_session(
                 tidb_variable::mem_quota::StatementMemory::default(),
@@ -142,12 +136,8 @@ mod paging_size_bytes_tests {
                     ..StmtContextSessionState::default()
                 },
             )
+            .with_resource_group_runtime_state(Some(Arc::clone(&controller)))
         };
-        super::bind_resource_group_runtime_state(Some(Arc::new(|name: &str| match name {
-            "rg1" => Some(true),
-            "rg2" => Some(false),
-            _ => None,
-        })));
         let bytes = |ctx: &crate::StmtContext| super::dist_sql_context(ctx).request.paging.size_bytes;
         let allowed = bytes(&ctx(true));
         let denied = bytes(&ctx(false));
@@ -174,7 +164,6 @@ mod paging_size_bytes_tests {
             )
         };
         let schema_answers = [by_schema("LIMITED"), by_schema("burstable"), by_schema("missing"), by_schema("")];
-        super::bind_resource_group_runtime_state(None);
         tidb_vardef::ENABLE_RESOURCE_CONTROL.store(false, SeqCst);
         let rc_off = bytes(&ctx(true));
         tidb_vardef::PAGING_SIZE_BYTES.store(previous, SeqCst);

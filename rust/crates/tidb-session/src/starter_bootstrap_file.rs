@@ -238,11 +238,38 @@ pub fn upgrade_starter_bootstrap(store: &dyn StarterBootstrapStore) -> Result<()
     upgrade_starter_bootstrap_with_file(store, &bootstrap_file)
 }
 
+std::thread_local! {
+    /// The keyspace whose starter bootstrap this thread runs, on a
+    /// multi-keyspace node (design §6.1): every keyspace runtime bootstraps
+    /// its own store, so `<keyspace>` and `<keyspace>.root` are its store's
+    /// keyspace, not the process's configured one.
+    static STARTER_KEYSPACE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Go `keyspace.GetKeyspaceNameBySettings()` as the starter bootstrap reads
+/// it: the bootstrapping store's keyspace on a multi-keyspace node, else the
+/// configured one.
+fn starter_keyspace_name() -> String {
+    STARTER_KEYSPACE
+        .with(|name| name.borrow().clone())
+        .unwrap_or_else(tidb_config::config_tree::config::get_global_keyspace_name)
+}
+
 /// Go `upgradeStarterBootstrapWithFile`.
 pub fn upgrade_starter_bootstrap_with_file(
     store: &dyn StarterBootstrapStore,
     bootstrap_file: &StarterBootstrapFileSpec,
 ) -> Result<(), String> {
+    struct Restore(Option<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            STARTER_KEYSPACE.with(|name| *name.borrow_mut() = self.0.take());
+        }
+    }
+    let _restore = tidb_keyspace::is_multi_keyspace_mode()
+        .then(|| store.codec_keyspace_meta())
+        .flatten()
+        .map(|meta| Restore(STARTER_KEYSPACE.with(|name| name.borrow_mut().replace(meta.name))));
     // Reset markers are written before TiDB starts, so the codec snapshot is
     // sufficient for the no-reset fast path.
     let (mut reset_state, mut privilege_reset_pending) = read_privilege_reset_from_codec(store)?;
@@ -732,7 +759,7 @@ fn execute_bootstrap_stmts(s: &mut dyn UpgradeSession, stmts: &[(String, Stmt)])
 
 /// Go `verifyRootUser`: the bootstrap SQL must create `<keyspace>.root@%`.
 fn verify_root_user(s: &mut dyn UpgradeSession) -> Result<(), String> {
-    let root_user = format!("{}.root", tidb_config::config_tree::config::get_global_keyspace_name());
+    let root_user = format!("{}.root", starter_keyspace_name());
     let rows = execute_internal(
         s,
         "SELECT 1 FROM mysql.user WHERE Host = '%' AND User = %? LIMIT 1",
@@ -748,7 +775,7 @@ fn verify_root_user(s: &mut dyn UpgradeSession) -> Result<(), String> {
 /// Go `renderStarterBootstrapSQL`: the keyspace name, escaped for a string
 /// literal, in place of every `<keyspace>`.
 pub fn render_starter_bootstrap_sql(sql: &str) -> String {
-    let keyspace_name = tidb_config::config_tree::config::get_global_keyspace_name();
+    let keyspace_name = starter_keyspace_name();
     let escaped = String::from_utf8(tidb_sqlescape::escape_string(keyspace_name.as_bytes()))
         .expect("escaping keeps UTF-8");
     sql.replace(STARTER_BOOTSTRAP_KEYSPACE_PLACEHOLDER, &escaped)

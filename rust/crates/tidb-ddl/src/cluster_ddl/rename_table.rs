@@ -450,9 +450,12 @@ fn rename_one(
         }
     }
     let old_table_name = table.name.clone();
+    let label_table = LabelRuleTable::from_table_info(&table);
     let old_rules = label_rules::get_old_label_rules(
         label_rules.manager(),
-        &LabelRuleTable::from_table_info(&table),
+        label_rules.codec(),
+        &label_table,
+        &label_table.ids(),
         info.old_schema_name.lowercase(),
         old_table_name.lowercase(),
     )
@@ -488,10 +491,11 @@ fn rename_one(
     label_rules
         .push(
             label_rules::update_label_rules(
+                label_rules.codec(),
                 new_database.read().name.lowercase(),
                 &LabelRuleTable::from_table_info(&table),
                 &old_rules,
-                old_rules.old_rule_ids(),
+                &old_rules.old_rule_ids(),
                 table.id,
             ),
             Some("failed to update the label rule to PD"),
@@ -560,7 +564,7 @@ fn adjust_foreign_key_child_table_info_after_rename_tables(
     first_rename_by_table_id: &[(i64, &tidb_model::RenameTableArgs)],
     final_rename_by_table_id: &BTreeMap<i64, &tidb_model::RenameTableArgs>,
 ) -> Result<(), DdlPlanError> {
-    if !tidb_vardef::ENABLE_FOREIGN_KEY.load(std::sync::atomic::Ordering::SeqCst) {
+    if !tidb_vardef::snapshot::current().enable_foreign_key().load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
     for (table_id, first_rename) in first_rename_by_table_id {

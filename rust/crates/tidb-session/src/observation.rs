@@ -241,6 +241,7 @@ impl Session {
         let statement_started = observation.started;
         let ru_details = Arc::clone(&observation.ru_details);
         let user = self.top_ru_user();
+        let ru_version = self.domain_ru_version();
         // Go `ExecStmt.Exec`'s `SetProcessInfo` after `buildExecutor`: the
         // process row's `State` is the status the build left.
         let process = self
@@ -308,8 +309,19 @@ impl Session {
                 &plan,
                 &ru_details,
                 &user,
+                ru_version,
             );
         }))
+    }
+
+    /// Go `domain.GetDomain(sctx).GetRUVersion()`: the RU version of the
+    /// session's own domain's controller (its keyspace's), or the
+    /// process-bound one where the domain has none.
+    pub(crate) fn domain_ru_version(&self) -> tidb_pd_client::rm_client::RuVersion {
+        self.domain_services()
+            .and_then(|services| services.domain.upgrade())
+            .and_then(|domain| domain.ru_version_provider())
+            .map_or_else(tidb_topsql_stmtstats::bound_ru_version, |provider| provider.get_ru_version())
     }
 
     pub(crate) fn current_statement_observation_identity(
@@ -332,7 +344,9 @@ impl Session {
         let manager = self.domain_services()?.domain.upgrade()?.runaway_manager()?;
         let original_sql = original_sql.to_owned();
         let sql_digest = digest.as_str().to_owned();
-        let start_time = chrono::Local::now();
+        // Go `time.Now()`; the checker converts it to local time only if it
+        // is derived (see `derive_checker`).
+        let start_time = chrono::Utc::now();
         Some(Arc::new(move |resource_group_name: &str, plan_digest: &str| {
             manager
                 .derive_checker(resource_group_name, &original_sql, &sql_digest, plan_digest, start_time)
@@ -527,7 +541,9 @@ impl Session {
         // Go `StatementContext.SQLDigest`: a statement with no normalized text tags
         // no SQL digest.
         let sql_digest = (!normalized.is_empty()).then(|| digest.as_bytes().to_vec());
-        let keyspace_name = tidb_keyspace::get_keyspace_name_bytes_by_settings();
+        // Go `keyspace.GetKeyspaceNameBytesBySettings()`, for the session's
+        // keyspace.
+        let keyspace = self.keyspace_context();
         // Go `StatementContext.GetPlanDigest`: empty until the plan is published.
         // Held weakly: the session owns its plan cell, and the tagger lives in
         // the KV context its transactions and plan contexts share.
@@ -542,6 +558,8 @@ impl Session {
         };
         let lock_plan_digest = plan_digest.clone();
         let lock_sql_digest = sql_digest.clone();
+        let lock_keyspace = Arc::clone(&keyspace);
+        let keyspace_name = keyspace.name().to_owned();
         self.statement_kv_context
             .publish(tidb_kv::StatementKvContext {
                 caller_context: Some(tikv_client::trace::current_trace_context()),
@@ -554,7 +572,7 @@ impl Session {
                 exec_details: Some(Arc::clone(exec_details)),
                 txn_start_ts: None,
                 resource_group_tagger: Some(Arc::new(move || {
-                    let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace_name);
+                    let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace.name_bytes());
                     tagger.set_plan_digest(&plan_digest());
                     if let Some(sql_digest) = &sql_digest {
                         tagger.set_sql_digest(sql_digest);
@@ -565,7 +583,7 @@ impl Session {
                     let Some(sql_digest) = &lock_sql_digest else {
                         return Vec::new();
                     };
-                    let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(keyspace_name);
+                    let mut tagger = tidb_kv::ResourceGroupTagBuilder::new(lock_keyspace.name_bytes());
                     tagger
                         .set_plan_digest(&lock_plan_digest())
                         .set_sql_digest(sql_digest);
@@ -580,6 +598,7 @@ impl Session {
                 // The session sets its transaction's group per statement
                 // itself (`SessionTransaction::set_resource_group_name`).
                 resource_group_name: None,
+                keyspace_name,
                 allow_shared_lock_upgrade: self
                     .vars
                     .get_system(tidb_vardef::tidb_vars::TIDB_ENABLE_SHARED_LOCK_UPGRADE)
@@ -741,6 +760,7 @@ impl Session {
             return;
         }
         let user = self.top_ru_user();
+        let ru_version = self.domain_ru_version();
         if let Some(observation) = &mut self.statement_observation {
             if observation.label.is_empty()
                 && stmt.label() != "Execute"
@@ -771,6 +791,7 @@ impl Session {
                     },
                     &observation.ru_details,
                     &user,
+                    ru_version,
                 );
                 phases.execution_started = true;
             }
@@ -1333,11 +1354,15 @@ mod tests {
 impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
     /// Go `ExecStmt.FinishExecuteStmt`: use the session's store codec, not global identity.
     fn observed_keyspace_id(&self) -> u32 {
-        if tidb_keyspace::is_keyspace_name_empty(&tidb_keyspace::get_keyspace_name_by_settings()) {
+        if tidb_keyspace::is_keyspace_name_empty(self.keyspace_context().name()) {
             0
         } else {
             self.store_keyspace_id
         }
+    }
+
+    fn observed_keyspace_name(&self) -> String {
+        self.keyspace_context().name().to_owned()
     }
 
     fn observed_connection_id(&self) -> u64 {
@@ -1368,6 +1393,10 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
 
     fn observed_resource_group(&self) -> String {
         self.active_resource_group.clone()
+    }
+
+    fn observed_ru_version(&self) -> tidb_pd_client::rm_client::RuVersion {
+        self.domain_ru_version()
     }
 
     fn wait_lock_lease_time(&self) -> std::time::Duration {

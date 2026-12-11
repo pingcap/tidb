@@ -237,6 +237,8 @@ pub fn truncate_process_info(info: &str, full: bool) -> String {
 }
 
 struct ProcessEntry {
+    /// Its guard is dropped; the connection's session is gone.
+    retired: bool,
     user: String,
     host: String,
     db: String,
@@ -493,6 +495,17 @@ impl ProcessRegistry {
         }
     }
 
+    /// A registry whose completed transactions go to a recorder of its own
+    /// ([`tidb_txninfo::TransactionHistoryRecorder::fork`] of the process's),
+    /// as each keyspace's of a multi-keyspace node does (design §6.8).
+    #[must_use]
+    pub fn with_own_transaction_history() -> Self {
+        Self {
+            transaction_history: tidb_txninfo::RECORDER.fork(),
+            ..Self::default()
+        }
+    }
+
     /// Completed transaction rows from this process's shared recorder.
     pub fn transaction_history_rows(&self) -> Vec<Vec<tidb_datatype::Datum>> {
         self.transaction_history.rows()
@@ -636,6 +649,7 @@ impl ProcessRegistry {
         kill: Option<Arc<dyn ProcessKillTarget>>,
     ) -> ProcessGuard {
         let entry = Arc::new(Mutex::new(ProcessEntry {
+            retired: false,
             user,
             host,
             db,
@@ -669,12 +683,13 @@ impl ProcessRegistry {
             conn_attrs: std::collections::BTreeMap::new(),
             tls_status: None,
         }));
-        self.lock().insert(id, Arc::clone(&entry));
+        let replaced = self.lock().insert(id, Arc::clone(&entry));
         ProcessGuard {
             registry: self.clone(),
             internal_owner: None,
             id,
             entry,
+            replaced,
         }
     }
 
@@ -1045,9 +1060,18 @@ impl ProcessRegistry {
                 .process_plan_info
                 .as_ref()
                 .map_or(ProcessPlan::None, |plan| {
-                    let cell = plan
+                    let mut cell = plan
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cell.resolve_brief_binary_plan();
+                    if cell.plan.is_none() {
+                        // The marker hides the previous plan: answer before
+                        // rendering it.
+                        if cell.explain_marker {
+                            return ProcessPlan::Explain;
+                        }
+                        cell.resolve_previous_brief_binary_plan();
+                    }
                     let current = cell.plan.clone().map(|plan| PublishedPlan {
                         plan,
                         runtime_stats_coll: cell.runtime_stats_coll.clone(),
@@ -1067,9 +1091,6 @@ impl ProcessRegistry {
                             in_execute: cell.previous_in_execute,
                         })
                     };
-                    if current.is_none() && cell.explain_marker {
-                        return ProcessPlan::Explain;
-                    }
                     match current.or_else(previous) {
                         Some(published) => ProcessPlan::Plan(published),
                         None if cell.previous_explain => ProcessPlan::Explain,
@@ -1119,9 +1140,11 @@ impl ProcessRegistry {
                 .process_plan_info
                 .as_ref()
                 .map(|plan| {
-                    plan.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone()
+                    let mut cell = plan
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cell.resolve_brief_binary_plan();
+                    cell.clone()
                 })
                 .unwrap_or_default();
             // A running statement's `Time` is its execution start, which Go's
@@ -1265,6 +1288,9 @@ pub struct ProcessGuard {
     internal_owner: Option<ProcessRegistry>,
     id: u64,
     entry: SharedProcessEntry,
+    /// The entry that this one replaced under `id`. A change of user opens
+    /// its session beside the connection's, and one of the two goes.
+    replaced: Option<SharedProcessEntry>,
 }
 
 /// Live internal-session capability carried through restricted SQL tracking.
@@ -1652,10 +1678,36 @@ impl std::fmt::Debug for ProcessGuard {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Runs once in the next guard drop on this thread, just before it takes
+    /// the registry lock: a test interleaves another drop there.
+    static BEFORE_GUARD_LOCKS_REGISTRY: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
         self.transaction_observer().finished();
-        self.registry.lock().remove(&self.id);
+        let retired = |entry: &SharedProcessEntry| {
+            entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retired
+        };
+        #[cfg(test)]
+        BEFORE_GUARD_LOCKS_REGISTRY.with(|hook| hook.take().map(|hook| hook()));
+        // Retiring this entry and checking the replaced one happen under the
+        // registry lock: a replaced session that closes concurrently is then
+        // either seen as retired here, or finds itself restored and removes
+        // itself.
+        let mut entries = self.registry.lock();
+        self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retired = true;
+        if entries.get(&self.id).is_some_and(|entry| Arc::ptr_eq(entry, &self.entry)) {
+            // The connection's other session keeps its place in the list.
+            match self.replaced.take().filter(|entry| !retired(entry)) {
+                Some(entry) => entries.insert(self.id, entry),
+                None => entries.remove(&self.id),
+            };
+        }
+        drop(entries);
         if let Some(owner) = &self.internal_owner {
             owner
                 .internal
@@ -1694,6 +1746,44 @@ pub fn normalize_statement_digest(sql: &str) -> (String, tidb_parser::Digest) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A change of user opens the new session under the same connection ID.
+    /// The session that stays keeps the connection in the process list.
+    #[test]
+    fn the_session_that_stays_keeps_its_process_entry() {
+        let registry = ProcessRegistry::default();
+        let open = |user: &str| registry.register(1, user.to_owned(), "%".to_owned(), String::new(), None);
+        let users = || registry.snapshot().into_iter().map(|row| row.user).collect::<Vec<_>>();
+        let first = open("first");
+        // The change fails after its session opened.
+        drop(open("refused"));
+        assert_eq!(users(), ["first"]);
+        // The change succeeds, and the old session closes.
+        let second = open("second");
+        drop(first);
+        assert_eq!(users(), ["second"]);
+        drop(second);
+        assert!(users().is_empty());
+    }
+
+    /// The old session closes while the new one's guard drops. The new guard
+    /// must not put the closed session back into the process list.
+    #[test]
+    fn a_closed_session_stays_out_when_both_guards_drop_at_once() {
+        let registry = ProcessRegistry::default();
+        let open =
+            |user: &str| registry.register(1, user.to_owned(), "%".to_owned(), String::new(), None);
+        let first = open("first");
+        let second = open("second");
+        BEFORE_GUARD_LOCKS_REGISTRY.with(|hook| hook.set(Some(Box::new(move || drop(first)))));
+        drop(second);
+        let users = registry
+            .snapshot()
+            .into_iter()
+            .map(|row| row.user)
+            .collect::<Vec<_>>();
+        assert!(users.is_empty(), "closed sessions still listed: {users:?}");
+    }
 
     /// Go `Server.GetConAttrs` and `GetStatusVars`: every client, or the
     /// clients of one user name and peer host.

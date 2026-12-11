@@ -46,8 +46,8 @@ fn managers() -> std::sync::MutexGuard<'static, HashMap<String, Arc<OwnerManager
 
 /// Go `StartOwnerManager` / `ownerManager.Start`: creates the keyspace's DDL
 /// owner manager, once, over the etcd client `new_etcd_cli` opens for it (Go
-/// `storepkg.NewEtcdCli(store)`: the store's PD endpoints, namespaced by its
-/// keyspace). `new_etcd_cli` runs only when the keyspace has no manager yet,
+/// `storepkg.NewEtcdCli(store)`: the store's etcd addresses, namespaced by
+/// its keyspace). `new_etcd_cli` runs only when the keyspace has no manager yet,
 /// and answers `None` for a store without etcd endpoints.
 ///
 /// # Errors
@@ -134,7 +134,7 @@ mod tests {
         let opened = std::cell::Cell::new(0);
         let open = || {
             opened.set(opened.get() + 1);
-            EtcdClient::connect(["127.0.0.1:1"], std::time::Duration::from_millis(10))
+            EtcdClient::connect(["127.0.0.1:1"], std::time::Duration::from_millis(10), tidb_kv::driver::tikv_store::process_io_runtime().unwrap())
                 .map(Some)
                 .map_err(|error| error.to_string())
         };

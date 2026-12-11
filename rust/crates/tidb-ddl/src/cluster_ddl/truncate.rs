@@ -156,7 +156,7 @@ pub(super) fn on_truncate_table(
         &schema,
         stored.name.original(),
         &[(schema.clone(), stored.name.original().to_owned())],
-        fk_check && tidb_vardef::ENABLE_FOREIGN_KEY.load(std::sync::atomic::Ordering::Relaxed),
+        fk_check && tidb_vardef::snapshot::current().enable_foreign_key().load(std::sync::atomic::Ordering::Relaxed),
     ) {
         return Err(cancel_ddl_job(active, truncate_referenced(&referred)));
     }
@@ -214,7 +214,7 @@ pub(super) fn on_truncate_table(
     }
     // Clear the TiFlash replica progress.
     if info.tiflash_replica.is_some() {
-        tidb_domain_infosync::tiflash_manager::delete_tiflash_table_sync_progress(&info);
+        tidb_domain_infosync::info_syncer::delete_tiflash_table_sync_progress(&info);
     }
     let mut old_partition_ids = Vec::new();
     let mut new_partition_ids = args.read().new_partition_ids.get().snapshot();
@@ -242,7 +242,9 @@ pub(super) fn on_truncate_table(
     let label_table = LabelRuleTable::from_table_info(&info);
     let old_rules = label_rules::get_old_label_rules(
         label_rules.manager(),
+        label_rules.codec(),
         &label_table,
+        &[&[old_table_id], old_partition_ids.as_slice()].concat(),
         &schema.go_to_lower(),
         &label_table.name,
     )
@@ -252,6 +254,7 @@ pub(super) fn on_truncate_table(
     label_rules
         .push(
             label_rules::update_label_rules(
+                label_rules.codec(),
                 &schema.go_to_lower(),
                 &label_table,
                 &old_rules,
@@ -337,7 +340,7 @@ pub(super) fn on_truncate_table(
     // GC safe point, so flashback/recover can retain them (Go master
     // 6cc48a0c639). The new groups keep the balance policies of the groups
     // they replace (Go master dae13f380e6).
-    if info.affinity.is_some() {
+    if info.affinity.is_some() && super::step_pd_write("AFFINITY")? {
         let inherit_policy_from = crate::ddl_affinity::affinity_policy_sources_of_truncate_table(&stored, &info);
         crate::ddl_affinity::create_replacement_affinity_groups_in_pd(&info, &inherit_policy_from, &[])
             .map_err(|error| cancel_ddl_job(active, pd_step_error(None, error)))?;

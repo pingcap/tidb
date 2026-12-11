@@ -301,19 +301,36 @@ impl tidb_owner::Listener for TtlOwnerListener {
 
 impl JobManager {
     /// Go `NewJobManager` without options.
+    ///
+    /// `vardef` holds the keyspace's TTL settings (design §6.3): the
+    /// keyspace's domain's (`Domain::vardef`). `server_info` is the
+    /// domain's server-info syncer, whose members the job version check
+    /// compares (design §6.2); `None` reads the process's.
     pub fn new<C: SysSessionContext + ?Sized + 'static>(
         id: &str,
         sess_pool: Arc<dyn tidb_syssession::Pool<C>>,
         store: Store,
         etcd_cli: Option<Arc<EtcdClient>>,
         leader_func: Box<dyn Fn() -> bool + Send + Sync>,
+        vardef: Arc<tidb_vardef::VardefSnapshot>,
+        server_info: Option<Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>>,
     ) -> Arc<Self> {
-        Self::new_with_external_workload_manager(id, sess_pool, store, etcd_cli, leader_func, None)
+        Self::new_with_external_workload_manager(
+            id,
+            sess_pool,
+            store,
+            etcd_cli,
+            leader_func,
+            None,
+            vardef,
+            server_info,
+        )
     }
 
     /// Go `NewJobManager(..., WithExternalWorkloadManager(extWorkloadMgr))`:
     /// the external workload manager the job manager recycles its finished
     /// TTL tasks through.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_with_external_workload_manager<C: SysSessionContext + ?Sized + 'static>(
         id: &str,
         sess_pool: Arc<dyn tidb_syssession::Pool<C>>,
@@ -321,6 +338,8 @@ impl JobManager {
         etcd_cli: Option<Arc<EtcdClient>>,
         leader_func: Box<dyn Fn() -> bool + Send + Sync>,
         ext_workload: Option<Arc<dyn tidb_extworkload::Manager>>,
+        vardef: Arc<tidb_vardef::VardefSnapshot>,
+        server_info: Option<Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>>,
     ) -> Arc<Self> {
         let base = BaseWorker::new(());
         let mut logger = bg_logger().with_fields(&[field("ttl-worker", "job-manager")]);
@@ -334,7 +353,7 @@ impl JobManager {
             None => (new_mock_command_client(), new_mock_notification_client()),
         };
 
-        let ttl_pool: Arc<dyn SessionPool> = Arc::new(SysSessionPool(Arc::clone(&sess_pool)));
+        let ttl_pool: Arc<dyn SessionPool> = Arc::new(SysSessionPool::new(Arc::clone(&sess_pool), vardef));
         let info_schema_cache = Arc::new(Mutex::new(InfoSchemaCache::new(get_update_info_schema_cache_interval())));
         let task_manager = new_task_manager(
             &base.ctx,
@@ -395,7 +414,7 @@ impl JobManager {
             leader_func,
             owner_manager,
             ext_workload,
-            job_version_checker: crate::job_version_checker::TtlJobVersionChecker::default(),
+            job_version_checker: crate::job_version_checker::TtlJobVersionChecker::new(server_info),
         };
         let state = Mutex::new(Some(state));
         base.set_loop(Box::new(move || {
@@ -694,7 +713,7 @@ impl JobManagerState {
         // TTL index, so a rolling upgrade does not block such jobs.
         use crate::job_version_checker::TtlJobVersionCheckResult;
         let mut version_check_result = TtlJobVersionCheckResult::FallbackToPk;
-        if tidb_vardef::TTL_ENABLE_INDEX_SCAN.load(std::sync::atomic::Ordering::SeqCst) && tbl.find_ttl_index().is_some() {
+        if self.sess_pool.vardef().ttl_enable_index_scan().load(std::sync::atomic::Ordering::SeqCst) && tbl.find_ttl_index().is_some() {
             version_check_result = self.job_version_checker.check(&self.ctx);
         }
         if version_check_result == TtlJobVersionCheckResult::BlockJob {
@@ -749,12 +768,13 @@ impl JobManagerState {
             }
         };
 
-        if !tidb_vardef::ENABLE_TTL_JOB.load(Ordering::SeqCst) {
+        let vardef = self.sess_pool.vardef();
+        if !vardef.enable_ttl_job().load(Ordering::SeqCst) {
             response_err("tidb_ttl_job_enable is disabled".to_owned());
             return;
         }
 
-        if !within_ttl_job_schedule_window(&session_now(se)) {
+        if !within_ttl_job_schedule_window(&vardef, &session_now(se)) {
             response_err("not in TTL job window".to_owned());
             return;
         }
@@ -1060,9 +1080,10 @@ impl JobManagerState {
             }
         }
 
-        let cancel_reason = if !tidb_vardef::ENABLE_TTL_JOB.load(Ordering::SeqCst) {
+        let vardef = self.sess_pool.vardef();
+        let cancel_reason = if !vardef.enable_ttl_job().load(Ordering::SeqCst) {
             Some("tidb_ttl_job_enable turned off")
-        } else if !within_ttl_job_schedule_window(now) {
+        } else if !within_ttl_job_schedule_window(&vardef, now) {
             Some("out of TTL job schedule window")
         } else {
             None
@@ -1288,7 +1309,7 @@ impl JobManagerState {
                 let split_cnt = get_scan_split_cnt(&se.get_store()) as i64;
                 let mut ranges = None;
                 let mut scan_index_id = None;
-                if allow_index_scan && tidb_vardef::TTL_ENABLE_INDEX_SCAN.load(std::sync::atomic::Ordering::SeqCst) {
+                if allow_index_scan && self.sess_pool.vardef().ttl_enable_index_scan().load(std::sync::atomic::Ordering::SeqCst) {
                     if let Some(idx) = table.find_ttl_index() {
                         let idx = idx.read();
                         match table.split_index_scan_ranges(region_cache, &idx, expire_time.instant(), &time_zone, split_cnt) {
@@ -1708,7 +1729,7 @@ impl ManagerJobAdapter {
         };
 
         let cnt = row.get_int64(0);
-        let tasks_limit = get_max_running_tasks_limit(&self.store);
+        let tasks_limit = get_max_running_tasks_limit(&self.sess_pool.vardef(), &self.store);
         if cnt >= tasks_limit {
             bg_logger().warn(
                 "current TTL tasks count exceeds limit, delay create new job temporarily",
@@ -1774,6 +1795,10 @@ impl ManagerJobAdapter {
 }
 
 impl TtlJobAdapter for ManagerJobAdapter {
+    fn vardef(&self) -> Arc<tidb_vardef::VardefSnapshot> {
+        self.sess_pool.vardef()
+    }
+
     fn can_submit_job(&self, table_id: i64, physical_id: i64) -> bool {
         let mut ok = false;
         let result = with_session(self.sess_pool.as_ref(), &mut |se| {

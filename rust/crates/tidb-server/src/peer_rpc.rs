@@ -23,6 +23,25 @@ use tidb_sessmgr::ProcessRegistry;
 
 type ReplyStream<T> = Pin<Box<dyn futures::Stream<Item = Result<T, tonic::Status>> + Send>>;
 
+/// Design §6.8: a node serving several keyspaces publishes this one status
+/// port in every keyspace's server info, and this service answers for its
+/// configured keyspace (its process list, statement summary, slow log). A
+/// request names no keyspace, so it is answered only when its user carries
+/// the configured keyspace's prefix; a request with no user (a remote KILL)
+/// or another keyspace's user is refused, until peer requests name their
+/// keyspace (status port multiplexing, phase 3f).
+fn refuse_other_keyspaces(dag: &tipb::DagRequest) -> Result<(), String> {
+    if !tidb_keyspace::is_multi_keyspace_mode() {
+        return Ok(());
+    }
+    let configured = tidb_keyspace::get_keyspace_name_by_settings();
+    let user = dag.user.as_ref().and_then(|user| user.user_name.as_deref()).unwrap_or("");
+    if tidb_keyspace::keyspace_of_user(user) == Some(configured.as_str()) {
+        return Ok(());
+    }
+    Err("a multi-keyspace node answers peer requests of its configured keyspace's users only".to_owned())
+}
+
 /// Runs one statement on this instance alone, as Go's remote-origin plans do.
 pub(crate) type BroadcastQueryRunner = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
@@ -87,6 +106,7 @@ impl PeerService {
             return Err(format!("unsupported request type {}", request.tp));
         }
         let dag = tipb::DagRequest::decode(request.data.as_ref()).map_err(|e| e.to_string())?;
+        refuse_other_keyspaces(&dag)?;
         // Go `rpcServer.handleCopRequest` serves every request on a fresh
         // session over the node's store (`createSession`).
         let mut session = (self.session_factory)()?;
@@ -827,32 +847,53 @@ mod tests {
 
     #[test]
     fn digest_projection_batch_skips_unselected_transaction_history() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         digest_reader_persistent_case("TIDB_TRX", false, true);
     }
     #[test]
     fn digest_projection_batch_skips_unselected_deadlock_history() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         digest_reader_persistent_case("DEADLOCKS", false, true);
     }
     #[test]
     fn digest_projection_batch_skips_unselected_lock_wait_history() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         digest_reader_persistent_case("DATA_LOCK_WAITS", false, true);
     }
 
     #[test]
     fn digest_readers_batch_transaction_persistent() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         digest_reader_persistent_case("TIDB_TRX", false, false);
     }
     #[test]
     fn digest_readers_batch_deadlock_persistent() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         digest_reader_persistent_case("DEADLOCKS", false, false);
     }
     #[test]
     fn digest_readers_batch_lock_wait_persistent() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         digest_reader_persistent_case("DATA_LOCK_WAITS", false, false);
     }
 
     #[test]
     fn digest_readers_batch_persisted_history_all_consumers() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         for table in ["TIDB_TRX", "DEADLOCKS", "DATA_LOCK_WAITS"] {
             digest_reader_persistent_case(table, true, false);
         }
@@ -864,6 +905,9 @@ mod tests {
     /// first, then the cluster's, then the histories for what remains.
     #[test]
     fn digest_text_retrieval_runs_gos_restricted_queries() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         use std::collections::HashMap;
         use std::sync::atomic::AtomicBool;
         use std::sync::Mutex;
@@ -1460,6 +1504,9 @@ mod tests {
 
     #[test]
     fn cluster_diagnostics_batch_live_registry_catalog_and_collector() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         use tidb_deadlockhistory::{
             DeadlockRecord, WaitChainItem, GLOBAL_DEADLOCK_HISTORY,
         };
@@ -1988,6 +2035,9 @@ mod tests {
 
     #[test]
     fn cluster_summary_batch_persistent_owner_and_eviction_rows() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         use tidb_stmtsummary::v2::stmtsummary::{
             global_stmt_summary, set_global_stmt_summary, StmtSummary,
         };

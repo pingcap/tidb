@@ -73,6 +73,10 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         let v1_response_codec = request
             .key_mode()
             .and_then(|mode| keyspace.v1_response_codec(mode));
+        // The store's own controller slot (client-go's interceptor, per
+        // store here), read at each dispatch; a caller's
+        // [`Self::resource_control`] still takes precedence.
+        let store_resource_control = pd_client.resource_control_slot().cloned();
         PlanBuilder {
             pd_client,
             plan: Dispatch {
@@ -115,6 +119,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 exec_details: crate::util::current_stmt_exec_details(),
                 network_stale_read: false,
                 resource_control: None,
+                store_resource_control,
                 response_codec,
                 v1_response_codec,
                 last_dispatched_target: None,

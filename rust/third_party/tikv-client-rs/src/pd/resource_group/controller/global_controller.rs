@@ -412,8 +412,10 @@ impl ResourceGroupsController {
         v
     }
 
-    /// Extracts this keyspace's RU version from the controller config.
-    pub(crate) fn update_ru_version_from_config(&self, config: &Config) {
+    /// Extracts this keyspace's RU version from the controller config (Go
+    /// `updateRUVersionFromConfig`, which the config watch applies; public so
+    /// a caller can apply a config the way the watch does).
+    pub fn update_ru_version_from_config(&self, config: &Config) {
         match &config.base_config.ru_version_policy {
             Some(policy) => {
                 if let Some(&v) = policy.overrides.get(&self.keyspace_id) {
@@ -1411,6 +1413,15 @@ impl ResourceGroupsController {
             return None;
         }
         Some(gc.get_meta())
+    }
+
+    /// The consumption this controller has charged to the group so far
+    /// (Go's tests read `groupCostController.mu.consumption`), `None` when
+    /// it has never loaded the group. Used by tests.
+    pub fn get_resource_group_consumption(&self, resource_group_name: &str) -> Option<Consumption> {
+        let gc = self.load_group_controller(resource_group_name)?;
+        let consumption = lock(&gc.mu).consumption.clone();
+        Some(consumption)
     }
 }
 

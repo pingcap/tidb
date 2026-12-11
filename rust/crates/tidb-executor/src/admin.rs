@@ -72,6 +72,8 @@ pub fn flush_stmt(flush: &tidb_ast::FlushStmt) -> Result<StmtOutput, DriverError
             ));
         }
         tidb_ast::FlushStmtType::ClientErrorsSummary => {
+            // The counters are every keyspace's (design §6.8).
+            crate::multi_keyspace::refuse_on_multi_keyspace_node("FLUSH CLIENT_ERRORS_SUMMARY")?;
             tidb_errno::infoschema::flush_stats();
         }
         tidb_ast::FlushStmtType::Status
@@ -132,6 +134,11 @@ pub fn ddl_jobs_not_found(job_ids: &[i64]) -> Vec<Option<String>> {
 }
 
 pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
+    /// The keyspace whose slow-query memory `ADMIN SHOW SLOW` reads (the
+    /// session's; design §6.8).
+    fn slow_query_keyspace(&self) -> String {
+        String::new()
+    }
     /// Go `admin.getCount`: `ExecRestrictedSQL(ctx,
     /// []OptionFuncAlias{ExecOptionWithSnapshot(snapshot)}, sql)` under
     /// `kv.InternalTxnAdmin`, run while `CheckIndicesCount` holds the
@@ -370,7 +377,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         show: &tidb_ast::AdminShowSlowStmt,
     ) -> Result<StmtOutput, DriverError> {
         use tidb_datatype::{core_time_from_datetime, Time, TimeType};
-        let records = tidb_domain::topn_slow_query::show_slow_query(&show.mode, show.count);
+        let records = tidb_domain::topn_slow_query::show_slow_query(&self.slow_query_keyspace(), &show.mode, show.count);
         let varchar = || FieldType::new(FieldTypeCode::Varchar);
         let rows = records
             .into_iter()
@@ -1012,6 +1019,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             // See `crate::explain`'s module doc for every place
             // this tier's plan text diverges from Go's and why.
             tidb_ast::AdminStmt::Brie(stmt) => {
+                // The BRIE node and job queue are process-wide.
+                crate::multi_keyspace::refuse_on_multi_keyspace_node("BR")?;
                 crate::brie::require_brie_privilege(self, stmt.kind)?;
                 match stmt.kind {
                     tidb_ast::BrieKind::ShowBackupMetadata => {
@@ -1797,14 +1806,31 @@ fn unsupported_type(go_type: &str) -> DriverError {
     )
 }
 
+/// Where ALTER RANGE journals the range bundle it writes: the keyspace's
+/// meta store, and the node that writes it.
+pub struct RangeJournal<'a> {
+    /// The session's keyspace meta store.
+    pub store: &'a dyn tidb_meta::MetaStore,
+    /// The writing node, for the intent (`session/<server id>`).
+    pub owner: String,
+}
+
 /// Go `SimpleExec.executeAlterRange`: the `global` or `meta` range's rule
-/// bundle rebuilt from the policy (or emptied for `DEFAULT`) and put to PD.
+/// bundle rebuilt from the policy (or emptied for `DEFAULT`, which removes
+/// it) and put to PD through the keyspace's PD journal: the statement
+/// succeeds only once the bundle's record committed over the generation it
+/// prepared against, so of two sessions altering one range the later one
+/// to commit is refused and PD keeps the winner's bundle
+/// ([`tidb_ddl_pdjournal::direct::write_through`]).
 ///
 /// # Errors
-/// An unsupported range or option, an unknown policy, or PD's refusal.
+/// An unsupported range or option, an unknown policy, a range without a
+/// journal baseline (before the keyspace's cutover), PD's refusal, or a
+/// concurrent ALTER RANGE that committed first.
 pub fn execute_alter_range(
     s: &tidb_ast::AlterRangeStmt,
     is: &tidb_infoschema::SessionExtendedInfoSchema,
+    journal: &RangeJournal<'_>,
 ) -> Result<(), DriverError> {
     let unknown = |message: String| DriverError::Mysql(tidb_terror::MysqlError::unknown(message));
     let range_name = s.range_name.to_lowercase();
@@ -1837,7 +1863,18 @@ pub fn execute_alter_range(
             ..tidb_placement::Bundle::default()
         }
     };
-    tidb_domain_infosync::placement_manager::put_rule_bundles_with_default_retry(&[bundle]).map_err(unknown)
+    let syncer = tidb_domain_infosync::info_syncer::get();
+    let (key, value) = tidb_ddl_pdjournal::pd::bundle_entry(&syncer.pd_bundle(&bundle).map_err(unknown)?);
+    let planned = tidb_ddl_pdjournal::Planned::new(key, value);
+    let scope = tidb_ddl_pdjournal::pd::scope(&syncer);
+    tidb_ddl_pdjournal::direct::write_through(
+        journal.store,
+        &tidb_ddl_pdjournal::pd::InfoSyncerPd(syncer),
+        &journal.owner,
+        scope,
+        &[planned],
+    )
+    .map_err(|error| unknown(error.to_string()))
 }
 
 /// Go `killBySQLStmt`: a SQL `KILL` of a connection (not `KILL QUERY`) marks

@@ -2331,18 +2331,18 @@ fn historical_read_batch_schema_data_and_timestamp_lifetime() {
         )),
         vec![vec!["1", "10"]]
     );
-    assert!(!tidb_kv::ACTIVE_START_TS.snapshot().contains(&ts));
+    assert!(!tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&ts));
     session
         .node_conn()
         .control_transaction(&format!("START TRANSACTION READ ONLY AS OF TIMESTAMP {ts}"))
         .unwrap();
-    assert!(tidb_kv::ACTIVE_START_TS.snapshot().contains(&ts));
+    assert!(tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&ts));
     assert_eq!(
         displayed(rows(&mut session, "SELECT * FROM t")),
         vec![vec!["1", "10"]]
     );
     assert!(
-        tidb_kv::ACTIVE_START_TS.snapshot().contains(&ts),
+        tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&ts),
         "transaction protects time between reads"
     );
     for sql in [
@@ -2374,7 +2374,7 @@ fn historical_read_batch_schema_data_and_timestamp_lifetime() {
         .execute("EXPLAIN ANALYZE UPDATE t SET v=30")
         .is_err());
     session.node_conn().control_transaction("ROLLBACK").unwrap();
-    assert!(!tidb_kv::ACTIVE_START_TS.snapshot().contains(&ts));
+    assert!(!tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&ts));
     assert_eq!(
         displayed(rows(&mut session, "SELECT * FROM t")),
         vec![vec!["1", "20", "7"]]
@@ -2384,7 +2384,7 @@ fn historical_read_batch_schema_data_and_timestamp_lifetime() {
         .node_conn()
         .execute(&format!("SELECT * FROM t AS OF TIMESTAMP {future}"))
         .is_err());
-    assert!(!tidb_kv::ACTIVE_START_TS.snapshot().contains(&future));
+    assert!(!tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&future));
     assert!(session
         .node_conn()
         .execute(&format!("SET tidb_snapshot='{ts}'"))
@@ -2398,7 +2398,7 @@ fn historical_read_batch_schema_data_and_timestamp_lifetime() {
     );
     rows(&mut session, &format!("SET tidb_snapshot='{ts}'"));
     assert!(
-        !tidb_kv::ACTIVE_START_TS.snapshot().contains(&ts),
+        !tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&ts),
         "idle snapshot SET retains schema, not an active native timestamp"
     );
     assert!(session
@@ -2483,9 +2483,9 @@ fn historical_read_batch_schema_data_and_timestamp_lifetime() {
         vec![vec!["1", "10"]]
     );
     let held = session.historical_read_ts().unwrap();
-    assert!(tidb_kv::ACTIVE_START_TS.snapshot().contains(&held));
+    assert!(tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&held));
     session.node_conn().control_transaction("ROLLBACK").unwrap();
-    assert!(!tidb_kv::ACTIVE_START_TS.snapshot().contains(&held));
+    assert!(!tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&held));
     rows(&mut session, "UPDATE t SET v=20 WHERE id=1");
     assert!(
         session.historical_read_ts().is_none(),
@@ -2509,7 +2509,7 @@ fn historical_read_batch_schema_data_and_timestamp_lifetime() {
         .unwrap();
     session.node_conn().control_transaction("ROLLBACK").unwrap();
     assert!(
-        !tidb_kv::ACTIVE_START_TS.snapshot().contains(&ts),
+        !tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&ts),
         "rollback without a read retires the metadata snapshot"
     );
     session
@@ -2518,7 +2518,7 @@ fn historical_read_batch_schema_data_and_timestamp_lifetime() {
         .unwrap();
     drop(session);
     assert!(
-        !tidb_kv::ACTIVE_START_TS.snapshot().contains(&ts),
+        !tidb_kv::ACTIVE_START_TS.snapshot_all().contains(&ts),
         "disconnect retires the historical owner"
     );
 }
@@ -3353,7 +3353,7 @@ fn label_rule_ddl_writes_the_nodes_label_manager() {
         .execute_write("DROP DATABASE d2")
         .unwrap();
     assert_eq!(
-        tidb_domain_infosync::label_manager::label_rule_manager()
+        tidb_domain_infosync::info_syncer::label_rule_manager()
             .get_label_rules(&["schema/d2/x".to_owned()])
             .unwrap()
             .len(),
@@ -7406,6 +7406,10 @@ fn test_drop_schema_deletes_only_existing_label_rules() {
     );
     rows(&mut tk, "drop database drop_db");
     let mut deleted = deleted.lock().unwrap().clone().expect("the drop deletes label rules");
+    // On a next-generation kernel the rule IDs are the keyspace's
+    // (`keyspace/<id>/schema/...`, multi-keyspace design §6.2), as
+    // information_schema strips them.
+    let mut deleted: Vec<String> = deleted.drain(..).map(|id| tidb_ddl_label::restore_rule_id(&id)).collect();
     deleted.sort();
     expected.sort();
     assert_eq!(deleted, expected);

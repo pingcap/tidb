@@ -1337,6 +1337,31 @@ impl<PdC: PdClient> KvStore<PdC> {
         self.inner.pd_client()
     }
 
+    /// client-go `SetResourceControlInterceptor`, scoped to this store: every
+    /// transaction, snapshot and plan made from the store is charged to
+    /// `controller` (`None` removes it). Answers whether the store's PD
+    /// client has a slot; a client without one leaves its requests to the
+    /// process-wide slot.
+    pub fn set_resource_control(
+        &self,
+        controller: Option<crate::resource_control::ResourceGroupControllerHandle>,
+    ) -> bool {
+        let pd = self.inner.pd_client();
+        match pd.resource_control_slot() {
+            Some(slot) => {
+                slot.set(controller);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The controller this store's requests are charged to while resource
+    /// control is enabled, `None` when the store has none of its own.
+    pub fn resource_control(&self) -> Option<crate::resource_control::ResourceGroupControllerHandle> {
+        self.inner.pd_client().resource_control()
+    }
+
     /// client-go `KVStore.GetLockResolver()`: the store's lock resolver, over
     /// the resolve context its transactions share.
     pub fn get_lock_resolver(&self) -> crate::transaction::LockResolver {
@@ -1523,15 +1548,17 @@ impl<PdC: PdClient> KvStore<PdC> {
                 .await?;
         let trace_context = crate::trace::current_trace_context();
         let ru_details = crate::util::ru_details_from_context(&trace_context).cloned();
-        let selected = crate::resource_control::global_controller().and_then(|controller| {
-            crate::resource_control::select(
-                &controller,
-                &*request,
-                0,
-                crate::kv::AccessLocationType::Unknown,
-                0,
-            )
-        });
+        let selected = PdClient::resource_control(self.pd_client().as_ref())
+            .or_else(crate::resource_control::global_controller)
+            .and_then(|controller| {
+                crate::resource_control::select(
+                    &controller,
+                    &*request,
+                    0,
+                    crate::kv::AccessLocationType::Unknown,
+                    0,
+                )
+            });
         if let Some(selected) = &selected {
             let admitted = selected
                 .controller
@@ -3603,5 +3630,140 @@ mod tests {
         crate::unset_resource_control_interceptor();
         assert!(result.is_err(), "admission was refused");
         assert_eq!(*predicted.lock().unwrap(), [4096]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn each_store_charges_its_own_resource_control() {
+        // client-go's `interceptedClient` reads one process-wide
+        // `ResourceControlInterceptor`; a store with its own controller (one
+        // keyspace of a multi-keyspace process) charges that one instead, on
+        // the plan path (`send_req_ctx`) and the store path (`send_request`)
+        // alike, under the same process switch.
+        struct Named {
+            name: &'static str,
+            asked: Arc<StdMutex<Vec<&'static str>>>,
+        }
+        #[async_trait::async_trait]
+        impl crate::resource_control::ResourceGroupController for Named {
+            async fn on_request_wait(
+                &self,
+                _resource_group_name: &str,
+                _request: crate::resource_control::RequestInfo,
+            ) -> Result<crate::resource_control::RequestWaitResult> {
+                self.asked.lock().unwrap().push(self.name);
+                // Refuse admission: the request never reaches the mock store.
+                Err(Error::StringError("recorded".to_owned()))
+            }
+
+            fn on_response_wait(
+                &self,
+                _resource_group_name: &str,
+                _request: crate::resource_control::RequestInfo,
+                _response: crate::resource_control::ResponseInfo,
+            ) -> Result<crate::resource_control::ResponseWaitResult> {
+                Ok(crate::resource_control::ResponseWaitResult::default())
+            }
+        }
+        let asked = Arc::new(StdMutex::new(Vec::new()));
+        let controller = |name| -> crate::ResourceGroupControllerHandle {
+            Arc::new(Named { name, asked: Arc::clone(&asked) })
+        };
+        let control_context = || kvrpcpb::ResourceControlContext {
+            resource_group_name: "rg1".to_owned(),
+            ..Default::default()
+        };
+
+        let mut stores = Vec::new();
+        for _ in 0..2 {
+            let (client, cluster, pd) =
+                crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
+            let (store_id, _, _) = crate::mock::mocktikv::bootstrap_with_single_store(&cluster);
+            let store = KvStore::new_with_pd_client(
+                Arc::new(pd),
+                Arc::new(MockSafePointKv::new()),
+                Config::default(),
+            )
+            .await
+            .unwrap();
+            stores.push((client, store, store_id));
+        }
+        assert!(stores[0].1.set_resource_control(Some(controller("a"))));
+        assert!(stores[1].1.set_resource_control(Some(controller("b"))));
+        crate::set_resource_control_interceptor(controller("global"));
+
+        /// Sends a coprocessor request through a plan (unless `direct_only`)
+        /// and a get straight to the store; answers which succeeded.
+        async fn send_both(
+            store: &KvStore<crate::mock::mocktikv::MockPdClient>,
+            store_id: u64,
+            context: kvrpcpb::ResourceControlContext,
+            direct_only: bool,
+        ) -> (bool, bool) {
+            let region = store
+                .pd_client()
+                .region_for_key(&Key::from(b"k".to_vec()))
+                .await
+                .unwrap();
+            let cop = crate::proto::coprocessor::Request {
+                context: Some(kvrpcpb::Context {
+                    resource_control_context: Some(context.clone()),
+                    ..Default::default()
+                }),
+                tp: 103,
+                ..Default::default()
+            };
+            let backoffer = Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(
+                crate::async_util::Cancellation::default(),
+                1_000,
+            )));
+            let planned = if direct_only {
+                Ok(())
+            } else {
+                store
+                    .send_req_ctx_with_stats(backoffer, cop, &region.ver_id(), Duration::from_secs(5), None, 0)
+                    .await
+                    .map(|_| ())
+            };
+            let mut get = kvrpcpb::GetRequest {
+                context: Some(kvrpcpb::Context {
+                    region_id: region.region.id,
+                    region_epoch: region.region.region_epoch.clone(),
+                    peer: region.leader.clone(),
+                    resource_control_context: Some(context),
+                    ..Default::default()
+                }),
+                key: b"k".to_vec(),
+                version: store.current_timestamp().await.unwrap().version(),
+                ..Default::default()
+            };
+            let direct = store
+                .send_request(&format!("store{store_id}"), &mut get, Duration::from_secs(5))
+                .await;
+            (planned.is_ok(), direct.is_ok())
+        }
+
+        crate::enable_resource_control();
+        for (_, store, store_id) in &stores {
+            assert_eq!(send_both(store, *store_id, control_context(), false).await, (false, false));
+        }
+        assert_eq!(*asked.lock().unwrap(), ["a", "a", "b", "b"]);
+
+        // A store whose controller is removed falls back to the global one;
+        // the other keeps its own.
+        asked.lock().unwrap().clear();
+        assert!(stores[0].1.set_resource_control(None));
+        for (_, store, store_id) in &stores {
+            send_both(store, *store_id, control_context(), false).await;
+        }
+        assert_eq!(*asked.lock().unwrap(), ["global", "global", "b", "b"]);
+
+        // The process switch governs a store's own controller too.
+        asked.lock().unwrap().clear();
+        crate::disable_resource_control();
+        let (_, store, store_id) = &stores[1];
+        assert!(send_both(store, *store_id, control_context(), true).await.1, "an uncharged get is served");
+        crate::unset_resource_control_interceptor();
+        assert!(asked.lock().unwrap().is_empty());
     }
 }

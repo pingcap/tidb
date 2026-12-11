@@ -15,12 +15,14 @@ tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
+tidb-meta = { path = "../tidb-meta" }
 tidb-unistore-tikv = { path = "../tidb-unistore-tikv" }
 tidb-config-configtypes = { path = "../tidb-config-configtypes" }
 tidb-config-deploymode = { path = "../tidb-config-deploymode" }
 tidb-extworkload = { path = "../tidb-extworkload" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-domain-infosync = { path = "../tidb-domain-infosync" }
+tidb-keyspace = { path = "../tidb-keyspace" }
 tidb-store-driver-error = { path = "../tidb-store-driver-error" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-go-time-layout = { path = "../tidb-go-time-layout" }
@@ -38,6 +40,7 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-session = { path = "../tidb-session" }
 tidb-ddl = { path = "../tidb-ddl" }
 tidb-ddl-label = { path = "../tidb-ddl-label" }
+tidb-ddl-pdjournal = { path = "../tidb-ddl-pdjournal" }
 tidb-domain-affinity = { path = "../tidb-domain-affinity" }
 chrono.workspace = true
 serde_json = { workspace = true }
@@ -60,6 +63,7 @@ fail = { version = "0.4", features = ["failpoints"] }
 # Go's `tikvclient/...` failpoints, which the GC tests enable.
 tikv-client = { workspace = true, features = ["failpoints"] }
 tidb-unistore = { path = "../tidb-unistore", features = ["test-util"] }
+tidb-gocontext = { path = "../tidb-gocontext" }
 # Go `pkg/testkit` over a mock TiFlash (`ddl/tests/tiflash`'s GC tests).
 tidb-session = { path = "../tidb-session", features = ["failpoints", "testkit"] }
 tidb-ddl-util = { path = "../tidb-ddl-util" }

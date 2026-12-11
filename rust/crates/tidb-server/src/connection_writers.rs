@@ -698,6 +698,9 @@ mod tests {
 
     #[test]
     fn error_packets_apply_configured_suffixes_and_preserve_raw_bytes() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         let _restore = ConfigRestore(Some(get_global_config()));
         let mut config = (*get_global_config()).clone();
         config.error_message_extensions = vec![ErrorMessageExtension {

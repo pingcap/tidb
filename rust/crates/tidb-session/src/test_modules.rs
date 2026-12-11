@@ -114,6 +114,7 @@ mod tests_join_key_cast;
 mod tests_join_predicate_placement;
 mod tests_join_reorder_cost;
 mod tests_json;
+mod tests_keyspace_vardef;
 mod tests_masking_policy;
 mod tests_max_keys_read;
 mod tests_mdl_related;

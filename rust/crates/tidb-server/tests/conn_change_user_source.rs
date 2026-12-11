@@ -53,6 +53,7 @@ impl QuerySession for Session {
 #[derive(Default)]
 struct RecordingFactory {
     contexts: Mutex<Vec<SessionContext>>,
+    keyspace: Option<Arc<tidb_keyspace::KeyspaceContext>>,
 }
 
 impl QuerySessionFactory for RecordingFactory {
@@ -61,6 +62,10 @@ impl QuerySessionFactory for RecordingFactory {
     fn open_session(&self, context: SessionContext) -> Result<Self::Session, SqlQueryError> {
         self.contexts.lock().unwrap().push(context);
         Ok(Session)
+    }
+
+    fn keyspace_context(&self) -> Option<Arc<tidb_keyspace::KeyspaceContext>> {
+        self.keyspace.clone()
     }
 }
 
@@ -125,10 +130,18 @@ impl Wire {
 fn serve_low_priv(
     accounts: Vec<LoadedUser>,
 ) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
+    serve_low_priv_in(None, accounts)
+}
+
+/// [`serve_low_priv`] over a factory of `keyspace`.
+fn serve_low_priv_in(
+    keyspace: Option<tidb_keyspace::KeyspaceContext>,
+    accounts: Vec<LoadedUser>,
+) -> (Wire, Arc<RecordingFactory>, std::thread::JoinHandle<Result<tidb_server::ConnectionReport, String>>) {
     let users = ConfiguredUserStore::from_accounts(registry_from_user_rows(accounts));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let factory = Arc::new(RecordingFactory::default());
+    let factory = Arc::new(RecordingFactory { keyspace: keyspace.map(Arc::new), ..Default::default() });
     let worker_factory = Arc::clone(&factory);
     let worker = std::thread::spawn(move || {
         let (stream, peer_addr) = listener.accept().unwrap();
@@ -189,6 +202,11 @@ fn quit(mut wire: Wire, worker: std::thread::JoinHandle<Result<tidb_server::Conn
 /// answers its error and keeps the connection's session and user.
 #[test]
 fn test_change_user_auth() {
+    // The failpoint is process-wide and fails every change of user, so the
+    // test runs in its own process.
+    if tidb_test_isolation::isolate_process_globals() {
+        return;
+    }
     let (mut wire, factory, worker) = serve_low_priv(vec![account("low_priv", NATIVE, ""), account("user1", NATIVE, "")]);
     {
         let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/ChangeUserAuthSwitch", r#"return("TestChangeUserAuth")"#);
@@ -201,6 +219,93 @@ fn test_change_user_auth() {
     // The connection still answers commands.
     write_packet(&mut wire.client, 0, &[0x0e]); // COM_PING
     assert_eq!(wire.read(1)[0], 0);
+    quit(wire, worker);
+}
+
+/// Go `handleResetConnection` reopens the session for `SessionVars.User`, the
+/// account that the last change of user left, not the one that logged in.
+#[test]
+fn a_reset_keeps_the_changed_user() {
+    let (mut wire, factory, worker) = serve_low_priv(vec![account("low_priv", NATIVE, ""), account("user1", NATIVE, "")]);
+    write_packet(&mut wire.client, 0, &change_user_packet("user1", &[], Some(NATIVE)));
+    assert_eq!(wire.read(1)[0], 0, "OK");
+    write_packet(&mut wire.client, 0, &[0x1f]); // COM_RESET_CONNECTION
+    assert_eq!(wire.read(1)[0], 0, "OK");
+    let users: Vec<_> =
+        factory.contexts.lock().unwrap().iter().map(|context| context.identity.username().to_owned()).collect();
+    assert_eq!(users, ["low_priv", "user1", "user1"]);
+    quit(wire, worker);
+}
+
+/// On a multi-keyspace node a change of user stays in the connection's
+/// keyspace, as its login did (multi-keyspace design §6.1): a plain name is
+/// that keyspace's prefixed account, and another keyspace's prefix is
+/// refused with the old session kept.
+#[test]
+fn a_change_of_user_stays_in_the_connections_keyspace() {
+    // The mode is process-wide and every login reads it, so the test runs in
+    // its own process.
+    if tidb_test_isolation::isolate_process_globals() {
+        return;
+    }
+    tidb_keyspace::set_multi_keyspace_mode(true);
+    let (mut wire, factory, worker) = serve_low_priv_in(
+        Some(tidb_keyspace::KeyspaceContext::new("ks_a", Some(1))),
+        ["ks_a.low_priv", "ks_a.user1", "ks_b.user1", "ks_a.ks_b.user1"]
+            .map(|user| account(user, NATIVE, ""))
+            .to_vec(),
+    );
+    // A session token names no keyspace, so it opens no session here.
+    for (user, plugin, code) in [
+        ("ks_b.user1", NATIVE, tidb_errno::errcode::ErrUserPrefixMismatch),
+        ("user1", "tidb_session_token", tidb_errno::errcode::ErrAccessDenied),
+    ] {
+        write_packet(&mut wire.client, 0, &change_user_packet(user, b"token", Some(plugin)));
+        let error = wire.read(1);
+        assert_eq!(error[0], 0xff, "an error packet");
+        assert_eq!(u16::from_le_bytes([error[1], error[2]]), code, "{user}");
+    }
+    assert_eq!(factory.contexts.lock().unwrap().len(), 1, "the old session stays");
+
+    write_packet(&mut wire.client, 0, &change_user_packet("user1", &[], Some(NATIVE)));
+    assert_eq!(wire.read(1)[0], 0, "OK");
+    assert_eq!(factory.contexts.lock().unwrap()[1].identity.username(), "ks_a.user1");
+    quit(wire, worker);
+}
+
+/// On a multi-keyspace node a reset reopens the session in the connection's
+/// keyspace for the account the last change of user left: a refused change
+/// to another keyspace leaves the login's account, and an accepted change
+/// within the keyspace leaves its prefixed account.
+#[test]
+fn a_reset_after_a_change_of_user_keeps_the_user_and_its_keyspace() {
+    // The mode is process-wide and every login reads it, so the test runs in
+    // its own process.
+    if tidb_test_isolation::isolate_process_globals() {
+        return;
+    }
+    tidb_keyspace::set_multi_keyspace_mode(true);
+    let (mut wire, factory, worker) = serve_low_priv_in(
+        Some(tidb_keyspace::KeyspaceContext::new("ks_a", Some(1))),
+        ["ks_a.low_priv", "ks_a.user1", "ks_b.user1"].map(|user| account(user, NATIVE, "")).to_vec(),
+    );
+    // A change to another keyspace's account is refused, so the reset
+    // reopens the login's account.
+    write_packet(&mut wire.client, 0, &change_user_packet("ks_b.user1", &[], Some(NATIVE)));
+    let error = wire.read(1);
+    assert_eq!(error[0], 0xff, "an error packet");
+    assert_eq!(u16::from_le_bytes([error[1], error[2]]), tidb_errno::errcode::ErrUserPrefixMismatch);
+    write_packet(&mut wire.client, 0, &[0x1f]); // COM_RESET_CONNECTION
+    assert_eq!(wire.read(1)[0], 0, "OK");
+    // A change within the keyspace, then a reset, keeps the new account.
+    write_packet(&mut wire.client, 0, &change_user_packet("user1", &[], Some(NATIVE)));
+    assert_eq!(wire.read(1)[0], 0, "OK");
+    write_packet(&mut wire.client, 0, &[0x1f]); // COM_RESET_CONNECTION
+    assert_eq!(wire.read(1)[0], 0, "OK");
+    let users: Vec<_> =
+        factory.contexts.lock().unwrap().iter().map(|context| context.identity.username().to_owned()).collect();
+    // Every session, the resets' included, opened through ks_a's factory.
+    assert_eq!(users, ["ks_a.low_priv", "ks_a.low_priv", "ks_a.user1", "ks_a.user1"]);
     quit(wire, worker);
 }
 

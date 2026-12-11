@@ -295,6 +295,9 @@ mod tests {
     /// delete over a status listener that verifies client CNs.
     #[test]
     fn test_internal_user_admin_api_mtls() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         let stack = stack();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let peer = crate::user_admin_handler::StatusPeer {
@@ -405,6 +408,9 @@ mod tests {
     /// Go `zzprobe/o15_dxf_context.TestDXFHistoryRequestCanceled`.
     #[test]
     fn test_dxf_history_request_canceled() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         if !tidb_config_kerneltype::is_next_gen() {return;}
         let store=tidb_session::domain::mock_store::MockStoreDomain::create_for_keyspace("SYSTEM").unwrap();
         let factory=store.factory();
@@ -453,6 +459,9 @@ mod tests {
     /// Go `TestDXFAPI`: status, flags, active tasks, and in-memory limits.
     #[test]
     fn test_dxf_api() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         if !tidb_config_kerneltype::is_next_gen() { return; }
         let stack = stack();
         let manager = Arc::new(tidb_dxf_storage::TaskManager::new(stack.factory.dxf_session_pool()));
@@ -619,6 +628,9 @@ mod tests {
     /// Go `TestDXFScheduleTuneAPI`.
     #[test]
     fn test_dxf_schedule_tune_api() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         if !tidb_config_kerneltype::is_next_gen() { return; }
         let stack = stack();
         let manager = Arc::new(tidb_dxf_storage::TaskManager::new(stack.factory.dxf_session_pool()));
@@ -1082,7 +1094,7 @@ mod tests {
         // availability.
         post(&format!(r#"{{"id":{table_id},"region_count":4,"flash_region_count":1}}"#)).unwrap();
         assert_eq!(
-            tidb_domain_infosync::tiflash_manager::get_tiflash_progress_from_cache(table_id),
+            tidb_domain_infosync::info_syncer::get_tiflash_progress_from_cache(table_id),
             Some(0.25)
         );
         assert!(!fetch()[0].available);
@@ -1828,9 +1840,16 @@ impl tidb_topsql_collector::ProcessCpuTimeUpdater for ProcessCpuTimeUpdater {
 /// Go `main`'s `topsql.SetupTopProfiling(keyspace.GetKeyspaceNameBytesBySettings(), svr, dom)`,
 /// before `svr.Run`. The domain binds itself as the RU-version provider when
 /// its resource-groups controller starts, so none is passed here.
+///
+/// The reporter is process-wide and binds one keyspace (design §6.8): the
+/// configured keyspace's runtime identity.
 pub(crate) fn setup_top_profiling(factory: &Arc<Domain>) {
+    let keyspace = factory
+        .keyspace_context()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(tidb_keyspace::KeyspaceContext::from_settings()));
     tidb_topsql::setup_top_profiling(
-        tidb_keyspace::get_keyspace_name_bytes_by_settings().map(<[u8]>::to_vec).unwrap_or_default(),
+        keyspace.name_bytes().map(<[u8]>::to_vec).unwrap_or_default(),
         Arc::new(ProcessCpuTimeUpdater(factory.processes())),
         None,
     );

@@ -28,6 +28,7 @@ tidb-ppcpuusage = { path = "../tidb-ppcpuusage" }
 tidb-printer = { path = "../tidb-printer" }
 tidb-spill-storage = { path = "../tidb-spill-storage" }
 tidb-topsql-stmtstats = { path = "../tidb-topsql-stmtstats" }
+tidb-pd-client = { path = "../tidb-pd-client" }
 tidb-lexer = { path = "../tidb-lexer" }
 tidb-fixcontrol = { path = "../tidb-fixcontrol" }
 tidb-variable = { path = "../tidb-variable" }
