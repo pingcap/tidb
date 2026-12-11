@@ -565,8 +565,6 @@ func (w *checkIndexWorker) scanMVTableSide(
 		ranges = ranger.FullIntRange(false)
 	}
 
-	canPushCondition := condExpr != nil && !expression.ContainVirtualColumn([]expression.Expression{condExpr})
-
 	for _, phyTbl := range target.phyTables {
 		phyID := phyTbl.GetPhysicalID()
 		dagReq, err := buildMVTableScanDAGPB(se, tblMeta, phyID, base.ColumnInfos)
@@ -574,14 +572,7 @@ func (w *checkIndexWorker) scanMVTableSide(
 			return err
 		}
 
-		localCondition := condExpr
-		if canPushCondition {
-			selection, err := ddl.ConstructSelectionPB(base.ExprCtx, condExpr, se.GetDistSQLCtx(), dagReq.Executors[0])
-			if err == nil {
-				dagReq.Executors = append(dagReq.Executors, selection)
-				localCondition = nil
-			}
-		}
+		conditionPushed := ddl.TryPushDownSelection(ctx, base, se.GetDistSQLCtx(), dagReq, condExpr)
 
 		var builder distsql.RequestBuilder
 		kvReq, err := builder.
@@ -620,8 +611,8 @@ func (w *checkIndexWorker) scanMVTableSide(
 				}
 				iter := chunk.NewIterator4Chunk(chk)
 				for row := iter.Begin(); row != iter.End(); row = iter.Next() {
-					if localCondition != nil {
-						v, isNull, err := localCondition.EvalInt(evalCtx, row)
+					if condExpr != nil && !conditionPushed {
+						v, isNull, err := condExpr.EvalInt(evalCtx, row)
 						if err != nil {
 							return err
 						}
