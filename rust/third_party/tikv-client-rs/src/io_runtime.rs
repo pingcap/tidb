@@ -130,18 +130,28 @@ impl IoRuntime {
         F: Future + Send,
         F::Output: Send,
     {
-        match Handle::try_current() {
-            Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| wait(self.handle(), future))
-            }
-            Ok(_) => std::thread::scope(|scope| {
-                scope
-                    .spawn(|| self.runtime.block_on(future))
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            }),
-            Err(_) => wait(self.handle(), future),
+        block_on(self.handle(), future)
+    }
+}
+
+/// [`IoRuntime::block_on`] for a client that holds the I/O runtime's handle
+/// (the runtime it was built on), from any calling context.
+pub fn block_on<F>(io: &Handle, future: F) -> F::Output
+where
+    F: Future + Send,
+    F::Output: Send,
+{
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| wait(io, future))
         }
+        Ok(_) => std::thread::scope(|scope| {
+            scope
+                .spawn(|| wait(io, future))
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        }),
+        Err(_) => wait(io, future),
     }
 }
 

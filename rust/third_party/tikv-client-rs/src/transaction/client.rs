@@ -97,6 +97,10 @@ pub struct Client<PdC: PdClient = PdRpcClient> {
     enable_async_batch_get: bool,
     enable_async_commit: bool,
     enable_one_pc: bool,
+    /// The runtime the client was built on, the process's I/O runtime: a
+    /// pipelined transaction's flushes, heartbeat and buffered reads run
+    /// there.
+    io: Option<tokio::runtime::Handle>,
 }
 
 impl<PdC: PdClient> Clone for Client<PdC> {
@@ -111,6 +115,7 @@ impl<PdC: PdClient> Clone for Client<PdC> {
             enable_async_batch_get: self.enable_async_batch_get,
             enable_async_commit: self.enable_async_commit,
             enable_one_pc: self.enable_one_pc,
+            io: self.io.clone(),
         }
     }
 }
@@ -272,6 +277,7 @@ impl Client {
             enable_async_batch_get: config.enable_async_batch_get,
             enable_async_commit: config.enable_async_commit,
             enable_one_pc: config.enable_1pc,
+            io: tokio::runtime::Handle::try_current().ok(),
         })
     }
 
@@ -303,6 +309,7 @@ impl Client {
             enable_async_batch_get: config.enable_async_batch_get,
             enable_async_commit: config.enable_async_commit,
             enable_one_pc: config.enable_1pc,
+            io: tokio::runtime::Handle::try_current().ok(),
         })
     }
 }
@@ -333,6 +340,7 @@ impl<PdC: PdClient> Client<PdC> {
             enable_async_batch_get: config.enable_async_batch_get,
             enable_async_commit: config.enable_async_commit,
             enable_one_pc: config.enable_1pc,
+            io: tokio::runtime::Handle::try_current().ok(),
         })
     }
 
@@ -834,6 +842,9 @@ impl<PdC: PdClient> Client<PdC> {
             transaction.set_snapshot_visibility_validator(visibility);
         }
         transaction.set_enable_async_batch_get(self.enable_async_batch_get);
+        if let Some(io) = &self.io {
+            transaction.set_io_runtime(io.clone());
+        }
         transaction
     }
 

@@ -1955,6 +1955,8 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     pipelined_cancellation: crate::async_util::Cancellation,
     pipelined_heartbeat_started: Arc<atomic::AtomicBool>,
     pipelined_heartbeat_failed: Arc<atomic::AtomicBool>,
+    /// The I/O runtime the pipelined helpers run on: the client's.
+    io: Option<tokio::runtime::Handle>,
     pipelined_state: PipelinedTransactionState,
     start_instant: Instant,
     latches: Option<Arc<LatchesScheduler>>,
@@ -2110,6 +2112,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             pipelined_cancellation: crate::async_util::Cancellation::default(),
             pipelined_heartbeat_started: Arc::new(atomic::AtomicBool::new(false)),
             pipelined_heartbeat_failed: Arc::new(atomic::AtomicBool::new(false)),
+            io: None,
             pipelined_state: PipelinedTransactionState::default(),
             start_instant: std::time::Instant::now(),
             latches,
@@ -2345,10 +2348,19 @@ impl<PdC: PdClient> Transaction<PdC> {
         self.snapshot.read_timeout()
     }
 
+    /// Runs the pipelined helpers (flushes, the heartbeat, buffered reads) on
+    /// `io`, the I/O runtime the client was built on.
+    pub(crate) fn set_io_runtime(&mut self, io: tokio::runtime::Handle) {
+        self.io = Some(io);
+        self.configure_pipelined_memdb();
+    }
+
     fn configure_pipelined_memdb(&mut self) {
         if !self.is_pipelined() {
             return;
         }
+        let io = self.io.clone();
+        let flush_io = io.clone();
         let primary_hint = self.buffer.get_primary_key();
         let start_version = self.timestamp.clone();
         let rpc = self.rpc.clone();
@@ -2448,32 +2460,38 @@ impl<PdC: PdClient> Transaction<PdC> {
                     let heartbeat_cancellation = pipelined_cancellation.clone();
                     let heartbeat_started = pipelined_heartbeat_started.clone();
                     let heartbeat_failed = pipelined_heartbeat_failed.clone();
+                    let heartbeat_io = flush_io.clone();
                     let heartbeat_callback: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                         heartbeat_committer.start_pipelined_heartbeat(
+                            heartbeat_io.clone(),
                             heartbeat_cancellation.clone(),
                             heartbeat_started.clone(),
                             heartbeat_failed.clone(),
                         );
                     });
-                    let result = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|error| PipelinedError::message(error.to_string()))
-                        .and_then(|runtime| {
-                            runtime.block_on(async {
-                                tokio::select! {
-                                    _ = pipelined_cancellation.cancelled() => {
-                                        Err(PipelinedError::message("pipelined flush cancelled"))
-                                    }
-                                    result = committer.flush_pipelined_generation(
-                                        mutations,
-                                        generation,
-                                        Some(heartbeat_callback),
-                                    ) => result.map_err(PipelinedError::from),
-                                }
-                            })
-                        });
-                    result
+                    let flush = async {
+                        tokio::select! {
+                            _ = pipelined_cancellation.cancelled() => {
+                                Err(PipelinedError::message("pipelined flush cancelled"))
+                            }
+                            result = committer.flush_pipelined_generation(
+                                mutations,
+                                generation,
+                                Some(heartbeat_callback),
+                            ) => result.map_err(PipelinedError::from),
+                        }
+                    };
+                    match &flush_io {
+                        // The memdb's flush thread waits for the I/O runtime
+                        // as every synchronous caller does.
+                        Some(io) => crate::io_runtime::wait(io, flush),
+                        // A transaction built without a client.
+                        None => tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|error| PipelinedError::message(error.to_string()))
+                            .and_then(|runtime| runtime.block_on(flush)),
+                    }
                 };
                 ManagedPipelinedFlushOutcome {
                     metadata,
@@ -2539,98 +2557,105 @@ impl<PdC: PdClient> Transaction<PdC> {
                 let read_lock_context = remote_read_lock_context.clone();
                 let lock_resolver_context = remote_lock_resolver_context.clone();
                 let request_source = remote_request_source.clone();
-                std::thread::spawn(move || {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
+                let read = async move {
+                    let snapshot_version = timestamp.version();
+                    let physical_keys = logical_keys
+                        .iter()
+                        .cloned()
+                        .map(|key| {
+                            Key::from(key).encode_keyspace(remote_keyspace, KeyMode::Txn)
+                        })
+                        .collect::<Vec<_>>();
+                    let stale_read = replica_read_config.stale_read;
+                    let mut request = new_buffer_batch_get_request(
+                        physical_keys.into_iter(),
+                        timestamp.clone(),
+                    );
+                    let resource_group_tag = apply_snapshot_resource_group_tag(
+                        &mut request,
+                        resource_group_tag.as_ref(),
+                        transaction_resource_group_tagger.as_ref(),
+                        resource_group_tagger.as_ref(),
+                        SnapshotRequestType::BufferBatchGet,
+                    );
+                    let plan = plan_with_keyspace_name(
+                        rpc,
+                        remote_keyspace,
+                        keyspace_name.as_deref(),
+                        rpc_interceptor,
+                        resource_group_name.as_deref(),
+                        resource_control,
+                        ru_details,
+                        replica_read_config,
+                        request,
+                    )
+                    .snapshot_replica_read_adjuster(replica_read_adjuster)
+                    .request_source(request_source)
+                    .priority(remote_priority)
+                    .not_fill_cache(remote_not_fill_cache)
+                    .isolation_level(remote_isolation_level)
+                    .task_id(remote_task_id)
+                    .resource_group_tag(resource_group_tag)
+                    .snapshot_read_timeout(
+                        remote_snapshot_read_timeout,
+                        SNAPSHOT_READ_TIMEOUT_MEDIUM,
+                    )
+                    .validate_read_timestamp(
+                        read_timestamp_validator,
+                        timestamp.version(),
+                        stale_read,
+                        read_replica_scope,
+                    )
+                    .resolve_lock_for_read(
+                        timestamp,
+                        retry_options.lock_backoff,
+                        remote_keyspace,
+                        read_lock_context,
+                        lock_resolver_context,
+                        snapshot_runtime_stats.clone(),
+                        snapshot_variables.clone(),
+                    )
+                    .retry_multi_region_with_snapshot_stats(
+                        retry_options.region_backoff,
+                        snapshot_runtime_stats,
+                        snapshot_variables,
+                    )
+                    .observe_snapshot_regions(remote_internal)
+                    .async_batch_get_metrics(remote_enable_async_batch_get)
+                    .merge(Collect)
+                    .plan();
+                    let pairs = plan
+                        .execute()
+                        .await
                         .map_err(|_| crate::error::StaticError::Unknown)?;
-                    runtime.block_on(async move {
-                        let snapshot_version = timestamp.version();
-                        let physical_keys = logical_keys
-                            .iter()
-                            .cloned()
-                            .map(|key| {
-                                Key::from(key).encode_keyspace(remote_keyspace, KeyMode::Txn)
-                            })
-                            .collect::<Vec<_>>();
-                        let stale_read = replica_read_config.stale_read;
-                        let mut request = new_buffer_batch_get_request(
-                            physical_keys.into_iter(),
-                            timestamp.clone(),
-                        );
-                        let resource_group_tag = apply_snapshot_resource_group_tag(
-                            &mut request,
-                            resource_group_tag.as_ref(),
-                            transaction_resource_group_tagger.as_ref(),
-                            resource_group_tagger.as_ref(),
-                            SnapshotRequestType::BufferBatchGet,
-                        );
-                        let plan = plan_with_keyspace_name(
-                            rpc,
-                            remote_keyspace,
-                            keyspace_name.as_deref(),
-                            rpc_interceptor,
-                            resource_group_name.as_deref(),
-                            resource_control,
-                            ru_details,
-                            replica_read_config,
-                            request,
-                        )
-                        .snapshot_replica_read_adjuster(replica_read_adjuster)
-                        .request_source(request_source)
-                        .priority(remote_priority)
-                        .not_fill_cache(remote_not_fill_cache)
-                        .isolation_level(remote_isolation_level)
-                        .task_id(remote_task_id)
-                        .resource_group_tag(resource_group_tag)
-                        .snapshot_read_timeout(
-                            remote_snapshot_read_timeout,
-                            SNAPSHOT_READ_TIMEOUT_MEDIUM,
-                        )
-                        .validate_read_timestamp(
-                            read_timestamp_validator,
-                            timestamp.version(),
-                            stale_read,
-                            read_replica_scope,
-                        )
-                        .resolve_lock_for_read(
-                            timestamp,
-                            retry_options.lock_backoff,
-                            remote_keyspace,
-                            read_lock_context,
-                            lock_resolver_context,
-                            snapshot_runtime_stats.clone(),
-                            snapshot_variables.clone(),
-                        )
-                        .retry_multi_region_with_snapshot_stats(
-                            retry_options.region_backoff,
-                            snapshot_runtime_stats,
-                            snapshot_variables,
-                        )
-                        .observe_snapshot_regions(remote_internal)
-                        .async_batch_get_metrics(remote_enable_async_batch_get)
-                        .merge(Collect)
-                        .plan();
-                        let pairs = plan
-                            .execute()
+                    if let Some(validator) = snapshot_visibility_validator {
+                        validator
+                            .check_visibility(snapshot_version)
                             .await
                             .map_err(|_| crate::error::StaticError::Unknown)?;
-                        if let Some(validator) = snapshot_visibility_validator {
-                            validator
-                                .check_visibility(snapshot_version)
-                                .await
-                                .map_err(|_| crate::error::StaticError::Unknown)?;
-                        }
-                        Ok(pairs
-                            .into_iter()
-                            .map(|pair| pair.encode_keyspace(remote_keyspace, KeyMode::Txn))
-                            .map(|pair| pair.truncate_keyspace(remote_keyspace))
-                            .map(|pair| (<&[u8]>::from(&pair.0).to_vec(), pair.1))
-                            .collect())
+                    }
+                    Ok(pairs
+                        .into_iter()
+                        .map(|pair| pair.encode_keyspace(remote_keyspace, KeyMode::Txn))
+                        .map(|pair| pair.truncate_keyspace(remote_keyspace))
+                        .map(|pair| (<&[u8]>::from(&pair.0).to_vec(), pair.1))
+                        .collect())
+                };
+                match &io {
+                    // A read from the memdb waits for the I/O runtime from
+                    // whatever context the reader is in.
+                    Some(io) => crate::io_runtime::block_on(io, read),
+                    // A transaction built without a client.
+                    None => std::thread::spawn(move || {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .map_err(|_| crate::error::StaticError::Unknown)?
+                            .block_on(read)
                     })
-                })
-                .join()
-                .map_err(|_| crate::error::StaticError::Unknown)?
+                    .join()
+                    .map_err(|_| crate::error::StaticError::Unknown)?,
+                }
             });
         self.buffer
             .mem_buffer()
@@ -7909,6 +7934,7 @@ impl<PdC: PdClient> Committer<PdC> {
 
     fn start_pipelined_heartbeat(
         &self,
+        io: Option<tokio::runtime::Handle>,
         cancellation: crate::async_util::Cancellation,
         started: Arc<atomic::AtomicBool>,
         failed: Arc<atomic::AtomicBool>,
@@ -7931,61 +7957,68 @@ impl<PdC: PdClient> Committer<PdC> {
             HeartbeatOption::FixedTime(interval) => interval,
         };
         let start_ts = self.start_version.version();
-        std::thread::spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(_) => {
-                    failed.store(true, atomic::Ordering::Release);
-                    return;
-                }
-            };
-            runtime.block_on(crate::async_util::with_background_rpc_context(
-                cancellation.clone(),
-                async move {
-                    let mut consecutive_failures = 0_u8;
-                    loop {
-                        tokio::select! {
-                            _ = cancellation.cancelled() => break,
-                            _ = tokio::time::sleep(interval) => {}
+        let thread_failed = failed.clone();
+        let heartbeat = crate::async_util::with_background_rpc_context(
+            cancellation.clone(),
+            async move {
+                let mut consecutive_failures = 0_u8;
+                loop {
+                    tokio::select! {
+                        _ = cancellation.cancelled() => break,
+                        _ = tokio::time::sleep(interval) => {}
+                    }
+                    match committer.send_pipelined_heartbeat().await {
+                        Ok(false) => consecutive_failures = 0,
+                        Ok(true) => {
+                            failed.store(true, atomic::Ordering::Release);
+                            break;
                         }
-                        match committer.send_pipelined_heartbeat().await {
-                            Ok(false) => consecutive_failures = 0,
-                            Ok(true) => {
+                        Err(error) => {
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            // sendTxnHeartBeat marks every TiKV key error as a
+                            // terminal heartbeat failure. Pipelined DML cannot
+                            // keep flushing after any such primary rejection.
+                            let terminal = heartbeat_error_stops_immediately(&error);
+                            log::debug!(
+                                error:% = error,
+                                txnStartTS = start_ts,
+                                isPipelinedTxn = true;
+                                "send TxnHeartBeat failed"
+                            );
+                            if terminal || consecutive_failures > 10 {
+                                log::warn!(
+                                    error:% = error,
+                                    consecutiveFailure = consecutive_failures,
+                                    txnStartTS = start_ts,
+                                    isPipelinedTxn = true;
+                                    "stop TxnHeartBeat"
+                                );
                                 failed.store(true, atomic::Ordering::Release);
                                 break;
                             }
-                            Err(error) => {
-                                consecutive_failures = consecutive_failures.saturating_add(1);
-                                // sendTxnHeartBeat marks every TiKV key error as a
-                                // terminal heartbeat failure. Pipelined DML cannot
-                                // keep flushing after any such primary rejection.
-                                let terminal = heartbeat_error_stops_immediately(&error);
-                                log::debug!(
-                                    error:% = error,
-                                    txnStartTS = start_ts,
-                                    isPipelinedTxn = true;
-                                    "send TxnHeartBeat failed"
-                                );
-                                if terminal || consecutive_failures > 10 {
-                                    log::warn!(
-                                        error:% = error,
-                                        consecutiveFailure = consecutive_failures,
-                                        txnStartTS = start_ts,
-                                        isPipelinedTxn = true;
-                                        "stop TxnHeartBeat"
-                                    );
-                                    failed.store(true, atomic::Ordering::Release);
-                                    break;
-                                }
-                            }
                         }
                     }
-                },
-            ));
-        });
+                }
+            },
+        );
+        match io {
+            // client-go's `keepAlive` goroutine: a task on the I/O runtime.
+            Some(io) => {
+                io.spawn(heartbeat);
+            }
+            // A transaction built without a client.
+            None => {
+                std::thread::spawn(move || {
+                    match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(runtime) => runtime.block_on(heartbeat),
+                        Err(_) => thread_failed.store(true, atomic::Ordering::Release),
+                    }
+                });
+            }
+        }
     }
 
     /// Returns `true` when the source maximum pipelined lifetime has elapsed
