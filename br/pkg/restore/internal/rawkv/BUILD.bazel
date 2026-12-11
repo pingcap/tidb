@@ -7,11 +7,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//br/pkg/restore/utils",
-<<<<<<< HEAD
-=======
         "//br/pkg/utils/consts",
-        "//pkg/metrics",
->>>>>>> 77d801c00b0 (br: preserve default CF versions during PiTR metadata restore (#74332))
         "//pkg/util/hack",
         "@com_github_pingcap_errors//:errors",
         "@com_github_tikv_client_go_v2//config",

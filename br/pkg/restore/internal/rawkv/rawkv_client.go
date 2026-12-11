@@ -8,11 +8,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/br/pkg/restore/utils"
-<<<<<<< HEAD
-=======
 	"github.com/pingcap/tidb/br/pkg/utils/consts"
-	"github.com/pingcap/tidb/pkg/metrics"
->>>>>>> 77d801c00b0 (br: preserve default CF versions during PiTR metadata restore (#74332))
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/tikv/client-go/v2/config"
 	"github.com/tikv/client-go/v2/rawkv"
@@ -83,29 +79,12 @@ func (c *RawKVBatchClient) Put(ctx context.Context, key, value []byte, originTs 
 	if c.cf != consts.DefaultCF {
 		batchKey = utils.TruncateTS(key)
 	}
-<<<<<<< HEAD
-
-	if c.size >= c.cap {
-		keys := make([][]byte, 0, len(c.kvs))
-		values := make([][]byte, 0, len(c.kvs))
-		for _, kv := range c.kvs {
-			keys = append(keys, kv.key)
-			values = append(values, kv.value)
-		}
-		err := c.rawkvClient.BatchPut(ctx, keys, values, rawkv.SetColumnFamily(c.cf))
-		if err != nil {
-			return errors.Trace(err)
-		}
-
-		c.reset()
-=======
 	sk := hack.String(batchKey)
 	if previous, ok := c.kvs[sk]; !ok || previous.ts < originTs {
 		c.kvs[sk] = KVPair{originTs, key, value}
 	}
 	if len(c.kvs) >= c.cap {
 		return c.PutRest(ctx)
->>>>>>> 77d801c00b0 (br: preserve default CF versions during PiTR metadata restore (#74332))
 	}
 	return nil
 }
