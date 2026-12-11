@@ -1277,11 +1277,15 @@ func TestDetectAndUpdateClassicCompatibility(t *testing.T) {
 
 	t.Run("all support index replace", func(t *testing.T) {
 		reset()
+		store, err := mockstore.NewMockStore()
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		d := &ddl{ddlCtx: &ddlCtx{ctx: ctx, store: store}}
 		mockGetAllServerInfo(t, "8.0.11-TiDB-v"+indexReplaceFirstVer.String(), "8.0.11-TiDB-v"+indexReplaceFirstVer.String())
-		d.detectAndUpdateClassicCompatibilityOnce()
+		require.NoError(t, d.detectAndUpdateClassicCompatibilityOnce())
 		require.True(t, model.GetIndexReplaceSupported())
 		mockGetAllServerInfo(t, "8.0.11-TiDB-v"+indexReplaceFirstVer.String(), "8.0.11-TiDB-v8.5.6")
-		d.detectAndUpdateClassicCompatibilityOnce()
+		require.NoError(t, d.detectAndUpdateClassicCompatibilityOnce())
 		require.False(t, model.GetIndexReplaceSupported())
 	})
 
