@@ -7782,7 +7782,7 @@ func (e *executor) ModifyMaskingPolicyExpression(ctx sessionctx.Context, ident a
 	}
 
 	// Validate and restore the new expression.
-	exprStr, err := restoreMaskingExpression(spec.MaskingPolicyExpr)
+	exprStr, err := checkAndRestoreMaskingExpression(spec.MaskingPolicyExpr)
 	if err != nil {
 		return errors.Trace(err)
 	}

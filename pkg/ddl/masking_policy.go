@@ -462,7 +462,7 @@ func buildMaskingPolicyInfo(
 	if err := checkMaskingPolicyColumn(col.ColumnInfo); err != nil {
 		return nil, err
 	}
-	exprStr, err := restoreMaskingExpression(expr)
+	exprStr, err := checkAndRestoreMaskingExpression(expr)
 	if err != nil {
 		return nil, err
 	}
@@ -497,6 +497,14 @@ func buildMaskingPolicyInfo(
 	}, nil
 }
 
+func checkAndRestoreMaskingExpression(expr ast.ExprNode) (string, error) {
+	// Restoring a quoted sequence function can change how its SQL is parsed.
+	if err := maskingmeta.CheckExpressionSyntax(expr); err != nil {
+		return "", err
+	}
+	return restoreMaskingExpression(expr)
+}
+
 func restoreMaskingExpression(expr ast.ExprNode) (string, error) {
 	var sb strings.Builder
 	rCtx := format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)
@@ -511,25 +519,38 @@ type maskingPolicyColumnVisitor struct {
 }
 
 func (v *maskingPolicyColumnVisitor) Enter(in ast.Node) bool {
-	switch node := in.(type) {
-	case *ast.ColumnNameExpr:
+	if node, ok := in.(*ast.ColumnNameExpr); ok {
 		// Simple-expression binding falls back to the source table without
 		// checking the database qualifier. Match that lookup without changing the AST.
 		name := *node.Name
 		name.Schema = ast.CIStr{}
 		v.names = append(v.names, &name)
-	case *ast.DefaultExpr:
-		// DefaultExpr does not visit its name and uses strict field-name lookup.
-		if node.Name != nil {
-			v.names = append(v.names, node.Name)
-		}
 	}
 	return false
 }
 
 func (*maskingPolicyColumnVisitor) Leave(ast.Node) bool { return true }
 
+// parseAndCheckMaskingPolicySyntax rejects unsupported syntax before expression
+// construction can resolve DEFAULT() or access a sequence.
+func parseAndCheckMaskingPolicySyntax(exprStr string) (ast.ExprNode, error) {
+	// #nosec G202: the restored policy expression is parsed for validation, not executed against storage.
+	stmt, err := parser.New().ParseOneStmt("SELECT "+exprStr, "", "")
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	node := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
+	if err := maskingmeta.CheckExpressionSyntax(node); err != nil {
+		return nil, err
+	}
+	return node, nil
+}
+
 func validateMaskingPolicyExpression(ctx sessionctx.Context, tblInfo *model.TableInfo, targetCol *model.ColumnInfo, exprStr string) error {
+	node, err := parseAndCheckMaskingPolicySyntax(exprStr)
+	if err != nil {
+		return err
+	}
 	// Worker sessions do not load common global variables. Supply the default
 	// when validating an AES signature, without changing a submitter's setting.
 	sessVars := ctx.GetSessionVars() //nolint:forbidigo
@@ -538,12 +559,6 @@ func validateMaskingPolicyExpression(ctx sessionctx.Context, tblInfo *model.Tabl
 			return err
 		}
 	}
-	// #nosec G202: the restored policy expression is parsed for validation, not executed against storage.
-	stmt, err := parser.New().ParseOneStmt("SELECT "+exprStr, "", "")
-	if err != nil {
-		return errors.Trace(err)
-	}
-	node := stmt.(*ast.SelectStmt).Fields.Fields[0].Expr
 	exprCtx := ctx.GetExprCtx()
 	cols, names, err := expression.ColumnInfos2ColumnsAndNames(exprCtx, ast.CIStr{}, tblInfo.Name, tblInfo.Cols(), tblInfo)
 	if err != nil {
