@@ -232,7 +232,17 @@ struct EtcdConnections {
     /// bounds the call.
     connect_timeout: Duration,
     security: Arc<ClusterSecurity>,
-    clients: Mutex<HashMap<String, RawEtcdClient>>,
+    clients: Mutex<HashMap<String, EtcdConnection>>,
+    /// Numbers every connection opened, so a failure seen on one evicts
+    /// that connection and never its replacement.
+    opened: AtomicU64,
+}
+
+/// One cached connection to an endpoint, with the number it was opened as.
+#[derive(Clone)]
+struct EtcdConnection {
+    generation: u64,
+    client: RawEtcdClient,
 }
 
 impl EtcdConnections {
@@ -248,10 +258,11 @@ impl EtcdConnections {
             connect_timeout,
             security,
             clients: Mutex::new(HashMap::new()),
+            opened: AtomicU64::new(0),
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, RawEtcdClient>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, EtcdConnection>> {
         self.clients
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -259,7 +270,7 @@ impl EtcdConnections {
 
     /// The connection to `endpoint`, opened on first use. The lock covers the
     /// map only: a slow dial never holds up another call.
-    async fn client(&self, endpoint: &str) -> Result<RawEtcdClient, EtcdError> {
+    async fn client(&self, endpoint: &str) -> Result<EtcdConnection, EtcdError> {
         if let Some(client) = self.lock().get(endpoint) {
             return Ok(client.clone());
         }
@@ -275,17 +286,27 @@ impl EtcdConnections {
                 code: "connect".to_owned(),
                 message: error.to_string(),
             })?;
+        let generation = self.opened.fetch_add(1, Ordering::AcqRel) + 1;
         Ok(self
             .lock()
             .entry(endpoint.to_owned())
-            .or_insert(client)
+            .or_insert(EtcdConnection { generation, client })
             .clone())
     }
 
-    /// Drops the connection to `endpoint` after a call failed on it; the next
-    /// call opens a fresh one.
-    fn forget(&self, endpoint: &str) {
-        self.lock().remove(endpoint);
+    /// Drops the connection to `endpoint` opened as `generation` after a call failed on it with a
+    /// transport error ([`connection_failed`]); the next call opens a fresh
+    /// one. Only that connection: a call that held an older connection and
+    /// fails late leaves the one opened since in place, with the watches
+    /// and lease sessions already moved onto it.
+    fn forget(&self, endpoint: &str, generation: u64) {
+        let mut clients = self.lock();
+        if clients
+            .get(endpoint)
+            .is_some_and(|cached| cached.generation == generation)
+        {
+            clients.remove(endpoint);
+        }
     }
 }
 
@@ -1157,9 +1178,11 @@ where
 /// within `timeout`, the call's own deadline (Go's `context.WithTimeout` at
 /// the call site); a connection is not keyed by it.
 ///
-/// A connection a call failed on is dropped rather than reused: etcd inside a
-/// restarted PD gets a fresh connection on the next call instead of a
-/// permanently broken one.
+/// A connection a call failed on with a transport error is dropped rather
+/// than reused: etcd inside a restarted PD gets a fresh connection on the
+/// next call instead of a permanently broken one. An answer from etcd --
+/// a missing lease, a failed precondition -- keeps it, as Go's clientv3
+/// keeps its `grpc.ClientConn` for the client's life.
 async fn across_endpoints<T, F, Fut>(
     connections: &EtcdConnections,
     timeout: Duration,
@@ -1171,22 +1194,33 @@ where
 {
     let mut last = None;
     for endpoint in &connections.endpoints {
+        // The connection the attempt runs on, for a timeout to drop.
+        let mut in_use = None;
         let attempt = async {
-            let client = connections.client(endpoint).await?;
-            call(client)
-                .await
-                .map_err(|error| classify_rpc_error(endpoint, error))
+            let EtcdConnection { generation, client } =
+                connections.client(endpoint).await.map_err(|error| (error, None))?;
+            in_use = Some(generation);
+            call(client).await.map_err(|error| {
+                let broken = connection_failed(&error).then_some(generation);
+                (classify_rpc_error(endpoint, error), broken)
+            })
         };
-        let error = match tokio::time::timeout(timeout, attempt).await {
+        let outcome = tokio::time::timeout(timeout, attempt).await;
+        let (error, broken) = match outcome {
             Ok(Ok(value)) => return Ok(value),
-            Ok(Err(error)) => error,
-            Err(_) => EtcdError::Unreachable {
-                endpoint: endpoint.clone(),
-                code: "timeout".to_owned(),
-                message: "context deadline exceeded".to_owned(),
-            },
+            Ok(Err(failure)) => failure,
+            Err(_) => (
+                EtcdError::Unreachable {
+                    endpoint: endpoint.clone(),
+                    code: "timeout".to_owned(),
+                    message: "context deadline exceeded".to_owned(),
+                },
+                in_use,
+            ),
         };
-        connections.forget(endpoint);
+        if let Some(generation) = broken {
+            connections.forget(endpoint, generation);
+        }
         // A confirmed missing lease is cluster state, not a failed
         // endpoint. Do not hide it behind another peer's outage.
         if error == EtcdError::LeaseExpired {
@@ -1206,12 +1240,44 @@ fn strip_scheme(endpoint: &str) -> &str {
         .unwrap_or(endpoint)
 }
 
+/// Whether a failed call says its connection may be broken: no answer from
+/// etcd (the transport failed, the stream ended unanswered) or a gRPC status
+/// the transport itself produces. An answer from etcd (`NotFound` for a
+/// missing lease, `FailedPrecondition`, `OutOfRange` for a compacted
+/// revision, ...) and the TTL-zero "lease not found" are cluster state, and
+/// keep the connection, as grpc-go keeps a `ClientConn` through any RPC
+/// error.
+fn connection_failed(error: &RawEtcdError) -> bool {
+    match error {
+        RawEtcdError::GRpcStatus(status) => matches!(
+            status.code(),
+            tonic::Code::Unavailable
+                | tonic::Code::Unknown
+                | tonic::Code::Internal
+                | tonic::Code::Cancelled
+                | tonic::Code::DeadlineExceeded
+        ),
+        RawEtcdError::LeaseKeepAliveError(message) => !is_lease_not_found(message),
+        RawEtcdError::TransportError(_)
+        | RawEtcdError::IoError(_)
+        | RawEtcdError::WatchError(_)
+        | RawEtcdError::EndpointError(_)
+        | RawEtcdError::Internal(_) => true,
+        _ => false,
+    }
+}
+
+/// etcd-client's answer for a keep-alive whose first response had TTL zero.
+fn is_lease_not_found(message: &str) -> bool {
+    message == "lease not found"
+}
+
 fn classify_rpc_error(endpoint: &str, error: RawEtcdError) -> EtcdError {
     match error {
         // etcd-client consumes the initial TTL-zero response and exposes it
         // through this precise variant/message. Preserve it as expiration,
         // not a transport outage, so claim owners can create a new session.
-        RawEtcdError::LeaseKeepAliveError(message) if message == "lease not found" => {
+        RawEtcdError::LeaseKeepAliveError(message) if is_lease_not_found(&message) => {
             EtcdError::LeaseExpired
         }
         RawEtcdError::GRpcStatus(status) => EtcdError::Unreachable {
@@ -1424,10 +1490,10 @@ async fn keep_lease_alive(
             return;
         }
         for endpoint in &connections.endpoints {
-            let mut client = tokio::select! {
+            let EtcdConnection { generation, mut client } = tokio::select! {
                 result = connections.client(endpoint) => {
-                    let Ok(client) = result else { continue; };
-                    client
+                    let Ok(connection) = result else { continue; };
+                    connection
                 }
                 _ = shutdown.changed() => return,
                 () = wait_until_cancelled(is_cancelled) => return,
@@ -1435,11 +1501,22 @@ async fn keep_lease_alive(
             };
             let (mut keeper, mut stream) = tokio::select! {
                 result = client.lease_keep_alive(lease) => {
-                    let Ok(session) = result else {
-                        connections.forget(endpoint);
-                        continue;
-                    };
-                    session
+                    match result {
+                        Ok(session) => session,
+                        // The first response had TTL zero: the lease is
+                        // gone, and the session ends, as in the loop below
+                        // (Go `lessor.recvKeepAlive`: `karesp.TTL <= 0`
+                        // closes the keep-alive). The connection stays.
+                        Err(RawEtcdError::LeaseKeepAliveError(message)) if is_lease_not_found(&message) => {
+                            return;
+                        }
+                        Err(error) => {
+                            if connection_failed(&error) {
+                                connections.forget(endpoint, generation);
+                            }
+                            continue;
+                        }
+                    }
                 }
                 _ = shutdown.changed() => return,
                 () = wait_until_cancelled(is_cancelled) => return,
@@ -1898,7 +1975,11 @@ async fn watch_forever(
                     behind = true;
                     break;
                 }
-                WatchEnd::NotEstablished => connections.forget(endpoint),
+                WatchEnd::NotEstablished { broken } => {
+                    if let Some(generation) = broken {
+                        connections.forget(endpoint, generation);
+                    }
+                }
             }
         }
         if behind {
@@ -1926,7 +2007,9 @@ async fn watch_forever(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WatchEnd {
-    NotEstablished,
+    /// No stream was opened; `broken` is the connection a transport error
+    /// was seen on.
+    NotEstablished { broken: Option<u64> },
     Disconnected,
     /// The consumer's queue was full; the stream was dropped.
     Behind,
@@ -1965,12 +2048,12 @@ async fn watch_one_stream(
     stats: &WatchCounters,
     shutdown: &mut watch::Receiver<bool>,
 ) -> WatchEnd {
-    let mut client = tokio::select! {
+    let EtcdConnection { generation, mut client } = tokio::select! {
         result = connections.client(endpoint) => {
-            let Ok(client) = result else {
-                return WatchEnd::NotEstablished;
+            let Ok(connection) = result else {
+                return WatchEnd::NotEstablished { broken: None };
             };
-            client
+            connection
         }
         _ = shutdown.changed() => return WatchEnd::Shutdown,
         () = wait_until_cancelled(is_cancelled) => return WatchEnd::ContextCancelled,
@@ -1989,10 +2072,14 @@ async fn watch_one_stream(
     };
     let mut stream = tokio::select! {
         result = client.watch(key.to_vec(), options) => {
-            let Ok(stream) = result else {
-                return WatchEnd::NotEstablished;
-            };
-            stream
+            match result {
+                Ok(stream) => stream,
+                Err(error) => {
+                    return WatchEnd::NotEstablished {
+                        broken: connection_failed(&error).then_some(generation),
+                    };
+                }
+            }
         }
         _ = shutdown.changed() => return WatchEnd::Shutdown,
         () = wait_until_cancelled(is_cancelled) => return WatchEnd::ContextCancelled,
@@ -2379,6 +2466,86 @@ mod tests {
         assert_eq!(server.connections(), 1);
         session.shutdown();
         watcher.shutdown();
+    }
+
+    /// An answer from etcd is no broken connection: a missing lease -- the
+    /// keep-alive's TTL zero, a revoke's or a leased write's `NotFound` --
+    /// leaves the connection a live watch shares in place, and later calls
+    /// reuse it (grpc-go keeps a `ClientConn` through any RPC error).
+    #[test]
+    fn a_missing_lease_keeps_the_connection_a_watch_shares() {
+        let server = MockEtcd::start();
+        let client =
+            EtcdClient::connect([server.endpoint()], Duration::from_secs(5), test_io()).unwrap();
+        let (sender, events) = mpsc::channel();
+        let mut watcher = client
+            .watch_key(b"/k".to_vec(), 0, move |event| {
+                let _ = sender.send(event.clone());
+            })
+            .unwrap();
+        eventually("the watch stream", || watcher.stats().streams == 1);
+        assert_eq!(server.connections(), 1);
+
+        let missing = 4242;
+        assert_eq!(client.lease_keep_alive_once(missing), Err(EtcdError::LeaseExpired));
+        assert!(
+            matches!(client.lease_revoke(missing), Err(EtcdError::Unreachable { ref code, .. }) if code == "NotFound")
+        );
+        assert!(client.put_with_lease(b"/leased", b"v", missing).is_err());
+        client.put(b"/k", b"v").unwrap();
+        assert_eq!(events.recv_timeout(Duration::from_secs(5)).unwrap().value, b"v");
+        assert_eq!(server.connections(), 1, "an answer from etcd dropped the connection");
+        assert_eq!(watcher.stats().streams, 1, "the watch moved");
+        watcher.shutdown();
+    }
+
+    /// A call that held a connection already replaced and fails late drops
+    /// only that connection: the one opened since stays cached.
+    #[test]
+    fn a_stale_connections_failure_keeps_its_replacement() {
+        let server = MockEtcd::start();
+        let client =
+            EtcdClient::connect([server.endpoint()], Duration::from_secs(5), test_io()).unwrap();
+        client.put(b"/k", b"1").unwrap();
+        assert_eq!(server.connections(), 1);
+
+        // A call holds the first connection until the test fails it.
+        let (fail_late, late) = tokio::sync::oneshot::channel::<()>();
+        let (started, holding) = mpsc::channel();
+        let stale = {
+            let client = client.clone();
+            std::thread::spawn(move || {
+                let mut late = Some(late);
+                client.call(Duration::from_secs(10), move |_client| {
+                    let late = late.take();
+                    let started = started.clone();
+                    async move {
+                        let _ = started.send(());
+                        if let Some(late) = late {
+                            let _ = late.await;
+                        }
+                        Err::<(), _>(RawEtcdError::IoError(std::io::Error::other("connection reset")))
+                    }
+                })
+            })
+        };
+        holding.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Another call's transport failure drops the first connection, and
+        // the next call opens its replacement.
+        assert!(client
+            .call(Duration::from_secs(5), |_client| async {
+                Err::<(), _>(RawEtcdError::IoError(std::io::Error::other("connection reset")))
+            })
+            .is_err());
+        client.put(b"/k", b"2").unwrap();
+        assert_eq!(server.connections(), 2);
+
+        // The stale call fails now; the replacement stays.
+        let _ = fail_late.send(());
+        assert!(stale.join().unwrap().is_err());
+        client.put(b"/k", b"3").unwrap();
+        assert_eq!(server.connections(), 2, "a stale connection's failure evicted its replacement");
     }
 
     /// Go `clientv3.Client.Close` cancels the client's context: a call in
