@@ -144,8 +144,8 @@ pub fn cluster_session_stack(
     // sysvar cache from here, and the SetGlobal hooks run.
     global_vars.arm_domain_hooks();
     // Go `domain.NewDomain`'s `etcdClient`: the node's etcd client, which
-    // every syncer, notifier, watch and owner below but the DDL owner
-    // manager shares.
+    // every syncer, notifier, watch and owner below shares; the DDL owner
+    // manager's client is a client of its own over its connections.
     let etcd_addrs = tikv_store
         .etcd_addrs()
         .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
@@ -164,7 +164,7 @@ pub fn cluster_session_stack(
     // etcd client; its ID is each domain's DDL and server-info ID.
     let keyspace = tikv_store.get_keyspace().to_owned();
     tidb_ddl::owner_mgr::start_owner_manager(&keyspace, || {
-        new_etcd_cli(config, &tikv_store)
+        Ok(new_etcd_cli(unprefixed_etcd.as_deref(), &tikv_store))
     })
     .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
     let ddl_owner = tidb_ddl::owner_mgr::get_owner_manager(&keyspace)
@@ -1419,24 +1419,22 @@ impl Drop for OwnerManagerGuard {
     }
 }
 
-/// Go `storepkg.NewEtcdCli(store)`: a new etcd client over the store's PD
-/// endpoints, namespaced by the store's keyspace; `None` without endpoints.
+/// Go `storepkg.NewEtcdCli(store)`: the DDL owner manager's own etcd client
+/// over the store's etcd addresses, namespaced by the store's keyspace;
+/// `None` without one.
+///
+/// Go opens a second `clientv3.Client` over `store.EtcdAddrs()`, the
+/// addresses the domain's client dials, and `ownerManager.Close` closes it on
+/// its own. Here it is a client of its own over the domain's connections
+/// (`EtcdClient::new_client_sharing_connections`): it closes on its own, but
+/// adds no connection, runtime or thread for the keyspace.
 fn new_etcd_cli(
-    config: &NodeConfig,
+    domain_etcd: Option<&tidb_pd_client::EtcdClient>,
     store: &tidb_kv::driver::tikv_store::TikvStore,
-) -> Result<Option<tidb_pd_client::EtcdClient>, String> {
-    if config.pd_endpoints.is_empty() {
-        return Ok(None);
-    }
-    let mut client = tidb_pd_client::EtcdClient::connect_with_security(
-        config.pd_endpoints.iter().map(String::as_str),
-        CONTROL_PLANE_TIMEOUT,
-        Arc::new(config.cluster_security.clone()),
-        store.io_runtime().clone(),
-    )
-    .map_err(|error| error.to_string())?;
+) -> Option<tidb_pd_client::EtcdClient> {
+    let mut client = domain_etcd?.new_client_sharing_connections();
     client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(store));
-    Ok(Some(client))
+    Some(client)
 }
 
 /// Renders the boot-time refusals for the node's ready event.

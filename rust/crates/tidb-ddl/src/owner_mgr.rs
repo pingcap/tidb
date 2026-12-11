@@ -46,8 +46,8 @@ fn managers() -> std::sync::MutexGuard<'static, HashMap<String, Arc<OwnerManager
 
 /// Go `StartOwnerManager` / `ownerManager.Start`: creates the keyspace's DDL
 /// owner manager, once, over the etcd client `new_etcd_cli` opens for it (Go
-/// `storepkg.NewEtcdCli(store)`: the store's PD endpoints, namespaced by its
-/// keyspace). `new_etcd_cli` runs only when the keyspace has no manager yet,
+/// `storepkg.NewEtcdCli(store)`: the store's etcd addresses, namespaced by
+/// its keyspace). `new_etcd_cli` runs only when the keyspace has no manager yet,
 /// and answers `None` for a store without etcd endpoints.
 ///
 /// # Errors
