@@ -324,7 +324,7 @@ func TestIndexesKind(t *testing.T) {
 				{
 					Name:                ast.NewCIStr("_V$_x_0"),
 					Hidden:              true,
-					GeneratedExprString: "`x` * 2",
+					GeneratedExprString: "concat(`x`, '%%')",
 					State:               model.StatePublic,
 				},
 				{
@@ -401,7 +401,7 @@ func TestIndexesKind(t *testing.T) {
 	require.Equal(t, TableID, tableID)
 	require.Equal(t, int64(1), indexID)
 	require.Equal(t, ast.NewCIStr(SchemaName), info.SchemaName)
-	require.Equal(t, "%n,(`x` * 2),%n(4)", info.ColumnList)
+	require.Equal(t, "%n,(concat(`x`, '%%%%')),%n(4)", info.ColumnList)
 	require.Equal(t, []any{"x", "z"}, info.ColumnArgs)
 	require.Equal(t, TableName, info.IndexInfo.Table.O)
 }
