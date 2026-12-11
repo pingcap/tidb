@@ -202,6 +202,7 @@ func TestDumpPlanReplayerAPI(t *testing.T) {
 	require.Equal(t, "t", tableName)
 	require.Equal(t, int64(4), modifyCount)
 	require.Equal(t, int64(8), count)
+	require.NoError(t, rows.Close())
 }
 
 // prepareData4PlanReplayer trigger tidb to dump 2 plan replayer files,
@@ -246,7 +247,8 @@ func prepareData4PlanReplayer(t *testing.T, client *testserverclient.TestServerC
 	require.Equal(t, filename, filename2)
 
 	tk.MustExec("plan replayer capture 'e5796985ccafe2f71126ed6c0ac939ffa015a8c0744a24b7aee6d587103fd2f7' '*'")
-	tk.MustQuery("select * from t")
+	rows = tk.MustQuery("select * from t")
+	require.NoError(t, rows.Close())
 	task := replayerHandle.DrainTask()
 	require.NotNil(t, task)
 	worker := replayerHandle.GetWorker()
@@ -453,6 +455,7 @@ func TestIssue43192(t *testing.T) {
 	err = rows.Scan(&count)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count)
+	require.NoError(t, rows.Close())
 }
 
 func prepareData4Issue43192(t *testing.T, client *testserverclient.TestServerClient, dom *domain.Domain) string {
@@ -556,6 +559,8 @@ func prepareData4Issue56458(t *testing.T, client *testserverclient.TestServerCli
 	require.NoError(t, rows.Close())
 	rows = tk.MustQuery("select @@tidb_last_plan_replayer_token")
 	require.True(t, rows.Next(), "unexpected data")
+	require.NoError(t, rows.Close())
+	require.Zero(t, db.Stats().InUse, "plan replayer token query must release its SQL connection")
 	return filename
 }
 
@@ -618,6 +623,8 @@ JOIN test_table t2 ON t1.id = t2.id;
 	require.NoError(t, rows.Close())
 	rows = tk.MustQuery("select @@tidb_last_plan_replayer_token")
 	require.True(t, rows.Next(), "unexpected data")
+	require.NoError(t, rows.Close())
+	require.Zero(t, db.Stats().InUse, "plan replayer token query must release its SQL connection")
 	return filename
 }
 
@@ -719,6 +726,7 @@ JOIN test_table t2 ON t1.id = t2.id;
 	err = rows.Scan(&count)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), count)
+	require.NoError(t, rows.Close())
 }
 
 func forEachFileInZipBytes(t *testing.T, b []byte, fn func(file *zip.File)) {
