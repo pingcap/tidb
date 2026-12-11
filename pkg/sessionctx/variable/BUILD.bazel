@@ -103,6 +103,7 @@ go_test(
     name = "variable_test",
     timeout = "short",
     srcs = [
+        "charset_tz_cache_test.go",
         "embedding_vars_test.go",
         "main_test.go",
         "mock_globalaccessor_test.go",
