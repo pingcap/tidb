@@ -31,6 +31,7 @@ var (
 	_ functionClass = &stGeomFromTextFunctionClass{}
 	_ functionClass = &stGeomFromWKBFunctionClass{}
 	_ functionClass = &stGeomFromEWKBFunctionClass{}
+	_ functionClass = &stAsTextFunctionClass{}
 	_ functionClass = &stAsBinaryFunctionClass{}
 	_ functionClass = &stAsEWKBFunctionClass{}
 )
@@ -39,6 +40,7 @@ var (
 	_ builtinFunc = &builtinStGeomFromTextSig{}
 	_ builtinFunc = &builtinStGeomFromWKBSig{}
 	_ builtinFunc = &builtinStGeomFromEWKBSig{}
+	_ builtinFunc = &builtinStAsTextSig{}
 	_ builtinFunc = &builtinStAsBinarySig{}
 	_ builtinFunc = &builtinStAsEWKBSig{}
 )
@@ -261,6 +263,48 @@ func evalAsArgs(ctx EvalContext, fn string, args []Expression, row chunk.Row) (b
 		return nil, false, false, err
 	}
 	return bare, swapXY(srid, order), false, nil
+}
+
+type stAsTextFunctionClass struct {
+	baseFunctionClass
+}
+
+func (c *stAsTextFunctionClass) getFunction(ctx BuildContext, args []Expression) (builtinFunc, error) {
+	if err := c.verifyArgs(args); err != nil {
+		return nil, err
+	}
+	argTps := []types.EvalType{types.ETString, types.ETString}[:len(args)]
+	bf, err := newBaseBuiltinFuncWithTp(ctx, c.funcName, args, types.ETString, argTps...)
+	if err != nil {
+		return nil, err
+	}
+	setLongStringResultType(bf, false)
+	return &builtinStAsTextSig{bf}, nil
+}
+
+type builtinStAsTextSig struct {
+	baseBuiltinFunc
+}
+
+func (b *builtinStAsTextSig) Clone() builtinFunc {
+	newSig := &builtinStAsTextSig{}
+	newSig.cloneFrom(&b.baseBuiltinFunc)
+	return newSig
+}
+
+// evalString names both spellings st_astext in errors, as MySQL does. An empty geometry other
+// than GEOMETRYCOLLECTION EMPTY is ERROR 3037: MySQL has no other.
+func (b *builtinStAsTextSig) evalString(ctx EvalContext, row chunk.Row) (string, bool, error) {
+	const fn = ast.StAsText
+	bare, swap, isNull, err := evalAsArgs(ctx, fn, b.args, row)
+	if isNull || err != nil {
+		return "", isNull, err
+	}
+	wkt, err := geocodec.ToWKT(bare, swap)
+	if err != nil {
+		return "", false, ErrGISInvalidData.GenWithStackByArgs(fn)
+	}
+	return wkt, false, nil
 }
 
 type stAsBinaryFunctionClass struct {

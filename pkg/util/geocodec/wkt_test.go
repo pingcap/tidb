@@ -15,6 +15,8 @@
 package geocodec
 
 import (
+	"math"
+	"math/rand/v2"
 	"strings"
 	"testing"
 
@@ -135,10 +137,15 @@ func mustFromWKT(t testing.TB, wkt string) []byte {
 	return stored
 }
 
+func mustToWKT(t testing.TB, stored []byte) string {
+	wkt, err := ToWKT(stored[1:], false)
+	require.NoError(t, err, "%X", stored)
+	return wkt
+}
+
 func TestParseWKT(t *testing.T) {
-	// Each input reads as its canonical form does.
 	for _, c := range append(mysqlWKT, zmWKT...) {
-		require.Equal(t, mustFromWKT(t, c.out), mustFromWKT(t, c.in), c.in)
+		require.Equal(t, c.out, mustToWKT(t, mustFromWKT(t, c.in)), c.in)
 	}
 	for wkt, want := range map[string][]byte{
 		"POINT(1 2)":                 storedOf(0, le(TypePoint, dimsXY, coords(1, 2))),
@@ -160,6 +167,59 @@ func TestParseWKT(t *testing.T) {
 	got, err := FromWKT("POINT Z (1 2 3)", 4326, true, nil)
 	require.NoError(t, err)
 	require.Equal(t, storedOf(4326, le(TypePoint, dimsXYZ, coords(2, 1, 3))), got)
+	out, err := ToWKT(got[1:], true)
+	require.NoError(t, err)
+	require.Equal(t, "POINT Z (1 2 3)", out)
+}
+
+func TestWriteWKT(t *testing.T) {
+	// A double is the shortest form that reads back, in exponent notation from 1e15 and
+	// below 1e-15 in magnitude, as MySQL 9.7.2 writes it.
+	for _, c := range []struct {
+		x, y float64
+		want string
+	}{
+		{0.1, math.Copysign(0, -1), "POINT(0.1 -0)"},
+		{1e20, 1e-7, "POINT(1e20 0.0000001)"},
+		{123456789012345678, 0.30000000000000004, "POINT(1.2345678901234568e17 0.30000000000000004)"},
+		{math.MaxFloat64, 5e-324, "POINT(1.7976931348623157e308 5e-324)"},
+		{-122.1, 1e15, "POINT(-122.1 1e15)"},
+		{1e14, 123456789012345, "POINT(100000000000000 123456789012345)"},
+		{1234567890123456, 12345678901234567, "POINT(1.234567890123456e15 1.2345678901234568e16)"},
+		{1e-14, 1e-15, "POINT(0.00000000000001 0.000000000000001)"},
+		{1e-16, 1.5e-15, "POINT(1e-16 0.0000000000000015)"},
+		{999999999999999.9, 99999999999999.99, "POINT(999999999999999.9 99999999999999.98)"},
+		{1.5e300, -2.5e-300, "POINT(1.5e300 -2.5e-300)"},
+		{100000, 0.0001, "POINT(100000 0.0001)"},
+	} {
+		out, err := ToWKT(bareOf(0, le(TypePoint, dimsXY, coords(c.x, c.y))), false)
+		require.NoError(t, err)
+		require.Equal(t, c.want, out)
+	}
+	// Z and M are written as X and Y are.
+	out, err := ToWKT(bareOf(0, le(TypePoint, dimsXYZM, coords(0.30000000000000004, 1e20, 1e-7, math.Copysign(0, -1)))), false)
+	require.NoError(t, err)
+	require.Equal(t, "POINT ZM (0.30000000000000004 1e20 0.0000001 -0)", out)
+	// No empty geometry except GEOMETRYCOLLECTION EMPTY: MySQL has no other.
+	empty := func(typ GeomType, d dims) []byte { return le(typ, d, count(0)) }
+	for name, g := range map[string][]byte{
+		"POINT EMPTY":                      emptyPoint(dimsXY),
+		"POINT Z EMPTY":                    emptyPoint(dimsXYZ),
+		"MULTIPOINT M ((1 2 4),EMPTY)":     collectionOf(TypeMultiPoint, dimsXYM, le(TypePoint, dimsXYM, coords(1, 2, 4)), emptyPoint(dimsXYM)),
+		"LINESTRING EMPTY":                 empty(TypeLineString, dimsXY),
+		"POLYGON EMPTY":                    empty(TypePolygon, dimsXY),
+		"MULTIPOINT EMPTY":                 empty(TypeMultiPoint, dimsXY),
+		"MULTILINESTRING((0 0,1 1),EMPTY)": collectionOf(TypeMultiLineString, dimsXY, line(dimsXY, 0, 0, 1, 1), empty(TypeLineString, dimsXY)),
+		"MULTIPOLYGON EMPTY":               empty(TypeMultiPolygon, dimsXY),
+		"GEOMETRYCOLLECTION(POINT EMPTY)":  collectionOf(TypeGeometryCollection, dimsXY, emptyPoint(dimsXY)),
+		"GEOMETRYCOLLECTION(GEOMETRYCOLLECTION(LINESTRING EMPTY))": collectionOf(TypeGeometryCollection, dimsXY,
+			collectionOf(TypeGeometryCollection, dimsXY, empty(TypeLineString, dimsXY))),
+	} {
+		b := bareOf(0, g)
+		require.NoError(t, CheckBare(b), name)
+		_, err := ToWKT(b, false)
+		require.ErrorIs(t, err, ErrInvalid, name)
+	}
 }
 
 func TestWKTDepthBound(t *testing.T) {
@@ -167,8 +227,12 @@ func TestWKTDepthBound(t *testing.T) {
 	nested := func(depth int, inner string) string {
 		return strings.Repeat("GEOMETRYCOLLECTION(", depth-1) + inner + strings.Repeat(")", depth-1)
 	}
+	// One bound for reading and writing: a geometry at MaxDepth reads and writes back.
 	for _, inner := range []string{"POINT(1 2)", "GEOMETRYCOLLECTION EMPTY"} {
-		require.NoError(t, CheckBare(mustFromWKT(t, nested(MaxDepth, inner))[1:]))
+		wkt := nested(MaxDepth, inner)
+		s := mustFromWKT(t, wkt)
+		require.NoError(t, CheckBare(s[1:]))
+		require.Equal(t, wkt, mustToWKT(t, s))
 	}
 	// One more level is too deep, also for the members of a MULTI* geometry at MaxDepth.
 	for _, inner := range []string{"POINT(1 2)", "GEOMETRYCOLLECTION EMPTY", "GEOMETRYCOLLECTION(POINT(1 2))"} {
@@ -194,18 +258,128 @@ func FuzzParseWKT(f *testing.F) {
 		f.Add(wkt)
 	}
 	f.Fuzz(func(t *testing.T, wkt string) {
-		stored, err := FromWKT(wkt, 0, false, nil)
+		s, err := FromWKT(wkt, 0, false, nil)
 		if err != nil {
 			return
 		}
-		// What reads is a valid bare value that WKB carries back unchanged.
-		require.NoError(t, CheckBare(stored[1:]), "%q", wkt)
-		wkb, err := ToWKB(stored[1:], false)
-		require.NoError(t, err, "%q", wkt)
-		again, err := FromWKB(wkb, 0, false, nil)
-		require.NoError(t, err, "%q", wkt)
-		require.Equal(t, stored, again, "%q", wkt)
+		require.NoError(t, CheckBare(s[1:]), "%q", wkt)
+		checkFormatsRoundTrip(t, s)
 	})
+}
+
+// checkFormatsRoundTrip requires a stored value that passes MySQL's structure rules to come
+// back exactly from its WKT and its WKB.
+func checkFormatsRoundTrip(t testing.TB, s []byte) {
+	wkt, err := ToWKT(s[1:], false)
+	require.NoError(t, err, "%X", s)
+	fromWKT, err := FromWKT(wkt, 0, false, nil)
+	require.NoError(t, err, wkt)
+	require.Equal(t, s, fromWKT, wkt)
+	wkb, err := ToWKB(s[1:], false)
+	require.NoError(t, err, wkt)
+	fromWKB, err := FromWKB(wkb, 0, false, nil)
+	require.NoError(t, err, wkt)
+	require.Equal(t, s, fromWKB, wkt)
+}
+
+// TestFormatsRoundTrip runs checkFormatsRoundTrip on generated values of every type and
+// dimension that pass MySQL's structure rules: rings close on X and Y with any Z and M.
+func TestFormatsRoundTrip(t *testing.T) {
+	gen := structureGen{rnd: rand.New(rand.NewPCG(20261127, 3))}
+	for _, d := range []dims{dimsXY, dimsXYZ, dimsXYM, dimsXYZM} {
+		gen.d = d
+		for i := range 400 {
+			checkFormatsRoundTrip(t, storedOf(0, gen.geometry(i%7, 1)))
+		}
+	}
+}
+
+// structureGen generates WKB that passes MySQL's structure rules.
+type structureGen struct {
+	rnd *rand.Rand
+	d   dims
+}
+
+func (gen structureGen) float() float64 {
+	switch gen.rnd.IntN(4) {
+	case 0:
+		return math.Copysign(0, -1)
+	case 1:
+		return math.Copysign(math.MaxFloat64, gen.rnd.NormFloat64())
+	case 2:
+		return math.SmallestNonzeroFloat64 * float64(1+gen.rnd.IntN(1000))
+	}
+	return gen.rnd.NormFloat64() * 1000
+}
+
+func (gen structureGen) position() []float64 {
+	fs := make([]float64, gen.d.size()/8)
+	for i := range fs {
+		fs[i] = gen.float()
+	}
+	return fs
+}
+
+// line is a linestring's or ring's count and positions; a closed one ends on its first X
+// and Y.
+func (gen structureGen) line(n int, closed bool) []byte {
+	fs := make([]float64, 0, n*gen.d.size()/8)
+	for i := range n {
+		p := gen.position()
+		if closed && i == n-1 {
+			p[0], p[1] = fs[0], fs[1]
+		}
+		fs = append(fs, p...)
+	}
+	return append(count(n), coords(fs...)...)
+}
+
+func (gen structureGen) polygon() []byte {
+	n := 1 + gen.rnd.IntN(2)
+	body := count(n)
+	for range n {
+		body = append(body, gen.line(4+gen.rnd.IntN(3), true)...)
+	}
+	return le(TypePolygon, gen.d, body)
+}
+
+// geometry generates the kind'th type: point, line, polygon, the three MULTI types and a
+// collection, which may be empty.
+func (gen structureGen) geometry(kind, depth int) []byte {
+	n := 1 + gen.rnd.IntN(3)
+	members := make([][]byte, n)
+	switch kind {
+	case 0:
+		return le(TypePoint, gen.d, coords(gen.position()...))
+	case 1:
+		return le(TypeLineString, gen.d, gen.line(2+gen.rnd.IntN(4), false))
+	case 2:
+		return gen.polygon()
+	case 3:
+		for i := range members {
+			members[i] = gen.geometry(0, depth+1)
+		}
+		return collectionOf(TypeMultiPoint, gen.d, members...)
+	case 4:
+		for i := range members {
+			members[i] = gen.geometry(1, depth+1)
+		}
+		return collectionOf(TypeMultiLineString, gen.d, members...)
+	case 5:
+		for i := range members {
+			members[i] = gen.polygon()
+		}
+		return collectionOf(TypeMultiPolygon, gen.d, members...)
+	}
+	members = make([][]byte, gen.rnd.IntN(4))
+	for i := range members {
+		k := gen.rnd.IntN(7)
+		if depth >= 3 {
+			k = gen.rnd.IntN(6)
+		}
+		members[i] = gen.geometry(k, depth+1)
+	}
+	return collectionOf(TypeGeometryCollection, gen.d, members...)
 }
 
 func storedOf(srid uint32, g []byte) []byte { return BareToStored(bareOf(srid, g)) }

@@ -17,6 +17,7 @@ package geometry
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"strings"
@@ -76,6 +77,8 @@ var geometryFunctions = map[string]string{
 	"st_geomfromwkb":      "ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040)",
 	"st_geometryfromwkb":  "ST_GeometryFromWKB(0x0101000000000000000000F03F0000000000000040)",
 	"st_geomfromewkb":     "ST_GeomFromEWKB(0x0101000020E6100000000000000000F03F0000000000000040)",
+	"st_astext":           "ST_AsText(0x000000000101000000000000000000F03F0000000000000040)",
+	"st_aswkt":            "ST_AsWKT(0x000000000101000000000000000000F03F0000000000000040)",
 	"st_asbinary":         "ST_AsBinary(0x000000000101000000000000000000F03F0000000000000040)",
 	"st_aswkb":            "ST_AsWKB(0x000000000101000000000000000000F03F0000000000000040)",
 	"st_asewkb":           "ST_AsEWKB(0x000000000101000000000000000000F03F0000000000000040)",
@@ -133,6 +136,45 @@ func TestGeometryGeneratedColumns(t *testing.T) {
 	}
 	requireSQLError(t, tk, "CREATE TABLE t2 (w BLOB, g GEOMETRY AS (ST_GeomFromEWKB(w)) STORED)",
 		sqlError{errno.ErrGeneratedColumnFunctionIsNotAllowed, "HY000", "Expression of generated column 'g' contains a disallowed function."})
+}
+
+func TestGeometryWKT(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	// Every type, in MySQL's grammar.
+	tk.MustQuery(`SELECT ST_AsText(ST_GeomFromText('POINT(1 2)')), ST_AsText(ST_GeomFromText(' point ( 1  2 ) ')),
+		ST_AsText(ST_GeomFromText('POINT(+.5 1.)')), ST_AsText(ST_GeomFromText('POINT(1-2)'))`).Check(testkit.Rows(
+		"POINT(1 2) POINT(1 2) POINT(0.5 1) POINT(1 -2)"))
+	tk.MustQuery(`SELECT ST_AsText(ST_GeomFromText('LINESTRING(0 0, 1 1, 2 2)')),
+		ST_AsText(ST_GeomFromText('POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))'))`).Check(testkit.Rows(
+		"LINESTRING(0 0,1 1,2 2) POLYGON((0 0,4 0,4 4,0 4,0 0),(1 1,2 1,2 2,1 2,1 1))"))
+	tk.MustQuery(`SELECT ST_AsText(ST_GeomFromText('MULTIPOINT(1 2, 3 4)')), ST_AsText(ST_GeomFromText('MULTIPOINT((1 2),(3 4))')),
+		ST_AsText(ST_GeomFromText('MULTILINESTRING((0 0,1 1),(2 2,3 3))')),
+		ST_AsText(ST_GeomFromText('MULTIPOLYGON(((0 0,1 0,1 1,0 0)),((2 2,3 2,3 3,2 2)))'))`).Check(testkit.Rows(
+		"MULTIPOINT((1 2),(3 4)) MULTIPOINT((1 2),(3 4)) MULTILINESTRING((0 0,1 1),(2 2,3 3)) MULTIPOLYGON(((0 0,1 0,1 1,0 0)),((2 2,3 2,3 3,2 2)))"))
+	tk.MustQuery(`SELECT ST_AsText(ST_GeomFromText('GEOMETRYCOLLECTION(POINT(1 2),GEOMETRYCOLLECTION(LINESTRING(0 0,1 1)),GEOMETRYCOLLECTION EMPTY)')),
+		ST_AsText(ST_GeomFromText('geometrycollection empty')), ST_AsText(ST_GeomFromText('GEOMETRYCOLLECTION( )'))`).Check(testkit.Rows(
+		"GEOMETRYCOLLECTION(POINT(1 2),GEOMETRYCOLLECTION(LINESTRING(0 0,1 1)),GEOMETRYCOLLECTION EMPTY) GEOMETRYCOLLECTION EMPTY GEOMETRYCOLLECTION EMPTY"))
+	// A geometrically invalid polygon is accepted; only the structure is checked.
+	tk.MustQuery("SELECT ST_AsText(ST_GeomFromText('POLYGON((0 0,2 2,2 0,0 2,0 0))'))").Check(testkit.Rows("POLYGON((0 0,2 2,2 0,0 2,0 0))"))
+	// Doubles: the shortest form that reads back, in exponent notation from 1e15 and below 1e-15.
+	tk.MustQuery(`SELECT ST_AsText(ST_GeomFromText('POINT(0.1 -0)')), ST_AsText(ST_GeomFromText('POINT(1e20 1e-7)')),
+		ST_AsText(ST_GeomFromText('POINT(123456789012345678 0.30000000000000004)')),
+		ST_AsText(ST_GeomFromText('POINT(1.7976931348623157e308 5e-324)'))`).Check(testkit.Rows(
+		"POINT(0.1 -0) POINT(1e20 0.0000001) POINT(1.2345678901234568e17 0.30000000000000004) POINT(1.7976931348623157e308 5e-324)"))
+	tk.MustQuery(`SELECT ST_AsText(ST_GeomFromText('POINT(1e15 1e-15)')), ST_AsText(ST_GeomFromText('POINT(1e-16 999999999999999.9)')),
+		ST_AsText(ST_GeomFromText('POINT(99999999999999.99 -2.5e-300)')), ST_AsText(ST_GeomFromText('POINT(1e-400 0)'))`).Check(testkit.Rows(
+		"POINT(1e15 0.000000000000001) POINT(1e-16 999999999999999.9) POINT(99999999999999.98 -2.5e-300) POINT(0 0)"))
+	tk.MustQuery("SELECT ST_AsText(ST_GeometryFromText('POINT(1 2)', 4326)), ST_AsWKT(ST_GeomFromText('POINT(1 2)'))").Check(testkit.Rows("POINT(1 2) POINT(1 2)"))
+	// TiDB only: Z and M, read and written as PostGIS 3.6.1 does, where MySQL 9.7.2 raises
+	// ERROR 3037. An unmarked third number is Z.
+	tk.MustQuery(`SELECT ST_AsText(ST_GeomFromText('POINT(1 2 3)')), ST_AsText(ST_GeomFromText('pointm(1 2 4)')),
+		ST_AsText(ST_GeomFromText('LINESTRING ZM (0 0 1 2,1 1 3 4)')), ST_AsText(ST_GeomFromText('MULTIPOINT Z (1 2 3,4 5 6)')),
+		ST_AsText(ST_GeomFromText('GEOMETRYCOLLECTION(POINT M(1 2 3),GEOMETRYCOLLECTION M EMPTY)'))`).Check(testkit.Rows(
+		"POINT Z (1 2 3) POINT M (1 2 4) LINESTRING ZM (0 0 1 2,1 1 3 4) MULTIPOINT Z ((1 2 3),(4 5 6)) " +
+			"GEOMETRYCOLLECTION M (POINT M (1 2 3),GEOMETRYCOLLECTION M EMPTY)"))
 }
 
 func TestGeometryFromWKT(t *testing.T) {
@@ -254,13 +296,14 @@ func TestGeometryWKB(t *testing.T) {
 	requireSQLError(t, tk, "SELECT ST_GeometryFromWKB('x')",
 		sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geomfromwkb."})
 	requireSQLError(t, tk, "SELECT ST_AsBinary(0x01)", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_aswkb."})
-	// Bytes are read as a geometry column takes them. MySQL 9.7.2's ST_AsBinary also refuses
-	// the 3-point ring, but returns the 1-point linestring.
+	requireSQLError(t, tk, "SELECT ST_AsWKT(0x01)", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_astext."})
+	// Bytes are read as a geometry column takes them. MySQL 9.7.2's ST_AsBinary and ST_AsText
+	// also refuse the 3-point ring, but return the 1-point linestring.
 	for _, b := range []string{
 		"0x000000000102000000010000000000000000000000000000000000F03F",
 		"0x00000000010300000001000000030000000000000000000000000000000000000000000000000000000000F03F000000000000F03F0000000000000000000000000000000000",
 	} {
-		for call, fn := range map[string]string{"ST_AsBinary": "st_aswkb", "ST_AsWKB": "st_aswkb", "ST_AsEWKB": "st_asewkb"} {
+		for call, fn := range map[string]string{"ST_AsBinary": "st_aswkb", "ST_AsWKB": "st_aswkb", "ST_AsEWKB": "st_asewkb", "ST_AsText": "st_astext", "ST_AsWKT": "st_astext"} {
 			requireSQLError(t, tk, "SELECT "+call+"("+b+")", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function " + fn + "."})
 		}
 	}
@@ -276,7 +319,7 @@ func TestGeometryWKB(t *testing.T) {
 		"'abcdefghijklmnopqrstuvwxy'",
 		"0x0000000000200000013FF00000000000004000000000000000",
 	} {
-		for _, call := range []string{"ST_AsBinary(%s)", "ST_AsWKB(%s)", "ST_AsEWKB(%s)"} {
+		for _, call := range []string{"ST_AsText(%s)", "ST_AsWKT(%s, 'axis-order=long-lat')", "ST_AsBinary(%s)", "ST_AsWKB(%s)", "ST_AsEWKB(%s)"} {
 			requireSQLError(t, tk, "SELECT "+fmt.Sprintf(call, b), wrongEndianess)
 		}
 	}
@@ -349,6 +392,83 @@ func TestGeometryWKBAxisOrderAndSRID(t *testing.T) {
 		"010100002039300000000000000000F03F0000000000006940 010100000000000000000069C0000000000000F03F"))
 }
 
+func TestGeometryAxisOrderAndSRID(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	// WKT and WKB are latitude first on 4326 unless axis-order says long-lat; it has no
+	// effect at SRID 0.
+	tk.MustQuery(`SELECT ST_AsText(ST_GeomFromText('POINT(1 2)', 4326)), ST_AsText(ST_GeomFromText('POINT(1 2)', 4326), 'axis-order=long-lat'),
+		ST_AsText(ST_GeomFromText('POINT(1 2)', 4326), 'axis-order=lat-long'), ST_AsText(ST_GeomFromText('POINT(1 2)', 4326), 'axis-order=srid-defined')`).Check(
+		testkit.Rows("POINT(1 2) POINT(2 1) POINT(1 2) POINT(1 2)"))
+	tk.MustQuery(`SELECT ST_AsText(ST_GeomFromText('POINT(1 2)', 4326, 'axis-order=long-lat')), ST_AsText(ST_GeomFromText('POINT(1 2)', 4326, ' AXIS-ORDER = LAT-LONG ')),
+		ST_AsText(ST_GeomFromText('POINT(1 2)', 4326, '')), ST_AsText(ST_GeomFromText('POINT(1 2)', 0, 'axis-order=long-lat')),
+		ST_AsText(ST_GeomFromText('POINT(1 2)'), 'axis-order=long-lat')`).Check(testkit.Rows("POINT(2 1) POINT(1 2) POINT(1 2) POINT(1 2) POINT(1 2)"))
+	tk.MustQuery(`SELECT HEX(ST_AsBinary(ST_GeomFromText('POINT(1 2)', 4326))), HEX(ST_AsBinary(ST_GeomFromText('POINT(1 2)', 4326), 'axis-order=long-lat')),
+		HEX(ST_AsBinary(ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, 'axis-order=long-lat')))`).Check(testkit.Rows(
+		"0101000000000000000000F03F0000000000000040 01010000000000000000000040000000000000F03F 01010000000000000000000040000000000000F03F"))
+	// The stored value is longitude first, as MySQL's binary format is.
+	tk.MustQuery("SELECT HEX(ST_AsEWKB(ST_GeomFromText('POINT(1 2)', 4326)))").Check(testkit.Rows("0101000020E61000000000000000000040000000000000F03F"))
+	// The bounds are inclusive, and the SRID argument is an integer however it is given.
+	tk.MustQuery(`SELECT ST_AsText(ST_GeomFromText('POINT(90 180)', 4326)), ST_AsText(ST_GeomFromText('POINT(-90 -180)', 4326)),
+		ST_AsText(ST_GeomFromText('POINT(1 2)', '4326')), ST_AsText(ST_GeomFromText('POINT(1 2)', 4326.4))`).Check(testkit.Rows(
+		"POINT(90 180) POINT(-90 -180) POINT(1 2) POINT(1 2)"))
+
+	// Out of range on 4326: the first point out of range, its longitude before its latitude.
+	for sql, want := range map[string]sqlError{
+		"SELECT ST_GeomFromText('POINT(1 181)', 4326)": {errno.ErrLongitudeOutOfRange, "22S02",
+			"Longitude 181.000000 is out of range in function st_geomfromtext. It must be within (-180.000000, 180.000000]."},
+		"SELECT ST_GeomFromText('POINT(91 181)', 4326)": {errno.ErrLongitudeOutOfRange, "22S02",
+			"Longitude 181.000000 is out of range in function st_geomfromtext. It must be within (-180.000000, 180.000000]."},
+		"SELECT ST_GeomFromText('POINT(91 2)', 4326)": {errno.ErrLatitudeOutOfRange, "22S03",
+			"Latitude 91.000000 is out of range in function st_geomfromtext. It must be within [-90.000000, 90.000000]."},
+		"SELECT ST_GeomFromText('LINESTRING(0 0, 95 0, 91 0)', 4326)": {errno.ErrLatitudeOutOfRange, "22S03",
+			"Latitude 95.000000 is out of range in function st_geomfromtext. It must be within [-90.000000, 90.000000]."},
+		"SELECT ST_GeomFromText('POINT(181 91)', 4326, 'axis-order=long-lat')": {errno.ErrLongitudeOutOfRange, "22S02",
+			"Longitude 181.000000 is out of range in function st_geomfromtext. It must be within (-180.000000, 180.000000]."},
+		"SELECT ST_GeomFromWKB(ST_AsBinary(ST_GeomFromText('POINT(91 0)')), 4326)": {errno.ErrLatitudeOutOfRange, "22S03",
+			"Latitude 91.000000 is out of range in function st_geomfromwkb. It must be within [-90.000000, 90.000000]."},
+		// Every ring of a polygon is checked, in order, at any depth.
+		"SELECT ST_GeomFromText('POLYGON((0 0,0 10,10 10,10 0,0 0),(1 1,1 2,95 2,1 1))', 4326)": {errno.ErrLatitudeOutOfRange, "22S03",
+			"Latitude 95.000000 is out of range in function st_geomfromtext. It must be within [-90.000000, 90.000000]."},
+		"SELECT ST_GeomFromText('POLYGON((0 0,0 10,10 10,10 0,0 0),(1 1,1 2,2 95,1 1))', 4326, 'axis-order=long-lat')": {errno.ErrLatitudeOutOfRange, "22S03",
+			"Latitude 95.000000 is out of range in function st_geomfromtext. It must be within [-90.000000, 90.000000]."},
+		"SELECT ST_GeomFromText('POLYGON((0 0,0 10,95 10,10 0,0 0),(1 1,1 200,2 2,1 1))', 4326)": {errno.ErrLatitudeOutOfRange, "22S03",
+			"Latitude 95.000000 is out of range in function st_geomfromtext. It must be within [-90.000000, 90.000000]."},
+		"SELECT ST_GeomFromText('MULTIPOLYGON(((0 0,0 10,10 10,10 0,0 0)),((20 20,20 30,30 30,30 20,20 20),(21 21,21 22,-95 22,21 21)))', 4326)": {
+			errno.ErrLatitudeOutOfRange, "22S03", "Latitude -95.000000 is out of range in function st_geomfromtext. It must be within [-90.000000, 90.000000]."},
+		"SELECT ST_GeomFromText('GEOMETRYCOLLECTION(POINT(1 1),GEOMETRYCOLLECTION(POLYGON((0 0,0 10,10 10,10 0,0 0),(1 1,1 200,2 2,1 1))))', 4326)": {
+			errno.ErrLongitudeOutOfRange, "22S02", "Longitude 200.000000 is out of range in function st_geomfromtext. It must be within (-180.000000, 180.000000]."},
+		"SELECT ST_GeomFromWKB(ST_AsBinary(ST_GeomFromText('GEOMETRYCOLLECTION(MULTIPOLYGON(((0 0,0 10,10 10,10 0,0 0),(1 1,1 2,95 2,1 1))))')), 4326)": {
+			errno.ErrLatitudeOutOfRange, "22S03", "Latitude 95.000000 is out of range in function st_geomfromwkb. It must be within [-90.000000, 90.000000]."},
+		// TiDB only: EWKB is longitude first.
+		"SELECT ST_GeomFromEWKB(0x0103000020E610000002000000040000000000000000000000000000000000000000000000000024400000000000000000000000000000244000000000000024400000000000000000000000000000000004000000000000000000F03F000000000000F03F0000000000000040000000000000F03F00000000000000400000000000C05740000000000000F03F000000000000F03F)": {
+			errno.ErrLatitudeOutOfRange, "22S03", "Latitude 95.000000 is out of range in function st_geomfromewkb. It must be within [-90.000000, 90.000000]."},
+		"SELECT ST_GeomFromText('POINT(1 2)', -1)":                   {errno.ErrDataOutOfRange, "22003", "SRID value is out of range in 'st_geomfromtext'"},
+		"SELECT ST_GeomFromText('POINT(1 2)', 4294967296)":           {errno.ErrDataOutOfRange, "22003", "SRID value is out of range in 'st_geomfromtext'"},
+		"SELECT ST_GeomFromText('POINT(1 2)', 18446744073709551615)": {errno.ErrDataOutOfRange, "22003", "SRID value is out of range in 'st_geomfromtext'"},
+		// MySQL has 3857 in its catalog, TiDB only 0 and 4326.
+		"SELECT ST_GeomFromText('POINT(1 2)', 3857)": {errno.ErrSRSNotFound, "SR001", "There's no spatial reference system with SRID 3857."},
+		// MySQL checks the SRID before the WKT and the options.
+		"SELECT ST_GeomFromText('bad', 12345, 'axis-order=x')": {errno.ErrSRSNotFound, "SR001", "There's no spatial reference system with SRID 12345."},
+		"SELECT ST_GeomFromWKB(0x01, 12345)":                   {errno.ErrSRSNotFound, "SR001", "There's no spatial reference system with SRID 12345."},
+		"SELECT ST_GeomFromText('POINT(91 0)', 12345)":         {errno.ErrSRSNotFound, "SR001", "There's no spatial reference system with SRID 12345."},
+		// TiDB only, as the basic design says: an SRID outside the catalog goes through WKT
+		// and WKB only under long-lat, where MySQL writes it in stored order with a warning.
+		"SELECT ST_AsText(0x39300000010100000000000000000069C0000000000000F03F)":   {errno.ErrSRSNotFound, "SR001", "There's no spatial reference system with SRID 12345."},
+		"SELECT ST_AsBinary(0x39300000010100000000000000000069C0000000000000F03F)": {errno.ErrSRSNotFound, "SR001", "There's no spatial reference system with SRID 12345."},
+	} {
+		requireSQLError(t, tk, sql, want)
+	}
+	// TiDB only: under long-lat no axis order has to be applied, so an SRID outside the
+	// catalog is accepted, in and out, and its coordinates are not range-checked.
+	tk.MustQuery(`SELECT ST_AsText(ST_GeomFromText('POINT(1 200)', 12345, 'axis-order=long-lat'), 'axis-order=long-lat'),
+		HEX(ST_AsEWKB(ST_GeomFromText('POINT(1 200)', 12345, 'axis-order=long-lat'))),
+		ST_AsText(0x39300000010100000000000000000069C0000000000000F03F, 'axis-order=long-lat')`).Check(testkit.Rows(
+		"POINT(1 200) 010100002039300000000000000000F03F0000000000006940 POINT(-200 1)"))
+}
+
 func TestGeometryOptions(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -398,12 +518,15 @@ func TestGeometryOptions(t *testing.T) {
 		"SELECT ST_GeometryFromText('POINT(1 2)', 4326, 'axis-order=bad')":                                   "st_geomfromtext",
 		"SELECT ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, 'axis-order=bad')":        "st_geomfromwkb",
 		"SELECT ST_GeometryFromWKB(0x0101000000000000000000F03F0000000000000040, 4326, 'axis-order=bad')":    "st_geomfromwkb",
+		"SELECT ST_AsText(ST_GeomFromText('POINT(1 2)'), 'axis-order=bad')":                                  "st_astext",
+		"SELECT ST_AsWKT(ST_GeomFromText('POINT(1 2)'), 'axis-order=bad')":                                   "st_astext",
 		"SELECT ST_AsBinary(ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040), 'axis-order=bad')": "st_aswkb",
 		"SELECT ST_AsWKB(ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040), 'axis-order=bad')":    "st_aswkb",
 	} {
 		requireSQLError(t, tk, sql, sqlError{errno.ErrInvalidOptionValue, "22023", "Invalid value 'bad' for option 'axis-order' in function '" + fn + "'."})
 	}
-	// ST_AsBinary reads the geometry before its options.
+	// ST_AsText and ST_AsBinary read the geometry before their options.
+	requireSQLError(t, tk, "SELECT ST_AsText(0x01, 'x=1')", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_astext."})
 	requireSQLError(t, tk, "SELECT ST_AsBinary(0x01, 'x=1')", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_aswkb."})
 }
 
@@ -431,6 +554,11 @@ func TestGeometryEWKB(t *testing.T) {
 	tk.MustQuery("SELECT HEX(ST_AsEWKB(0xE610000001010000000000000000000040000000000000F03F))").Check(
 		testkit.Rows("0101000020E61000000000000000000040000000000000F03F"))
 
+	// Z and M go into WKT; an empty geometry other than GEOMETRYCOLLECTION EMPTY does not:
+	// MySQL has no other.
+	tk.MustQuery("SELECT ST_AsText(ST_GeomFromEWKB(0x01010000A0110F0000000000000000F03F00000000000000400000000000000840), 'axis-order=long-lat')").Check(
+		testkit.Rows("POINT Z (1 2 3)"))
+	requireSQLError(t, tk, "SELECT ST_AsText(ST_GeomFromEWKB(0x01020000200000000000000000))", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_astext."})
 	for _, ewkb := range []string{
 		"0x01",
 		"0x0101000020E6100000000000000000F03F00000000000000",   // a byte short
@@ -452,6 +580,247 @@ func TestGeometryEWKB(t *testing.T) {
 	// Latitude 100 at 4326.
 	requireSQLError(t, tk, "SELECT ST_GeomFromEWKB(0x0101000020E610000000000000000000000000000000005940)", sqlError{errno.ErrLatitudeOutOfRange, "22S03",
 		"Latitude 100.000000 is out of range in function st_geomfromewkb. It must be within [-90.000000, 90.000000]."})
+}
+
+// TestGeometryZMRoundTrip: Z and M come back byte for byte through WKT and WKB, on SRID 0 and
+// 4326, with each axis order.
+func TestGeometryZMRoundTrip(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("CREATE TABLE z (id INT PRIMARY KEY, s INT, g GEOMETRY)")
+	values := []string{
+		"POINT Z (10 20 -3.5)", "POINT M (10 20 1e20)", "POINT ZM (-10 20 0.1 -0)",
+		"LINESTRING Z (1 2 3,4 5 6)", "POLYGON M ((0 0 1,0 10 2,10 10 3,0 0 4))",
+		"MULTIPOINT ZM ((1 2 3 4),(5 6 7 8))", "MULTILINESTRING M ((1 2 3,4 5 6),(7 8 9,1 1 1))",
+		"MULTIPOLYGON Z (((0 0 1,0 1 2,1 1 3,0 0 4)),((5 5 0,5 6 0,6 6 0,5 5 9)))",
+		"GEOMETRYCOLLECTION ZM (POINT ZM (1 2 3 4),GEOMETRYCOLLECTION ZM EMPTY)", "GEOMETRYCOLLECTION Z EMPTY",
+	}
+	id := 0
+	for _, wkt := range values {
+		for _, srid := range []int{0, 4326} {
+			id++
+			tk.MustExec(fmt.Sprintf("INSERT INTO z VALUES (%d, %d, ST_GeomFromText('%s', %d, 'axis-order=long-lat'))", id, srid, wkt, srid))
+		}
+	}
+	for _, opt := range []string{"", ", 'axis-order=srid-defined'", ", 'axis-order=lat-long'", ", 'axis-order=long-lat'"} {
+		tk.MustQuery(fmt.Sprintf(`SELECT COUNT(*) FROM z WHERE
+			HEX(g) = HEX(ST_GeomFromText(ST_AsText(g%[1]s), s%[1]s)) AND
+			HEX(g) = HEX(ST_GeomFromWKB(ST_AsBinary(g%[1]s), s%[1]s))`, opt)).Check(testkit.Rows(fmt.Sprint(id)))
+	}
+	tk.MustQuery("SELECT ST_AsText(g), ST_AsText(g, 'axis-order=long-lat') FROM z WHERE id = 12").Check(
+		testkit.Rows("MULTIPOINT ZM ((2 1 3 4),(6 5 7 8)) MULTIPOINT ZM ((1 2 3 4),(5 6 7 8))"))
+}
+
+func TestGeometryIONull(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	const wkb = "0x0101000000000000000000F03F0000000000000040"
+	const g = "ST_GeomFromText('POINT(1 2)')"
+	for _, e := range []string{
+		"ST_GeomFromText(NULL)", "ST_GeomFromText('POINT(1 2)', NULL)", "ST_GeomFromText('POINT(1 2)', 0, NULL)",
+		"ST_GeomFromText(NULL, -1)", "ST_GeomFromText('bad', NULL)", "ST_GeomFromText('bad', 0, NULL)", "ST_GeomFromText(NULL, 12345)",
+		"ST_GeometryFromText(NULL)", "ST_GeomFromWKB(NULL)", "ST_GeomFromWKB(" + wkb + ", NULL)", "ST_GeomFromWKB(" + wkb + ", 0, NULL)",
+		"ST_GeometryFromWKB(NULL)", "ST_AsText(NULL)", "ST_AsText(" + g + ", NULL)", "ST_AsText(NULL, 'x=1')", "ST_AsWKT(NULL)",
+		"ST_AsBinary(NULL)", "ST_AsBinary(" + g + ", NULL)", "ST_AsWKB(NULL)", "ST_AsEWKB(NULL)", "ST_GeomFromEWKB(NULL)",
+	} {
+		tk.MustQuery("SELECT " + e + " IS NULL").Check(testkit.Rows("1"))
+	}
+	// A geometry column holding NULL, and a prepared-statement parameter.
+	tk.MustExec("CREATE TABLE t (g GEOMETRY)")
+	tk.MustExec("INSERT INTO t VALUES (NULL)")
+	tk.MustQuery("SELECT ST_AsText(g) IS NULL, ST_AsEWKB(g) IS NULL, ST_GeomFromWKB(g) IS NULL, ST_GeomFromEWKB(g) IS NULL FROM t").Check(
+		testkit.Rows("1 1 1 1"))
+	tk.MustExec("PREPARE s FROM 'SELECT ST_AsText(ST_GeomFromText(?, ?)) IS NULL'")
+	tk.MustExec("SET @w = 'POINT(1 2)', @srid = NULL")
+	tk.MustQuery("EXECUTE s USING @w, @srid").Check(testkit.Rows("1"))
+}
+
+// storedHex returns sql's rows in upper-case hex, NULL as <nil>, a geometry column in its
+// stored format.
+func storedHex(tk *testkit.TestKit, sql string) []string {
+	rows := tk.MustQuery(sql).Rows()
+	out := make([]string, 0, len(rows))
+	for _, row := range rows {
+		cells := make([]string, 0, len(row))
+		for _, c := range row {
+			s := c.(string)
+			if s != "<nil>" {
+				s = strings.ToUpper(hex.EncodeToString([]byte(s)))
+			}
+			cells = append(cells, s)
+		}
+		out = append(out, strings.Join(cells, " "))
+	}
+	return out
+}
+
+// TestGeometryBarePath: a function's geometry is stored as MySQL's bytes for it would be, and a
+// bare SELECT returns those bytes.
+func TestGeometryBarePath(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("CREATE TABLE f (id INT PRIMARY KEY, g GEOMETRY)")
+	tk.MustExec("CREATE TABLE b LIKE f")
+	// Each function call, and MySQL's HEX() of it, which is what a bare SELECT returns.
+	cases := []struct{ call, mysql string }{
+		{"ST_GeomFromText('POINT(1 2)', 4326)", "E610000001010000000000000000000040000000000000F03F"},
+		{"ST_GeomFromText('LINESTRING(0 0,1 1)')", "0000000001020000000200000000000000000000000000000000000000000000000000F03F000000000000F03F"},
+		{"ST_GeomFromText('POLYGON((0 0,0 1,1 1,0 0))', 4326)", "E61000000103000000010000000400000000000000000000000000000000000000000000000000F03F0000000000000000000000000000F03F000000000000F03F00000000000000000000000000000000"},
+		{"ST_GeomFromText('GEOMETRYCOLLECTION EMPTY')", "00000000010700000000000000"},
+		{"ST_GeomFromText('MULTIPOINT((1 2),(3 4))', 4326)", "E610000001040000000200000001010000000000000000000040000000000000F03F010100000000000000000010400000000000000840"},
+		{"ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040, 4326)", "E610000001010000000000000000000040000000000000F03F"},
+	}
+	for i, c := range cases {
+		tk.MustExec(fmt.Sprintf("INSERT INTO f VALUES (%d, %s)", i, c.call))
+		tk.MustExec(fmt.Sprintf("INSERT INTO b VALUES (%d, 0x%s)", i, c.mysql))
+	}
+	stored := storedHex(tk, "SELECT g FROM f ORDER BY id")
+	require.Equal(t, storedHex(tk, "SELECT g FROM b ORDER BY id"), stored)
+	for i, c := range cases {
+		b, err := hex.DecodeString(stored[i])
+		require.NoError(t, err)
+		mysqlBytes, err := geocodec.StoredToBare(b)
+		require.NoError(t, err)
+		require.Equal(t, c.mysql, strings.ToUpper(hex.EncodeToString(mysqlBytes)), c.call)
+	}
+	tk.MustQuery("SELECT COUNT(*) FROM f JOIN b ON f.id = b.id AND ST_AsText(f.g) = ST_AsText(b.g) AND ST_AsBinary(f.g) = ST_AsBinary(b.g)").Check(testkit.Rows("6"))
+
+	// A function's result is checked against the column like any value typed GEOMETRY.
+	tk.MustExec("CREATE TABLE p (p POINT SRID 4326)")
+	tk.MustExec("INSERT INTO p VALUES (ST_GeomFromText('POINT(1 2)', 4326)), (ST_GeomFromWKB(0x0101000000000000000000F03F0000000000000040, 4326))")
+	tk.MustGetErrCode("INSERT INTO p VALUES (ST_GeomFromText('POINT(1 2)'))", errno.ErrWrongSRIDForColumn)
+	tk.MustGetErrCode("INSERT INTO p VALUES (ST_GeomFromText('LINESTRING(1 2,3 4)', 4326))", errno.ErrCantCreateGeometryObject)
+	tk.MustQuery("SELECT ST_AsText(p) FROM p").Check(testkit.Rows("POINT(1 2)", "POINT(1 2)"))
+}
+
+// TestGeometryAsBytes: the I/O functions read a geometry that has become bytes, as MySQL 9.7.2
+// does.
+func TestGeometryAsBytes(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("CREATE TABLE t (id INT PRIMARY KEY, p POINT, l LINESTRING, g GEOMETRY)")
+	tk.MustExec("INSERT INTO t VALUES (1, ST_GeomFromText('POINT(1 2)'), ST_GeomFromText('LINESTRING(0 0,1 1)'), ST_GeomFromText('POINT(30 50)', 4326))")
+
+	tk.MustQuery(`SELECT ST_AsText(UNHEX(HEX(g))), ST_AsText(CAST(g AS BINARY)), HEX(ST_AsBinary(CAST(g AS BINARY))),
+		ST_AsText(CONCAT(g)), ST_AsText(SUBSTRING(g, 1)) FROM t`).Check(testkit.Rows(
+		"POINT(30 50) POINT(30 50) 01010000000000000000003E400000000000004940 POINT(30 50) POINT(30 50)"))
+	tk.MustExec("CREATE TABLE b (id INT PRIMARY KEY, x BLOB)")
+	tk.MustExec("INSERT INTO b SELECT id, g FROM t")
+	tk.MustQuery("SELECT ST_AsText(x), LENGTH(x), HEX(ST_AsEWKB(x)) FROM b").Check(testkit.Rows("POINT(30 50) 25 0101000020E610000000000000000049400000000000003E40"))
+	tk.MustQuery("SELECT ST_AsText(x) FROM (SELECT CAST(p AS BINARY) AS x FROM t) d").Check(testkit.Rows("POINT(1 2)"))
+	// Bytes that are no bare value: 3037, or 3055 for 13 bytes or more whose root is not
+	// little-endian, such as a stored value.
+	requireSQLError(t, tk, "SELECT ST_AsText(0x01010100002000000000)", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_astext."})
+	requireSQLError(t, tk, "SELECT ST_AsText(0x01000000000101000000000000000000F03F0000000000000040)",
+		sqlError{errno.ErrGISDataWrongEndianess, "HY000", "Geometry byte string must be little endian."})
+
+	// A control function mixing a geometry and a BLOB is typed BLOB and holds the bare value.
+	tk.MustExec("CREATE TABLE m (id INT PRIMARY KEY, g GEOMETRY, b BLOB)")
+	tk.MustExec("INSERT INTO m VALUES (1, ST_GeomFromText('POINT(1 2)', 4326), NULL), (2, NULL, 0x000000000101000000000000000000F03F0000000000000040), (3, NULL, NULL)")
+	tk.MustQuery(`SELECT id, ST_AsText(COALESCE(g, b)), ST_AsText(IFNULL(g, b)), ST_AsText(IF(g IS NULL, b, g)),
+		ST_AsText(CASE WHEN g IS NULL THEN b ELSE g END), ST_AsText(COALESCE(b, g)) FROM m ORDER BY id`).Check(testkit.Rows(
+		"1 POINT(1 2) POINT(1 2) POINT(1 2) POINT(1 2) POINT(1 2)",
+		"2 POINT(1 2) POINT(1 2) POINT(1 2) POINT(1 2) POINT(1 2)",
+		"3 <nil> <nil> <nil> <nil> <nil>"))
+	tk.MustQuery("SELECT ST_AsText(x) FROM (SELECT id, g AS x FROM m UNION ALL SELECT id + 10, b FROM m) u ORDER BY id").Check(testkit.Rows(
+		"POINT(1 2)", "<nil>", "<nil>", "<nil>", "POINT(1 2)", "<nil>"))
+	require.Equal(t, []string{"E610000001010000000000000000000040000000000000F03F", "000000000101000000000000000000F03F0000000000000040", "<nil>"},
+		storedHex(tk, "SELECT COALESCE(g, b) FROM m ORDER BY id"))
+	tk.MustQuery("SELECT ST_AsText(x) FROM (SELECT p AS x FROM t UNION SELECT l FROM t) u ORDER BY 1").Check(testkit.Rows("LINESTRING(0 0,1 1)", "POINT(1 2)"))
+	tk.MustQuery("SELECT ST_AsText(x) FROM (SELECT p AS x FROM t UNION ALL SELECT g FROM t) u ORDER BY 1").Check(testkit.Rows("POINT(1 2)", "POINT(30 50)"))
+
+	tk.MustExec("CREATE TABLE t2 (id INT PRIMARY KEY, g GEOMETRY)")
+	tk.MustExec("SET @g = (SELECT p FROM t WHERE id = 1)")
+	tk.MustExec("INSERT INTO t2 VALUES (1, @g)")
+	tk.MustExec("SET @g = ST_GeomFromText('LINESTRING(7 8,9 10)', 4326)")
+	tk.MustExec("INSERT INTO t2 VALUES (2, @g)")
+	tk.MustQuery("SELECT id, ST_AsText(g), ST_AsText(@g), HEX(ST_AsBinary(@g)), CHARSET(@g) FROM t2 ORDER BY id").Check(testkit.Rows(
+		"1 POINT(1 2) LINESTRING(7 8,9 10) 0102000000020000000000000000001C40000000000000204000000000000022400000000000002440 binary",
+		"2 LINESTRING(7 8,9 10) LINESTRING(7 8,9 10) 0102000000020000000000000000001C40000000000000204000000000000022400000000000002440 binary"))
+	tk.MustQuery("SELECT ST_AsText(@a := g), ST_AsText(@a) FROM t2 WHERE id = 2").Check(testkit.Rows("LINESTRING(7 8,9 10) LINESTRING(7 8,9 10)"))
+
+	// Prepared statements, executed twice so that the second may come from the plan cache.
+	tk.MustExec("PREPARE s FROM 'SELECT ST_AsText(ST_GeomFromText(?, ?)), ST_AsText(ST_GeomFromText(?, ?), ?)'")
+	tk.MustExec("SET @w = 'POINT(1 2)', @srid = 4326, @o = 'axis-order=long-lat'")
+	for range 2 {
+		tk.MustQuery("EXECUTE s USING @w, @srid, @w, @srid, @o").Check(testkit.Rows("POINT(1 2) POINT(2 1)"))
+	}
+}
+
+// TestGeometryParameters: a user variable holding a geometry works as an EXECUTE argument, as
+// in MySQL 9.7.2.
+func TestGeometryParameters(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("CREATE TABLE t (id INT PRIMARY KEY, g GEOMETRY)")
+	tk.MustExec("INSERT INTO t VALUES (1, NULL)")
+	tk.MustExec("SET @g = ST_GeomFromText('POINT(1 2)', 4326)")
+
+	// Each runs twice, and the second comes from the plan cache; then without the cache.
+	tk.MustExec(`PREPARE s FROM 'SELECT ST_AsText(?), ST_AsText(?, ''axis-order=long-lat''), HEX(ST_AsBinary(?)), HEX(ST_AsEWKB(?)), HEX(?) FROM t WHERE id = 1'`)
+	want := testkit.Rows("POINT(1 2) POINT(2 1) 0101000000000000000000F03F0000000000000040 0101000020E61000000000000000000040000000000000F03F " +
+		"E610000001010000000000000000000040000000000000F03F")
+	for i := range 2 {
+		tk.MustQuery("EXECUTE s USING @g, @g, @g, @g, @g").Check(want)
+		tk.MustQuery("SELECT @@last_plan_from_cache").Check(testkit.Rows(fmt.Sprint(i)))
+	}
+	tk.MustExec("SET tidb_enable_prepared_plan_cache = 0")
+	tk.MustQuery("EXECUTE s USING @g, @g, @g, @g, @g").Check(want)
+	tk.MustExec("SET tidb_enable_prepared_plan_cache = 1")
+	// MySQL's bytes in a variable are the same, and a NULL geometry is NULL.
+	tk.MustExec("SET @b = 0xE610000001010000000000000000000040000000000000F03F")
+	tk.MustQuery("EXECUTE s USING @b, @b, @b, @b, @g").Check(want)
+	tk.MustExec("SET @n = ST_GeomFromText(NULL)")
+	tk.MustQuery("EXECUTE s USING @n, @n, @n, @n, @n").Check(testkit.Rows("<nil> <nil> <nil> <nil> <nil>"))
+	tk.MustQuery("EXECUTE s USING @g, @g, @g, @g, @g").Check(want)
+
+	// The optimizer clones a condition it pushes into each side of a UNION or below an
+	// outer join, and the parameter stays a geometry in the clone.
+	tk.MustExec("CREATE TABLE c (id INT PRIMARY KEY, g GEOMETRY)")
+	tk.MustExec("INSERT INTO c VALUES (1, ST_GeomFromText('POINT(1 2)', 4326)), (2, ST_GeomFromText('POINT(3 4)', 4326))")
+	for sql, ids := range map[string][]string{
+		"SELECT id FROM (SELECT id, g FROM c UNION ALL SELECT id, g FROM c) u WHERE ST_AsText(?) = ST_AsText(u.g)": {"1", "1"},
+		"SELECT c1.id FROM c c1 LEFT JOIN c c2 ON c1.id = c2.id WHERE ST_AsText(?) = ST_AsText(c2.g)":              {"1"},
+	} {
+		tk.MustExec("PREPARE s FROM '" + sql + "'")
+		for range 2 {
+			tk.MustQuery("EXECUTE s USING @g").Check(testkit.Rows(ids...))
+		}
+		tk.MustQuery("SELECT @@last_plan_from_cache").Check(testkit.Rows("1"))
+	}
+
+	// The parameter is a VARBINARY holding the bare value, as in MySQL 9.7.2. It is stored as
+	// it is, and is not WKB.
+	tk.MustExec("PREPARE s FROM 'SELECT ?'")
+	rs, err := tk.Exec("EXECUTE s USING @g")
+	require.NoError(t, err)
+	tp := rs.Fields()[0].Column.FieldType
+	require.Equal(t, "var_string binary", types.TypeToStr(tp.GetType(), "")+" "+tp.GetCharset())
+	require.NoError(t, rs.Close())
+	require.Equal(t, []string{"E610000001010000000000000000000040000000000000F03F"}, storedHex(tk, "EXECUTE s USING @g"))
+	tk.MustExec("PREPARE s FROM 'UPDATE t SET g = ? WHERE id = 1'")
+	tk.MustExec("EXECUTE s USING @g")
+	tk.MustQuery("SELECT ST_AsText(g), HEX(g) FROM t").Check(testkit.Rows("POINT(1 2) E610000001010000000000000000000040000000000000F03F"))
+	tk.MustExec("PREPARE s FROM 'SELECT ST_GeomFromWKB(?)'")
+	requireSQLError(t, tk, "EXECUTE s USING @g", sqlError{errno.ErrGISInvalidData, "22023", "Invalid GIS data provided to function st_geomfromwkb."})
+
+	// On the binary protocol a parameter is bytes: the bare value works, and the stored
+	// format, whose root reads as big-endian, is ERROR 3055, as in MySQL 9.7.2.
+	bare, err := hex.DecodeString("E610000001010000000000000000000040000000000000F03F")
+	require.NoError(t, err)
+	tk.MustQuery("SELECT ST_AsText(?), HEX(ST_AsBinary(?)), HEX(ST_AsEWKB(?)) FROM t", bare, bare, bare).Check(testkit.Rows(
+		"POINT(1 2) 0101000000000000000000F03F0000000000000040 0101000020E61000000000000000000040000000000000F03F"))
+	tk.MustQuery("SELECT COUNT(*) FROM t WHERE g = ?", bare).Check(testkit.Rows("1"))
+	stored := append([]byte{1}, bare...)
+	for _, call := range []string{"ST_AsText(?)", "ST_AsBinary(?)", "ST_AsEWKB(?)"} {
+		require.ErrorContains(t, tk.QueryToErr("SELECT "+call+" FROM t", stored), "[expression:3055]", call)
+	}
 }
 
 // TestGeometryOrdering checks that ordering and numeric operations refuse a geometry (1210),
@@ -637,6 +1006,9 @@ func TestGeometryNestedValues(t *testing.T) {
 		} {
 			tk.MustQuery(fmt.Sprintf("%s WHERE id = %d", sql, depth)).Check(testkit.Rows(wkbLen))
 		}
+		prefix := strings.Repeat("GEOMETRYCOLLECTION(", 3)
+		tk.MustQuery(fmt.Sprintf("SELECT LEFT(ST_AsText(g), %d), LEFT(ST_AsWKT(g), %d) FROM d WHERE id = %d", len(prefix), len(prefix), depth)).
+			Check(testkit.Rows(prefix + " " + prefix))
 	}
 	// WKT nested as deep is read too.
 	points := make([]string, 10000)
@@ -656,4 +1028,26 @@ func TestGeometryNestedValues(t *testing.T) {
 	mysqlBytes, err := geocodec.StoredToBare([]byte(stored))
 	require.NoError(t, err)
 	require.Equal(t, nestedMultiPoint(100, 10000), mysqlBytes)
+}
+
+// TestGeometryResultTypes checks the result types, as MySQL 9.7.2 types them: GEOMETRY
+// with no decimals, LONGTEXT for WKT and LONGBLOB for WKB, with TiDB's length.
+func TestGeometryResultTypes(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("CREATE TABLE t (g GEOMETRY, w TEXT)")
+	rs, err := tk.Exec(`SELECT ST_GeomFromText(w), ST_GeomFromWKB(w), ST_GeomFromEWKB(w),
+		ST_AsText(g), ST_AsBinary(g), ST_AsEWKB(g) FROM t`)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rs.Close()) }()
+	got := make([]string, 0, len(rs.Fields()))
+	for _, f := range rs.Fields() {
+		tp := f.Column.FieldType
+		got = append(got, fmt.Sprintf("%s %d %d", types.TypeToStr(tp.GetType(), tp.GetCharset()), tp.GetFlen(), tp.GetDecimal()))
+	}
+	require.Equal(t, []string{
+		"geometry -1 0", "geometry -1 0", "geometry -1 0",
+		"longtext 4294967295 -1", "longblob 4294967295 -1", "longblob 4294967295 -1",
+	}, got)
 }

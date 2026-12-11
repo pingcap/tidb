@@ -375,3 +375,151 @@ func (p *wktParser) collection(depth int, parent wktDims, cur *wktDims) error {
 	cur.d, cur.known = members.d, true
 	return nil
 }
+
+// ToWKT writes a bare value that ParseColumnValue accepted as ST_AsText returns it: MySQL's
+// WKT with PostGIS's Z, M and ZM markers, X and Y swapped if swapXY. An empty geometry other
+// than GEOMETRYCOLLECTION EMPTY is ErrInvalid.
+func ToWKT(bare []byte, swapXY bool) (string, error) {
+	w := wktWriter{b: bare[sridSize:], swap: swapXY, buf: make([]byte, 0, 2*len(bare))}
+	if err := w.geometry(); err != nil {
+		return "", err
+	}
+	return string(w.buf), nil
+}
+
+type wktWriter struct {
+	b    []byte
+	pos  int
+	swap bool
+	buf  []byte
+}
+
+func (w *wktWriter) count() int {
+	n := int(binary.LittleEndian.Uint32(w.b[w.pos:]))
+	w.pos += 4
+	return n
+}
+
+func (w *wktWriter) header() (GeomType, dims) {
+	typ, d, _, _ := splitType(binary.LittleEndian.Uint32(w.b[w.pos+1:]))
+	w.pos += 5
+	return typ, d
+}
+
+// float writes the shortest decimal that reads back, in exponent notation from 1e15 and below
+// 1e-15 in magnitude.
+func (w *wktWriter) float(f float64) {
+	if a := math.Abs(f); a >= 1e15 || (a != 0 && a < 1e-15) {
+		start := len(w.buf)
+		w.buf = strconv.AppendFloat(w.buf, f, 'e', -1, 64)
+		// Go writes a positive exponent with a plus sign, MySQL without.
+		if i := bytes.IndexByte(w.buf[start:], '+'); i >= 0 {
+			w.buf = append(w.buf[:start+i], w.buf[start+i+1:]...)
+		}
+		return
+	}
+	w.buf = strconv.AppendFloat(w.buf, f, 'f', -1, 64)
+}
+
+func (w *wktWriter) position(d dims) {
+	at := func(i int) float64 { return math.Float64frombits(binary.LittleEndian.Uint64(w.b[w.pos+8*i:])) }
+	x, y := at(0), at(1)
+	if w.swap {
+		x, y = y, x
+	}
+	w.float(x)
+	w.buf = append(w.buf, ' ')
+	w.float(y)
+	for i := 2; i < d.size()/8; i++ {
+		w.buf = append(w.buf, ' ')
+		w.float(at(i))
+	}
+	w.pos += d.size()
+}
+
+// keyword writes name, and for Z or M PostGIS's spelling: "POINT Z (".
+func (w *wktWriter) keyword(name string, d dims) {
+	w.buf = append(w.buf, name...)
+	w.buf = append(w.buf, [...]string{"", " Z ", " M ", " ZM "}[d]...)
+}
+
+func (w *wktWriter) point(d dims) error {
+	if !finite(w.b[w.pos : w.pos+d.size()]) {
+		return ErrInvalid
+	}
+	w.buf = append(w.buf, '(')
+	w.position(d)
+	w.buf = append(w.buf, ')')
+	return nil
+}
+
+// list writes n items in parentheses; none is ErrInvalid.
+func (w *wktWriter) list(n int, item func() error) error {
+	if n == 0 {
+		return ErrInvalid
+	}
+	w.buf = append(w.buf, '(')
+	for i := range n {
+		if i > 0 {
+			w.buf = append(w.buf, ',')
+		}
+		if err := item(); err != nil {
+			return err
+		}
+	}
+	w.buf = append(w.buf, ')')
+	return nil
+}
+
+func (w *wktWriter) line(d dims) error {
+	return w.list(w.count(), func() error {
+		w.position(d)
+		return nil
+	})
+}
+
+func (w *wktWriter) polygon(d dims) error {
+	return w.list(w.count(), func() error { return w.line(d) })
+}
+
+var wktNames = [...]string{
+	TypePoint: "POINT", TypeLineString: "LINESTRING", TypePolygon: "POLYGON",
+	TypeMultiPoint: "MULTIPOINT", TypeMultiLineString: "MULTILINESTRING",
+	TypeMultiPolygon: "MULTIPOLYGON", TypeGeometryCollection: "GEOMETRYCOLLECTION",
+}
+
+func (w *wktWriter) geometry() error {
+	typ, d := w.header()
+	w.keyword(wktNames[typ], d)
+	switch typ {
+	case TypePoint:
+		return w.point(d)
+	case TypeLineString:
+		return w.line(d)
+	case TypePolygon:
+		return w.polygon(d)
+	}
+	n := w.count()
+	if typ == TypeGeometryCollection && n == 0 {
+		// The Z and M markers end in a space.
+		if d == dimsXY {
+			w.buf = append(w.buf, ' ')
+		}
+		w.buf = append(w.buf, "EMPTY"...)
+		return nil
+	}
+	return w.list(n, func() error {
+		switch typ {
+		case TypeMultiPoint:
+			w.header()
+			return w.point(d)
+		case TypeMultiLineString:
+			w.header()
+			return w.line(d)
+		case TypeMultiPolygon:
+			w.header()
+			return w.polygon(d)
+		}
+		return w.geometry()
+	})
+}
