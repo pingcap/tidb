@@ -613,7 +613,7 @@ bazel_test: failpoint-enable bazel_prepare
 
 .PHONY: bazel_ci_test
 bazel_ci_test: failpoint-enable bazel_ci_simple_prepare
-	bash tools/check/sample-ci-memory.sh bazel $(BAZEL_GLOBAL_CONFIG) --nohome_rc test $(BAZEL_CMD_CONFIG) $(BAZEL_INSTRUMENTATION_FILTER) --jobs=24 --build_tests_only --test_keep_going=false \
+	bash tools/check/sample-ci-memory.sh bazel $(BAZEL_GLOBAL_CONFIG) --nohome_rc test $(BAZEL_CMD_CONFIG) $(BAZEL_INSTRUMENTATION_FILTER) --jobs=HOST_CPUS*0.9 --local_test_jobs=24 --nocache_test_results --build_tests_only --test_keep_going=false \
 		--define gotags=deadlock,intest \
 		-- //... -//cmd/... -//tests/graceshutdown/... \
 		-//tests/globalkilltest/... -//tests/readonlytest/... -//tests/realtikvtest/...
